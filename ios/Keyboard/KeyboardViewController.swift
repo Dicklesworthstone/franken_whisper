@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 private struct DictationStartLink: View {
     let title: String
@@ -96,28 +97,38 @@ private final class LiveSpectrumView: UIView {
 /// Start/Finish taps stay in this keyboard and cross only the App Group.
 final class KeyboardViewController: UIInputViewController {
     private let statusLabel = UILabel()
+    private let recoveryButton = UIButton(type: .system)
     private let spectrumView = LiveSpectrumView()
     private let micButton = UIButton(type: .system)
     private let micContainer = UIView()
     private var micLinkHost: UIHostingController<DictationStartLink>?
     private var letterButtons: [UIButton] = []
     private var pollTimer: Timer?
-    private var sessionID = ""
-    private var insertedCharacters = 0
+    private var delivery: DictationDelivery?
+    private var deliveryStorageAvailable = true
+    private var observedSession: (id: String, document: UUID)?
+    private var observation: (id: UUID, document: UUID, before: String?, suffix: String)?
+    private var lastRecoveryMenu: RecoveryMenuState?
+    private struct RecoveryMenuState: Equatable {
+        let sessionID: String
+        let revision: Int
+        let receipt: DictationDelivery?
+        let storageAvailable: Bool
+        let message: String?
+    }
     private var latest = DictationSnapshot.empty
     private var isShifted = true
-    private var observedActiveSession = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         hasDictationKey = true
         view.backgroundColor = UIColor(red: 0.035, green: 0.055, blue: 0.050, alpha: 1)
         buildInterface()
-        poll()
     }
 
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        poll()
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) {
             [weak self] _ in self?.poll()
@@ -128,6 +139,9 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidDisappear(animated)
         pollTimer?.invalidate()
         pollTimer = nil
+        observation = nil
+        lastDocument = nil
+        observedSession = nil
     }
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
@@ -184,7 +198,12 @@ final class KeyboardViewController: UIInputViewController {
             linkHost.view.bottomAnchor.constraint(equalTo: micContainer.bottomAnchor),
         ])
 
-        let statusRow = UIStackView(arrangedSubviews: [spectrumView, statusLabel, micContainer])
+        recoveryButton.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
+        recoveryButton.accessibilityLabel = "Recover dictation"
+        recoveryButton.tintColor = accentColor
+        recoveryButton.showsMenuAsPrimaryAction = true
+        recoveryButton.isHidden = true
+        let statusRow = UIStackView(arrangedSubviews: [spectrumView, statusLabel, recoveryButton, micContainer])
         statusRow.axis = .horizontal
         statusRow.spacing = 8
         statusRow.alignment = .center
@@ -269,12 +288,30 @@ final class KeyboardViewController: UIInputViewController {
 
     private func poll() {
         let snapshot = DictationBridge.read()
+        let previous = latest
         latest = snapshot
-        if snapshot.sessionID != sessionID {
-            sessionID = snapshot.sessionID
-            insertedCharacters = 0
-            observedActiveSession = false
+        let document = textDocumentProxy.documentIdentifier
+        let expired = (snapshot.expiresAt ?? .infinity) <= Date().timeIntervalSince1970
+        let active = snapshot.state == .listening || snapshot.state == .finishing
+        if active && !expired {
+            observedSession = (snapshot.sessionID, document)
+        } else if observedSession?.document != document {
+            observedSession = nil
         }
+        let mayDrain = observedSession?.id == snapshot.sessionID
+            && (snapshot.state == .armed || snapshot.state == .idle)
+        reconcileInsertion(in: document)
+        // Meter-only updates carry the same transcript revision. Keep them
+        // off the file coordinator and document proxy insertion path.
+        if !snapshot.sessionID.isEmpty,
+           previous.sessionID != snapshot.sessionID || previous.revision != snapshot.revision
+            || previous.state != snapshot.state || lastDocument != document || retryDelivery {
+            let mayAttach = active && !expired
+            updateInsertion(snapshot, document: document, mayAttach: mayAttach,
+                            mayInsert: !expired && (active || mayDrain))
+        }
+        lastDocument = document
+        updateRecoveryMenu(snapshot)
 
         if let expiresAt = snapshot.expiresAt,
            expiresAt <= Date().timeIntervalSince1970,
@@ -291,26 +328,28 @@ final class KeyboardViewController: UIInputViewController {
 
         switch snapshot.state {
         case .armed:
-            if observedActiveSession { insertNewText(from: snapshot) }
             statusLabel.text = "READY · \(minutesRemaining(snapshot))m"
             showActionButton(title: "🎙  Start", enabled: true)
         case .listening:
-            observedActiveSession = true
             statusLabel.text = "● LISTENING"
             showActionButton(title: "■  Finish", enabled: true)
-            insertNewText(from: snapshot)
         case .finishing:
-            observedActiveSession = true
             statusLabel.text = "PROCESSING…"
             showActionButton(title: "Finishing…", enabled: false)
-            insertNewText(from: snapshot)
         case .failed:
             statusLabel.text = "NEEDS APP"
             showStartLink(title: "🎙  Retry")
         case .idle:
-            if observedActiveSession { insertNewText(from: snapshot) }
             statusLabel.text = hasFullAccess ? "ON-DEVICE" : "FULL ACCESS"
             showStartLink(title: "🎙  Start")
+        }
+        statusLabel.accessibilityHint = snapshot.message
+        if !snapshot.text.isEmpty, !deliveryStorageAvailable {
+            statusLabel.text = "COPY DICTATION"
+        } else if !snapshot.text.isEmpty,
+           delivery?.sessionID != snapshot.sessionID || delivery?.attempt != nil
+            || (delivery?.confirmedCharacters ?? 0) < snapshot.text.count {
+            statusLabel.text = "RECOVER TEXT"
         }
         spectrumView.update(
             bands: snapshot.spectrum ?? [],
@@ -323,12 +362,125 @@ final class KeyboardViewController: UIInputViewController {
         return max(0, Int(ceil((expiresAt - Date().timeIntervalSince1970) / 60)))
     }
 
-    private func insertNewText(from snapshot: DictationSnapshot) {
-        let count = snapshot.text.count
-        guard count > insertedCharacters else { return }
-        let start = snapshot.text.index(snapshot.text.startIndex, offsetBy: insertedCharacters)
-        textDocumentProxy.insertText(String(snapshot.text[start...]))
-        insertedCharacters = count
+    private var lastDocument: UUID?
+    private var retryDelivery = false
+
+    /// A single receipt in the keyboard's private container. A coordinated,
+    /// atomic write reserves a range across controller or process restarts.
+    /// If storage fails the caller still has the full transcript to copy.
+    private func changeDelivery(_ change: @escaping (inout DictationDelivery?) -> Void) -> Bool {
+        do {
+            let directory = try FileManager.default.url(
+                for: .applicationSupportDirectory, in: .userDomainMask,
+                appropriateFor: nil, create: true)
+            let url = directory.appendingPathComponent("dictation-delivery.json")
+            var coordinationError: NSError?
+            var success = false
+            NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &coordinationError) { file in
+                do {
+                    var receipt: DictationDelivery?
+                    do {
+                        receipt = try JSONDecoder().decode(DictationDelivery.self, from: Data(contentsOf: file))
+                    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                        receipt = nil
+                    }
+                    let previous = receipt
+                    change(&receipt)
+                    if let receipt, receipt != previous {
+                        try JSONEncoder().encode(receipt).write(to: file, options: .atomic)
+                    }
+                    self.delivery = receipt
+                    success = true
+                } catch { /* Leave the attempt unresolved for explicit recovery. */ }
+            }
+            return success && coordinationError == nil
+        } catch { return false }
+    }
+
+    private func updateInsertion(
+        _ snapshot: DictationSnapshot, document: UUID, mayAttach: Bool, mayInsert: Bool,
+        explicit: Bool = false
+    ) {
+        retryDelivery = false
+        var suffix: String?
+        let saved = changeDelivery { receipt in
+            if receipt?.sessionID != snapshot.sessionID {
+                guard mayAttach, DictationBridge.read().sessionID == snapshot.sessionID else { return }
+                receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+            }
+            if mayInsert {
+                suffix = receipt?.reserve(snapshot, document: document, explicit: explicit)
+            }
+        }
+        deliveryStorageAvailable = saved
+        guard saved, let suffix, let attempt = delivery?.attempt,
+              document == textDocumentProxy.documentIdentifier else { return }
+        let before = textDocumentProxy.documentContextBeforeInput
+        observation = (attempt.id, document, before, suffix)
+        textDocumentProxy.insertText(suffix)
+        reconcileInsertion(in: document)
+    }
+
+    private func reconcileInsertion(in document: UUID) {
+        guard let pending = observation else { return }
+        guard pending.document == document, latest.sessionID == delivery?.sessionID,
+              pending.id == delivery?.attempt?.id else {
+            observation = nil
+            return
+        }
+        guard DictationDelivery.insertionIsVisible(
+            before: pending.before, after: textDocumentProxy.documentContextBeforeInput,
+            inserted: pending.suffix) else { return }
+        if changeDelivery({ $0?.confirm(pending.id) }) {
+            observation = nil
+            // A newer transcript revision may have arrived while this proxy
+            // was still acknowledging the preceding insertion.
+            retryDelivery = (delivery?.confirmedCharacters ?? 0) < latest.text.count
+        }
+    }
+
+    private func updateRecoveryMenu(_ snapshot: DictationSnapshot) {
+        recoveryButton.isHidden = snapshot.text.isEmpty
+        guard !snapshot.text.isEmpty else {
+            lastRecoveryMenu = nil
+            recoveryButton.menu = nil
+            return
+        }
+        let receipt = delivery?.sessionID == snapshot.sessionID ? delivery : nil
+        let menuState = RecoveryMenuState(
+            sessionID: snapshot.sessionID, revision: snapshot.revision, receipt: receipt,
+            storageAvailable: deliveryStorageAvailable, message: snapshot.message)
+        guard lastRecoveryMenu != menuState else { return }
+        lastRecoveryMenu = menuState
+        var actions: [UIAction] = []
+        if deliveryStorageAvailable, (receipt?.confirmedCharacters ?? 0) < snapshot.text.count {
+            let title = receipt?.attempt == nil ? "Insert remaining text here" : "Retry unconfirmed text here"
+            actions.append(UIAction(title: title) { [weak self] _ in
+                guard let self else { return }
+                let current = DictationBridge.read()
+                guard current.sessionID == snapshot.sessionID else { return }
+                updateInsertion(current, document: textDocumentProxy.documentIdentifier,
+                                mayAttach: true, mayInsert: true, explicit: true)
+                poll()
+            })
+        }
+        if deliveryStorageAvailable, let id = receipt?.attempt?.id {
+            actions.append(UIAction(title: "Mark last insertion as received") { [weak self] _ in
+                guard let self else { return }
+                _ = changeDelivery { $0?.confirm(id) }
+                observation = nil
+                retryDelivery = true
+                poll()
+            })
+        }
+        actions.append(UIAction(title: "Copy full dictation") { _ in
+            let current = DictationBridge.read()
+            if current.sessionID == snapshot.sessionID {
+                UIPasteboard.general.setItems(
+                    [[UTType.plainText.identifier: current.text]], options: [.localOnly: true])
+            }
+        })
+        recoveryButton.menu = UIMenu(title: snapshot.message ?? "", children: actions)
     }
 
     private func showStartLink(title: String) {

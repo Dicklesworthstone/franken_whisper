@@ -35,6 +35,54 @@ struct DictationSnapshot: Codable, Equatable {
         message: nil, level: nil, spectrum: nil, expiresAt: nil, updatedAt: 0)
 }
 
+/// Extension-private delivery receipt. The containing app still owns the
+/// transcript. Never persist host text, selections, or surrounding context.
+struct DictationDelivery: Codable, Equatable {
+    var sessionID: String
+    var documentID: UUID
+    private(set) var confirmedCharacters = 0
+    private(set) var attempt: Attempt?
+
+    struct Attempt: Codable, Equatable {
+        let id: UUID
+        let throughCharacters: Int
+    }
+
+    /// Reserve before calling insertText. A terminated extension can then
+    /// offer recovery even if the host accepted the text just before exit.
+    mutating func reserve(
+        _ snapshot: DictationSnapshot, document: UUID, explicit: Bool
+    ) -> String? {
+        guard snapshot.sessionID == sessionID, confirmedCharacters >= 0,
+              confirmedCharacters < snapshot.text.count,
+              explicit || (document == documentID && attempt == nil)
+        else { return nil }
+        let suffix = String(snapshot.text.dropFirst(confirmedCharacters))
+        documentID = document
+        attempt = Attempt(id: UUID(), throughCharacters: snapshot.text.count)
+        return suffix
+    }
+
+    mutating func confirm(_ id: UUID) {
+        guard let attempt, attempt.id == id else { return }
+        confirmedCharacters = attempt.throughCharacters
+        self.attempt = nil
+    }
+
+    /// Proxies can return a truncated context, or none at all. Only accept
+    /// a changed context with an observable matching suffix.
+    static func insertionIsVisible(before: String?, after: String?, inserted: String) -> Bool {
+        guard let after, !after.isEmpty, before != after, !inserted.isEmpty
+        else { return false }
+        // At the start of an empty field some hosts expose no prior context.
+        guard let before else { return after == inserted }
+        // A host can shorten the visible context without editing the document.
+        guard !before.hasSuffix(after) else { return false }
+        let expected = before + inserted
+        return after.hasSuffix(inserted) || expected.hasSuffix(after)
+    }
+}
+
 /// A tiny control lane in the opposite direction. Once the containing app has
 /// visibly activated a time-bounded microphone session, the keyboard can start
 /// and stop utterances without another app switch. Initial microphone

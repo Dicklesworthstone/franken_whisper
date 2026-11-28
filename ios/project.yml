@@ -202,6 +202,7 @@ targets:
       - Sources/LiveUtteranceDetector.swift
       - Sources/LiveSpectrum.swift
       - Sources/ModelStore.swift
+      - Shared/DictationBridge.swift
       - Shared/FrankenWhisperSystemState.swift
       - Sources/SubtitleTimeline.swift
       - Sources/SubtitleVideoExporter.swift

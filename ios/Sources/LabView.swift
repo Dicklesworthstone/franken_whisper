@@ -602,7 +602,7 @@ struct LabView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if !model.liveDictationText.isEmpty {
                             Text(
-                                "COMMITTED TO KEYBOARD · \(model.liveCommittedDeltaCount) "
+                                "COMMITTED DICTATION · \(model.liveCommittedDeltaCount) "
                                     + (model.liveCommittedDeltaCount == 1 ? "DELTA" : "DELTAS")
                             )
                             .font(.system(size: Lab.typeSize(9), weight: .bold, design: .monospaced))

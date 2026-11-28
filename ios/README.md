@@ -102,6 +102,14 @@ sandbox only for this local command/transcript handoff: the extension contains
 no network client and never receives audio or model bytes. Background audio
 mode exists solely to keep that explicit recording session alive across apps.
 
+If you switch fields or the host app gives the keyboard insufficient context
+to confirm an insertion, open the **Recover dictation** (•••) menu. You can
+insert the remaining text into the current field, mark the last insertion as
+received if you see it in the document, or copy the full current dictation.
+The keyboard remembers its position across restarts. Its private receipt
+stores the session, document identifier and character offsets. The transcript
+remains in the app's existing handoff until you clear it or start a new one.
+
 ## How it hangs together
 
 - **`fw-ios/`** (repo root) is the boundary crate: a `staticlib` that mounts

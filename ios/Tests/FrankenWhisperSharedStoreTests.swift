@@ -2,6 +2,74 @@ import XCTest
 import UIKit
 
 final class FrankenWhisperSharedStoreTests: XCTestCase {
+    func testReopenedKeyboardDoesNotReplayAnUnconfirmedInsertion() throws {
+        let document = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "utterance"
+        snapshot.text = "Say 👩🏽‍🚀"
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false), snapshot.text)
+        let firstID = try XCTUnwrap(receipt.attempt?.id)
+        var reopened = try JSONDecoder().decode(
+            DictationDelivery.self, from: JSONEncoder().encode(receipt))
+        snapshot.text += " again"
+        XCTAssertNil(reopened.reserve(snapshot, document: document, explicit: false))
+        reopened.confirm(firstID)
+        XCTAssertEqual(reopened.reserve(snapshot, document: document, explicit: false), " again")
+        reopened.confirm(firstID)
+        XCTAssertNotNil(reopened.attempt)
+    }
+
+    func testMovingToAnotherFieldRequiresExplicitRecovery() throws {
+        let original = UUID()
+        let destination = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "utterance"
+        snapshot.text = "One"
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: original)
+        XCTAssertEqual(receipt.reserve(snapshot, document: original, explicit: false), "One")
+        receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
+        snapshot.text += " two"
+        XCTAssertNil(receipt.reserve(snapshot, document: destination, explicit: false))
+        XCTAssertEqual(receipt.reserve(snapshot, document: destination, explicit: true), " two")
+        receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
+        XCTAssertNil(receipt.reserve(snapshot, document: destination, explicit: false))
+        snapshot.sessionID = "next"
+        XCTAssertNil(receipt.reserve(snapshot, document: destination, explicit: true))
+    }
+
+    func testRetryIncludesUnconfirmedSuffixAndIgnoresLateAcknowledgment() throws {
+        let document = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "utterance"
+        snapshot.text = "One"
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false), "One")
+        let oldID = try XCTUnwrap(receipt.attempt?.id)
+        snapshot.text += " two"
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: true), "One two")
+        let newID = try XCTUnwrap(receipt.attempt?.id)
+        receipt.confirm(oldID)
+        XCTAssertEqual(receipt.confirmedCharacters, 0)
+        XCTAssertEqual(receipt.attempt?.id, newID)
+        receipt.confirm(newID)
+        XCTAssertEqual(receipt.confirmedCharacters, snapshot.text.count)
+        XCTAssertNil(receipt.attempt)
+    }
+
+    func testHostConfirmationRequiresAnObservableChange() {
+        XCTAssertFalse(DictationDelivery.insertionIsVisible(before: "Yes", after: "Yes", inserted: "Yes"))
+        XCTAssertFalse(DictationDelivery.insertionIsVisible(before: "hello", after: "o", inserted: "go"))
+        XCTAssertTrue(DictationDelivery.insertionIsVisible(before: nil, after: "Yes", inserted: "Yes"))
+        XCTAssertFalse(DictationDelivery.insertionIsVisible(before: nil, after: "s", inserted: "Yes"))
+        XCTAssertFalse(DictationDelivery.insertionIsVisible(before: "hello", after: "o", inserted: "go"))
+        XCTAssertFalse(DictationDelivery.insertionIsVisible(before: nil, after: nil, inserted: "Yes"))
+        XCTAssertFalse(DictationDelivery.insertionIsVisible(before: "", after: "", inserted: "Yes"))
+        XCTAssertFalse(DictationDelivery.insertionIsVisible(before: "A", after: "A no", inserted: " yes"))
+        XCTAssertTrue(DictationDelivery.insertionIsVisible(before: "", after: "Yes", inserted: "Yes"))
+        XCTAssertTrue(DictationDelivery.insertionIsVisible(before: "A", after: "es", inserted: " yes"))
+    }
+
     func testLiveDictationSurfacesRemainReadableInBothAppearances() throws {
         let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
         let lightTraits = UITraitCollection(userInterfaceStyle: .light)
