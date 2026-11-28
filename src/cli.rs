@@ -1686,8 +1686,8 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub max_segment_length: Option<u32>,
 
-    /// Initial sampling temperature (whisper.cpp bridge only; the native
-    /// engine's first pass is greedy and reports a warning when this is > 0).
+    /// Initial decoding temperature for each window. On the native engine,
+    /// positive values select deterministic best-of sampling even with --no-fallback.
     #[arg(long)]
     pub temperature: Option<f32>,
 

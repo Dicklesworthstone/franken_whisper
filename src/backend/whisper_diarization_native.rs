@@ -566,6 +566,7 @@ mod tests {
         let mut req = request();
         req.backend_params.decoding = Some(DecodingParams {
             best_of: Some(3),
+            temperature: Some(0.375),
             temperature_increment: Some(0.25),
             entropy_threshold: Some(2.2),
             logprob_threshold: Some(-0.75),
@@ -576,6 +577,7 @@ mod tests {
         let dp = decode_params(&req);
         assert_eq!(dp.temperature_fallback, Some(true));
         assert_eq!(dp.best_of, Some(3));
+        assert_eq!(dp.initial_temperature, 0.375_f32.into());
         assert_eq!(dp.temperature_increment_milli, Some(250));
         assert_eq!(dp.entropy_threshold_milli, Some(2200));
         assert_eq!(dp.logprob_threshold_milli, Some(-750));
@@ -584,7 +586,9 @@ mod tests {
 
         // --no-fallback wins over every flag that would enable the ladder.
         req.backend_params.no_fallback = true;
-        assert_eq!(decode_params(&req).temperature_fallback, Some(false));
+        let dp = decode_params(&req);
+        assert_eq!(dp.temperature_fallback, Some(false));
+        assert_eq!(dp.initial_temperature, 0.375_f32.into());
 
         // --no-speech-threshold alone only moves the silence gate.
         let mut req = request();
@@ -626,13 +630,13 @@ mod tests {
         req.backend_params.suppress_regex = Some("[0-9]".to_owned());
         req.backend_params.timestamp_level = Some(crate::model::TimestampLevel::Word);
         let warnings = warnings_for(&req);
-        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(
             warnings
                 .iter()
                 .all(|w| w.starts_with("native engine ignored"))
         );
-        assert!(warnings.iter().any(|w| w.contains("--temperature")));
+        assert!(!warnings.iter().any(|w| w.contains("--temperature")));
         assert!(warnings.iter().any(|w| w.contains("--max-segment-length")));
         assert!(warnings.iter().any(|w| w.contains("--suppress-regex")));
         assert!(
@@ -649,7 +653,7 @@ mod tests {
         // and split them for --timestamp-level word.
         for resolved in [BackendKind::WhisperCpp, BackendKind::InsanelyFast] {
             let warnings = super::super::native_ignored_option_warnings(&req, resolved);
-            assert_eq!(warnings.len(), 2, "{resolved:?}: {warnings:?}");
+            assert_eq!(warnings.len(), 1, "{resolved:?}: {warnings:?}");
             assert!(!warnings.iter().any(|w| w.contains("--max-segment-length")));
             assert!(!warnings.iter().any(|w| w.contains("--timestamp-level")));
         }

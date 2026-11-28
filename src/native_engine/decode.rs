@@ -234,7 +234,29 @@ impl LoadedModel {
     }
 }
 
-/// Decoding parameters for [`transcribe_samples`] (greedy, temperature 0).
+/// Exact request temperature, with a hashable representation for the transcript cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SamplingTemperature(u32);
+
+impl From<f32> for SamplingTemperature {
+    fn from(value: f32) -> Self {
+        Self(if value == 0.0 { 0 } else { value.to_bits() })
+    }
+}
+
+impl SamplingTemperature {
+    fn value(self) -> FwResult<f64> {
+        let value = f32::from_bits(self.0);
+        if !value.is_finite() || value < 0.0 {
+            return Err(FwError::InvalidRequest(
+                "initial temperature must be finite and non-negative".to_owned(),
+            ));
+        }
+        Ok(f64::from(value))
+    }
+}
+
+/// Decoding parameters for [`transcribe_samples`] (greedy by default).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct DecodeParams {
     /// Source language code (e.g. `"en"`). `None` triggers auto-detection on
@@ -261,6 +283,10 @@ pub struct DecodeParams {
     /// hypotheses per step and selects the best length-normalized sequence score.
     /// Clamped to `[1, 8]`. `FW_BEAM_SIZE` overrides this field when set.
     pub beam_size: Option<usize>,
+    /// Sampling temperature on the first attempt of each window. Zero (default)
+    /// uses greedy or beam decoding. Positive temperatures use seeded best-of
+    /// sampling even when quality-gated retries are disabled.
+    pub initial_temperature: SamplingTemperature,
     /// Per-request temperature fallback (whisper `--no-fallback` /
     /// `--temperature-increment` / `--best-of`, bd-6goy). `None` = the process
     /// default ([`temp_fallback_enabled`]: `FW_TEMP_FALLBACK`, off when unset ⇒
@@ -272,7 +298,7 @@ pub struct DecodeParams {
     pub best_of: Option<usize>,
     /// Ladder step in thousandths of a temperature unit (whisper
     /// `--temperature-increment`, default 200 = 0.2): rung `k` decodes at
-    /// `k * step / 1000` while that is at most 1.0. Integer so `DecodeParams`
+    /// `initial_temperature + k * step / 1000` up to 1.0. Integer so `DecodeParams`
     /// stays `Eq + Hash` (the transcript-cache key). `Some(0)` = no rungs.
     pub temperature_increment_milli: Option<u32>,
     /// Window quality-gate thresholds in thousandths (whisper
@@ -343,9 +369,9 @@ pub struct DecodeParams {
     /// (cache harmful) at the same time. Effective caching =
     /// env_enabled && !bypass.
     pub bypass_transcript_cache: bool,
-    /// Record each greedy token's alignment-head cross-attention argmax
+    /// Record each selected token's alignment-head cross-attention argmax
     /// frame into [`WindowStats::token_attn`] (bd-rt-attn-tap-dfti; feeds
-    /// the AlignAtt streaming emission policy). Greedy-only: combined with
+    /// the AlignAtt streaming emission policy). Beam search is unsupported: with
     /// an effective beam width > 1 the request fails with FW-UNSUPPORTED
     /// (SimulStreaming shows beam variants exist; future work). Off by
     /// default and zero-cost when off (attention scores are not
@@ -484,7 +510,8 @@ pub struct WindowStats {
     /// Window start offset in seconds.
     pub window_offset_sec: f64,
     /// Per-token alignment-head attention focus (empty unless
-    /// [`DecodeParams::record_token_attn`] was set on a greedy decode).
+    /// [`DecodeParams::record_token_attn`] was set). With best-of sampling these
+    /// are the selected candidate's frames.
     pub token_attn: Vec<TokenAttn>,
 }
 
@@ -1059,12 +1086,11 @@ const TEMP_INCREMENT_DEFAULT_MILLI: u32 = 200;
 /// Smallest admitted ladder step (0.01): bounds a request to 100 rungs.
 const TEMP_INCREMENT_MIN_MILLI: u32 = 10;
 
-/// whisper.cpp's temperature-fallback ladder (initial greedy pass at 0.0, then
-/// one retry per `temperature_inc` step up to 1.0): the retry temperatures, in
-/// order. Each rung is `k * step / 1000` (one correctly rounded division, not
-/// an accumulated sum), so the default step yields exactly the historical
+/// Quality-gated retry temperatures, measured from the initial temperature.
+/// Compute each offset as `k * step / 1000` without accumulating floating-point
+/// additions, so a zero-temperature start with the default step yields the historical
 /// `[0.2, 0.4, 0.6, 0.8, 1.0]` and every seeded rung stays byte-identical.
-fn temperature_ladder(params: &DecodeParams) -> Vec<f64> {
+fn temperature_ladder(params: &DecodeParams, initial_temperature: f64) -> Vec<f64> {
     let step = match params.temperature_increment_milli {
         Some(0) => return Vec::new(),
         Some(step) => step.max(TEMP_INCREMENT_MIN_MILLI),
@@ -1072,7 +1098,10 @@ fn temperature_ladder(params: &DecodeParams) -> Vec<f64> {
     };
     (1_u32..)
         .map_while(|k| k.checked_mul(step).filter(|&t| t <= 1000))
-        .map(|t| f64::from(t) / 1000.0)
+        .map(|t| initial_temperature + f64::from(t) / 1000.0)
+        // CLI temperatures are f32. Admit 0.4f32 + 0.6 at the 1.0 boundary.
+        .take_while(|&t| (t as f32) <= 1.0)
+        .map(|t| t.min(1.0))
         .collect()
 }
 
@@ -1149,14 +1178,13 @@ fn token_tail_entropy(tokens: &[i32]) -> f64 {
 /// `logprob_thold`), or loops into a low-entropy repetitive tail
 /// ([`ENTROPY_THRESHOLD`], whisper.cpp `entropy_thold`, checked only when
 /// `result_len > `[`ENTROPY_WINDOW`]) is re-decoded at the
-/// [`TEMP_FALLBACK_LADDER`] temperatures —
+/// [`temperature_ladder`] temperatures —
 /// multinomial sampling instead of argmax, deterministic per-(window, rung,
 /// candidate) seed, prompt dropped above [`TEMP_PROMPT_RESET`] — reusing the
 /// window's encode. Each rung decodes [`temp_best_of`] independent candidates
 /// and adopts the best [`sequence_score`] (whisper.cpp `greedy.best_of`). The
 /// first rung whose winner clears the gate ends the ladder; the final rung's
-/// winner is accepted as-is (whisper.cpp keeps its last decode too). Unset ⇒ the ladder never fires and
-/// token selection stays the argmax path ⇒ byte-identical by construction.
+/// winner is accepted as-is (whisper.cpp keeps its last decode too).
 /// Supersedes `FW_RETRY_FAILED_WINDOW` when both are set (the ladder's `t > 0.5`
 /// rungs contain that retry's prompt reset).
 fn temp_fallback_enabled() -> bool {
@@ -1177,8 +1205,8 @@ fn temp_fallback_on(params: &DecodeParams) -> bool {
 /// candidates each `t > 0` ladder rung decodes before the best
 /// [`sequence_score`] wins. `FW_TEMP_BEST_OF` overrides (clamped to [1, 32]);
 /// `1` restores the single-candidate ladder byte-for-byte (first candidate of
-/// every rung draws from the identical seed stream). Only read under
-/// [`temp_fallback_enabled`], so the default path never consults it.
+/// every rung draws from the identical seed stream). The count also applies
+/// to the initial pass when its requested temperature is positive.
 fn temp_best_of(params: &DecodeParams) -> usize {
     use std::sync::OnceLock;
     static ENV: OnceLock<Option<usize>> = OnceLock::new();
@@ -1223,6 +1251,7 @@ struct WindowCandidate {
     seek_delta_cs: i64,
     avg_logprob: f64,
     no_speech_prob: f64,
+    token_attn: Vec<TokenAttn>,
 }
 
 /// `FW_BEAM_SIZE` env OVERRIDE of the [`DecodeParams::beam_size`] field (a
@@ -1811,7 +1840,9 @@ fn sample_token_at_temperature(
     temperature: f64,
     rng: &mut u64,
 ) -> (i32, f32) {
-    let inv_t = 1.0 / temperature.max(1e-6);
+    // Every sampling temperature is positive and at least as large as the
+    // smallest positive f32, so its reciprocal fits in f64.
+    let inv_t = 1.0 / temperature;
     let max = logits
         .iter()
         .copied()
@@ -2859,8 +2890,8 @@ fn reduce_attn_frame(
     Some(best as u32)
 }
 
-/// Transcribe 16 kHz mono PCM `samples` with the greedy / temperature-0 path of
-/// whisper, returning timed segments + per-window QC statistics.
+/// Transcribe 16 kHz mono PCM `samples` with the requested decoding policy,
+/// returning timed segments and per-window QC statistics.
 ///
 /// A per-model, 64 MiB bounded LRU reuses exact sample-bit + [`DecodeParams`]
 /// matches across calls. Hash matches are always verified bit-for-bit. Cache
@@ -2965,6 +2996,7 @@ fn transcribe_samples_uncached(
             "transcribe_samples: empty audio".into(),
         ));
     }
+    let initial_temperature = params.initial_temperature.value()?;
 
     let tk = &m.tokenizer;
 
@@ -3086,7 +3118,11 @@ fn transcribe_samples_uncached(
 
     // Beam width (whisper `--beam-size`): field or FW_BEAM_SIZE override, resolved
     // once. 1 = greedy (byte-identical default).
-    let effective_beam_size = resolve_beam_size(params);
+    let effective_beam_size = if initial_temperature == 0.0 {
+        resolve_beam_size(params)
+    } else {
+        1 // All attempts sample at positive temperatures; beams are never used.
+    };
     if params.record_token_attn && effective_beam_size > 1 {
         return Err(FwError::Unsupported(format!(
             "record_token_attn requires greedy decoding (effective beam width {effective_beam_size});              AlignAtt-over-beams is future work"
@@ -3138,6 +3174,7 @@ fn transcribe_samples_uncached(
         && cfg.no_timestamps
         && prompt_carry_disabled
         && !params.word_timestamps
+        && initial_temperature == 0.0
         && !temp_fallback_on(params)
         && std::env::var_os("PROBE_DUMP_TOKENS").is_none()
         && independent_window_lanes > 1
@@ -3244,15 +3281,15 @@ fn transcribe_samples_uncached(
         // Request-resolved fallback controls (bd-6goy): the ladder is consulted
         // only when `fallback_on`, so the default path stays byte-identical.
         let fallback_on = temp_fallback_on(params);
-        let ladder = temperature_ladder(params);
+        let ladder = temperature_ladder(params, initial_temperature);
         let best_of = temp_best_of(params);
         let gates = QualityGates::for_params(params);
-        // Fallback ladder position for the CURRENT seek: 0 = the normal greedy
+        // Fallback ladder position for the CURRENT seek: 0 = the initial
         // pass; k > 0 = re-decoding at ladder[k - 1]. Reset to 0 once a window is
-        // accepted, so every window starts greedy.
+        // accepted, so every window starts at the requested temperature.
         let mut temp_attempt: usize = 0;
         // The temperature the current attempt decodes at (0.0 = argmax/greedy path).
-        let mut window_temp: f64 = 0.0;
+        let mut window_temp = initial_temperature;
         // best_of state within the current t > 0 rung: candidate index and the
         // best-scoring candidate so far (whisper.cpp ranks its `best_of`
         // decoders by sequence score and keeps the winner).
@@ -3399,8 +3436,8 @@ fn transcribe_samples_uncached(
             // Carry the prior-window text prompt unless conditioning is disabled
             // (whisper.cpp `no_context` / `--no-context`; bd-r0qd escape hatch,
             // `FW_NO_CONTEXT=1`), the tiny.en segment-TS policy suppresses window
-            // 2+ carry, this is a failed-window retry (`force_empty_prompt`), or a
-            // FW_TEMP_FALLBACK attempt above the prompt-reset temperature. The
+            // 2+ carry, this is a failed-window retry (`force_empty_prompt`), or
+            // the current temperature exceeds the prompt-reset threshold. The
             // tiny.en policy drops only the rolling decoded context: a carried
             // user prompt (`carry_initial_prompt`) still prefixes the window.
             let rolling_context: &[i32] = if suppress_tiny_en_ts_context && seek_cs > 0 {
@@ -3447,10 +3484,8 @@ fn transcribe_samples_uncached(
                     })
             };
 
-            // Decode loop. `FW_BEAM_SIZE > 1` runs beam search for the
-            // temperature-0 pass; the `t > 0` fallback rungs (`window_temp > 0`)
-            // stay on the greedy sampling path. `beam_size() == 1` (default) ⇒ the
-            // greedy branch always runs ⇒ byte-identical to the pre-beam engine.
+            // Only a zero-temperature pass can use beam search. Each positive
+            // temperature draws independent candidates with the seeded sampler.
             let t_loop = crate::native_engine::plat::Instant::now();
             let mut window_token_attn: Vec<TokenAttn> = Vec::new();
             let (decoded, plogs, has_ts, seek_delta_cs, result_len) = if effective_beam_size > 1
@@ -3485,7 +3520,7 @@ fn transcribe_samples_uncached(
                 let mut result_len = 0usize;
                 let mut step_logits = prefill_logits;
                 // Deterministic per-(window, rung, candidate) sampling stream
-                // (FW_TEMP_FALLBACK): only ever drawn from when `window_temp > 0.0`.
+                // used for positive-temperature first passes and retries.
                 // Candidate 0 of every rung matches the pre-best_of stream exactly,
                 // so `FW_TEMP_BEST_OF=1` reproduces the single-candidate ladder
                 // byte-for-byte.
@@ -3625,7 +3660,7 @@ fn transcribe_samples_uncached(
             // Never entered at window_temp == 0.0, so the greedy pass and the
             // whole default path are untouched.
             let (decoded, plogs, result_len, seek_delta_cs, avg_logprob, no_speech_prob) =
-                if fallback_on && window_temp > 0.0 {
+                if window_temp > 0.0 {
                     let cand = WindowCandidate {
                         score: sequence_score(&plogs, result_len),
                         decoded,
@@ -3634,6 +3669,7 @@ fn transcribe_samples_uncached(
                         seek_delta_cs,
                         avg_logprob,
                         no_speech_prob,
+                        token_attn: std::mem::take(&mut window_token_attn),
                     };
                     // Ties keep the EARLIER candidate (whisper.cpp's ranking
                     // scans decoders in order and replaces only on a strictly
@@ -3650,6 +3686,7 @@ fn transcribe_samples_uncached(
                     }
                     // (cand_idx is reset by both downstream paths — the rung
                     // advance and the window-accept block — before any next read.)
+                    window_token_attn = best.token_attn;
                     (
                         best.decoded,
                         best.plogs,
@@ -3721,9 +3758,9 @@ fn transcribe_samples_uncached(
                 retry_enc_cache = Some((frame_offset, enc));
                 continue; // re-decode this window at the raised temperature
             }
-            // Window accepted (or the ladder is exhausted): next window starts greedy.
+            // Window accepted (or the ladder exhausted): restore the first-pass policy.
             temp_attempt = 0;
-            window_temp = 0.0;
+            window_temp = initial_temperature;
             cand_idx = 0;
             rung_best = None;
 
@@ -5116,6 +5153,17 @@ mod tests {
     }
 
     #[test]
+    fn sub_micro_temperature_samples_near_ties_at_the_requested_scale() {
+        // Seed 3 yields u = 0.11345. The lower logit's probability is ~0.475
+        // at 1e-6 and below 1e-43 at 1e-9, so these draws must differ.
+        let logits = [-1e-7, 0.0];
+        let logprobs = compute_logprobs(&logits);
+        let draw = |temp| sample_token_at_temperature(&logits, &logprobs, temp, &mut 3).0;
+        assert_eq!(draw(1e-6), 0);
+        assert_eq!(draw(f64::from(1e-9_f32)), 1);
+    }
+
+    #[test]
     fn sequence_score_matches_whisper_cpp_defaults() {
         // whisper.cpp `whisper_sequence_score` with length_penalty = -1.0 (the
         // default): penalty = result_len ⇒ score = avg logprob of the result.
@@ -5208,7 +5256,7 @@ mod tests {
         // sampling rungs stay byte-exact only if the computed ladder matches it
         // bit for bit (one correctly rounded division per rung, no running sum).
         let historical = [0.2_f64, 0.4, 0.6, 0.8, 1.0];
-        let ladder = temperature_ladder(&DecodeParams::default());
+        let ladder = temperature_ladder(&DecodeParams::default(), 0.0);
         assert_eq!(ladder.len(), historical.len());
         for (rung, expected) in ladder.iter().zip(historical) {
             assert_eq!(rung.to_bits(), expected.to_bits());
@@ -5217,12 +5265,39 @@ mod tests {
             temperature_increment_milli: Some(milli),
             ..DecodeParams::default()
         };
-        assert_eq!(temperature_ladder(&step(250)), vec![0.25, 0.5, 0.75, 1.0]);
-        assert_eq!(temperature_ladder(&step(300)), vec![0.3, 0.6, 0.9]);
-        assert!(temperature_ladder(&step(0)).is_empty(), "0 = no retries");
-        assert!(temperature_ladder(&step(1500)).is_empty());
+        assert_eq!(
+            temperature_ladder(&step(250), 0.0),
+            vec![0.25, 0.5, 0.75, 1.0]
+        );
+        assert_eq!(temperature_ladder(&step(300), 0.0), vec![0.3, 0.6, 0.9]);
+        assert!(
+            temperature_ladder(&step(0), 0.0).is_empty(),
+            "0 = no retries"
+        );
+        assert!(temperature_ladder(&step(1500), 0.0).is_empty());
         // A sub-0.01 step is clamped, bounding the ladder at 100 rungs.
-        assert_eq!(temperature_ladder(&step(1)).len(), 100);
+        assert_eq!(temperature_ladder(&step(1), 0.0).len(), 100);
+    }
+
+    #[test]
+    fn initial_temperature_preserves_precision_and_offsets_retries() {
+        assert_eq!(
+            SamplingTemperature::from(-0.0),
+            SamplingTemperature::default()
+        );
+        let t = 0.0001_f32;
+        assert_eq!(SamplingTemperature::from(t).value().unwrap(), f64::from(t));
+        for invalid in [-0.1, f32::INFINITY, f32::NAN] {
+            assert!(SamplingTemperature::from(invalid).value().is_err());
+        }
+        let params = DecodeParams::default();
+        let start = f64::from(0.4_f32);
+        assert_eq!(
+            temperature_ladder(&params, start),
+            vec![start + 0.2, start + 0.4, 1.0]
+        );
+        assert!(temperature_ladder(&params, 1.0).is_empty());
+        assert!(temperature_ladder(&params, 2.0).is_empty());
     }
 
     #[test]
@@ -6309,6 +6384,57 @@ mod tests {
             max_text_ctx: None,
             ..DecodeParams::default()
         }
+    }
+
+    #[test]
+    fn gated_initial_temperature_replays_best_of_without_fallback_across_windows() {
+        let Some(model) = load_tiny_en() else {
+            eprintln!("SKIP initial temperature replay: tiny.en model missing");
+            return;
+        };
+        let samples =
+            read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk3_tiled.bin"))
+                .unwrap();
+        let params = DecodeParams {
+            initial_temperature: 10.0_f32.into(),
+            temperature_fallback: Some(false),
+            best_of: Some(2),
+            beam_size: Some(4),
+            timestamps: false,
+            max_context: Some(0),
+            max_text_ctx: Some(12),
+            no_speech_threshold_milli: Some(1000),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        let first = transcribe_samples(&model, &samples, &params, &noop).unwrap();
+        let replay = transcribe_samples(&model, &samples, &params, &noop).unwrap();
+        assert_eq!(
+            first.work.accepted_windows, 2,
+            "fixture spans two encoder windows"
+        );
+        assert_eq!(first.work.encoder_calls, 2);
+        assert_eq!(first.work.window_attempts, 2 * temp_best_of(&params));
+        assert_eq!(first.work.temperature_fallback_retries, 0);
+        assert_eq!(first.windows, replay.windows);
+        assert!(!first.segments.is_empty());
+        assert_eq!(
+            first.segments.iter().map(|s| &s.text).collect::<Vec<_>>(),
+            replay.segments.iter().map(|s| &s.text).collect::<Vec<_>>()
+        );
+        // A reproducible sequence alone could be greedy. These high-temperature
+        // draws on real speech must also differ from the zero-temperature control.
+        let greedy_params = DecodeParams {
+            initial_temperature: SamplingTemperature::default(),
+            beam_size: Some(1),
+            ..params
+        };
+        let greedy = transcribe_samples(&model, &samples, &greedy_params, &noop).unwrap();
+        assert_ne!(
+            first.segments.iter().map(|s| &s.text).collect::<Vec<_>>(),
+            greedy.segments.iter().map(|s| &s.text).collect::<Vec<_>>(),
+            "raising only the active sampling temperature must change the selected text"
+        );
     }
 
     #[test]

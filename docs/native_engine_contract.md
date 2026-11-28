@@ -294,8 +294,9 @@ request that passes none of them decodes byte-identically to the default
 | Flag | Native effect |
 |---|---|
 | `--beam-size N` | beam search on temperature-0 windows (clamped to 1..8) |
-| `--best-of N`, `--temperature-increment X`, `--entropy-threshold X`, `--logprob-threshold X` | enable the quality-gated temperature-fallback ladder for this run, with these values (ladder rungs are `k * X` up to 1.0; `0` = no rungs) |
-| `--no-fallback` | ladder off; wins over every flag above |
+| `--temperature T` | first-pass temperature for each window (default 0). A positive value samples deterministically and keeps the best of N candidates (default 5), including with `--no-fallback`. |
+| `--best-of N`, `--temperature-increment X`, `--entropy-threshold X`, `--logprob-threshold X` | enable the quality-gated temperature-fallback ladder for this run, with these values. A retry samples at `T + k * X` up to 1.0. An increment of 0 disables retries. |
+| `--no-fallback` | disables the quality-gated ladder while preserving the requested first-pass temperature and candidate count |
 | `--no-speech-threshold X` | moves the silent-window gate only |
 | `--audio-ctx N` (N > 0) | fixed encoder context (`AudioCtxPolicy::fixed`); 0 = full window |
 | `--max-segment-length N` | whisper.cpp `-ml N` when no explicit word-timestamp params are given: 1 = one word per segment, N > 1 = segments of at most N characters regrouped at word boundaries (like `-ml N -sow`); whisper.cpp-native uses attention-DTW word times, insanely-fast-native interpolated ones; the diarization backend keeps engine segments and warns |
@@ -306,8 +307,8 @@ request that passes none of them decodes byte-identically to the default
 
 `FW_TEMP_FALLBACK` / `FW_TEMP_BEST_OF` / `FW_BEAM_SIZE` remain the process-wide
 operator hatches (`FW_TEMP_FALLBACK` only applies when the request makes no
-explicit choice). Flags the engine cannot honor — `--temperature > 0` (the
-first pass is greedy), `--word-threshold`, `--suppress-regex` — are reported
+explicit choice). Flags the engine cannot honor — `--word-threshold` and
+`--suppress-regex` — are reported
 as run warnings (`native engine ignored
 unsupported option ...`) instead of being dropped silently. The CLI rejects non-finite thresholds, a negative
 `--temperature`, a `--temperature-increment` outside [0, 1], and `--best-of 0`.

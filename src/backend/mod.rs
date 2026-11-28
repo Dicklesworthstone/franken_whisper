@@ -1466,6 +1466,7 @@ pub(crate) fn apply_native_decode_controls(
 ) {
     let backend_params = &request.backend_params;
     if let Some(decoding) = backend_params.decoding.as_ref() {
+        params.initial_temperature = decoding.temperature.unwrap_or_default().into();
         params.best_of = decoding.best_of.map(|n| n as usize);
         params.temperature_increment_milli = decoding
             .temperature_increment
@@ -1546,12 +1547,6 @@ pub(crate) fn native_ignored_option_warnings(
     let backend_params = &request.backend_params;
     let decoding = backend_params.decoding.as_ref();
     let mut ignored = Vec::new();
-    if decoding
-        .and_then(|d| d.temperature)
-        .is_some_and(|temperature| temperature > 0.0)
-    {
-        ignored.push("--temperature (the native first pass is greedy; use --temperature-increment/--best-of for the fallback ladder)");
-    }
     // whisper.cpp-native and insanely-fast-native regroup words to the limit;
     // the diarization backend keeps the engine's segments.
     if decoding.and_then(|d| d.max_segment_length).is_some()
