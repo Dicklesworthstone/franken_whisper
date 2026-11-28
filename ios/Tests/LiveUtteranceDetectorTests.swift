@@ -69,6 +69,47 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertNil(detector.flush())
     }
 
+    func testEndpointQueueKeepsOnlyUncommittedAudioAndDrainsInOrderAtCapacity() {
+        var queue = LiveEndpointQueue()
+        for index in 0..<8 {
+            XCTAssertTrue(queue.admit([99, Float(index)], committedSamples: 1))
+        }
+        XCTAssertEqual(queue.sampleCount, 8)
+        // Fully committed audio consumes no queue slot, even at capacity.
+        XCTAssertTrue(queue.admit([99], committedSamples: 1))
+        XCTAssertFalse(queue.admit([8], committedSamples: 0))
+        XCTAssertEqual(queue.count, 8)
+        XCTAssertTrue(queue.needsCapturePause)
+        XCTAssertEqual(queue.popFirst(), [0])
+        XCTAssertFalse(queue.needsCapturePause)
+        XCTAssertTrue(queue.admit([8], committedSamples: 0))
+        for index in 1...8 { XCTAssertEqual(queue.popFirst(), [Float(index)]) }
+        XCTAssertNil(queue.popFirst())
+        XCTAssertEqual(queue.sampleCount, 0)
+    }
+
+    func testEndpointQueueBoundsQueuedPCMIndependentlyOfPhraseCount() {
+        var queue = LiveEndpointQueue()
+        let block = [Float](repeating: 0, count: 20 * 16_000)
+        for _ in 0..<3 { XCTAssertTrue(queue.admit(block, committedSamples: 0)) }
+        XCTAssertFalse(queue.admit([1], committedSamples: 0))
+        XCTAssertEqual(queue.count, 3)
+        XCTAssertEqual(queue.sampleCount, 60 * 16_000)
+        XCTAssertEqual(queue.popFirst()?.count, block.count)
+        XCTAssertTrue(queue.admit([1], committedSamples: 0))
+        XCTAssertEqual(queue.sampleCount, 40 * 16_000 + 1)
+    }
+
+    func testPauseAtPhraseBoundaryReservesRoomForOneLongestUtterance() {
+        var queue = LiveEndpointQueue()
+        let block = [Float](repeating: 0, count: 16 * 16_000)
+        XCTAssertTrue(queue.admit(block, committedSamples: 0))
+        XCTAssertTrue(queue.admit(block, committedSamples: 0))
+        XCTAssertFalse(queue.needsCapturePause, "exactly 28 seconds still fit")
+        XCTAssertTrue(queue.admit([1], committedSamples: 0))
+        XCTAssertTrue(queue.needsCapturePause)
+    }
+
     func testLargeBatchMatchesIrregularCallbackChunks() {
         let input =
             samples(amplitude: 0.002, frames: 9)

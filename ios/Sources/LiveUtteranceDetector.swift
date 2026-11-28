@@ -1,5 +1,41 @@
 import Foundation
 
+/// Endpoint audio waiting behind the one native decode in flight. Only the
+/// still-uncommitted suffix needs an endpoint decode. Limit both latency from
+/// many small jobs and memory from long phrases (60 s at mono 16 kHz).
+struct LiveEndpointQueue {
+    private static let maxPhrases = 8
+    private static let maxSamples = 60 * 16_000
+    private var phrases: [[Float]] = []
+    private(set) var sampleCount = 0
+    var count: Int { phrases.count }
+    var isEmpty: Bool { phrases.isEmpty }
+
+    /// Stop at the end of a phrase when there is no longer room to guarantee
+    /// the next one. Waiting for its final sample could lose 28 s of speech.
+    var needsCapturePause: Bool {
+        count >= Self.maxPhrases || Self.maxSamples - sampleCount < LiveUtteranceDetector.maxUtteranceSamples
+    }
+
+    /// A refusal leaves the entire admitted FIFO intact for draining.
+    mutating func admit(_ pcm: [Float], committedSamples: Int) -> Bool {
+        let start = min(max(0, committedSamples), pcm.count)
+        let remaining = pcm.count - start
+        guard remaining > 0 else { return true }
+        guard count < Self.maxPhrases, remaining <= Self.maxSamples - sampleCount else { return false }
+        phrases.append(start == 0 ? pcm : Array(pcm[start...]))
+        sampleCount += remaining
+        return true
+    }
+
+    mutating func popFirst() -> [Float]? {
+        guard !phrases.isEmpty else { return nil }
+        let pcm = phrases.removeFirst()
+        sampleCount -= pcm.count
+        return pcm
+    }
+}
+
 /// A small causal endpoint detector for the iOS host-pushed audio lane.
 /// It does no recognition: it only turns continuous 16 kHz PCM into bounded
 /// utterances that the same Rust engine used by batch transcription decodes.
@@ -11,7 +47,7 @@ struct LiveUtteranceDetector {
     private static let preRollSamples = 4_800   // 300 ms
     private static let minSpeechFrames = 13     // 260 ms
     private static let endpointFrames = 35      // 700 ms
-    private static let maxUtteranceSamples = 28 * sampleRate
+    fileprivate static let maxUtteranceSamples = 28 * sampleRate
 
     private var pending: [Float] = []
     private var preRoll: [Float] = []

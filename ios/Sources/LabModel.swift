@@ -354,11 +354,8 @@ final class LabModel {
     private var liveCaptureTask: Task<Void, Never>?
     private var liveDecodeTask: Task<Void, Never>?
     private var liveStartTask: Task<Void, Never>?
-    private struct PendingLiveUtterance {
-        var pcm: [Float]
-        var committedSamples: Int
-    }
-    private var liveQueue: [PendingLiveUtterance] = []
+    private var liveQueue = LiveEndpointQueue()
+    private var liveBacklogMessage: String?
     private var liveUtteranceCounter = 0
     private var activeLiveUtteranceID: Int?
     private var activeLiveCommittedSamples = 0
@@ -1063,7 +1060,9 @@ final class LabModel {
         UIApplication.shared.isIdleTimerDisabled = false
         liveSessionExpiresAt = nil
         liveEndSessionRequested = false
-        liveQueue.removeAll(keepingCapacity: true)
+        liveQueue = LiveEndpointQueue()
+        liveBacklogMessage = nil
+        liveDetector.reset()
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
         activeLiveLastScheduledSamples = 0
@@ -1071,8 +1070,8 @@ final class LabModel {
         livePolicyHoldingBack = false
         liveIsPreviewDecoding = false
         liveQueuedUtterances = 0
-        liveSessionID = UUID().uuidString
-        liveRevision = 0
+        // Keep the text, revision and insertion transaction together. A
+        // keyboard that missed the last commit can recover its suffix.
         liveDictationState = .failed(message)
         publishLiveSnapshot(state: .failed, message: message)
         endLiveFinishBackgroundTask()
@@ -1230,7 +1229,8 @@ final class LabModel {
         }
         liveDetector.reset()
         _ = recorder.takeAvailable() // discard standby audio captured before the tap
-        liveQueue.removeAll(keepingCapacity: true)
+        liveQueue = LiveEndpointQueue()
+        liveBacklogMessage = nil
         liveDictationText = ""
         liveLastPhrase = ""
         livePartialText = ""
@@ -1261,13 +1261,7 @@ final class LabModel {
         liveMeterLevel = 0
         liveSpectrum = [Float](repeating: 0, count: LiveSpectrumAnalyzer.bandCount)
         publishLiveSnapshot(state: .finishing, message: nil)
-        if liveFinishBackgroundTask == .invalid {
-            liveFinishBackgroundTask = UIApplication.shared.beginBackgroundTask(
-                withName: "Finish local dictation"
-            ) { [weak self] in
-                Task { @MainActor in self?.endLiveFinishBackgroundTask() }
-            }
-        }
+        beginLiveFinishBackgroundTask()
         let tail = recorder.takeAvailable()
         consumeLiveSamples(tail)
         if let final = liveDetector.flush() {
@@ -1306,7 +1300,7 @@ final class LabModel {
             beginLiveUtteranceTracking()
         }
         for utterance in completed {
-            enqueueLiveUtterance(utterance)
+            guard enqueueLiveUtterance(utterance) else { return }
         }
         if liveDetector.isInSpeech, activeLiveUtteranceID == nil {
             beginLiveUtteranceTracking()
@@ -1323,15 +1317,9 @@ final class LabModel {
         livePolicyHoldingBack = false
     }
 
-    private func enqueueLiveUtterance(_ pcm: [Float]) {
-        guard !pcm.isEmpty else { return }
-        if activeLiveUtteranceID == nil {
-            beginLiveUtteranceTracking()
-        }
-        liveQueue.append(
-            PendingLiveUtterance(
-                pcm: pcm,
-                committedSamples: min(activeLiveCommittedSamples, pcm.count)))
+    @discardableResult
+    private func enqueueLiveUtterance(_ pcm: [Float]) -> Bool {
+        let admitted = liveQueue.admit(pcm, committedSamples: activeLiveCommittedSamples)
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
         activeLiveLastScheduledSamples = 0
@@ -1339,6 +1327,24 @@ final class LabModel {
         livePolicyHoldingBack = false
         liveQueuedUtterances = liveQueue.count + (liveDecodeTask == nil ? 0 : 1)
         processNextLiveUtterance()
+        if !admitted || (liveDictationState == .listening && liveQueue.needsCapturePause) {
+            // Keep already accepted audio and its transaction alive until the
+            // decoder drains it. Stop the microphone before discarding any more
+            // speech and make the missing suffix explicit to the user.
+            liveBacklogMessage = "Dictation stopped because speech arrived faster than it could be transcribed. Review the saved text, then restart and repeat any words after it."
+            liveStopRequested = true
+            liveDictationState = .finishing
+            beginLiveFinishBackgroundTask()
+            liveCaptureTask?.cancel()
+            liveCaptureTask = nil
+            if recorder.isRecording { _ = recorder.stop() }
+            liveSessionExpiresAt = nil
+            liveDetector.reset()
+            publishLiveSnapshot(state: .finishing, message: liveBacklogMessage)
+            finishLiveDictationIfReady()
+            return false
+        }
+        return true
     }
 
     private func scheduleLivePreviewIfNeeded() {
@@ -1393,24 +1399,9 @@ final class LabModel {
     }
 
     private func processNextLiveUtterance() {
-        guard liveDecodeTask == nil, !liveQueue.isEmpty else { return }
-        let utterance = liveQueue.removeFirst()
+        guard liveDecodeTask == nil, let pcm = liveQueue.popFirst() else { return }
+        let sessionID = liveSessionID
         liveQueuedUtterances = liveQueue.count + 1
-        let start = min(utterance.committedSamples, utterance.pcm.count)
-        // AlignAtt never commits the final segment before endpoint close, but
-        // keep the host robust if a future policy legitimately advances to
-        // the exact PCM boundary. There is nothing left for the endpoint ABI
-        // to decode, and that ABI intentionally rejects an empty slice.
-        guard start < utterance.pcm.count else {
-            liveQueuedUtterances = liveQueue.count
-            if !liveQueue.isEmpty {
-                processNextLiveUtterance()
-            } else {
-                finishLiveDictationIfReady()
-            }
-            return
-        }
-        let pcm = Array(utterance.pcm[start...])
         let language = self.language == "auto" ? nil : self.language
         let prompt = String(liveDictationText.suffix(240))
         let options = LiveDecodeOptions(
@@ -1420,30 +1411,28 @@ final class LabModel {
 
         let inferenceEngine = Self.usesFastLiveModel ? liveEngine : engine
         liveDecodeTask = Task { [inferenceEngine] in
+            defer {
+                self.liveDecodeTask = nil
+                self.liveQueuedUtterances = self.liveQueue.count
+                self.processNextLiveUtterance()
+                self.finishLiveDictationIfReady()
+            }
             do {
                 inferenceEngine.resetCancel()
                 let decision = try await inferenceEngine.liveDecode(pcm: pcm, options: options)
-                self.applyLiveDecision(decision, baseSample: start, sliceSamples: pcm.count)
+                guard self.acceptsLiveEndpoint(for: sessionID) else { return }
+                self.applyLiveDecision(decision, baseSample: 0, sliceSamples: pcm.count)
                 self.livePartialText = ""
                 self.livePolicyHoldingBack = false
             } catch {
-                if let engineError = error as? EngineError, engineError.isCancellation {
-                    // Cancellation is used only for app teardown; keep any text
-                    // already committed and close the session honestly.
-                } else {
-                    self.liveStopRequested = true
-                    self.liveQueue.removeAll(keepingCapacity: true)
-                    self.failLiveDictation("Local dictation failed: \(error.localizedDescription)")
-                }
-            }
-            self.liveDecodeTask = nil
-            self.liveQueuedUtterances = self.liveQueue.count
-            if !self.liveQueue.isEmpty {
-                self.processNextLiveUtterance()
-            } else {
-                self.finishLiveDictationIfReady()
+                guard self.acceptsLiveEndpoint(for: sessionID) else { return }
+                self.failLiveDictation("Local dictation stopped: \(error.localizedDescription). Review the saved text and repeat any missing words.")
             }
         }
+    }
+
+    private func acceptsLiveEndpoint(for sessionID: String) -> Bool {
+        liveSessionID == sessionID && (liveDictationState == .listening || liveDictationState == .finishing)
     }
 
     private func applyLiveDecision(
@@ -1474,6 +1463,10 @@ final class LabModel {
         liveQueuedUtterances = 0
         if case .failed = liveDictationState {
             endLiveFinishBackgroundTask()
+            return
+        }
+        if let message = liveBacklogMessage {
+            failLiveDictation(message)
             return
         }
         if liveEndSessionRequested || !recorder.isRecording {
@@ -1537,6 +1530,15 @@ final class LabModel {
         if engineState == .notLoaded { assembleEngine() }
     }
 
+    private func beginLiveFinishBackgroundTask() {
+        guard liveFinishBackgroundTask == .invalid else { return }
+        liveFinishBackgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "Finish local dictation"
+        ) { [weak self] in
+            Task { @MainActor in self?.endLiveFinishBackgroundTask() }
+        }
+    }
+
     private func endLiveFinishBackgroundTask() {
         guard liveFinishBackgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(liveFinishBackgroundTask)
@@ -1551,7 +1553,7 @@ final class LabModel {
                 state: state,
                 text: liveDictationText,
                 revision: liveRevision,
-                message: message,
+                message: message ?? liveBacklogMessage,
                 level: state == .listening ? liveMeterLevel : 0,
                 spectrum: state == .listening ? liveSpectrum : nil,
                 expiresAt: liveSessionExpiresAt?.timeIntervalSince1970,
