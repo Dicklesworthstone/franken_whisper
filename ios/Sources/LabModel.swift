@@ -1324,7 +1324,7 @@ final class LabModel {
     }
 
     private func enqueueLiveUtterance(_ pcm: [Float]) {
-        guard pcm.count >= 8_000 else { return }
+        guard !pcm.isEmpty else { return }
         if activeLiveUtteranceID == nil {
             beginLiveUtteranceTracking()
         }

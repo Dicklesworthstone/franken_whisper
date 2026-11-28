@@ -44,6 +44,31 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertFalse(detector.isInSpeech)
     }
 
+    func testFinishPreservesShortConfirmedCommandAndPartialFrame() {
+        var detector = LiveUtteranceDetector()
+        let command = samples(amplitude: 0.04, frames: 13) + [0.03, 0.03]
+        XCTAssertTrue(detector.push(command).isEmpty)
+        XCTAssertEqual(detector.flush(), command)
+        XCTAssertNil(detector.flush())
+    }
+
+    func testShortCommandFollowedByPauseRetainsClosingTail() {
+        var detector = LiveUtteranceDetector()
+        let command = samples(amplitude: 0.04, frames: 13)
+        let pause = samples(amplitude: 0, frames: 35)
+        XCTAssertEqual(detector.push(command + pause), [command + samples(amplitude: 0, frames: 8)])
+        XCTAssertNil(detector.flush())
+    }
+
+    func testSubOnsetBurstStaysRejectedAtFinishAndPause() {
+        var detector = LiveUtteranceDetector()
+        let burst = samples(amplitude: 0.04, frames: 12)
+        XCTAssertTrue(detector.push(burst).isEmpty)
+        XCTAssertNil(detector.flush())
+        XCTAssertTrue(detector.push(burst + samples(amplitude: 0, frames: 40)).isEmpty)
+        XCTAssertNil(detector.flush())
+    }
+
     func testLargeBatchMatchesIrregularCallbackChunks() {
         let input =
             samples(amplitude: 0.002, frames: 9)

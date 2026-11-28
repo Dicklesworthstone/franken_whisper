@@ -66,7 +66,9 @@ struct LiveUtteranceDetector {
                 preRoll.append(contentsOf: tail)
             }
         }
-        guard isInSpeech, utterance.count >= Self.sampleRate / 2 else {
+        // Entering speech already required 260 ms of consecutive voiced
+        // frames. A user can tap Finish immediately after a short command.
+        guard isInSpeech else {
             reset()
             return nil
         }
@@ -115,6 +117,6 @@ struct LiveUtteranceDetector {
         utterance.removeAll(keepingCapacity: true)
         consecutiveSpeech = 0
         consecutiveSilence = 0
-        return out.count >= Self.sampleRate / 2 ? out : nil
+        return out
     }
 }
