@@ -338,6 +338,106 @@ pub(crate) fn request_word_timestamp_mode(request: &TranscribeRequest) -> WordTi
     }
 }
 
+/// Whether this native request needs the decoder's attention-DTW observations.
+/// Every in-process diarizer projects an independent turn timeline onto ASR
+/// words; explicit word output and subtitle length limits need the same data.
+pub(crate) fn request_needs_dtw(request: &TranscribeRequest) -> bool {
+    !request.backend_params.no_timestamps
+        && (request_word_timestamp_mode(request) != WordTimestampMode::None
+            || request.backend_params.split_on_word
+            || native_acoustic_diarization_requested(request))
+}
+
+/// One shared projection result for all native backend routes. The metadata
+/// travels with the segments so a caller cannot advertise interpolation as DTW
+/// or lose the regroup plan needed after acoustic speaker attribution.
+#[derive(Debug)]
+pub(crate) struct NativeSegmentProjection {
+    pub(crate) segments: Vec<TranscriptionSegment>,
+    /// The original ASR text, independent of word/subtitle output geometry.
+    /// Joining projected words would insert spaces into unspaced scripts.
+    pub(crate) transcript: String,
+    dtw_projection: Option<DtwProjectionReport>,
+    word_unit_plan: Option<DiarizationWordUnitPlan>,
+    word_timestamps: &'static str,
+}
+
+impl NativeSegmentProjection {
+    pub(crate) fn annotate_raw_output(&self, raw_output: &mut Value) {
+        if let Value::Object(map) = raw_output {
+            map.insert("word_timestamps".to_owned(), json!(self.word_timestamps));
+            if let Some(report) = &self.dtw_projection {
+                map.insert("projection_timeline".to_owned(), report.to_json());
+            }
+            if let Some(plan) = &self.word_unit_plan {
+                map.insert(DIARIZATION_WORD_UNITS_KEY.to_owned(), json!(plan));
+            }
+        }
+    }
+}
+
+/// Shape decoder output using genuine DTW observations when present, and the
+/// explicitly tagged interpolation fallback otherwise. Missing timing vectors
+/// remain attached to their original segments; invalid timing geometry fails
+/// closed through the canonical normalizer.
+pub(crate) fn project_native_segments(
+    request: &TranscribeRequest,
+    engine_segments: &[TranscriptionSegment],
+    word_timings: Option<&[Vec<WordTiming>]>,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<NativeSegmentProjection> {
+    let word_mode = request_word_timestamp_mode(request);
+    let split_on_word = request.backend_params.split_on_word;
+    let no_timestamps = request.backend_params.no_timestamps;
+    let transcript = engine_segments
+        .iter()
+        .map(|segment| segment.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(timings) = word_timings
+        && timings.len() > engine_segments.len()
+    {
+        return Err(FwError::InvalidRequest(format!(
+            "dtw projection normalization [FW-DTW-PROJECTION-EXTRA-SEGMENTS]: received {} timing vectors for {} engine segments",
+            timings.len(),
+            engine_segments.len()
+        )));
+    }
+    if let Some(timings) = word_timings.filter(|timings| timings.iter().any(|w| !w.is_empty())) {
+        let outcome =
+            build_segments_dtw(engine_segments, timings, word_mode, no_timestamps, token)?;
+        let word_unit_plan = (word_mode == WordTimestampMode::None && !split_on_word)
+            .then(|| DiarizationWordUnitPlan::new(engine_segments, &outcome.unit_source_segments))
+            .flatten();
+        Ok(NativeSegmentProjection {
+            segments: outcome.segments,
+            transcript,
+            dtw_projection: Some(outcome.report),
+            word_unit_plan,
+            word_timestamps: "dtw",
+        })
+    } else {
+        Ok(NativeSegmentProjection {
+            segments: build_segments(
+                engine_segments,
+                word_mode,
+                split_on_word,
+                no_timestamps,
+                token,
+            )?,
+            transcript,
+            dtw_projection: None,
+            word_unit_plan: None,
+            word_timestamps: if word_mode != WordTimestampMode::None || split_on_word {
+                "interpolated"
+            } else {
+                "none"
+            },
+        })
+    }
+}
+
 /// Honestly report whether the native whisper.cpp engine can run.
 ///
 /// Availability is probed **without a request context** (the router calls this
@@ -726,12 +826,7 @@ fn run_in_compute_pool(
     // (a word/maxlen split or `split_on_word`) — the engine then records
     // cross-attention and aligns each word to audio frames (bd-rjsx).
     let word_mode = request_word_timestamp_mode(request);
-    let native_acoustic_diarization = native_acoustic_diarization_requested(request);
-    let want_words = word_mode != WordTimestampMode::None
-        || request.backend_params.split_on_word
-        || native_acoustic_diarization;
-    // DTW is only meaningful when we keep per-segment timestamps.
-    let want_dtw = want_words && !request.backend_params.no_timestamps;
+    let want_dtw = request_needs_dtw(request);
 
     let params = decode_params(request, want_dtw, &spec);
     let mut output = model.transcribe(&samples, &params, &checkpoint)?;
@@ -743,41 +838,12 @@ fn run_in_compute_pool(
         shift_decode_output(&mut output, window_offset_ms as f64 / 1000.0);
     }
 
-    // Prefer real DTW word timings when the engine produced them; otherwise fall
-    // back to the linear-interpolation word split (keeping its existing tag).
-    let dtw_words = output
-        .word_timings
-        .as_ref()
-        .filter(|w| w.iter().any(|seg| !seg.is_empty()));
-    let (segments, dtw_projection, word_unit_plan) = if let Some(word_timings) = dtw_words {
-        let outcome = build_segments_dtw(
-            &output.segments,
-            word_timings,
-            word_mode,
-            request.backend_params.no_timestamps,
-            token,
-        )?;
-        // Word units the caller did not ask for exist only so diarization can
-        // attribute speakers per word; record how to collapse them afterwards.
-        let word_unit_plan = (word_mode == WordTimestampMode::None
-            && !request.backend_params.split_on_word)
-            .then(|| DiarizationWordUnitPlan::new(&output.segments, &outcome.unit_source_segments))
-            .flatten();
-        (outcome.segments, Some(outcome.report), word_unit_plan)
-    } else {
-        (
-            build_segments(
-                &output.segments,
-                word_mode,
-                request.backend_params.split_on_word,
-                request.backend_params.no_timestamps,
-                token,
-            )?,
-            None,
-            None,
-        )
-    };
-    let transcript = super::transcript_from_segments(&segments);
+    let projected = project_native_segments(
+        request,
+        &output.segments,
+        output.word_timings.as_deref(),
+        token,
+    )?;
     let language = output.language.clone().or_else(|| request.language.clone());
 
     let t_tag = std::time::Instant::now();
@@ -795,18 +861,16 @@ fn run_in_compute_pool(
         word_mode,
         request.backend_params.split_on_word,
         false,
-        dtw_projection.as_ref(),
+        projected.dtw_projection.as_ref(),
     );
     tag_audio_window(&mut raw_output, audio_window, false);
-    if let (Value::Object(map), Some(plan)) = (&mut raw_output, word_unit_plan) {
-        map.insert(DIARIZATION_WORD_UNITS_KEY.to_owned(), json!(plan));
-    }
+    projected.annotate_raw_output(&mut raw_output);
 
     Ok(TranscriptionResult {
         backend: BackendKind::WhisperCpp,
-        transcript,
+        transcript: projected.transcript,
         language,
-        segments,
+        segments: projected.segments,
         acceleration: None,
         diarization: None,
         raw_output,
@@ -820,12 +884,7 @@ fn native_acoustic_diarization_requested(request: &TranscribeRequest) -> bool {
             .backend_params
             .acoustic_diarization
             .as_ref()
-            .is_none_or(|config| {
-                matches!(
-                    config.engine,
-                    DiarizationEngine::Auto | DiarizationEngine::Acoustic
-                )
-            })
+            .is_none_or(|config| config.engine != DiarizationEngine::External)
 }
 
 /// Streaming entry point.
@@ -931,7 +990,13 @@ fn build_segments_dtw(
         timestamps_suppressed: no_timestamps,
         word_aligned_safe: !no_timestamps && normalized.word_aligned_safe,
     };
-    let words = normalized.segments;
+    let mut words = normalized.segments;
+    // The whisper-diarization adapter supplies explicitly provisional labels.
+    // Preserve their source association through word shaping; the later native
+    // diarization stage still owns waveform-backed speaker attribution.
+    for (word, &source) in words.iter_mut().zip(&normalized.unit_source_segments) {
+        word.speaker.clone_from(&engine_segments[source].speaker);
+    }
     let segments = match word_mode {
         WordTimestampMode::MaxLen(max_len) if max_len > 1 => {
             group_word_segments_by_len(&words, max_len, token)?
@@ -987,7 +1052,7 @@ fn explode_segments_to_words(
                 start_sec,
                 end_sec,
                 text: (*word).to_owned(),
-                speaker: None,
+                speaker: segment.speaker.clone(),
                 confidence: segment.confidence,
             });
         }
@@ -1007,6 +1072,7 @@ fn group_word_segments_by_len(
     let mut current_text = String::new();
     let mut current_start: Option<f64> = None;
     let mut current_end: Option<f64> = None;
+    let mut current_speaker: Option<String> = None;
     let mut confidence_sum = 0.0;
     let mut confidence_count = 0u64;
 
@@ -1014,6 +1080,7 @@ fn group_word_segments_by_len(
                  text: &mut String,
                  start: &mut Option<f64>,
                  end: &mut Option<f64>,
+                 speaker: &mut Option<String>,
                  conf_sum: &mut f64,
                  conf_count: &mut u64| {
         if text.is_empty() {
@@ -1028,7 +1095,7 @@ fn group_word_segments_by_len(
             start_sec: *start,
             end_sec: *end,
             text: std::mem::take(text),
-            speaker: None,
+            speaker: speaker.take(),
             confidence,
         });
         *start = None;
@@ -1053,12 +1120,16 @@ fn group_word_segments_by_len(
             1 + word_len
         };
 
-        if !current_text.is_empty() && current_text.chars().count() + extra_len > limit {
+        if !current_text.is_empty()
+            && (current_text.chars().count() + extra_len > limit
+                || current_speaker != segment.speaker)
+        {
             flush(
                 &mut grouped,
                 &mut current_text,
                 &mut current_start,
                 &mut current_end,
+                &mut current_speaker,
                 &mut confidence_sum,
                 &mut confidence_count,
             );
@@ -1066,6 +1137,7 @@ fn group_word_segments_by_len(
 
         if current_text.is_empty() {
             current_start = segment.start_sec;
+            current_speaker.clone_from(&segment.speaker);
         } else {
             current_text.push(' ');
         }
@@ -1084,6 +1156,7 @@ fn group_word_segments_by_len(
         &mut current_text,
         &mut current_start,
         &mut current_end,
+        &mut current_speaker,
         &mut confidence_sum,
         &mut confidence_count,
     );
@@ -1107,7 +1180,7 @@ fn finalize_segments(
             start_sec: if no_timestamps { None } else { seg.start_sec },
             end_sec: if no_timestamps { None } else { seg.end_sec },
             text: seg.text.trim().to_owned(),
-            speaker: None,
+            speaker: seg.speaker.clone(),
             confidence: seg.confidence.map(|c| {
                 if c.is_finite() {
                     c.clamp(0.0, 1.0)
@@ -1164,21 +1237,6 @@ fn raw_output_json(
             })
         })
         .collect();
-    // Additive native-v2 fields (bd-nqzf): every discarded long-form window is
-    // a real content gap and must be machine-addressable, not stderr-only.
-    let dropped_windows_json: Vec<Value> = dropped_windows
-        .iter()
-        .map(|w| {
-            json!({
-                "start_sec": w.start_sec,
-                "end_sec": w.end_sec,
-                "reason": w.reason,
-                "no_speech_prob": w.no_speech_prob,
-                "avg_logprob": w.avg_logprob,
-                "retried": w.retried,
-            })
-        })
-        .collect();
     let mut output = json!({
         "engine": "whisper.cpp-native",
         "schema_version": SCHEMA_VERSION,
@@ -1189,14 +1247,14 @@ fn raw_output_json(
         "model_path": model_path.display().to_string(),
         "model_version_tag": version_tag,
         "windows": windows_json,
-        "dropped_windows": dropped_windows_json,
-        "decode_work": {
-            "prompt_reset_retries": decode_work.prompt_reset_retries,
-            "temperature_fallback_retries": decode_work.temperature_fallback_retries,
-        },
         "word_timestamps": word_timestamps,
     });
     if let Value::Object(map) = &mut output {
+        map.extend(super::native_decode_recovery_fields(
+            dropped_windows,
+            decode_work.prompt_reset_retries,
+            decode_work.temperature_fallback_retries,
+        ));
         map.extend(encoder_provenance_fields(
             encoder_policy,
             &decode_work.encoder_executions,
@@ -1503,6 +1561,7 @@ mod tests {
     fn native_acoustic_diarization_forces_word_alignment_capture() {
         let mut request = native_request();
         assert!(!native_acoustic_diarization_requested(&request));
+        assert!(!request_needs_dtw(&request));
 
         request.diarize = true;
         assert!(
@@ -1510,11 +1569,22 @@ mod tests {
             "absent typed config defaults to native acoustic diarization"
         );
 
-        request.backend_params.acoustic_diarization = Some(DiarizationRequest {
-            engine: DiarizationEngine::Acoustic,
-            ..DiarizationRequest::default()
-        });
-        assert!(native_acoustic_diarization_requested(&request));
+        for engine in [
+            DiarizationEngine::Auto,
+            DiarizationEngine::Sortformer,
+            DiarizationEngine::Acoustic,
+            DiarizationEngine::Ecapa,
+            DiarizationEngine::EcapaFused,
+        ] {
+            request.backend_params.acoustic_diarization = Some(DiarizationRequest {
+                engine,
+                ..DiarizationRequest::default()
+            });
+            assert!(
+                request_needs_dtw(&request),
+                "{engine:?} needs word boundaries"
+            );
+        }
 
         request
             .backend_params
@@ -1523,6 +1593,15 @@ mod tests {
             .expect("typed config")
             .engine = DiarizationEngine::External;
         assert!(!native_acoustic_diarization_requested(&request));
+        assert!(!request_needs_dtw(&request));
+
+        request.backend_params.timestamp_level = Some(TimestampLevel::Word);
+        assert!(
+            request_needs_dtw(&request),
+            "explicit word output still aligns"
+        );
+        request.backend_params.no_timestamps = true;
+        assert!(!request_needs_dtw(&request), "timestamp suppression wins");
     }
 
     #[test]
@@ -2321,6 +2400,161 @@ mod tests {
             start_sec,
             end_sec,
         }
+    }
+
+    #[test]
+    fn shared_projection_preserves_real_word_times_and_source_speaker_boundaries() {
+        let mut request = native_request();
+        request.backend_params.timestamp_level = Some(TimestampLevel::Word);
+        let mut engine = vec![seg(0.0, 3.0, "hello world"), seg(3.0, 5.0, "right now")];
+        engine[0].speaker = Some("SPEAKER_00".to_owned());
+        engine[1].speaker = Some("SPEAKER_01".to_owned());
+        let timings = vec![
+            vec![timed_word("hello", 0.2, 0.6), timed_word("world", 0.6, 2.8)],
+            vec![timed_word("right", 3.2, 4.7), timed_word("now", 4.7, 4.9)],
+        ];
+        let projected = project_native_segments(&request, &engine, Some(&timings), None)
+            .expect("shared real-word projection");
+        assert_eq!(projected.segments.len(), 4);
+        assert_eq!(projected.segments[0].start_sec, Some(0.2));
+        assert_eq!(projected.segments[0].end_sec, Some(0.6));
+        assert_eq!(projected.segments[2].start_sec, Some(3.2));
+        assert_eq!(
+            super::super::transcript_from_segments(&projected.segments),
+            "hello world right now"
+        );
+        assert_eq!(projected.segments[1].speaker.as_deref(), Some("SPEAKER_00"));
+        assert_eq!(projected.segments[2].speaker.as_deref(), Some("SPEAKER_01"));
+        let mut metadata = json!({});
+        projected.annotate_raw_output(&mut metadata);
+        assert_eq!(metadata["word_timestamps"], "dtw");
+        assert_eq!(metadata["projection_timeline"]["decoder_word_units"], 4);
+        assert_eq!(metadata["projection_timeline"]["word_aligned_safe"], true);
+        assert!(metadata.get(DIARIZATION_WORD_UNITS_KEY).is_none());
+
+        // A subtitle limit must never join different speakers merely because
+        // both speakers' words fit in the same character budget.
+        request.backend_params.decoding = Some(crate::model::DecodingParams {
+            max_segment_length: Some(80),
+            ..crate::model::DecodingParams::default()
+        });
+        for timing_source in [Some(timings.as_slice()), None] {
+            let grouped = project_native_segments(&request, &engine, timing_source, None)
+                .expect("speaker-preserving grouping");
+            assert_eq!(grouped.segments.len(), 2);
+            assert_eq!(grouped.segments[0].text, "hello world");
+            assert_eq!(grouped.segments[1].text, "right now");
+            assert_eq!(grouped.segments[0].speaker, engine[0].speaker);
+            assert_eq!(grouped.segments[1].speaker, engine[1].speaker);
+        }
+    }
+
+    #[test]
+    fn shared_projection_distinguishes_missing_partial_and_invalid_alignment() {
+        let mut request = native_request();
+        request.backend_params.timestamp_level = Some(TimestampLevel::Word);
+        let engine = vec![seg(0.0, 2.0, "alpha beta"), seg(2.0, 4.0, "gamma delta")];
+        let absent = vec![Vec::new(), Vec::new()];
+        for timings in [None, Some(absent.as_slice())] {
+            let projected = project_native_segments(&request, &engine, timings, None)
+                .expect("honest interpolation fallback");
+            let mut metadata = json!({});
+            projected.annotate_raw_output(&mut metadata);
+            assert_eq!(metadata["word_timestamps"], "interpolated");
+            assert!(metadata.get("projection_timeline").is_none());
+            assert_eq!(projected.segments[0].end_sec, Some(1.0));
+            assert_eq!(
+                super::super::transcript_from_segments(&projected.segments),
+                "alpha beta gamma delta"
+            );
+        }
+        let mut partial = vec![vec![
+            timed_word("alpha", 0.1, 0.3),
+            timed_word("beta", 0.3, 1.9),
+        ]];
+        let projected = project_native_segments(&request, &engine, Some(&partial), None)
+            .expect("missing second-segment timing stays attached to that segment");
+        let mut metadata = json!({});
+        projected.annotate_raw_output(&mut metadata);
+        assert_eq!(metadata["word_timestamps"], "dtw");
+        assert_eq!(metadata["projection_timeline"]["decoder_word_units"], 2);
+        assert_eq!(
+            metadata["projection_timeline"]["interpolated_fallback_units"],
+            2
+        );
+        assert_eq!(metadata["projection_timeline"]["word_aligned_safe"], false);
+        assert_eq!(projected.segments[2].text, "gamma");
+        assert_eq!(projected.segments[2].start_sec, Some(2.0));
+
+        partial[0][0].start_sec = f64::NAN;
+        let error = project_native_segments(&request, &engine, Some(&partial), None)
+            .expect_err("malformed alignment must not silently become interpolation");
+        assert!(
+            error
+                .to_string()
+                .contains("FW-DTW-PROJECTION-WORD-NONFINITE")
+        );
+        let extra = vec![Vec::new(), Vec::new(), Vec::new()];
+        let error = project_native_segments(&request, &engine, Some(&extra), None)
+            .expect_err("even empty excess timing vectors violate the association");
+        assert!(
+            error
+                .to_string()
+                .contains("FW-DTW-PROJECTION-EXTRA-SEGMENTS")
+        );
+    }
+
+    #[test]
+    fn shared_projection_keeps_the_diarization_regroup_plan_and_cancellation() {
+        let mut request = native_request();
+        request.diarize = true;
+        let engine = vec![seg(0.0, 3.0, "alpha beta gamma")];
+        let timings = vec![vec![
+            timed_word("alpha", 0.2, 0.8),
+            timed_word("beta", 0.8, 1.5),
+            timed_word("gamma", 1.5, 2.8),
+        ]];
+        let mut projected = project_native_segments(&request, &engine, Some(&timings), None)
+            .expect("diarization word units");
+        let mut metadata = json!({});
+        projected.annotate_raw_output(&mut metadata);
+        let plan: DiarizationWordUnitPlan =
+            serde_json::from_value(metadata[DIARIZATION_WORD_UNITS_KEY].clone()).expect("plan");
+        label(&mut projected.segments, &[Some("A"), Some("A"), Some("B")]);
+        let regrouped = plan
+            .regroup(&projected.segments)
+            .expect("regroup attributed words");
+        assert_eq!(regrouped.len(), 2);
+        assert_eq!(regrouped[0].text, "alpha beta");
+        assert_eq!(regrouped[0].start_sec, Some(0.0));
+        assert_eq!(regrouped[0].end_sec, Some(1.5));
+        assert_eq!(regrouped[1].text, "gamma");
+        assert_eq!(regrouped[1].start_sec, Some(1.5));
+        assert_eq!(regrouped[1].end_sec, Some(3.0));
+
+        let cancelled = CancellationToken::with_deadline_from_now(Duration::ZERO);
+        assert!(matches!(
+            project_native_segments(&request, &engine, Some(&timings), Some(&cancelled)),
+            Err(FwError::Cancelled(_))
+        ));
+    }
+
+    #[test]
+    fn shared_projection_keeps_asr_text_unchanged_for_unspaced_scripts() {
+        let mut request = native_request();
+        request.diarize = true;
+        let engine = vec![seg(0.0, 2.0, "  日本語です。  ")];
+        let timings = vec![vec![
+            timed_word("日本語", 0.1, 1.2),
+            timed_word("です。", 1.2, 1.9),
+        ]];
+        let projected = project_native_segments(&request, &engine, Some(&timings), None)
+            .expect("unspaced-script projection");
+        assert_eq!(projected.segments.len(), 2);
+        assert_eq!(projected.transcript, "日本語です。");
+        let plan = projected.word_unit_plan.expect("diarization regroup plan");
+        let regrouped = plan.regroup(&projected.segments).expect("regroup");
+        assert_eq!(regrouped[0].text, projected.transcript);
     }
 
     fn engine_segment(start: f64, end: f64, text: &str) -> TranscriptionSegment {

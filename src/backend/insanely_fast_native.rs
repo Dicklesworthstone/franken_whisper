@@ -67,7 +67,8 @@
 //! `request.model` then `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`; a cheap energy
 //! pre-gate returns an empty result for pure silence without loading any
 //! weights; availability is the same honest default-or-scan model-file check;
-//! and word-level timestamps reuse that module's interpolated splitting helpers.
+//! and word-level timestamps reuse that module's real attention-DTW projection
+//! with an explicit interpolation fallback when alignment is unavailable.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -78,12 +79,14 @@ use serde_json::{Value, json};
 
 use crate::error::{FwError, FwResult};
 use crate::model::{BackendKind, TranscribeRequest, TranscriptionResult, TranscriptionSegment};
+use crate::native_engine::dtw::WordTiming;
 use crate::native_engine::mel::N_SAMPLES_30S;
 use crate::native_engine::{self, NativeWhisperModel, decode};
 
 use super::native_audio::analyze_wav;
 use super::whisper_cpp_native::{
-    WordTimestampMode, build_segments, encoder_provenance_fields, request_word_timestamp_mode,
+    WordTimestampMode, encoder_provenance_fields, project_native_segments, request_needs_dtw,
+    request_word_timestamp_mode,
 };
 
 /// Stable schema tag for the honest native raw-output metadata (shared with the
@@ -276,6 +279,7 @@ fn total_threads_for(request: &TranscribeRequest) -> usize {
 /// caller-chosen `threads_per_worker` (the rest of the params are window-shape
 /// independent).
 fn decode_params(request: &TranscribeRequest, threads_per_worker: usize) -> decode::DecodeParams {
+    let want_dtw = request_needs_dtw(request);
     let mut params = decode::DecodeParams {
         language: request.language.clone(),
         translate: request.translate,
@@ -307,6 +311,8 @@ fn decode_params(request: &TranscribeRequest, threads_per_worker: usize) -> deco
         timestamps: !request.backend_params.no_timestamps,
         n_threads: threads_per_worker,
         max_text_ctx: None,
+        word_timestamps: want_dtw,
+        model_hint: want_dtw.then(|| effective_model_spec(request)),
         ..decode::DecodeParams::default()
     };
     super::apply_native_decode_controls(&mut params, request);
@@ -466,7 +472,7 @@ fn run_in_compute_pool(
     let range_results =
         decode_ranges_parallel(&model, &samples, &ranges, &params, &first_params, token)?;
 
-    let mut merged = merge_ranges(&range_results);
+    let mut merged = merge_ranges(&range_results)?;
     if window_offset_ms > 0 {
         shift_merged_output(&mut merged, window_offset_ms as f64 / 1000.0);
     }
@@ -475,14 +481,12 @@ fn run_in_compute_pool(
     let seams = ranges.len().saturating_sub(1);
 
     let word_mode = request_word_timestamp_mode(request);
-    let segments = build_segments(
+    let projected = project_native_segments(
+        request,
         &merged.segments,
-        word_mode,
-        request.backend_params.split_on_word,
-        request.backend_params.no_timestamps,
+        merged.word_timings.as_deref(),
         token,
     )?;
-    let transcript = super::transcript_from_segments(&segments);
     let language = merged.language.or_else(|| request.language.clone());
     let version_tag = model.version_tag_with_checkpoint(&checkpoint)?;
 
@@ -501,18 +505,24 @@ fn run_in_compute_pool(
         false,
     );
     if let Value::Object(map) = &mut raw_output {
+        map.extend(super::native_decode_recovery_fields(
+            &merged.dropped_windows,
+            merged.prompt_reset_retries,
+            merged.temperature_fallback_retries,
+        ));
         map.extend(encoder_provenance_fields(
             native_engine::encoder_int8_effective_policy_decision(&model.loaded().hparams),
             &merged.encoder_executions,
         ));
     }
+    projected.annotate_raw_output(&mut raw_output);
     super::tag_audio_window(&mut raw_output, audio_window, false);
 
     Ok(TranscriptionResult {
         backend: BackendKind::InsanelyFast,
-        transcript,
+        transcript: projected.transcript,
         language,
-        segments,
+        segments: projected.segments,
         acceleration: None,
         diarization: None,
         raw_output,
@@ -628,9 +638,14 @@ fn decode_ranges_parallel(
 }
 
 /// The deterministic merge of per-range outputs into a whole-clip result.
+#[derive(Debug)]
 struct MergedOutput {
     segments: Vec<TranscriptionSegment>,
+    word_timings: Option<Vec<Vec<WordTiming>>>,
     windows: Vec<decode::WindowStats>,
+    dropped_windows: Vec<decode::DroppedWindow>,
+    prompt_reset_retries: usize,
+    temperature_fallback_retries: usize,
     language: Option<String>,
     /// Every range's encoder forwards: this run's, and no other run's.
     encoder_executions: native_engine::encoder::EncoderExecutionTally,
@@ -651,19 +666,38 @@ struct MergedOutput {
 /// This is the determinism linchpin: because ranges are merged strictly by their
 /// start window, the merged result does not depend on which worker decoded which
 /// range or in what order they finished — for a fixed range partition.
-fn merge_ranges(results: &[RangeResult]) -> MergedOutput {
+fn merge_ranges(results: &[RangeResult]) -> FwResult<MergedOutput> {
     let mut segments = Vec::new();
+    let mut word_timings = results
+        .iter()
+        .any(|result| result.output.word_timings.is_some())
+        .then(Vec::new);
     let mut windows = Vec::new();
+    let mut dropped_windows = Vec::new();
+    let mut prompt_reset_retries = 0;
+    let mut temperature_fallback_retries = 0;
     let mut language = None;
     let mut encoder_executions = native_engine::encoder::EncoderExecutionTally::default();
 
     for result in results {
+        if let Some(timings) = &result.output.word_timings
+            && timings.len() > result.output.segments.len()
+        {
+            return Err(FwError::InvalidRequest(format!(
+                "dtw projection normalization [FW-DTW-PROJECTION-EXTRA-SEGMENTS]: range starting at window {} has {} timing vectors for {} engine segments",
+                result.start_window,
+                timings.len(),
+                result.output.segments.len()
+            )));
+        }
         let offset = result.start_window as f64 * WINDOW_SECONDS;
         if language.is_none() {
             language = result.output.language.clone();
         }
         encoder_executions.merge(&result.output.work.encoder_executions);
-        for seg in &result.output.segments {
+        prompt_reset_retries += result.output.work.prompt_reset_retries;
+        temperature_fallback_retries += result.output.work.temperature_fallback_retries;
+        for (index, seg) in result.output.segments.iter().enumerate() {
             segments.push(TranscriptionSegment {
                 start_sec: seg.start_sec.map(|s| s + offset),
                 end_sec: seg.end_sec.map(|s| s + offset),
@@ -671,6 +705,28 @@ fn merge_ranges(results: &[RangeResult]) -> MergedOutput {
                 speaker: seg.speaker.clone(),
                 confidence: seg.confidence,
             });
+            if let Some(merged_timings) = &mut word_timings {
+                // Keep a slot even when a range or segment has no alignment.
+                // Otherwise the next range's words would attach to the wrong
+                // source segment and could silently replace its text.
+                let words = result
+                    .output
+                    .word_timings
+                    .as_ref()
+                    .and_then(|timings| timings.get(index))
+                    .map(|words| {
+                        words
+                            .iter()
+                            .map(|word| WordTiming {
+                                text: word.text.clone(),
+                                start_sec: word.start_sec + offset,
+                                end_sec: word.end_sec + offset,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                merged_timings.push(words);
+            }
         }
         for win in &result.output.windows {
             windows.push(decode::WindowStats {
@@ -681,14 +737,25 @@ fn merge_ranges(results: &[RangeResult]) -> MergedOutput {
                 token_attn: win.token_attn.clone(),
             });
         }
+        dropped_windows.extend(result.output.dropped_windows.iter().map(|window| {
+            decode::DroppedWindow {
+                start_sec: window.start_sec + offset,
+                end_sec: window.end_sec + offset,
+                ..window.clone()
+            }
+        }));
     }
 
-    MergedOutput {
+    Ok(MergedOutput {
         segments,
+        word_timings,
         windows,
+        dropped_windows,
+        prompt_reset_retries,
+        temperature_fallback_retries,
         language,
         encoder_executions,
-    }
+    })
 }
 
 /// Shift a merged whole-window result into the source timebase of a windowed
@@ -704,6 +771,16 @@ fn shift_merged_output(merged: &mut MergedOutput, offset_sec: f64) {
     }
     for window in &mut merged.windows {
         window.window_offset_sec += offset_sec;
+    }
+    if let Some(timings) = &mut merged.word_timings {
+        for word in timings.iter_mut().flatten() {
+            word.start_sec += offset_sec;
+            word.end_sec += offset_sec;
+        }
+    }
+    for dropped in &mut merged.dropped_windows {
+        dropped.start_sec += offset_sec;
+        dropped.end_sec += offset_sec;
     }
 }
 
@@ -883,6 +960,25 @@ mod tests {
         assert!(carried.carry_initial_prompt);
         assert_eq!(carried.initial_prompt.as_deref(), Some("domain terms"));
         assert_eq!(first_range_params(&carried, &req), carried);
+    }
+
+    #[test]
+    fn decode_params_request_alignment_for_words_and_native_speaker_projection() {
+        let mut req = request();
+        assert!(!decode_params(&req, 2).word_timestamps);
+        req.backend_params.timestamp_level = Some(crate::model::TimestampLevel::Word);
+        let params = decode_params(&req, 2);
+        assert!(params.word_timestamps);
+        assert_eq!(params.model_hint.as_deref(), Some("tiny.en"));
+        assert_eq!(params.n_threads, 2);
+
+        req.backend_params.timestamp_level = None;
+        req.diarize = true;
+        assert!(decode_params(&req, 2).word_timestamps);
+        req.backend_params.no_timestamps = true;
+        let params = decode_params(&req, 2);
+        assert!(!params.word_timestamps);
+        assert!(params.model_hint.is_none());
     }
 
     fn write_pcm16_mono_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
@@ -1117,7 +1213,7 @@ mod tests {
                 output: out_with_segment(1.0, 4.0, "second", 0.0),
             },
         ];
-        let merged = merge_ranges(&results);
+        let merged = merge_ranges(&results).expect("merge ranges");
         assert_eq!(merged.segments.len(), 2);
         // Range 0's segment is unshifted.
         assert_eq!(merged.segments[0].start_sec, Some(0.0));
@@ -1170,7 +1266,8 @@ mod tests {
                 start_window: 2,
                 output: second,
             },
-        ]);
+        ])
+        .expect("merge ranges");
         assert_eq!(
             merged.encoder_executions.entries(),
             [(metal, 3), (fallback, 1)]
@@ -1190,7 +1287,7 @@ mod tests {
                 output: out_with_segment(1.0, 4.0, "second", 0.0),
             },
         ];
-        let mut merged = merge_ranges(&results);
+        let mut merged = merge_ranges(&results).expect("merge ranges");
         shift_merged_output(&mut merged, 60.0);
         assert_eq!(merged.segments[0].start_sec, Some(60.5));
         assert_eq!(merged.segments[0].end_sec, Some(62.0));
@@ -1198,6 +1295,108 @@ mod tests {
         assert_eq!(merged.segments[1].end_sec, Some(94.0));
         assert_eq!(merged.windows[0].window_offset_sec, 60.0);
         assert_eq!(merged.windows[1].window_offset_sec, 90.0);
+    }
+
+    #[test]
+    fn range_merge_preserves_word_association_offsets_and_recovery_evidence() {
+        let mut first = out_with_segment(0.0, 2.0, "alpha beta", 0.0);
+        first.work.prompt_reset_retries = 2;
+        first.work.temperature_fallback_retries = 3;
+        // Only the middle range has DTW observations. Empty slots must survive
+        // both missing ranges so its words never overwrite another transcript.
+        let mut middle = out_with_segment(1.0, 4.0, "gamma delta", 0.0);
+        middle.word_timings = Some(vec![vec![
+            WordTiming {
+                text: "gamma".to_owned(),
+                start_sec: 1.25,
+                end_sec: 1.75,
+            },
+            WordTiming {
+                text: "delta".to_owned(),
+                start_sec: 1.75,
+                end_sec: 3.5,
+            },
+        ]]);
+        middle.dropped_windows.push(decode::DroppedWindow {
+            start_sec: 4.0,
+            end_sec: 6.0,
+            reason: "window_closed_no_timestamp",
+            no_speech_prob: 0.01,
+            avg_logprob: -1.5,
+            retried: true,
+        });
+        middle.work.prompt_reset_retries = 1;
+        middle.work.temperature_fallback_retries = 4;
+        let results = vec![
+            RangeResult {
+                start_window: 0,
+                output: first,
+            },
+            RangeResult {
+                start_window: 2,
+                output: middle,
+            },
+            RangeResult {
+                start_window: 4,
+                output: out_with_segment(0.0, 2.0, "epsilon", 0.0),
+            },
+        ];
+        let mut merged = merge_ranges(&results).expect("merge aligned and unaligned ranges");
+        shift_merged_output(&mut merged, 10.0);
+        let words = merged.word_timings.as_ref().expect("word slots retained");
+        assert_eq!(words.len(), 3);
+        assert!(words[0].is_empty());
+        assert!(words[2].is_empty());
+        assert_eq!(words[1][0].start_sec, 71.25);
+        assert_eq!(words[1][1].end_sec, 73.5);
+        assert_eq!(merged.dropped_windows[0].start_sec, 74.0);
+        assert_eq!(merged.dropped_windows[0].end_sec, 76.0);
+        assert_eq!(merged.prompt_reset_retries, 3);
+        assert_eq!(merged.temperature_fallback_retries, 7);
+
+        let mut req = request();
+        req.backend_params.timestamp_level = Some(crate::model::TimestampLevel::Word);
+        let projected =
+            project_native_segments(&req, &merged.segments, merged.word_timings.as_deref(), None)
+                .expect("merged canonical projection");
+        assert_eq!(
+            super::super::transcript_from_segments(&projected.segments),
+            "alpha beta gamma delta epsilon"
+        );
+        assert_eq!(projected.segments[2].start_sec, Some(71.25));
+        assert_eq!(projected.segments[3].end_sec, Some(73.5));
+        assert_eq!(projected.segments[4].start_sec, Some(130.0));
+        let mut metadata = Value::Object(super::super::native_decode_recovery_fields(
+            &merged.dropped_windows,
+            merged.prompt_reset_retries,
+            merged.temperature_fallback_retries,
+        ));
+        projected.annotate_raw_output(&mut metadata);
+        assert_eq!(metadata["word_timestamps"], "dtw");
+        assert_eq!(metadata["projection_timeline"]["decoder_word_units"], 2);
+        assert_eq!(
+            metadata["projection_timeline"]["interpolated_fallback_segments"],
+            2
+        );
+        assert_eq!(metadata["projection_timeline"]["word_aligned_safe"], false);
+        assert_eq!(metadata["dropped_windows"][0]["start_sec"], 74.0);
+        assert_eq!(metadata["decode_work"]["temperature_fallback_retries"], 7);
+    }
+
+    #[test]
+    fn range_merge_rejects_orphan_word_timing_vectors_before_they_can_shift() {
+        let mut output = out_with_segment(0.0, 2.0, "one", 0.0);
+        output.word_timings = Some(vec![Vec::new(), Vec::new()]);
+        let error = merge_ranges(&[RangeResult {
+            start_window: 0,
+            output,
+        }])
+        .expect_err("an extra vector could steal the next range's segment");
+        assert!(
+            error
+                .to_string()
+                .contains("FW-DTW-PROJECTION-EXTRA-SEGMENTS")
+        );
     }
 
     // ── Model resolution / availability ───────────────────────────────────
@@ -1454,7 +1653,7 @@ mod tests {
         let params = det_params(tpw);
         let results = decode_ranges_parallel(model, samples, &ranges, &params, &params, None)
             .expect("decode");
-        let merged = merge_ranges(&results);
+        let merged = merge_ranges(&results).expect("merge ranges");
         let text: String = merged
             .segments
             .iter()

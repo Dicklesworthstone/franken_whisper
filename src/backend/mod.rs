@@ -1149,14 +1149,15 @@ impl Engine for WhisperDiarizationNativeEngine {
     /// Probed, not declared (bd-0522). This engine does own its diarization —
     /// it calls the orchestrator's local heuristic diarizer in-process, which is
     /// always present and needs no HuggingFace token — so the flag is a true
-    /// constant rather than a probe. It does not expose the translate task, and
-    /// emits segment- rather than word-level timings.
+    /// constant rather than a probe. It does not expose the translate task;
+    /// word timings use the same model-dependent alignment heads as the other
+    /// native adapters.
     fn capabilities(&self) -> EngineCapabilities {
         let probe = whisper_cpp_native::capability_probe();
         EngineCapabilities {
             supports_diarization: true,
             supports_translation: false,
-            supports_word_timestamps: false,
+            supports_word_timestamps: probe.word_timestamps,
             supports_gpu: probe.gpu,
             supports_streaming: false,
         }
@@ -1542,23 +1543,10 @@ pub(crate) fn native_language_detection_result(
 #[must_use]
 pub(crate) fn native_ignored_option_warnings(
     request: &TranscribeRequest,
-    resolved: BackendKind,
+    _resolved: BackendKind,
 ) -> Vec<String> {
     let backend_params = &request.backend_params;
-    let decoding = backend_params.decoding.as_ref();
     let mut ignored = Vec::new();
-    // whisper.cpp-native and insanely-fast-native regroup words to the limit;
-    // the diarization backend keeps the engine's segments.
-    if decoding.and_then(|d| d.max_segment_length).is_some()
-        && resolved == BackendKind::WhisperDiarization
-    {
-        ignored.push("--max-segment-length");
-    }
-    if backend_params.timestamp_level == Some(crate::model::TimestampLevel::Word)
-        && resolved == BackendKind::WhisperDiarization
-    {
-        ignored.push("--timestamp-level word");
-    }
     if backend_params.word_threshold.is_some() {
         ignored.push("--word-threshold");
     }
@@ -1569,6 +1557,39 @@ pub(crate) fn native_ignored_option_warnings(
         .into_iter()
         .map(|option| format!("native engine ignored unsupported option {option}"))
         .collect()
+}
+
+/// Common recovery provenance for every native route. A parallel-range merge
+/// must keep these gaps in source time so the orchestrator emits the same
+/// user-visible warning as the sequential backend.
+pub(crate) fn native_decode_recovery_fields(
+    dropped_windows: &[native_engine::decode::DroppedWindow],
+    prompt_reset_retries: usize,
+    temperature_fallback_retries: usize,
+) -> serde_json::Map<String, Value> {
+    let dropped = dropped_windows
+        .iter()
+        .map(|window| {
+            serde_json::json!({
+                "start_sec": window.start_sec,
+                "end_sec": window.end_sec,
+                "reason": window.reason,
+                "no_speech_prob": window.no_speech_prob,
+                "avg_logprob": window.avg_logprob,
+                "retried": window.retried,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::Map::from_iter([
+        ("dropped_windows".to_owned(), Value::Array(dropped)),
+        (
+            "decode_work".to_owned(),
+            serde_json::json!({
+                "prompt_reset_retries": prompt_reset_retries,
+                "temperature_fallback_retries": temperature_fallback_retries,
+            }),
+        ),
+    ])
 }
 
 /// The compute-thread count a request runs with: `--threads` /
@@ -1674,7 +1695,7 @@ pub(crate) fn tag_audio_window(
     map.insert("audio_window".to_owned(), tag);
 }
 
-/// Collapse the per-word units whisper.cpp-native emitted only so native
+/// Collapse the per-word units a native backend emitted only so native
 /// diarization could attribute speakers word by word back into the engine's
 /// segments, split where the attributed speaker changes. Returns the number of
 /// word units collapsed, or `None` when the result carries no applicable plan.
@@ -5700,12 +5721,10 @@ mod tests {
         // compiled in and needs no HuggingFace token.
         assert!(caps.supports_diarization);
         assert!(!caps.supports_translation);
-        assert!(!caps.supports_word_timestamps);
         assert!(!caps.supports_streaming);
-        assert_eq!(
-            caps.supports_gpu,
-            super::whisper_cpp_native::capability_probe().gpu
-        );
+        let probe = super::whisper_cpp_native::capability_probe();
+        assert_eq!(caps.supports_word_timestamps, probe.word_timestamps);
+        assert_eq!(caps.supports_gpu, probe.gpu);
     }
 
     /// Honesty regression guard (bd-0522): the native engine reaches a GPU only

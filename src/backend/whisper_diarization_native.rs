@@ -57,6 +57,7 @@ use crate::native_engine::{self, decode};
 use crate::orchestrator::{self, DiarizeReport};
 
 use super::native_audio::analyze_wav;
+use super::whisper_cpp_native::{project_native_segments, request_needs_dtw};
 
 /// Stable schema tag for the honest native raw-output metadata (shared with the
 /// other native engines so the evidence ledger has one schema).
@@ -95,11 +96,11 @@ fn effective_model_spec(request: &TranscribeRequest) -> String {
     native_engine::configured_or_release_model_spec()
 }
 
-/// Build the [`decode::DecodeParams`] for a request. Diarization keeps the
-/// engine's native segment boundaries (no word-level splitting) since the
-/// diarizer assigns one speaker per segment.
+/// Build the [`decode::DecodeParams`] for a request. Native speaker projection
+/// and explicit word output both use the decoder's real attention-DTW times.
 fn decode_params(request: &TranscribeRequest) -> decode::DecodeParams {
     let n_threads = super::request_compute_threads(request);
+    let want_dtw = request_needs_dtw(request);
     let mut params = decode::DecodeParams {
         language: request.language.clone(),
         translate: request.translate,
@@ -129,6 +130,8 @@ fn decode_params(request: &TranscribeRequest) -> decode::DecodeParams {
         timestamps: !request.backend_params.no_timestamps,
         n_threads,
         max_text_ctx: None,
+        word_timestamps: want_dtw,
+        model_hint: want_dtw.then(|| effective_model_spec(request)),
         ..decode::DecodeParams::default()
     };
     super::apply_native_decode_controls(&mut params, request);
@@ -328,9 +331,16 @@ fn run_in_compute_pool(
     if window_offset_ms > 0 {
         super::shift_decode_output(&mut output, window_offset_ms as f64 / 1000.0);
     }
-    let segments = std::mem::take(&mut output.segments);
+    // Provisional labels remain associated with their source segment during
+    // word shaping. The selected pipeline diarizer subsequently replaces them
+    // using waveform evidence at these word boundaries.
+    let projected = project_native_segments(
+        request,
+        &output.segments,
+        output.word_timings.as_deref(),
+        token,
+    )?;
 
-    let transcript = super::transcript_from_segments(&segments);
     let language = output.language.clone().or_else(|| request.language.clone());
 
     // Honest audio provenance from the energy pre-gate (frame RMS, active
@@ -349,18 +359,24 @@ fn run_in_compute_pool(
         false,
     );
     if let Value::Object(map) = &mut raw_output {
+        map.extend(super::native_decode_recovery_fields(
+            &output.dropped_windows,
+            output.work.prompt_reset_retries,
+            output.work.temperature_fallback_retries,
+        ));
         map.extend(super::whisper_cpp_native::encoder_provenance_fields(
             native_engine::encoder_int8_effective_policy_decision(&model.loaded().hparams),
             &output.work.encoder_executions,
         ));
     }
+    projected.annotate_raw_output(&mut raw_output);
     super::tag_audio_window(&mut raw_output, audio_window, false);
 
     Ok(TranscriptionResult {
         backend: BackendKind::WhisperDiarization,
-        transcript,
+        transcript: projected.transcript,
         language,
-        segments,
+        segments: projected.segments,
         acceleration: None,
         diarization: None,
         raw_output,
@@ -484,6 +500,7 @@ fn silence_result(
             "model_loaded": false,
             "duration_ms": duration_ms,
             "windows": [],
+            "word_timestamps": "none",
             "diarizer": DIARIZER_TAG,
             "diarizer_note": DIARIZER_NOTE,
             "silhouette": Value::Null,
@@ -545,6 +562,27 @@ mod tests {
         let dp = decode_params(&req);
         assert_eq!(dp.initial_prompt.as_deref(), Some("clinical notes"));
         assert_eq!(dp.beam_size, Some(4));
+    }
+
+    #[test]
+    fn decode_params_enable_real_words_for_native_diarization_and_explicit_output() {
+        let mut req = request();
+        assert!(
+            decode_params(&req).word_timestamps,
+            "native diarization needs legal word boundaries"
+        );
+        assert_eq!(decode_params(&req).model_hint.as_deref(), Some("tiny.en"));
+
+        req.backend_params.acoustic_diarization = Some(DiarizationRequest {
+            engine: crate::model::DiarizationEngine::External,
+            ..DiarizationRequest::default()
+        });
+        assert!(!decode_params(&req).word_timestamps);
+        req.backend_params.timestamp_level = Some(crate::model::TimestampLevel::Word);
+        assert!(decode_params(&req).word_timestamps);
+        req.backend_params.no_timestamps = true;
+        assert!(!decode_params(&req).word_timestamps);
+        assert!(decode_params(&req).model_hint.is_none());
     }
 
     #[test]
@@ -630,19 +668,19 @@ mod tests {
         req.backend_params.suppress_regex = Some("[0-9]".to_owned());
         req.backend_params.timestamp_level = Some(crate::model::TimestampLevel::Word);
         let warnings = warnings_for(&req);
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings
                 .iter()
                 .all(|w| w.starts_with("native engine ignored"))
         );
         assert!(!warnings.iter().any(|w| w.contains("--temperature")));
-        assert!(warnings.iter().any(|w| w.contains("--max-segment-length")));
+        assert!(!warnings.iter().any(|w| w.contains("--max-segment-length")));
         assert!(warnings.iter().any(|w| w.contains("--suppress-regex")));
         assert!(
             warnings
                 .iter()
-                .any(|w| w.contains("--timestamp-level word"))
+                .all(|w| !w.contains("--timestamp-level word"))
         );
         assert!(
             !warnings
