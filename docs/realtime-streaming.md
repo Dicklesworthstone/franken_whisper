@@ -160,6 +160,22 @@ The live contract splits the stream instead:
 Consumers key durable actions on deltas + `utterance_end` and treat partials
 as ephemeral.
 
+An incomplete native decode is not an authoritative prefix. If the engine
+reports a dropped window, every surviving word from that step stays mutable,
+the audio origin does not advance, and LocalAgreement discards its comparison
+history. A later complete decode can retry the retained audio normally.
+`listen.warning {reason: "fast_decode_incomplete"}` exposes every dropped
+interval in session time with the native reason, confidence statistics, and
+retry status. Identical consecutive step gaps are deduplicated; the state
+retains only one decode's identities, not a growing session history.
+
+At an endpoint, retention/length limit, EOF, or cancellation, finalization
+preserves surviving words and emits any unresolved gaps again with
+`detail.phase: "final"` and `action: "retained_surviving_text"`. An
+`utterance_end` with such a warning must not be treated as a complete
+transcription. The audio buffer remains bounded; this handling does not
+guarantee recovery of permanently undecodable speech or retain a recording.
+
 ### 2.5 The confirm lane never blocks the live lane
 
 Background worker re-transcribes each CLOSED utterance with the quality model
@@ -189,6 +205,14 @@ start or its decoder panics, the session emits a structured warning and
 continues with the fast transcript. It does not keep accepting jobs into a
 queue without a consumer. Cancellation during the terminal quality drain
 retains the interrupted exit status.
+
+A quality decode that omits a native window cannot confirm or replace the
+fast transcript. It emits `confirm_decode_incomplete`, keeps the fast words,
+and leaves the previous trusted quality prompt unchanged. Later utterances
+still receive quality verdicts. Its dropped-window intervals use the same
+session timebase as fast-lane warnings, including utterances after a trim.
+These warnings carry metadata only, with no transcript text or PCM, and
+follow the existing durable-event persistence path.
 
 Enablement matrix (resolved up front so `session_start` is truthful):
 `auto` ⇒ ON iff the turbo package is installed AND the fast lane did not fall
@@ -279,6 +303,8 @@ never stderr prose. Taxonomy:
 | `confirm_worker_unavailable` | the operating system could not start the quality worker | keep the fast transcript; check available system resources before retrying |
 | `confirm_worker_failed` | quality decoder panicked and confirmation was disabled | keep the fast transcript; retry the recording separately and inspect the diagnostic |
 | `confirm_job_failed` | one quality decode failed | keep that utterance's fast text; later utterances can still receive quality verdicts |
+| `confirm_decode_incomplete` | quality inference omitted one or more audio windows | keep the fast text; inspect `detail.dropped_windows` for session-time loss intervals |
+| `fast_decode_incomplete` | fast inference omitted one or more audio windows | step text stays mutable for retry; `phase: final` marks unresolved loss alongside surviving final text |
 | `confirm_lag` | queue exceeded bound; oldest unconfirmed utterance dropped | raise `--confirm-queue-bound`; faster host; smaller `--max-utterance-sec` |
 | `forced_trim` | the rolling buffer evicted older audio outside the current utterance | use `dropped_sec` to track how much history the cap removed |
 | `decode_behind` | step decodes lagging real time | reduce encode cost (quiet host, fewer threads competing); larger `--step-ms` |

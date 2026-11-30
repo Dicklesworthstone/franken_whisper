@@ -97,13 +97,20 @@ fn safe_time_sec(out: &DecodeOutput, slice_sec: f64, holdback_frames: u32) -> f6
 /// while the real audio continued; committing that close made the append-only
 /// stream irreparable. A segment becomes durable only after the decoder has
 /// started another segment behind it. Low-confidence/no-speech slices likewise
-/// expose their text only as a mutable tail.
+/// expose their text only as a mutable tail. A decode that omitted any audio
+/// also stays provisional: advancing past the hole would make recovery
+/// impossible for the next decode over the retained input.
 #[must_use]
 pub fn alignatt_step(
     out: &DecodeOutput,
     slice_sec: f64,
     holdback_frames: u32,
 ) -> LivePolicyDecision {
+    if !out.dropped_windows.is_empty() {
+        let mut held = decision(out, 0);
+        held.holdback = true;
+        return held;
+    }
     let no_speech = out
         .windows
         .iter()
@@ -484,6 +491,74 @@ mod tests {
         assert_eq!(step.commit_tokens, 2);
         assert_eq!(step.partial_tail.as_deref(), Some("gamma"));
         assert_eq!(finalize(&out).commit_text, "alpha beta gamma");
+    }
+
+    #[test]
+    fn dropped_audio_keeps_surviving_segments_provisional_until_a_complete_decode() {
+        let mut out = output(
+            &[
+                (0.0, 1.0, "before"),
+                (3.0, 4.0, "after"),
+                (4.0, 5.0, "tail"),
+            ],
+            &[(0.0, &[220])],
+        );
+        out.dropped_windows
+            .push(crate::native_engine::decode::DroppedWindow {
+                start_sec: 1.0,
+                end_sec: 3.0,
+                reason: "no_timestamp",
+                no_speech_prob: 0.01,
+                avg_logprob: -0.1,
+                retried: true,
+            });
+        let held = alignatt_step(&out, 5.0, 10);
+        assert!(held.holdback);
+        assert!(held.commit_text.is_empty());
+        assert_eq!(held.commit_through_sec, None);
+        assert_eq!(held.partial_tail.as_deref(), Some("before after tail"));
+        // Audio closure retains surviving words; the caller must surface
+        // the unresolved native loss records alongside that final result.
+        assert_eq!(finalize(&out).commit_text, "before after tail");
+
+        out.dropped_windows.clear();
+        out.segments.insert(
+            1,
+            crate::model::TranscriptionSegment {
+                start_sec: Some(1.0),
+                end_sec: Some(3.0),
+                text: "recovered".to_owned(),
+                speaker: None,
+                confidence: Some(0.9),
+            },
+        );
+        let recovered = alignatt_step(&out, 5.0, 10);
+        assert!(!recovered.holdback);
+        assert_eq!(recovered.commit_text, "before recovered after");
+        assert_eq!(recovered.commit_through_sec, Some(4.0));
+    }
+
+    #[test]
+    fn dropped_audio_blocks_word_commits_even_with_matching_safe_dtw_taps() {
+        let mut out = word_output(
+            "alpha beta gamma",
+            &[(0.0, 1.0, "alpha"), (2.0, 3.0, "beta"), (3.0, 4.0, "gamma")],
+            &[(b" alpha", 10), (b" beta", 110), (b" gamma", 160)],
+        );
+        out.dropped_windows
+            .push(crate::native_engine::decode::DroppedWindow {
+                start_sec: 1.0,
+                end_sec: 2.0,
+                reason: "no_timestamp",
+                no_speech_prob: 0.01,
+                avg_logprob: -0.1,
+                retried: true,
+            });
+        let held = alignatt_word_step(&out, 4.0, 10);
+        assert!(held.holdback);
+        assert!(held.commit_text.is_empty());
+        assert_eq!(held.commit_through_sec, None);
+        assert_eq!(held.partial_tail.as_deref(), Some("alpha beta gamma"));
     }
 
     #[test]

@@ -347,3 +347,30 @@
 - **Tracked by:** GitHub issue #21 (word-grain request); `bd-uwhx.2.2` remains open
   for Apple token commits and recoverable quality corrections.
 - **Review date:** 2026-11-30
+
+## DISC-014: Incomplete live decodes cannot certify transcript history
+
+- **Previous behavior:** The live driver ignored native `dropped_windows`.
+  A fast step could commit across omitted speech and advance its audio
+  origin. The quality lane discarded the same metadata before comparison,
+  permitting a partial transcript to replace a complete fast utterance.
+- **Corrected behavior:** Segment- and word-grain AlignAtt keep incomplete
+  steps provisional. LocalAgreement clears its comparison history instead
+  of agreeing two incomplete outputs into durable text. The next complete
+  decode can recover the retained audio. The driver emits metadata-only
+  `fast_decode_incomplete` warnings with session-relative loss intervals;
+  identical consecutive step gaps are deduplicated with bounded state.
+- **Terminal behavior:** Finalization retains all surviving text and reports
+  unresolved gaps explicitly before closing the utterance. Incomplete
+  quality output emits `confirm_decode_incomplete` and never reaches the
+  correction tracker or trusted prompt carry. Later quality jobs continue.
+  No speech recovery, latency, or accuracy improvement is claimed for audio
+  that the native decoder still cannot transcribe.
+- **Evidence scope:** Model-free regressions cover shared policy holdback,
+  recovery from the unchanged audio origin, exact cumulative UTF-8 deltas,
+  LocalAgreement history invalidation, session-time warning offsets and
+  deduplication, and quality-lane continuation without a false correction.
+- **Related work:** Extends the loss-visibility contract from
+  `bd-longform-window-drop-silent-nqzf` to the live driver in
+  `bd-rt-listen-epic-polh`; it does not certify their performance gates.
+- **Review date:** 2026-11-30

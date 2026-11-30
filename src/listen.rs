@@ -1444,6 +1444,111 @@ impl DecodedListenWindow {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DecodeGapPhase {
+    Step,
+    Final,
+    Quality,
+}
+
+/// Preserve every native loss record on the machine surface without copying
+/// transcript text or PCM. Native times are relative to the decoded input;
+/// live consumers need the corresponding absolute session interval.
+fn decode_gap_detail(
+    utterance_id: u32,
+    start_sec: f64,
+    dropped: &[crate::native_engine::decode::DroppedWindow],
+    phase: DecodeGapPhase,
+) -> serde_json::Value {
+    let (phase, action) = match phase {
+        DecodeGapPhase::Step => ("step", "retry_retained_audio"),
+        DecodeGapPhase::Final => ("final", "retained_surviving_text"),
+        DecodeGapPhase::Quality => ("quality", "kept_fast_transcript"),
+    };
+    let windows: Vec<serde_json::Value> = dropped
+        .iter()
+        .map(|window| {
+            serde_json::json!({
+                "start_sec": start_sec + window.start_sec,
+                "end_sec": start_sec + window.end_sec,
+                "reason": window.reason,
+                "no_speech_prob": window.no_speech_prob,
+                "avg_logprob": window.avg_logprob,
+                "retried": window.retried,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "utterance_id": utterance_id,
+        "phase": phase,
+        "action": action,
+        "timebase": "session",
+        "dropped_window_count": dropped.len(),
+        "dropped_windows": windows,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DecodeGapIdentity {
+    start_bits: u64,
+    end_bits: u64,
+    reason: &'static str,
+    retried: bool,
+}
+
+/// Keep only the previous step's gap identities, bounded by one decode over
+/// the capped audio buffer. Unchanged retries do not flood the output;
+/// changed intervals, a new utterance, and unresolved final losses remain
+/// visible. Quality jobs each publish one terminal result independently.
+#[derive(Default)]
+struct DecodeGapWarnings {
+    utterance_id: u32,
+    last_step: Vec<DecodeGapIdentity>,
+}
+
+impl DecodeGapWarnings {
+    fn observe(
+        &mut self,
+        utterance_id: u32,
+        decoded: &DecodedListenWindow,
+        finalizing: bool,
+    ) -> Option<serde_json::Value> {
+        let dropped = &decoded.output.dropped_windows;
+        if dropped.is_empty() {
+            self.last_step.clear();
+            return None;
+        }
+        let identities: Vec<DecodeGapIdentity> = dropped
+            .iter()
+            .map(|window| DecodeGapIdentity {
+                start_bits: (decoded.start_sec + window.start_sec).to_bits(),
+                end_bits: (decoded.start_sec + window.end_sec).to_bits(),
+                reason: window.reason,
+                retried: window.retried,
+            })
+            .collect();
+        if !finalizing && self.utterance_id == utterance_id && self.last_step == identities {
+            return None;
+        }
+        self.utterance_id = utterance_id;
+        if finalizing {
+            self.last_step.clear();
+        } else {
+            self.last_step = identities;
+        }
+        Some(decode_gap_detail(
+            utterance_id,
+            decoded.start_sec,
+            dropped,
+            if finalizing {
+                DecodeGapPhase::Final
+            } else {
+                DecodeGapPhase::Step
+            },
+        ))
+    }
+}
+
 /// Append the policy's next text chunk and return exactly the bytes added.
 /// The separator belongs to the delta as well as the final utterance: robot
 /// consumers reconstruct committed text by concatenating delta.text verbatim.
@@ -1503,7 +1608,8 @@ pub trait EmissionPolicy: Send {
         slice_sec: f64,
     ) -> PolicyDecision;
     /// The endpoint decode (audio for this utterance is COMPLETE — no
-    /// holdback; commit everything not yet committed).
+    /// holdback; retain all surviving text not yet committed). The driver
+    /// reports any dropped windows before publishing this final result.
     fn finalize(
         &mut self,
         out: &crate::native_engine::decode::DecodeOutput,
@@ -1549,6 +1655,7 @@ impl EmissionPolicy for EndpointCommitPolicy {
             .join(" ");
         PolicyDecision {
             partial_tail: if tail.is_empty() { None } else { Some(tail) },
+            holdback: !out.dropped_windows.is_empty(),
             ..PolicyDecision::default()
         }
     }
@@ -1792,6 +1899,14 @@ impl EmissionPolicy for LocalAgreementPolicy {
         out: &crate::native_engine::decode::DecodeOutput,
         slice_sec: f64,
     ) -> PolicyDecision {
+        if !out.dropped_windows.is_empty() {
+            // Two identical incomplete hypotheses must never agree a hole
+            // into durable history. A later complete decode starts fresh.
+            self.prev_segments = None;
+            let mut held = Self::decision(out, 0);
+            held.holdback = true;
+            return held;
+        }
         // Same hallucination gate as AlignAtt: irreversible commits demand
         // a speech-confidence floor even when two decodes agree — two
         // hallucinations can agree with each other.
@@ -2186,6 +2301,8 @@ impl ConfirmBackpressure {
 /// One closed utterance awaiting quality-lane re-transcription.
 pub(crate) struct ConfirmJob {
     pub utterance_id: u32,
+    /// Session origin of the complete utterance PCM, for loss reporting.
+    pub start_sec: f64,
     /// Full-utterance PCM captured at close (batch-grade context: no slice
     /// truncation compromises).
     pub pcm: Vec<f32>,
@@ -2227,6 +2344,7 @@ impl ConfirmJob {
         }
         Ok(Self {
             utterance_id,
+            start_sec: window.start_sec(),
             pcm: window.samples.to_vec(),
             committed_text: committed_text.to_owned(),
             language: language.clone(),
@@ -2269,6 +2387,9 @@ pub(crate) struct ConfirmVerdict {
 /// inject fakes without touching disk.
 pub(crate) enum DecodeOutcome {
     Segments(Vec<crate::model::TranscriptionSegment>, String),
+    /// Inference ran, but omitted speech. Its surviving segments cannot
+    /// certify or replace the complete fast-lane utterance.
+    Incomplete(Vec<crate::native_engine::decode::DroppedWindow>),
     /// Quality model could not be loaded/used at all (missing package,
     /// corrupt file, OOM). The lane disables itself; the session continues
     /// fast-only (graceful degradation is LOCKED policy).
@@ -2276,6 +2397,19 @@ pub(crate) enum DecodeOutcome {
     /// Decode aborted because the session ended (checkpoint fired).
     Aborted,
     Failed(String),
+}
+
+impl DecodeOutcome {
+    fn from_native_output(
+        output: crate::native_engine::decode::DecodeOutput,
+        model_id: String,
+    ) -> Self {
+        if output.dropped_windows.is_empty() {
+            Self::Segments(output.segments, model_id)
+        } else {
+            Self::Incomplete(output.dropped_windows)
+        }
+    }
 }
 
 pub(crate) type QualityDecoder =
@@ -2442,6 +2576,20 @@ impl ConfirmLane {
                                         "detail": detail,
                                         "utterance_id": job.utterance_id,
                                     }),
+                                });
+                            }
+                            DecodeOutcome::Incomplete(dropped) => {
+                                // Do not submit partial-audio evidence to the
+                                // correction tracker or carry it as a prompt.
+                                // Later jobs remain eligible for confirmation.
+                                let _ = results_tx.send(ConfirmLaneEvent::Warning {
+                                    reason: "confirm_decode_incomplete".to_owned(),
+                                    detail: decode_gap_detail(
+                                        job.utterance_id,
+                                        job.start_sec,
+                                        &dropped,
+                                        DecodeGapPhase::Quality,
+                                    ),
                                 });
                             }
                             DecodeOutcome::Segments(segments, quality_model_id) => {
@@ -3223,7 +3371,7 @@ pub fn run_listen_session(
                 }
             };
             match model.transcribe(&job.pcm, &params, &checkpoint) {
-                Ok(out) => DecodeOutcome::Segments(out.segments, label),
+                Ok(out) => DecodeOutcome::from_native_output(out, label),
                 Err(FwError::Cancelled(_)) => DecodeOutcome::Aborted,
                 Err(error) => DecodeOutcome::Failed(error.to_string()),
             }
@@ -3379,6 +3527,7 @@ pub fn run_listen_session(
     let mut utterance_committed_through: f64 = 0.0;
     let mut delta_count: u64 = 0;
     let mut partial_generation: u64 = 0;
+    let mut gap_warnings = DecodeGapWarnings::default();
     let mut stats = ListenSessionStats::default();
     let mut pending_confirm_since: std::collections::HashMap<u32, std::time::Instant> =
         std::collections::HashMap::new();
@@ -3457,6 +3606,20 @@ pub fn run_listen_session(
                         &mut persist_warnings,
                     )?,
                 }
+            }
+        }};
+    }
+
+    macro_rules! report_decode_gaps {
+        ($decoded:expr, $finalizing:expr) => {{
+            if let Some(detail) = gap_warnings.observe(utterance_id, $decoded, $finalizing) {
+                emit_seq!(robot::listen_warning_value(
+                    &run_id,
+                    seq,
+                    &now_ts(),
+                    "fast_decode_incomplete",
+                    detail,
+                ));
             }
         }};
     }
@@ -3558,6 +3721,7 @@ pub fn run_listen_session(
                 let slice_from = utterance_t0 + utterance_committed_through;
                 let t1 = buffer.session_duration_sec();
                 let decoded = decode_utterance(&buffer, slice_from, t1, &pinned_language, false)?;
+                report_decode_gaps!(&decoded, true);
                 if pinned_language.is_none() {
                     pinned_language.clone_from(&decoded.output.language);
                 }
@@ -3692,6 +3856,7 @@ pub fn run_listen_session(
                                 }
                                 other => other?,
                             };
+                            report_decode_gaps!(&decoded, true);
                             if pinned_language.is_none() {
                                 pinned_language.clone_from(&decoded.output.language);
                             }
@@ -3774,6 +3939,7 @@ pub fn run_listen_session(
                 }
                 other => other?,
             };
+            report_decode_gaps!(&decoded, true);
             if pinned_language.is_none() {
                 pinned_language.clone_from(&decoded.output.language);
             }
@@ -3868,6 +4034,7 @@ pub fn run_listen_session(
                 }
                 other => other?,
             };
+            report_decode_gaps!(&decoded, false);
             if pinned_language.is_none() {
                 pinned_language.clone_from(&decoded.output.language);
             }
@@ -4147,7 +4314,7 @@ fn handle_confirm_event(
                 | "confirm_worker_failed" => {
                     pending_since.clear();
                 }
-                "confirm_job_failed" => {
+                "confirm_job_failed" | "confirm_decode_incomplete" => {
                     if let Some(id) = detail["utterance_id"]
                         .as_u64()
                         .and_then(|id| u32::try_from(id).ok())
@@ -5191,7 +5358,163 @@ mod tests {
 
         let complete_tail = ConfirmJob::from_buffer(&buffer, 8, 3.0, 5.0, "retained tail", &None)
             .expect("a complete later utterance remains eligible");
+        assert_eq!(complete_tail.start_sec, 3.0);
         assert_eq!(complete_tail.pcm.len(), SAMPLE_RATE * 2);
+    }
+
+    fn dropped_speech(start_sec: f64, end_sec: f64) -> crate::native_engine::decode::DroppedWindow {
+        crate::native_engine::decode::DroppedWindow {
+            start_sec,
+            end_sec,
+            reason: "no_timestamp",
+            no_speech_prob: 0.01,
+            avg_logprob: -0.1,
+            retried: true,
+        }
+    }
+
+    #[test]
+    fn incomplete_live_decode_retries_the_same_audio_before_advancing_and_keeps_exact_deltas() {
+        let mut buffer = SessionBuffer::new(cfg());
+        buffer.push(&vec![0.1; SAMPLE_RATE / 2]);
+        buffer.push(&vec![0.2; SAMPLE_RATE / 2]);
+        buffer.push(&vec![0.3; SAMPLE_RATE / 2]);
+        let mut policy = AlignAttPolicy::new(200);
+        let incomplete = decode_listen_window(&buffer, 0.0, 1.5, |_| {
+            let mut out = live_decode_output(
+                &[
+                    (0.0, 0.25, "alpha"),
+                    (0.75, 1.0, "after"),
+                    (1.0, 1.5, "café"),
+                ],
+                &[55],
+            );
+            out.dropped_windows.push(dropped_speech(0.25, 0.75));
+            Ok(out)
+        })
+        .unwrap();
+        let held = policy.step(&incomplete.output, incomplete.duration_sec());
+        assert!(held.holdback && held.commit_text.is_empty());
+        assert_eq!(held.commit_through_sec, None);
+        assert!(buffer.prompt().is_none());
+
+        let retry_from = incomplete.start_sec + held.commit_through_sec.unwrap_or(0.0);
+        let recovered = decode_listen_window(&buffer, retry_from, 1.5, |samples| {
+            assert_eq!(samples.len(), SAMPLE_RATE * 3 / 2);
+            assert_eq!(
+                &samples[SAMPLE_RATE / 2..SAMPLE_RATE],
+                vec![0.2; SAMPLE_RATE / 2]
+            );
+            Ok(live_decode_output(
+                &[(0.0, 0.5, "alpha"), (0.5, 1.0, "beta"), (1.0, 1.5, "café")],
+                &[30],
+            ))
+        })
+        .unwrap();
+        let first = policy.step(&recovered.output, recovered.duration_sec());
+        assert_eq!(first.commit_text, "alpha");
+        let next_from = recovered.start_sec + first.commit_through_sec.unwrap();
+        assert_eq!(next_from, 0.5);
+        let next = decode_listen_window(&buffer, next_from, 1.5, |samples| {
+            assert_eq!(samples.first(), Some(&0.2));
+            Ok(live_decode_output(
+                &[(0.0, 0.5, "beta"), (0.5, 1.0, "café")],
+                &[30],
+            ))
+        })
+        .unwrap();
+        let second = policy.step(&next.output, next.duration_sec());
+        let final_from = next.start_sec + second.commit_through_sec.unwrap();
+        assert_eq!(final_from, 1.0);
+        let final_decode = decode_listen_window(&buffer, final_from, 1.5, |samples| {
+            assert_eq!(samples, vec![0.3; SAMPLE_RATE / 2]);
+            Ok(live_decode_output(&[(0.0, 0.5, "café")], &[]))
+        })
+        .unwrap();
+        let last = policy.finalize(&final_decode.output, final_decode.duration_sec());
+        assert_live_deltas_reconstruct_text([first, second, last], policy.name());
+    }
+
+    #[test]
+    fn decode_gap_warnings_rebase_every_window_dedupe_retries_and_keep_final_loss_visible() {
+        let mut out = live_decode_output(&[(0.0, 2.0, "sensitive transcript")], &[20]);
+        out.dropped_windows = vec![dropped_speech(0.25, 0.75), dropped_speech(1.0, 1.5)];
+        let mut decoded = DecodedListenWindow {
+            output: out,
+            start_sec: 42.0,
+            end_sec: 44.0,
+        };
+        let mut warnings = DecodeGapWarnings::default();
+        let first = warnings
+            .observe(7, &decoded, false)
+            .expect("initial loss warning");
+        assert_eq!(first["timebase"], "session");
+        assert_eq!(first["phase"], "step");
+        assert_eq!(first["action"], "retry_retained_audio");
+        assert_eq!(first["dropped_window_count"], 2);
+        assert_eq!(first["dropped_windows"][0]["start_sec"], 42.25);
+        assert_eq!(first["dropped_windows"][0]["end_sec"], 42.75);
+        assert_eq!(first["dropped_windows"][1]["start_sec"], 43.0);
+        assert_eq!(first["dropped_windows"][1]["end_sec"], 43.5);
+        assert_eq!(first["dropped_windows"][0]["retried"], true);
+        assert_eq!(first["dropped_windows"][0]["reason"], "no_timestamp");
+        assert!(!first.to_string().contains("sensitive transcript"));
+        assert!(warnings.observe(7, &decoded, false).is_none());
+        decoded.output.dropped_windows[0].avg_logprob = -0.2;
+        assert!(
+            warnings.observe(7, &decoded, false).is_none(),
+            "QC jitter is not a new gap"
+        );
+        decoded.output.dropped_windows[0].end_sec = 0.8;
+        assert!(
+            warnings.observe(7, &decoded, false).is_some(),
+            "changed gap stays visible"
+        );
+        let last = warnings
+            .observe(7, &decoded, true)
+            .expect("final loss is never deduplicated away");
+        assert_eq!(last["phase"], "final");
+        assert_eq!(last["action"], "retained_surviving_text");
+        assert!(
+            warnings.observe(8, &decoded, false).is_some(),
+            "new utterance owns new warnings"
+        );
+        let dropped = std::mem::take(&mut decoded.output.dropped_windows);
+        assert!(warnings.observe(8, &decoded, false).is_none());
+        decoded.output.dropped_windows = dropped;
+        assert!(
+            warnings.observe(8, &decoded, false).is_some(),
+            "a later failure after recovery is visible"
+        );
+    }
+
+    #[test]
+    fn incomplete_local_agreement_hypotheses_cannot_certify_each_other_or_seed_recovery() {
+        let complete = live_decode_output(
+            &[(0.0, 0.5, "alpha"), (0.5, 1.0, "beta"), (1.0, 1.5, "café")],
+            &[],
+        );
+        let mut incomplete = complete.clone();
+        incomplete.segments.remove(1);
+        incomplete.dropped_windows.push(dropped_speech(0.5, 1.0));
+        let mut policy = LocalAgreementPolicy::new();
+        assert!(policy.step(&complete, 1.5).commit_text.is_empty());
+        for _ in 0..2 {
+            let held = policy.step(&incomplete, 1.5);
+            assert!(held.holdback && held.commit_text.is_empty());
+            assert_eq!(held.commit_through_sec, None);
+        }
+        assert!(
+            policy.step(&complete, 1.5).commit_text.is_empty(),
+            "complete output needs new agreement"
+        );
+        assert_eq!(policy.step(&complete, 1.5).commit_text, "alpha beta café");
+        let mut endpoint = EndpointCommitPolicy;
+        assert!(endpoint.step(&incomplete, 1.5).holdback);
+        assert_eq!(
+            endpoint.finalize(&incomplete, 1.5).commit_text,
+            "alpha café"
+        );
     }
 
     #[test]
@@ -5272,6 +5595,7 @@ mod tests {
     fn fake_job(id: u32, text: &str) -> ConfirmJob {
         ConfirmJob {
             utterance_id: id,
+            start_sec: 0.0,
             pcm: vec![0.0; 1600],
             committed_text: text.to_owned(),
             language: Some("en".to_owned()),
@@ -5339,6 +5663,64 @@ mod tests {
         assert_eq!(seen[1].1, "hello world");
         let (_, abandoned) = lane.drain(0.05, &|| false);
         assert_eq!(abandoned, 0);
+    }
+
+    #[test]
+    fn incomplete_quality_decode_cannot_replace_fast_text_or_poison_later_confirmation() {
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&prompts);
+        let decoder: QualityDecoder = Box::new(move |job, previous, _abort| {
+            seen.lock()
+                .unwrap()
+                .push((job.utterance_id, previous.to_owned()));
+            let mut output = live_decode_output(&[], &[]);
+            output.segments = vec![segment(&job.committed_text)];
+            if job.utterance_id == 2 {
+                output.segments[0].text = "surviving fragment".to_owned();
+                output.dropped_windows.push(dropped_speech(1.0, 2.0));
+            }
+            // Exercise the same conversion used after real native inference.
+            DecodeOutcome::from_native_output(output, "fake-qm".to_owned())
+        });
+        let lane = ConfirmLane::spawn(4, ConfirmBackpressure::Block, decoder);
+        assert!(lane.submit(fake_job(1, "trusted prior text"), &|| false));
+        let mut damaged = fake_job(2, "fast words must survive");
+        damaged.start_sec = 30.0;
+        damaged.pcm = vec![0.0; SAMPLE_RATE * 3];
+        assert!(lane.submit(damaged, &|| false));
+        assert!(lane.submit(fake_job(3, "later utterance"), &|| false));
+        let (events, abandoned) = lane.drain_until_idle(&|| false);
+        assert_eq!(abandoned, 0);
+        let verdicts: Vec<&ConfirmVerdict> = events
+            .iter()
+            .filter_map(|event| match event {
+                ConfirmLaneEvent::Verdict(verdict) => Some(verdict),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            verdicts.iter().map(|v| v.utterance_id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(verdicts.iter().all(|verdict| verdict.confirmed));
+        let warnings: Vec<(&str, &serde_json::Value)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ConfirmLaneEvent::Warning { reason, detail } => Some((reason.as_str(), detail)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].0, "confirm_decode_incomplete");
+        assert_eq!(warnings[0].1["utterance_id"], 2);
+        assert_eq!(warnings[0].1["action"], "kept_fast_transcript");
+        assert_eq!(warnings[0].1["dropped_windows"][0]["start_sec"], 31.0);
+        assert_eq!(warnings[0].1["dropped_windows"][0]["end_sec"], 32.0);
+        assert!(!warnings[0].1.to_string().contains("surviving fragment"));
+        assert!(!warnings[0].1.to_string().contains("fast words"));
+        let seen = prompts.lock().unwrap();
+        assert_eq!(seen[1].1, "trusted prior text");
+        assert_eq!(seen[2].1, "trusted prior text");
     }
 
     #[test]
@@ -5620,8 +6002,11 @@ mod tests {
 
     #[test]
     fn confirm_failures_retire_pending_latency_tracking() {
-        let mut pending =
-            std::collections::HashMap::from([(1, Instant::now()), (2, Instant::now())]);
+        let mut pending = std::collections::HashMap::from([
+            (1, Instant::now()),
+            (2, Instant::now()),
+            (3, Instant::now()),
+        ]);
         let mut seq = 0;
         let mut emitted = Vec::new();
         let mut stats = ListenSessionStats::default();
@@ -5631,11 +6016,16 @@ mod tests {
             (
                 "confirm_job_failed",
                 serde_json::json!({"utterance_id": 1}),
+                2,
+            ),
+            (
+                "confirm_decode_incomplete",
+                serde_json::json!({"utterance_id": 2}),
                 1,
             ),
             (
                 "confirm_worker_failed",
-                serde_json::json!({"utterance_id": 2}),
+                serde_json::json!({"utterance_id": 3}),
                 0,
             ),
         ] {
@@ -5660,10 +6050,14 @@ mod tests {
             .expect("failure warning remains observable");
             assert_eq!(pending.len(), remaining);
         }
-        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted.len(), 3);
         assert_eq!(
             warnings,
-            vec!["confirm_job_failed", "confirm_worker_failed"]
+            vec![
+                "confirm_job_failed",
+                "confirm_decode_incomplete",
+                "confirm_worker_failed"
+            ]
         );
         assert!(
             lag.is_empty(),
