@@ -178,6 +178,81 @@ impl Manifest {
             _ => 0,
         }
     }
+
+    /// Requeue a completed render if either published output has disappeared
+    /// before resume. The discovery pass persists all repairs in one save.
+    fn recover_missing_outputs(&mut self, video: &VideoRef, manifest_path: &Path) -> FwResult<()> {
+        let state = self
+            .entries
+            .get(&video.id)
+            .and_then(|entry| entry.state.as_ref());
+        let (audio_path, markdown_path, json_path) = match state {
+            Some(VideoState::Done {
+                audio_path,
+                markdown_path,
+                json_path,
+            }) => (audio_path.as_ref(), markdown_path, json_path),
+            Some(VideoState::CleanupPending {
+                audio_path,
+                markdown_path,
+                json_path,
+                ..
+            }) => (Some(audio_path), markdown_path, json_path),
+            _ => return Ok(()),
+        };
+        if rendered_outputs_present(manifest_path, markdown_path, json_path)? {
+            return Ok(());
+        }
+
+        // The previous transcription succeeded. Give its repair a fresh
+        // retry budget. select_download_work independently validates the
+        // recording or discovers an orphan in the owned audio directory.
+        let state = match audio_path {
+            Some(path) => VideoState::Downloaded {
+                audio_path: path.clone(),
+                attempts: 0,
+            },
+            None => VideoState::Pending,
+        };
+        self.set_state(&video.id, state);
+        Ok(())
+    }
+}
+
+/// The renderer atomically publishes a nonempty Markdown/JSON pair under one
+/// basename. Only missing or incomplete files trigger repair; propagate I/O
+/// errors before replacing a transcript or removing the source recording.
+fn rendered_outputs_present(manifest_path: &Path, markdown: &str, json: &str) -> FwResult<bool> {
+    let markdown = Path::new(markdown);
+    let json = Path::new(json);
+    if markdown.extension().and_then(|ext| ext.to_str()) != Some("md")
+        || json != markdown.with_extension("json")
+    {
+        return Ok(false);
+    }
+    if markdown.parent() != manifest_path.parent() {
+        let canonical_parent = |path: &Path| {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .canonicalize()
+        };
+        match canonical_parent(markdown) {
+            Ok(parent) if parent == canonical_parent(manifest_path)? => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for path in [markdown, json] {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
 }
 
 /// Output destination for youtube robot-mode NDJSON events (bd-27v1.1).
@@ -541,6 +616,7 @@ fn run_with_info_body(
     let videos = resolve_videos(info, opts, token)?;
     for v in &videos {
         manifest.upsert_discovered(v);
+        manifest.recover_missing_outputs(v, &manifest_path)?;
     }
     manifest.save(&manifest_path)?;
     for v in &videos {
@@ -1259,6 +1335,12 @@ where
         )));
     }
 
+    if !rendered_outputs_present(manifest_path, &markdown_path, &json_path)? {
+        return Err(FwError::Storage(format!(
+            "rendered transcripts for video {} are missing or incomplete; preserving audio for recovery",
+            video.id
+        )));
+    }
     match remove_file(&audio_path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2433,6 +2515,115 @@ https://youtu.be/ccccccccccc
             .collect()
     }
 
+    fn seed_transcript_outputs(paths: &OutputPaths) {
+        std::fs::write(&paths.md, b"# transcript").expect("write Markdown");
+        std::fs::write(&paths.json, b"{}").expect("write JSON");
+    }
+
+    #[test]
+    fn damaged_terminal_outputs_requeue_and_reuse_existing_audio() {
+        for cleanup_pending in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let video = vr("repair00001");
+            let paths = naming::output_paths(dir.path(), "rendered_repair00001");
+            std::fs::create_dir(&paths.audio_dir).expect("audio dir");
+            let audio = paths.audio_dir.join("repair00001.wav");
+            std::fs::write(&audio, b"retained recording").expect("write audio");
+            std::fs::write(&paths.md, b"published Markdown").expect("write Markdown");
+            if cleanup_pending {
+                std::fs::write(&paths.json, b"").expect("empty JSON");
+            }
+            let manifest_path = dir.path().join(MANIFEST_NAME);
+            let mut manifest = Manifest::default();
+            manifest.upsert_discovered(&video);
+            let audio_path = audio.display().to_string();
+            let markdown_path = paths.md.display().to_string();
+            let json_path = paths.json.display().to_string();
+            let previous = if cleanup_pending {
+                VideoState::CleanupPending {
+                    title: video.title.clone(),
+                    audio_path,
+                    markdown_path,
+                    json_path,
+                    wall_ms: 7,
+                    rtf: None,
+                    attempts: MAX_ATTEMPTS,
+                    last_error: None,
+                }
+            } else {
+                VideoState::Done {
+                    audio_path: Some(audio_path),
+                    markdown_path,
+                    json_path,
+                }
+            };
+            manifest.set_state(&video.id, previous);
+            manifest.save(&manifest_path).expect("seed durable state");
+            if cleanup_pending {
+                let result = finish_pending_cleanup(
+                    &mut manifest,
+                    &manifest_path,
+                    &video,
+                    &YoutubeEventEmitter::new(YoutubeRobotEvents::Off),
+                    &mut YoutubeRunSummary::default(),
+                    |_| panic!("incomplete outputs must preserve the recording"),
+                );
+                assert!(matches!(result, Err(FwError::Storage(_))));
+            }
+            manifest
+                .recover_missing_outputs(&video, &manifest_path)
+                .expect("repair");
+            manifest
+                .save(&manifest_path)
+                .expect("persist repaired state");
+            let durable = Manifest::load(&manifest_path).expect("reload");
+            let state = durable.entries[&video.id].state.as_ref();
+            assert!(matches!(
+                state,
+                Some(VideoState::Downloaded { attempts: 0, .. })
+            ));
+            assert!(
+                matches!(select_download_work(&video, state, &paths.audio_dir),
+                DownloadWork::Reuse { audio_path, .. } if audio_path == audio)
+            );
+            assert_eq!(
+                std::fs::read(audio).expect("retained audio"),
+                b"retained recording"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_outputs_without_retained_audio_schedule_a_fresh_download() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let video = vr("repair00002");
+        let paths = naming::output_paths(dir.path(), "rendered_repair00002");
+        let manifest_path = dir.path().join(MANIFEST_NAME);
+        let mut manifest = Manifest::default();
+        manifest.upsert_discovered(&video);
+        manifest.set_state(
+            &video.id,
+            VideoState::Done {
+                audio_path: None,
+                markdown_path: paths.md.display().to_string(),
+                json_path: paths.json.display().to_string(),
+            },
+        );
+        manifest
+            .recover_missing_outputs(&video, &manifest_path)
+            .expect("repair");
+        manifest
+            .save(&manifest_path)
+            .expect("persist repaired state");
+        let durable = Manifest::load(&manifest_path).expect("reload");
+        let state = durable.entries[&video.id].state.as_ref();
+        assert!(matches!(state, Some(VideoState::Pending)));
+        assert!(matches!(
+            select_download_work(&video, state, &paths.audio_dir),
+            DownloadWork::Fetch(_)
+        ));
+    }
+
     #[test]
     fn cleanup_failure_keeps_durable_intent_and_emits_failure() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2448,6 +2639,7 @@ https://youtu.be/ccccccccccc
         manifest.upsert_discovered(&video);
         manifest.save(&manifest_path).expect("seed manifest");
         let paths = naming::output_paths(dir.path(), "rendered_cleanup0001");
+        seed_transcript_outputs(&paths);
         let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let events =
             YoutubeEventEmitter::new(YoutubeRobotEvents::Capture(std::sync::Arc::clone(&buffer)));
@@ -2523,6 +2715,7 @@ https://youtu.be/ccccccccccc
         manifest.upsert_discovered(&video);
         manifest.save(&manifest_path).expect("seed manifest");
         let paths = naming::output_paths(dir.path(), "rendered_notfound001");
+        seed_transcript_outputs(&paths);
         let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let events =
             YoutubeEventEmitter::new(YoutubeRobotEvents::Capture(std::sync::Arc::clone(&buffer)));
@@ -2579,6 +2772,7 @@ https://youtu.be/ccccccccccc
         manifest.upsert_discovered(&video);
         manifest.save(&manifest_path).expect("seed manifest");
         let paths = naming::output_paths(dir.path(), "rendered_deleted0001");
+        seed_transcript_outputs(&paths);
         let events = YoutubeEventEmitter::new(YoutubeRobotEvents::Off);
         let mut summary = YoutubeRunSummary::default();
 
@@ -2735,6 +2929,7 @@ https://youtu.be/ccccccccccc
         );
         manifest.save(&manifest_path).expect("seed manifest");
         let paths = naming::output_paths(dir.path(), "rendered_pendingclean01");
+        seed_transcript_outputs(&paths);
         let rendered = CompletedRender {
             video: &video,
             title: "Pending cleanup",
@@ -2787,6 +2982,7 @@ https://youtu.be/ccccccccccc
         manifest.upsert_discovered(&video);
         manifest.save(&manifest_path).expect("seed manifest");
         let paths = naming::output_paths(dir.path(), "rendered_donesavefail1");
+        seed_transcript_outputs(&paths);
         let rendered = CompletedRender {
             video: &video,
             title: "Done save failure",
@@ -3178,6 +3374,8 @@ https://youtu.be/ccccccccccc
         let manifest_path = dir.path().join(MANIFEST_NAME);
         let mut manifest = Manifest::default();
         for vid in ["vid000000001", "vid000000002"] {
+            let paths = naming::output_paths(dir.path(), vid);
+            seed_transcript_outputs(&paths);
             manifest.order.push(vid.to_owned());
             manifest.entries.insert(
                 vid.to_owned(),
@@ -3187,8 +3385,8 @@ https://youtu.be/ccccccccccc
                     url: format!("https://www.youtube.com/watch?v={vid}"),
                     state: Some(VideoState::Done {
                         audio_path: None,
-                        markdown_path: format!("out/{vid}.md"),
-                        json_path: format!("out/{vid}.json"),
+                        markdown_path: paths.md.display().to_string(),
+                        json_path: paths.json.display().to_string(),
                     }),
                 },
             );
