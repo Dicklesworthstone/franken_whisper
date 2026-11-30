@@ -2237,6 +2237,19 @@ fn parallel_no_context_windows_enabled() -> bool {
     })
 }
 
+// Independent workers collect batch segments and merge them after all windows
+// finish. Ordered callbacks and per-token attention use the sequential loop.
+fn supports_independent_window_outputs(
+    params: &DecodeParams,
+    on_window: Option<WindowHook<'_>>,
+    global_hook_active: bool,
+) -> bool {
+    !params.word_timestamps
+        && !params.record_token_attn
+        && on_window.is_none()
+        && !global_hook_active
+}
+
 fn parallel_no_context_window_lanes(
     windows: usize,
     rayon_threads: usize,
@@ -3204,7 +3217,11 @@ fn transcribe_samples_uncached(
     if parallel_no_context_windows_enabled()
         && cfg.no_timestamps
         && prompt_carry_disabled
-        && !params.word_timestamps
+        && supports_independent_window_outputs(
+            params,
+            on_window,
+            crate::native_engine::plat::segment_hook_active(),
+        )
         && initial_temperature == 0.0
         && !temp_fallback_on(params)
         && std::env::var_os("PROBE_DUMP_TOKENS").is_none()
@@ -5946,6 +5963,31 @@ mod tests {
     }
 
     #[test]
+    fn independent_windows_require_batch_only_outputs() {
+        let batch = DecodeParams::default();
+        let hook = |_: &[TranscriptionSegment]| {};
+        assert!(supports_independent_window_outputs(&batch, None, false));
+        assert!(!supports_independent_window_outputs(
+            &batch,
+            Some(&hook),
+            false
+        ));
+        assert!(!supports_independent_window_outputs(&batch, None, true));
+        for observed in [
+            DecodeParams {
+                record_token_attn: true,
+                ..batch.clone()
+            },
+            DecodeParams {
+                word_timestamps: true,
+                ..batch
+            },
+        ] {
+            assert!(!supports_independent_window_outputs(&observed, None, false));
+        }
+    }
+
+    #[test]
     fn parallel_no_context_windows_use_one_lane_outside_large_host_regime() {
         // Too few windows to amortize the fan-out.
         assert_eq!(parallel_no_context_window_lanes(3, 64, 64, 1), 1);
@@ -6532,9 +6574,8 @@ mod tests {
             eprintln!("SKIP fixed context coverage: tiny.en model missing");
             return;
         };
-        let tiled =
-            read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk3_tiled.bin"))
-                .unwrap();
+        let tiled = read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk3_tiled.bin"))
+            .unwrap();
         let clip = &tiled[..11 * SAMPLE_RATE];
         let params = DecodeParams {
             audio_ctx: AudioCtxPolicy::fixed(256),
