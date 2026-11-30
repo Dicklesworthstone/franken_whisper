@@ -179,13 +179,13 @@ kept) — the divergence is documented in the storage row-type docs
 
 | Stage | Implementation | Notes |
 |-------|----------------|-------|
-| Capture | `CaptureSource` trait, `src/capture.rs` | cpal mic primary (CoreAudio/ALSA/WASAPI) with SPSC ring (`--capture-buffer-sec`, default 30 s, absorbs slow-consumer stalls); ffmpeg fallback when cpal cannot open a device; stdin-pcm (s16le/f32le, configurable rate/channels; refuses terminal stdin); fixture replay for tests |
+| Capture | `CaptureSource` trait, `src/capture.rs` | cpal mic primary (CoreAudio/ALSA/WASAPI) with SPSC ring (`--capture-buffer-sec`, default 30 s, absorbs slow-consumer stalls); ffmpeg fallback when cpal cannot open a device; stdin-pcm (s16le/f32le, configurable rate/channels, backpressures upstream when the ring fills); fixture replay for tests |
 | Resample | streaming resampler (`bd-rt-resampler-pbk9`) | windowed-sinc (rubato-class), NOT the linear interpolation the batch builtin decoder uses; any rate/channels → 16 kHz mono f32 |
-| Buffer | `SessionBuffer`, `src/listen.rs` | §2.3; forced front-trims under pathological continuous speech emit `forced_trim` warnings (audio ahead of the watermark is dropped; text for it rides the last partial — degraded but honest) |
+| Buffer | `SessionBuffer`, `src/listen.rs` | An open utterance closes before the rolling cap can evict its beginning. Both the endpoint decoder and quality lane receive the retained audio. |
 | VAD | `StreamingVad`, `src/listen.rs` | causal: running noise-floor energy pre-gate (`--vad-gate-db`, default 9 dB above floor) + state machine (`--vad-min-speech-ms` 250, `--vad-endpoint-ms` 600). A neural second tier seam exists (`VoiceClassifier`); the evaluated earshot classifier was REJECTED (passes loud harmonic music at every usable threshold — see ignored `earshot_eval_*` tests). 20 ms frames = 320 samples @16 kHz = one encoder frame; single authority for the grid shared by AlignAtt and mel framing. `--no-vad` disables gating entirely (one continuous utterance split only by `--max-utterance-sec`) |
 | Step decode | native engine, greedy | every `--step-ms` (default 300): decode the un-committed slice with timestamps ON, transcript cache bypassed (rolling audio can never hit), language pinned to the fast lane's choice, previous confirmed utterance as prompt, `suppress_nst` ON (bracket-noise markers like `[MUSIC]` are chatter on live caption streams), `record_token_attn` ON for AlignAtt |
 | Policy | `EmissionPolicy` trait | §2.1; quality gate holds all commits on steps with `no_speech_prob > 0.6` or `mean logprob < −1.0` (counted as `policy_holdbacks`) after alignatt hallucinated confident text on a music-only fixture |
-| Endpoint | utterance lifecycle (`bd-rt-endpoint-i3k2`) | every `speech_started` matched by exactly one `utterance_end` (same id, ids from 1, never nested); empty-text closes are normal (breath/cough); force-closes at `--max-utterance-sec` (90) emit reason `max_len`; Ctrl+C closes open utterances with reason `session_end` and maps to exit code 130 |
+| Endpoint | utterance lifecycle (`bd-rt-endpoint-i3k2`) | every `speech_started` matched by exactly one `utterance_end` (same id, ids from 1, never nested); empty-text closes are normal (breath/cough); reaching `--max-utterance-sec` (90 seconds of source audio) emits `timeout`, and a close triggered by the rolling buffer limit emits `max_len`. Ctrl+C closes open utterances with reason `session_end` and maps to exit code 130 |
 | Confirm | `ConfirmLane`, `src/listen.rs` | §2.5 |
 | Persist | `ListenPersistSink`, `src/listen.rs` + `src/storage.rs` | §2.6 |
 
@@ -245,7 +245,7 @@ never stderr prose. Taxonomy:
 | `fast_model_fallback` | tiny package missing; turbo loaded instead | `fw pull tiny` / `fw pull tiny-en`; confirm lane disabled itself |
 | `quality_model_unavailable` | turbo package missing for confirm lane | `fw pull whisper` (or accept fast-lane-only output) |
 | `confirm_lag` | queue exceeded bound; oldest unconfirmed utterance dropped | raise `--confirm-queue-bound`; faster host; smaller `--max-utterance-sec` |
-| `forced_trim` | pathological continuous speech outran policy commits; pre-watermark audio dropped | longer `--max-buffer-sec`; different policy; treat affected span via last partial |
+| `forced_trim` | the rolling buffer evicted older audio outside the current utterance | use `dropped_sec` to track how much history the cap removed |
 | `decode_behind` | step decodes lagging real time | reduce encode cost (quiet host, fewer threads competing); larger `--step-ms` |
 | `persist_degraded` | storage sink fell behind or failed a flush retry | check disk/space; `--no-persist` if history is optional |
 | `endpoint_flush_timeout` | endpoint decode overran its budget | see detail payload; usually transient load |

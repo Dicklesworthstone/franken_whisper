@@ -248,6 +248,26 @@ impl SessionBuffer {
         self.trim_front_to(target_start)
     }
 
+    /// Split an open utterance before cap enforcement discards any audio
+    /// needed by the endpoint or its full-utterance confirmation. Measure
+    /// speech on the source sample clock so fast replay and a stalled input
+    /// have the same boundaries as a live microphone.
+    fn utterance_limit(
+        &self,
+        start_sec: f64,
+        max_utterance_sec: f64,
+    ) -> Option<UtteranceEndReason> {
+        let end = self.trimmed + self.samples.len() as u64;
+        let frames = end.saturating_sub(seconds_to_samples(start_sec) as u64);
+        if frames >= seconds_to_samples(max_utterance_sec).max(1) as u64 {
+            Some(UtteranceEndReason::Timeout)
+        } else if frames > seconds_to_samples(self.cfg.max_buffer_sec) as u64 {
+            Some(UtteranceEndReason::MaxLen)
+        } else {
+            None
+        }
+    }
+
     /// Enforce the buffer cap by force-trimming from the front when the
     /// policy cannot commit (pathological continuous speech). Returns the
     /// forced-trim report when a trim happened; the driver must surface it.
@@ -3258,7 +3278,6 @@ pub fn run_listen_session(
     // Session state.
     let mut utterance_id: u32 = 0;
     let mut in_speech = false;
-    let mut utterance_started_at: f64 = 0.0;
     let mut utterance_t0: f64 = 0.0;
     let mut committed_text = String::new();
     let mut utterance_committed_through: f64 = 0.0;
@@ -3534,7 +3553,9 @@ pub fn run_listen_session(
                         if !in_speech {
                             in_speech = true;
                             utterance_id += 1;
-                            utterance_started_at = session_started.elapsed().as_secs_f64();
+                            // A pre-pad following a forced split cannot reclaim
+                            // audio already finalized in the previous utterance.
+                            let t_sec = t_sec.max(samples_to_seconds(buffer.committed_through));
                             utterance_t0 = t_sec;
                             committed_text.clear();
                             utterance_committed_through = 0.0;
@@ -3552,6 +3573,9 @@ pub fn run_listen_session(
                     }
                     VadEdge::Endpoint { t_sec } => {
                         if in_speech {
+                            // The VAD backdates an endpoint to its last voiced
+                            // frame. A recent length split can already own that frame.
+                            let t_sec = t_sec.max(utterance_t0);
                             let flush_started = std::time::Instant::now();
                             let slice_from = utterance_t0 + utterance_committed_through;
                             let decoded = match decode_utterance(
@@ -3630,10 +3654,15 @@ pub fn run_listen_session(
             }
         }
 
-        // -- utterance timeout --------------------------------------------
+        // EOF owns the last flush. Preserve the final block until that flush
+        // and avoid opening an empty successor at a coincident length limit.
+        if source_ended {
+            continue 'session;
+        }
+
+        // -- utterance duration / retention limit --------------------------
         if in_speech
-            && session_started.elapsed().as_secs_f64() - utterance_started_at
-                >= config.max_utterance_sec
+            && let Some(reason) = buffer.utterance_limit(utterance_t0, config.max_utterance_sec)
         {
             let slice_from = utterance_t0 + utterance_committed_through;
             let t1 = buffer.session_duration_sec();
@@ -3673,7 +3702,7 @@ pub fn run_listen_session(
                 seq,
                 &now_ts(),
                 utterance_id,
-                UtteranceEndReason::Timeout,
+                reason,
                 utterance_t0,
                 t1,
                 &committed_text,
@@ -3687,7 +3716,6 @@ pub fn run_listen_session(
             buffer.end_utterance();
             // Forced end mid-speech: next utterance opens immediately.
             utterance_id += 1;
-            utterance_started_at = session_started.elapsed().as_secs_f64();
             utterance_t0 = t1;
             committed_text.clear();
             utterance_committed_through = 0.0;
@@ -4737,6 +4765,45 @@ mod tests {
                 assert_eq!(text, want_text);
             }
         }
+    }
+
+    #[test]
+    fn length_split_retains_the_open_utterance_for_both_decode_lanes() {
+        let mut buffer = SessionBuffer::new(SessionBufferConfig {
+            max_buffer_sec: 2.0,
+            ..cfg()
+        });
+        // Leading silence may be trimmed without closing speech early.
+        buffer.push(&vec![0.0; SAMPLE_RATE * 2]);
+        let start = buffer.session_duration_sec();
+        buffer.push(&vec![0.25; SAMPLE_RATE]);
+        assert_eq!(buffer.utterance_limit(start, 90.0), None);
+        buffer.enforce_cap().unwrap();
+        buffer.push(&vec![0.25; SAMPLE_RATE]);
+        assert_eq!(buffer.utterance_limit(start, 90.0), None);
+        buffer.enforce_cap().unwrap();
+
+        buffer.push(&[0.5]);
+        assert_eq!(
+            buffer.utterance_limit(start, 90.0),
+            Some(UtteranceEndReason::MaxLen)
+        );
+        let end = buffer.session_duration_sec();
+        let job = ConfirmJob::from_buffer(&buffer, 1, start, end, "speech", &None).unwrap();
+        assert_eq!(job.pcm.len(), 2 * SAMPLE_RATE + 1);
+        assert_eq!(job.pcm.last(), Some(&0.5));
+        assert_eq!(buffer.window_between(start, end).samples, job.pcm);
+        buffer.set_committed_through(end);
+        buffer.trim_to_committed();
+        assert_eq!(buffer.utterance_limit(end, 90.0), None);
+
+        // One second of unpaced source audio reaches a one-second timeout
+        // even if the entire recording was consumed in a single CPU tick.
+        buffer.push(&vec![0.75; SAMPLE_RATE]);
+        assert_eq!(
+            buffer.utterance_limit(end, 1.0),
+            Some(UtteranceEndReason::Timeout)
+        );
     }
 
     #[test]
