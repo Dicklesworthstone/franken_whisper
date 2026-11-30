@@ -1472,7 +1472,8 @@ pub struct SyncExportArgs {
     #[arg(long, env = "FRANKEN_WHISPER_DB", default_value_os_t = default_db_path())]
     pub db: PathBuf,
 
-    /// Output directory for JSONL snapshot.
+    /// Output directory for JSONL snapshot. Use a new directory for each
+    /// incremental delta so an earlier archive remains available for import.
     #[arg(long)]
     pub output: PathBuf,
 

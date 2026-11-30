@@ -548,6 +548,7 @@ fn export_inner_with_after_runs(
     output_dir: &Path,
     after_runs: impl FnOnce(),
 ) -> FwResult<SyncManifest> {
+    require_full_export_destination(output_dir)?;
     fs::create_dir_all(output_dir)?;
 
     let connection = Connection::open(db_path.display().to_string())
@@ -798,9 +799,136 @@ pub struct DeletedRunRecord {
 const CURSOR_FILENAME: &str = "sync_cursor.json";
 const EMPTY_INCREMENTAL_CURSOR_TS: &str = "";
 
+/// Preserve published deltas until the operator chooses another destination.
+/// The source cursor proves which mutations can still be reproduced on retry;
+/// an existing archive must never be replaced using a later starting cursor.
+fn export_destination_conflict(output_dir: &Path, detail: &str) -> FwError {
+    FwError::Storage(format!(
+        "refusing to replace export in {}: {detail}; preserve this archive and use a new --output directory",
+        output_dir.display()
+    ))
+}
+
+fn existing_export_manifest(output_dir: &Path) -> FwResult<Option<serde_json::Value>> {
+    let text = match fs::read_to_string(output_dir.join("manifest.json")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing manifest does not prove that final channel files are
+            // disposable. Failed publication can be retried in a fresh directory
+            // while the source cursor remains unchanged.
+            for stem in ["runs", "segments", "events", DELETED_RUNS_STEM] {
+                for suffix in ["jsonl", "jsonl.gz"] {
+                    match fs::symlink_metadata(output_dir.join(format!("{stem}.{suffix}"))) {
+                        Ok(_) => {
+                            return Err(export_destination_conflict(
+                                output_dir,
+                                "archive channels exist without a usable manifest",
+                            ));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|_| export_destination_conflict(output_dir, "existing manifest is invalid JSON"))
+}
+
+fn require_full_export_destination(output_dir: &Path) -> FwResult<()> {
+    let Some(value) = existing_export_manifest(output_dir)? else {
+        return Ok(());
+    };
+    if value
+        .get("export_mode")
+        .is_some_and(|mode| mode.as_str() != Some("full"))
+        || value
+            .get("deleted_runs")
+            .is_some_and(|channel| !channel.is_null())
+        || value.get("cursor_after").is_some()
+        || value.get("cursor_used").is_some()
+    {
+        return Err(export_destination_conflict(
+            output_dir,
+            "a full snapshot cannot replace an incremental archive or its deletion records",
+        ));
+    }
+    let manifest: SyncManifest = serde_json::from_value(value).map_err(|_| {
+        export_destination_conflict(output_dir, "existing manifest is not a full snapshot")
+    })?;
+    validate_schema_version(&manifest)?;
+    validate_export_format_version(&manifest)?;
+    Ok(())
+}
+
+fn require_incremental_export_destination(
+    output_dir: &Path,
+    cursor: Option<&SyncCursor>,
+    authority: &MutationAuthority,
+) -> FwResult<()> {
+    let Some(value) = existing_export_manifest(output_dir)? else {
+        return Ok(());
+    };
+    let manifest: SyncManifest = serde_json::from_value(value.clone()).map_err(|_| {
+        export_destination_conflict(output_dir, "existing manifest is not a valid snapshot")
+    })?;
+    validate_schema_version(&manifest)?;
+    validate_export_format_version(&manifest)?;
+    let previous: IncrementalExportManifest = serde_json::from_value(value).map_err(|_| {
+        export_destination_conflict(output_dir, "existing archive has no incremental retry cursor")
+    })?;
+    if previous.export_mode != "incremental"
+        || previous.cursor_after.database_id.as_deref() != Some(authority.database_id.as_str())
+    {
+        return Err(export_destination_conflict(
+            output_dir,
+            "existing archive has a different mode or database lineage",
+        ));
+    }
+
+    // Compare selection authority, not diagnostic timestamps or row counts.
+    // Legacy cursors normalize to sequence zero, exactly as export selection
+    // does. Both cursor identities are validated against this read snapshot.
+    let current_start = validated_cursor_mutation_seq(cursor, authority)?.unwrap_or(0);
+    let previous_start =
+        validated_cursor_mutation_seq(previous.cursor_used.as_ref(), authority)?.unwrap_or(0);
+    let previous_end = validated_cursor_mutation_seq(Some(&previous.cursor_after), authority)?
+        .ok_or_else(|| export_destination_conflict(output_dir, "missing completed cursor"))?;
+    if current_start != previous_start || previous_end < previous_start {
+        return Err(export_destination_conflict(
+            output_dir,
+            "the source cursor has advanced beyond this archive's starting position",
+        ));
+    }
+    if previous_end == previous_start
+        && (previous.row_counts.runs != 0
+            || previous.row_counts.segments != 0
+            || previous.row_counts.events != 0
+            || previous
+                .deleted_runs
+                .as_ref()
+                .is_some_and(|channel| channel.count != 0))
+    {
+        return Err(export_destination_conflict(
+            output_dir,
+            "nonempty archive has an inconsistent mutation range",
+        ));
+    }
+    // An unchanged starting cursor allows a failed compression/publication
+    // attempt to be repeated. An empty no-op delta is also safe to reuse.
+    Ok(())
+}
+
 /// Perform an incremental export using the database-owned mutation sequence.
 /// When no cursor file exists inside `state_root`, all records are exported
-/// (equivalent to a full export) and a new cursor file is written.
+/// (equivalent to a full export) and a new cursor file is written. Use a fresh
+/// output directory for each successful delta; a completed archive cannot be
+/// replaced after the source cursor advances. An unpublished attempt can be
+/// retried in place while its starting cursor still matches.
 pub fn export_incremental(
     db_path: &Path,
     output_dir: &Path,
@@ -902,6 +1030,9 @@ fn export_incremental_stage_with_after_runs(
         (events_count, events_sha256),
         (deleted_count, deleted_sha256),
     ) = with_read_snapshot(&connection, || {
+        let authority = load_mutation_authority(&connection)?;
+        require_incremental_export_destination(output_dir, cursor_used.as_ref(), &authority)?;
+
         // --- runs ---
         let runs_tmp = output_dir.join("runs.jsonl.tmp");
         let runs_final = output_dir.join("runs.jsonl");
@@ -10677,6 +10808,275 @@ mod tests {
     // -----------------------------------------------------------------------
     // bd-246.1: Incremental export tests
     // -----------------------------------------------------------------------
+
+    fn incremental_archive_bytes(directory: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(directory)
+            .expect("read archive directory")
+            .map(|entry| {
+                let entry = entry.expect("archive entry");
+                (entry.file_name(), fs::read(entry.path()).expect("archive bytes"))
+            })
+            .collect();
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        files
+    }
+
+    #[test]
+    fn incremental_export_reuse_preserves_completed_archives_and_cursor() {
+        for compression in [CompressionMode::None, CompressionMode::Gzip] {
+            let dir = tempdir().expect("tempdir");
+            let source = dir.path().join("source.sqlite3");
+            let state = dir.path().join("state");
+            let first = dir.path().join("first");
+            let store = RunStore::open(&source).expect("source");
+            store
+                .persist_report(&fixture_report("run-first", &source))
+                .expect("persist first");
+            drop(store);
+            export_incremental_with_compression(&source, &first, &state, compression)
+                .expect("first export");
+            let archive_before = incremental_archive_bytes(&first);
+            let cursor_before = fs::read(state.join(CURSOR_FILENAME)).expect("cursor");
+
+            for changed in [false, true] {
+                if changed {
+                    let store = RunStore::open(&source).expect("source");
+                    store
+                        .persist_report(&fixture_report("run-second", &source))
+                        .expect("persist second");
+                }
+                let error =
+                    export_incremental_with_compression(&source, &first, &state, compression)
+                        .expect_err("completed delta must not be replaced");
+                assert!(error.to_string().contains("new --output directory"), "{error}");
+                assert_eq!(incremental_archive_bytes(&first), archive_before);
+                assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), cursor_before);
+            }
+
+            let second = dir.path().join("second");
+            let (delta, _) =
+                export_incremental_with_compression(&source, &second, &state, compression)
+                    .expect("fresh output retains the pending delta");
+            assert_eq!(delta.row_counts.runs, 1);
+            let target = dir.path().join("target.sqlite3");
+            let target_state = dir.path().join("target-state");
+            for archive in [&first, &second] {
+                crate::sync::import(&target, archive, &target_state, ConflictPolicy::Reject)
+                    .expect("both preserved deltas import");
+            }
+            assert_eq!(run_ids_in(&target), ["run-first", "run-second"]);
+        }
+    }
+
+    #[test]
+    fn deleted_run_export_cannot_be_replaced_by_incremental_or_full_export() {
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite3");
+        let state = dir.path().join("state");
+        let baseline = dir.path().join("baseline");
+        let archive = dir.path().join("deletion");
+        let store = RunStore::open(&source).expect("source");
+        store
+            .persist_report(&fixture_report("run-gone", &source))
+            .expect("persist");
+        drop(store);
+        export_incremental(&source, &baseline, &state).expect("baseline");
+        delete_run_aggregate(&source, "run-gone");
+        let (manifest, _) =
+            export_incremental_with_compression(&source, &archive, &state, CompressionMode::Gzip)
+                .expect("deletion delta");
+        assert_eq!(manifest.row_counts.runs, 0);
+        assert_eq!(manifest.deleted_runs.expect("deleted channel").count, 1);
+        let before = incremental_archive_bytes(&archive);
+        let cursor_before = fs::read(state.join(CURSOR_FILENAME)).expect("cursor");
+
+        for compression in [CompressionMode::None, CompressionMode::Gzip] {
+            assert!(
+                export_incremental_with_compression(&source, &archive, &state, compression).is_err()
+            );
+            assert!(
+                export_with_compression(&source, &archive, &state, compression).is_err()
+            );
+            assert_eq!(incremental_archive_bytes(&archive), before);
+            assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), cursor_before);
+        }
+
+        let target = dir.path().join("target.sqlite3");
+        let target_state = dir.path().join("target-state");
+        crate::sync::import(&target, &baseline, &target_state, ConflictPolicy::Reject)
+            .expect("restore baseline");
+        let deleted = crate::sync::import(
+            &target,
+            &archive,
+            &target_state,
+            ConflictPolicy::OverwriteStrict,
+        )
+        .expect("preserved tombstone remains usable");
+        assert_eq!(deleted.runs_deleted, 1);
+        assert!(run_ids_in(&target).is_empty());
+
+        // Import also supports a declared deletion channel on legacy/full
+        // manifests. Removing incremental metadata must not make those
+        // deletion records replaceable by a full export.
+        let manifest_path = archive.join("manifest.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        for field in ["export_mode", "cursor_used", "cursor_after"] {
+            legacy.as_object_mut().expect("manifest object").remove(field);
+        }
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let legacy_before = incremental_archive_bytes(&archive);
+        for compression in [CompressionMode::None, CompressionMode::Gzip] {
+            assert!(export_with_compression(&source, &archive, &state, compression).is_err());
+            assert_eq!(incremental_archive_bytes(&archive), legacy_before);
+        }
+        let legacy_target = dir.path().join("legacy-target.sqlite3");
+        crate::sync::import(&legacy_target, &baseline, &target_state, ConflictPolicy::Reject)
+            .expect("restore legacy target baseline");
+        let deleted = crate::sync::import(
+            &legacy_target,
+            &archive,
+            &target_state,
+            ConflictPolicy::OverwriteStrict,
+        )
+        .expect("legacy manifest still carries a valid deletion channel");
+        assert_eq!(deleted.runs_deleted, 1);
+        assert!(run_ids_in(&legacy_target).is_empty());
+    }
+
+    #[test]
+    fn incremental_export_retries_partial_gzip_only_before_cursor_advances() {
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite3");
+        let state = dir.path().join("state");
+        let store = RunStore::open(&source).expect("source");
+        store
+            .persist_report(&fixture_report("run-gone", &source))
+            .expect("persist baseline");
+        drop(store);
+        export_incremental(&source, &dir.path().join("baseline"), &state).expect("baseline");
+        delete_run_aggregate(&source, "run-gone");
+        let store = RunStore::open(&source).expect("source");
+        store
+            .persist_report(&fixture_report("run-new", &source))
+            .expect("persist new");
+        drop(store);
+        let cursor_before = fs::read(state.join(CURSOR_FILENAME)).expect("cursor");
+        let archive = dir.path().join("retry");
+        let blocker = archive.join("segments.jsonl.tmp");
+        export_incremental_with_compression_and_hook(
+            &source,
+            &archive,
+            &state,
+            CompressionMode::Gzip,
+            || {
+                fs::create_dir(&blocker)?;
+                Ok(())
+            },
+        )
+        .expect_err("fail after the first channel compressed");
+        assert!(archive.join("runs.jsonl.gz").is_file());
+        assert!(!archive.join("runs.jsonl").exists());
+        assert!(archive.join("segments.jsonl").is_file());
+        assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), cursor_before);
+        fs::remove_dir(&blocker).expect("remove injected obstruction");
+
+        let (retried, _) =
+            export_incremental_with_compression(&source, &archive, &state, CompressionMode::Gzip)
+                .expect("retry with the original cursor");
+        assert_eq!(retried.row_counts.runs, 1);
+        assert_eq!(retried.deleted_runs.expect("deleted channel").count, 1);
+
+        let store = RunStore::open(&source).expect("source");
+        store
+            .persist_report(&fixture_report("run-later", &source))
+            .expect("persist later");
+        drop(store);
+        let pending = dir.path().join("pending");
+        export_incremental_with_compression_and_hook(
+            &source,
+            &pending,
+            &state,
+            CompressionMode::Gzip,
+            || Err(FwError::Storage("injected compression failure".to_owned())),
+        )
+        .expect_err("leave a published manifest without advancing the cursor");
+        let pending_before = incremental_archive_bytes(&pending);
+        export_incremental(&source, &dir.path().join("other-output"), &state)
+            .expect("another output advances the cursor");
+        let advanced_cursor = fs::read(state.join(CURSOR_FILENAME)).expect("advanced cursor");
+        let error = export_incremental(&source, &pending, &state)
+            .expect_err("old retry permission no longer applies");
+        assert!(error.to_string().contains("new --output directory"), "{error}");
+        assert_eq!(incremental_archive_bytes(&pending), pending_before);
+        assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), advanced_cursor);
+    }
+
+    #[test]
+    fn incremental_export_rejects_destinations_without_valid_retry_authority() {
+        for invalid in ["full", "missing", "malformed", "foreign", "unsupported"] {
+            let dir = tempdir().expect("tempdir");
+            let source = dir.path().join("source.sqlite3");
+            let state = dir.path().join("state");
+            let archive = dir.path().join("archive");
+            let store = RunStore::open(&source).expect("source");
+            store
+                .persist_report(&fixture_report("run-safe", &source))
+                .expect("persist");
+            drop(store);
+            if invalid == "full" {
+                export(&source, &archive, &state).expect("full export");
+            } else {
+                export_incremental_stage_with_after_runs(&source, &archive, &state, || {})
+                    .expect("stage an unpublished delta");
+                let path = archive.join("manifest.json");
+                match invalid {
+                    "missing" => fs::rename(&path, archive.join("manifest.saved")).unwrap(),
+                    "malformed" => fs::write(&path, b"{").unwrap(),
+                    "foreign" | "unsupported" => {
+                        let mut manifest: serde_json::Value =
+                            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                        if invalid == "foreign" {
+                            manifest["cursor_after"]["database_id"] =
+                                json!("00000000-0000-0000-0000-000000000000");
+                        } else {
+                            manifest["export_format_version"] = json!("999.0");
+                        }
+                        fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let before = incremental_archive_bytes(&archive);
+            assert!(export_incremental(&source, &archive, &state).is_err(), "{invalid}");
+            assert_eq!(incremental_archive_bytes(&archive), before, "{invalid}");
+            assert!(!state.join(CURSOR_FILENAME).exists(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn incremental_export_can_reuse_an_empty_noop_delta_without_losing_new_work() {
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite3");
+        let state = dir.path().join("state");
+        drop(RunStore::open(&source).expect("source"));
+        export_incremental(&source, &dir.path().join("baseline"), &state).expect("baseline");
+        let archive = dir.path().join("empty");
+        for _ in 0..2 {
+            let manifest = export_incremental(&source, &archive, &state).expect("empty delta");
+            assert_eq!(manifest.row_counts.runs, 0);
+        }
+        let store = RunStore::open(&source).expect("source");
+        store
+            .persist_report(&fixture_report("run-new", &source))
+            .expect("persist");
+        drop(store);
+        let manifest = export_incremental(&source, &archive, &state).expect("new work");
+        assert_eq!(manifest.row_counts.runs, 1);
+        let before = incremental_archive_bytes(&archive);
+        assert!(export_incremental(&source, &archive, &state).is_err());
+        assert_eq!(incremental_archive_bytes(&archive), before);
+    }
 
     #[test]
     fn incremental_export_first_run_exports_all_records() {

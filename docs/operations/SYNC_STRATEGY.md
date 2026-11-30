@@ -74,7 +74,25 @@ Rules:
 6. Update manifest checksums.
 7. Release lock.
 
-### Incremental Export (`db -> jsonl`, library API)
+### Incremental Export (`db -> jsonl`, CLI and library)
+
+Use a fresh output directory for each successful delta and import the retained
+archives in order. Once the source cursor advances, both incremental and full
+exports refuse to replace that incremental archive before touching its channel
+files or manifest. This preserves changes and deletion records that a receiver
+may not have imported yet.
+
+A failed gzip attempt can be retried in the same directory when its manifest
+was published and the persisted cursor still matches `cursor_used`. This also
+covers a partially compressed archive containing both plain and gzip channels.
+If another export advances the shared cursor, the old directory can no longer
+be retried in place. An empty no-op delta is safe to reuse because its starting
+and ending mutation positions are equal. Invalid or foreign manifests, and
+final channel files without a usable manifest, fail closed; preserve those
+files and retry into a new directory. Full-on-full replacement remains supported.
+
+These checks use the existing state-root sync lock. They do not provide
+cross-state-root destination locking or atomic publication of a whole directory.
 
 Schema v6 triggers replace the single `sync_run_mutations` row for a run when
 its parent, segment, or event rows change. The resulting SQLite-assigned
