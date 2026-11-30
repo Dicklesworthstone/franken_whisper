@@ -1466,6 +1466,7 @@ pub(crate) fn apply_native_decode_controls(
     request: &TranscribeRequest,
 ) {
     let backend_params = &request.backend_params;
+    params.custom_vocab = backend_params.custom_vocab.clone();
     if let Some(decoding) = backend_params.decoding.as_ref() {
         params.initial_temperature = decoding.temperature.unwrap_or_default().into();
         params.best_of = decoding.best_of.map(|n| n as usize);
@@ -1492,6 +1493,18 @@ pub(crate) fn apply_native_decode_controls(
     {
         params.audio_ctx = native_engine::decode::AudioCtxPolicy::fixed(ctx);
     }
+}
+
+/// A subprocess backend cannot honor the native phrase-continuation bias.
+/// Reject it before spawning, copying audio, or publishing any result.
+pub(crate) fn reject_external_custom_vocabulary(request: &TranscribeRequest) -> FwResult<()> {
+    if request.backend_params.custom_vocab.is_some() {
+        return Err(FwError::Unsupported(
+            "custom vocabulary requires native inference; external backends cannot honor its logit bias"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// How many of the most probable languages a detection result reports.
@@ -4709,6 +4722,57 @@ mod tests {
             timeout_ms: None,
             backend_params: crate::model::BackendParams::default(),
         }
+    }
+
+    #[test]
+    fn custom_vocabulary_is_forwarded_to_native_controls_and_cleared_when_absent() {
+        let mut request = test_request(false);
+        request.backend_params.custom_vocab = Some(
+            crate::native_engine::tokenizer::CustomVocabulary::new(
+                vec!["Kubernetes".to_owned()],
+                2.0,
+            )
+            .unwrap(),
+        );
+        let mut params = crate::native_engine::decode::DecodeParams::default();
+        super::apply_native_decode_controls(&mut params, &request);
+        assert_eq!(params.custom_vocab, request.backend_params.custom_vocab);
+        assert!(params.initial_prompt.is_none());
+        request.backend_params.custom_vocab = None;
+        super::apply_native_decode_controls(&mut params, &request);
+        assert!(params.custom_vocab.is_none());
+    }
+
+    #[test]
+    fn custom_vocabulary_external_adapters_fail_before_file_or_process_work() {
+        let mut request = test_request(false);
+        super::reject_external_custom_vocabulary(&request).unwrap();
+        request.backend_params.custom_vocab = Some(
+            crate::native_engine::tokenizer::CustomVocabulary::new(
+                vec!["Kubernetes".to_owned()],
+                2.0,
+            )
+            .unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let missing_audio = dir.path().join("missing.wav");
+        let missing_work_dir = dir.path().join("missing-output");
+        for adapter in [
+            super::whisper_cpp::run,
+            super::insanely_fast::run,
+            super::whisper_diarization::run,
+        ] {
+            let error = adapter(
+                &request,
+                &missing_audio,
+                &missing_work_dir,
+                Duration::from_secs(1),
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(error, crate::error::FwError::Unsupported(_)));
+        }
+        assert!(!missing_work_dir.exists());
     }
 
     #[test]

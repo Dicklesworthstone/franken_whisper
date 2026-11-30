@@ -63,7 +63,7 @@ use super::dtw::{self, WordTiming};
 use super::encoder::{self, EncoderWeights};
 use super::ggml::GgmlModel;
 use super::mel::{self, FRAMES_PER_CHUNK, SAMPLE_RATE};
-use super::tokenizer::{LANGUAGES, Tokenizer};
+use super::tokenizer::{CompiledVocabulary, CustomVocabulary, LANGUAGES, Tokenizer};
 use super::{MelFilterbank, WhisperHParams};
 
 /// Length of one 30-second window in centiseconds (`30 s * 100 cs/s`).
@@ -278,6 +278,11 @@ pub struct DecodeParams {
     /// rolling decoded context fills the remaining budget. `false` (default)
     /// seeds only the first window, byte-identical to before.
     pub carry_initial_prompt: bool,
+    /// Optional bounded BPE-prefix continuation bias, independent of prompt
+    /// context. The first token stays acoustically selected; no-speech windows
+    /// and mandatory token/timestamp masks cannot receive a bonus. Model
+    /// confidence remains unbiased. None preserves the original decode path.
+    pub custom_vocab: Option<CustomVocabulary>,
     /// Beam width for temperature-0 decoding (whisper `--beam-size`). `None` or
     /// `Some(1)` = greedy (byte-identical default); `Some(n)` keeps the `n` best
     /// hypotheses per step and selects the best length-normalized sequence score.
@@ -913,6 +918,96 @@ fn process_logits(
     (logits, logprobs)
 }
 
+/// Filtering and model confidence stay on the original distribution. A
+/// vocabulary bonus changes only selection logits; beam ranking normalizes
+/// that distribution lazily, while greedy/sampling report model confidence.
+struct ProcessedLogits {
+    logits: Vec<f32>,
+    model_logprobs: Vec<f32>,
+    vocabulary_applied: bool,
+}
+
+impl ProcessedLogits {
+    fn ranking_logprobs(&self) -> std::borrow::Cow<'_, [f32]> {
+        if self.vocabulary_applied {
+            std::borrow::Cow::Owned(compute_logprobs(&self.logits))
+        } else {
+            std::borrow::Cow::Borrowed(&self.model_logprobs)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_logits_with_vocabulary(
+    tk: &Tokenizer,
+    cfg: &FilterConfig,
+    logits: Vec<f32>,
+    prev_tokens: &[i32],
+    has_ts: bool,
+    seek_delta_cs: i64,
+    tokens_in_window: usize,
+    vocabulary: Option<&CompiledVocabulary>,
+) -> ProcessedLogits {
+    // In particular, timestamp-mass forcing is decided BEFORE any bonus.
+    // Neither a mandatory -inf mask nor a forced timestamp can be reopened.
+    let (mut logits, model_logprobs) = process_logits(
+        tk,
+        cfg,
+        logits,
+        prev_tokens,
+        has_ts,
+        seek_delta_cs,
+        tokens_in_window,
+    );
+    let vocabulary_applied =
+        vocabulary.is_some_and(|trie| trie.apply(tk, prev_tokens, &mut logits));
+    ProcessedLogits {
+        logits,
+        model_logprobs,
+        vocabulary_applied,
+    }
+}
+
+/// The model's unmodified prefill no-speech probability must indicate speech.
+/// A stricter request threshold stays authoritative; a relaxed silence gate
+/// cannot relax this conservative admission rule. This is per-window evidence,
+/// not a claim that an independent framewise VAD certified the audio.
+fn vocabulary_for_window(
+    vocabulary: Option<&CompiledVocabulary>,
+    no_speech_evidence: Option<f64>,
+    no_speech_threshold: f64,
+) -> Option<&CompiledVocabulary> {
+    vocabulary.filter(|_| {
+        no_speech_evidence.is_some_and(|p| {
+            p.is_finite()
+                && (0.0..=1.0).contains(&p)
+                && no_speech_threshold.is_finite()
+                && p < no_speech_threshold.min(NO_SPEECH_THRESHOLD)
+        })
+    })
+}
+
+/// Keep the historical public probability fallback while requiring a real,
+/// finite model posterior before enabling vocabulary selection. A missing or
+/// sanitized non-finite logprob is not affirmative evidence of speech.
+fn prefill_no_speech_probability(logprobs: &[f32], no_speech_token: i32) -> (f64, Option<f64>) {
+    let Some(logprob) = usize::try_from(no_speech_token)
+        .ok()
+        .and_then(|i| logprobs.get(i).copied())
+    else {
+        return (0.0, None);
+    };
+    let probability = f64::from(logprob.exp());
+    let public_probability = if probability.is_finite() {
+        probability
+    } else {
+        0.0
+    };
+    let evidence =
+        (logprob.is_finite() && (0.0..=1.0).contains(&probability)).then_some(probability);
+    (public_probability, evidence)
+}
+
 /// Sampler `exp` acceleration gate (`FW_SIMD_EXP=1`, default OFF — an owner
 /// escape hatch, NOT a default change). When on, [`compute_logprobs`] computes its
 /// vocab-wide `logsumexp` with a vectorized AVX2 degree-5 poly exp instead of scalar
@@ -1276,6 +1371,14 @@ fn sequence_score(plogs: &[f32], result_len: usize) -> f64 {
     }
 }
 
+fn selection_sequence_score(
+    model_logprobs: &[f32],
+    selection_logprobs: Option<&[f32]>,
+    result_len: usize,
+) -> f64 {
+    sequence_score(selection_logprobs.unwrap_or(model_logprobs), result_len)
+}
+
 /// One completed decode attempt of a window at a `t > 0` ladder rung — the
 /// state the post-selection code (segment emission, DTW, prompt carry, seek
 /// advance) consumes. The rung's best-scoring candidate is adopted back into
@@ -1337,6 +1440,7 @@ struct BeamHyp {
     state: DecoderState,
     tokens: Vec<i32>,
     plogs: Vec<f32>,
+    selection_plogs: Option<Vec<f32>>,
     sum_logprob: f64,
     has_ts: bool,
     seek_delta_cs: i64,
@@ -1352,6 +1456,7 @@ struct BeamExpand {
     tok: i32,
     tokens: Vec<i32>,
     plogs: Vec<f32>,
+    selection_plogs: Option<Vec<f32>>,
     has_ts: bool,
     seek_delta_cs: i64,
     result_len: usize,
@@ -1384,6 +1489,21 @@ fn top_k_logprob_indices(logprobs: &[f32], k: usize) -> Vec<usize> {
     idx
 }
 
+/// Only vocabulary-enabled beams carry a second scoring trace. The returned
+/// transcript keeps original model logprobs for confidence and quality gates.
+type BeamResult = (WindowDecode, Option<Vec<f32>>);
+
+fn select_beam_result(pool: Vec<BeamResult>) -> WindowDecode {
+    pool.into_iter()
+        .max_by(|a, b| {
+            selection_sequence_score(&a.0.1, a.1.as_deref(), a.0.4)
+                .partial_cmp(&selection_sequence_score(&b.0.1, b.1.as_deref(), b.0.4))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("beam pool is non-empty (seed hypothesis always present)")
+        .0
+}
+
 /// Beam-search decode of one window (temperature 0), the `FW_BEAM_SIZE > 1`
 /// replacement for the greedy inner loop. `st` is the prompt-prefilled decoder
 /// state (borrowed — left intact for the caller's DTW re-forward, which shares
@@ -1407,6 +1527,7 @@ fn beam_decode_window(
     tk: &Tokenizer,
     cfg: &FilterConfig,
     params: &DecodeParams,
+    vocabulary: Option<&CompiledVocabulary>,
     seek_cs: i64,
     seek_end_cs: i64,
     n_max_tokens: usize,
@@ -1419,6 +1540,7 @@ fn beam_decode_window(
         state: st.clone(),
         tokens: Vec::new(),
         plogs: Vec::new(),
+        selection_plogs: vocabulary.map(|_| Vec::new()),
         sum_logprob: 0.0,
         has_ts: false,
         seek_delta_cs: cfg.window_cs,
@@ -1428,7 +1550,7 @@ fn beam_decode_window(
     // Completed hypotheses as lightweight [`WindowDecode`] tuples — no decoder
     // state (a terminated hypothesis is never forwarded again), so completing a
     // beam costs no cross-K/V clone.
-    let mut finished: Vec<WindowDecode> = Vec::new();
+    let mut finished: Vec<BeamResult> = Vec::new();
 
     for i in 0..n_max_tokens {
         if active.is_empty() {
@@ -1438,15 +1560,31 @@ fn beam_decode_window(
 
         // Expand every active hypothesis by its top-`beam` next tokens (ranked by
         // logprob); collect (parent index, token, plog, cumulative score).
-        let mut cands: Vec<(usize, i32, f32, f64)> = Vec::new();
+        let mut cands: Vec<(usize, i32, f32, f64, f32)> = Vec::new();
         for (hi, hyp) in active.iter_mut().enumerate() {
             let raw = std::mem::take(&mut hyp.next_logits);
-            let (_filtered, logprobs) =
-                process_logits(tk, cfg, raw, &hyp.tokens, hyp.has_ts, hyp.seek_delta_cs, i);
-            for tok_idx in top_k_logprob_indices(&logprobs, beam) {
-                let lp = logprobs[tok_idx];
+            let processed = process_logits_with_vocabulary(
+                tk,
+                cfg,
+                raw,
+                &hyp.tokens,
+                hyp.has_ts,
+                hyp.seek_delta_cs,
+                i,
+                vocabulary,
+            );
+            let ranking = processed.ranking_logprobs();
+            for tok_idx in top_k_logprob_indices(&ranking, beam) {
+                let model_lp = processed.model_logprobs[tok_idx];
+                let selection_lp = ranking[tok_idx];
                 let tok = i32::try_from(tok_idx).unwrap_or(0);
-                cands.push((hi, tok, lp, hyp.sum_logprob + f64::from(lp)));
+                cands.push((
+                    hi,
+                    tok,
+                    model_lp,
+                    hyp.sum_logprob + f64::from(selection_lp),
+                    selection_lp,
+                ));
             }
         }
         if cands.is_empty() {
@@ -1466,12 +1604,16 @@ fn beam_decode_window(
         // survivors are collected (with their per-token bookkeeping) so the KV
         // states can then be moved/cloned without a borrow conflict.
         let mut expands: Vec<BeamExpand> = Vec::with_capacity(beam);
-        for (hi, tok, plog, new_sum) in cands {
+        for (hi, tok, plog, new_sum, selection_plog) in cands {
             let parent = &active[hi];
             let mut tokens = parent.tokens.clone();
             tokens.push(tok);
             let mut plogs = parent.plogs.clone();
             plogs.push(plog);
+            let mut selection_plogs = parent.selection_plogs.clone();
+            if let Some(scores) = selection_plogs.as_mut() {
+                scores.push(selection_plog);
+            }
             let mut has_ts = parent.has_ts;
             let mut seek_delta_cs = parent.seek_delta_cs;
             let mut result_len = parent.result_len;
@@ -1514,13 +1656,17 @@ fn beam_decode_window(
                         seek_delta_cs = CHUNK_CS;
                     }
                 }
-                finished.push((tokens, plogs, has_ts, seek_delta_cs, result_len));
+                finished.push((
+                    (tokens, plogs, has_ts, seek_delta_cs, result_len),
+                    selection_plogs,
+                ));
             } else {
                 expands.push(BeamExpand {
                     parent: hi,
                     tok,
                     tokens,
                     plogs,
+                    selection_plogs,
                     has_ts,
                     seek_delta_cs,
                     result_len,
@@ -1596,6 +1742,7 @@ fn beam_decode_window(
                 state,
                 tokens: e.tokens,
                 plogs: e.plogs,
+                selection_plogs: e.selection_plogs,
                 sum_logprob: e.sum_logprob,
                 has_ts: e.has_ts,
                 seek_delta_cs: e.seek_delta_cs,
@@ -1621,23 +1768,20 @@ fn beam_decode_window(
 
     // Winner: best length-normalized sequence score among completed hypotheses;
     // if none completed (ran to the token cap), the best still-active hypothesis.
-    let pool: Vec<WindowDecode> = if finished.is_empty() {
+    let pool: Vec<BeamResult> = if finished.is_empty() {
         active
             .into_iter()
-            .map(|h| (h.tokens, h.plogs, h.has_ts, h.seek_delta_cs, h.result_len))
+            .map(|h| {
+                (
+                    (h.tokens, h.plogs, h.has_ts, h.seek_delta_cs, h.result_len),
+                    h.selection_plogs,
+                )
+            })
             .collect()
     } else {
         finished
     };
-    let best = pool
-        .into_iter()
-        .max_by(|a, b| {
-            sequence_score(&a.1, a.4)
-                .partial_cmp(&sequence_score(&b.1, b.4))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .expect("beam pool is non-empty (seed hypothesis always present)");
-    Ok(best)
+    Ok(select_beam_result(pool))
 }
 
 /// `Σ exp(l − max)` over `logits`, masked lanes (`l == -inf`) contributing exactly 0
@@ -2543,6 +2687,7 @@ fn decode_independent_no_timestamp_window(
     full_mel: &super::Mel,
     params: &DecodeParams,
     cfg: &FilterConfig,
+    vocabulary: Option<&CompiledVocabulary>,
     language: &str,
     seek_cs: i64,
     seek_end_cs: i64,
@@ -2589,17 +2734,16 @@ fn decode_independent_no_timestamp_window(
         t_prefill.elapsed().as_secs_f64() * 1e3,
         &format!("\"prompt_tokens\":{}", prompt.len()),
     );
-    let no_speech_prob = {
+    let (no_speech_prob, no_speech_evidence) = {
         let lp = compute_logprobs(&prefill_logits);
-        usize::try_from(tk.no_speech)
-            .ok()
-            .and_then(|i| lp.get(i).copied())
-            .map_or(0.0, |x| {
-                let p = f64::from(x.exp());
-                if p.is_finite() { p } else { 0.0 }
-            })
+        prefill_no_speech_probability(&lp, tk.no_speech)
     };
 
+    let active_vocabulary = vocabulary_for_window(
+        vocabulary,
+        no_speech_evidence,
+        QualityGates::for_params(params).no_speech,
+    );
     let t_loop = crate::native_engine::plat::Instant::now();
     let (decoded, plogs, seek_delta_cs, result_len) = if beam > 1 {
         // Beam search for this window. This is the SAME `beam_decode_window` the
@@ -2618,6 +2762,7 @@ fn decode_independent_no_timestamp_window(
             tk,
             cfg,
             params,
+            active_vocabulary,
             seek_cs,
             seek_end_cs,
             n_max_tokens,
@@ -2634,6 +2779,7 @@ fn decode_independent_no_timestamp_window(
             prefill_logits,
             tk,
             cfg,
+            active_vocabulary,
             seek_cs,
             seek_end_cs,
             n_max_tokens,
@@ -2711,6 +2857,7 @@ fn greedy_independent_window_loop(
     prefill_logits: Vec<f32>,
     tk: &Tokenizer,
     cfg: &FilterConfig,
+    vocabulary: Option<&CompiledVocabulary>,
     seek_cs: i64,
     seek_end_cs: i64,
     n_max_tokens: usize,
@@ -2726,7 +2873,11 @@ fn greedy_independent_window_loop(
     let mut step_logits = prefill_logits;
 
     for i in 0..n_max_tokens {
-        let (filtered, logprobs) = process_logits(
+        let ProcessedLogits {
+            logits: filtered,
+            model_logprobs: logprobs,
+            ..
+        } = process_logits_with_vocabulary(
             tk,
             cfg,
             step_logits,
@@ -2734,6 +2885,7 @@ fn greedy_independent_window_loop(
             has_ts,
             seek_delta_cs,
             decoded.len(),
+            vocabulary,
         );
         let (tok, plog) = argmax(&filtered, &logprobs);
         decoded.push(tok);
@@ -2790,6 +2942,7 @@ fn decode_independent_no_timestamp_windows(
     full_mel: &super::Mel,
     params: &DecodeParams,
     cfg: &FilterConfig,
+    vocabulary: Option<&CompiledVocabulary>,
     language: &str,
     seek_end_cs: i64,
     n_max_tokens: usize,
@@ -2835,6 +2988,7 @@ fn decode_independent_no_timestamp_windows(
                         full_mel,
                         params,
                         cfg,
+                        vocabulary,
                         language,
                         seek_cs,
                         seek_end_cs,
@@ -3050,6 +3204,11 @@ fn transcribe_samples_uncached(
     let initial_temperature = params.initial_temperature.value()?;
 
     let tk = &m.tokenizer;
+    let vocabulary = params
+        .custom_vocab
+        .as_ref()
+        .map(|request| request.compile(tk, checkpoint))
+        .transpose()?;
 
     // Full-audio log-mel spectrogram (whisper computes once, then windows it).
     // mel is compute-bound FFT-per-frame (bit-identical for ANY thread count), and
@@ -3242,6 +3401,7 @@ fn transcribe_samples_uncached(
             &full_mel,
             params,
             &cfg,
+            vocabulary.as_ref(),
             language,
             seek_end_cs,
             n_max_tokens,
@@ -3529,22 +3689,21 @@ fn transcribe_samples_uncached(
                 t_prefill.elapsed().as_secs_f64() * 1e3,
                 &format!("\"prompt_tokens\":{}", prompt.len()),
             );
-            let no_speech_prob = {
+            let (no_speech_prob, no_speech_evidence) = {
                 let lp = compute_logprobs(&prefill_logits);
-                usize::try_from(tk.no_speech)
-                    .ok()
-                    .and_then(|i| lp.get(i).copied())
-                    .map_or(0.0, |x| {
-                        // Defense-in-depth: a non-finite logprob must not export a
-                        // NaN no_speech_prob into the silence gate / routing snapshot.
-                        let p = f64::from(x.exp());
-                        if p.is_finite() { p } else { 0.0 }
-                    })
+                prefill_no_speech_probability(&lp, tk.no_speech)
             };
 
             // Only a zero-temperature pass can use beam search. Each positive
             // temperature draws independent candidates with the seeded sampler.
+            let active_vocabulary =
+                vocabulary_for_window(vocabulary.as_ref(), no_speech_evidence, gates.no_speech);
             let t_loop = crate::native_engine::plat::Instant::now();
+            // Candidate selection uses the vocabulary-adjusted temperature-1
+            // distribution, while QC and output retain original model scores.
+            let mut vocabulary_selection_plogs = active_vocabulary
+                .filter(|_| window_temp > 0.0)
+                .map(|_| Vec::new());
             let mut window_token_attn: Vec<TokenAttn> = Vec::new();
             let (decoded, plogs, has_ts, seek_delta_cs, result_len) = if effective_beam_size > 1
                 && window_temp == 0.0
@@ -3558,6 +3717,7 @@ fn transcribe_samples_uncached(
                     tk,
                     &cfg,
                     params,
+                    active_vocabulary,
                     seek_cs,
                     seek_end_cs,
                     n_max_tokens,
@@ -3588,7 +3748,7 @@ fn transcribe_samples_uncached(
                     ^ ((cand_idx as u64) << 40);
 
                 for i in 0..n_max_tokens {
-                    let (filtered, logprobs) = process_logits(
+                    let processed = process_logits_with_vocabulary(
                         tk,
                         &cfg,
                         step_logits,
@@ -3596,20 +3756,36 @@ fn transcribe_samples_uncached(
                         has_ts,
                         seek_delta_cs,
                         decoded.len(),
+                        active_vocabulary,
                     );
                     #[cfg(test)]
-                    let filtered =
-                        unclosed_window_seam::apply(filtered, tk.timestamp_begin, seek_cs);
+                    let processed = ProcessedLogits {
+                        logits: unclosed_window_seam::apply(
+                            processed.logits,
+                            tk.timestamp_begin,
+                            seek_cs,
+                        ),
+                        ..processed
+                    };
                     let (tok, plog) = if window_temp > 0.0 {
                         sample_token_at_temperature(
-                            &filtered,
-                            &logprobs,
+                            &processed.logits,
+                            &processed.model_logprobs,
                             window_temp,
                             &mut sample_rng,
                         )
                     } else {
-                        argmax(&filtered, &logprobs)
+                        argmax(&processed.logits, &processed.model_logprobs)
                     };
+                    if let Some(scores) = vocabulary_selection_plogs.as_mut() {
+                        let ranking = processed.ranking_logprobs();
+                        scores.push(
+                            usize::try_from(tok)
+                                .ok()
+                                .and_then(|index| ranking.get(index).copied())
+                                .unwrap_or(f32::NEG_INFINITY),
+                        );
+                    }
                     decoded.push(tok);
                     plogs.push(plog);
 
@@ -3726,7 +3902,11 @@ fn transcribe_samples_uncached(
             let (decoded, plogs, result_len, seek_delta_cs, avg_logprob, no_speech_prob) =
                 if window_temp > 0.0 {
                     let cand = WindowCandidate {
-                        score: sequence_score(&plogs, result_len),
+                        score: selection_sequence_score(
+                            &plogs,
+                            vocabulary_selection_plogs.as_deref(),
+                            result_len,
+                        ),
                         decoded,
                         plogs,
                         result_len,
@@ -5090,6 +5270,361 @@ mod tests {
 
     fn is_suppressed(logits: &[f32], id: i32) -> bool {
         logits[id as usize] == f32::NEG_INFINITY
+    }
+
+    fn decode_test_vocabulary(tk: &Tokenizer, phrase: &str, bias: f32) -> CompiledVocabulary {
+        CustomVocabulary::new(vec![phrase.to_owned()], bias)
+            .unwrap()
+            .compile(tk, &|| Ok(()))
+            .unwrap()
+    }
+
+    fn logit_bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    #[test]
+    fn custom_vocabulary_preserves_default_inactive_and_zero_bias_bits() {
+        let tk = synth_tokenizer();
+        let mut cfg = base_cfg(&tk);
+        cfg.no_timestamps = true;
+        let vocabulary = decode_test_vocabulary(&tk, "hello world", 2.0);
+        let zero_bias = decode_test_vocabulary(&tk, "hello world", 0.0);
+
+        for (history, trie) in [
+            (vec![2], None),
+            (vec![2], Some(&zero_bias)),
+            (vec![], Some(&vocabulary)),
+            (vec![1], Some(&vocabulary)),
+            (vec![3], Some(&vocabulary)),
+        ] {
+            let raw = text_dominant(&tk);
+            let baseline = process_logits(&tk, &cfg, raw.clone(), &history, false, CHUNK_CS, 0);
+            let processed =
+                process_logits_with_vocabulary(&tk, &cfg, raw, &history, false, CHUNK_CS, 0, trie);
+            assert!(!processed.vocabulary_applied);
+            assert_eq!(logit_bits(&processed.logits), logit_bits(&baseline.0));
+            assert_eq!(
+                logit_bits(&processed.model_logprobs),
+                logit_bits(&baseline.1)
+            );
+            assert!(matches!(
+                processed.ranking_logprobs(),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn custom_vocabulary_requires_valid_unmodified_speech_evidence() {
+        let tk = synth_tokenizer();
+        let vocabulary = decode_test_vocabulary(&tk, "hello world", 2.0);
+        let admit = |evidence, threshold| {
+            vocabulary_for_window(Some(&vocabulary), evidence, threshold).is_some()
+        };
+        let logprob = 0.2_f32.ln();
+        let (public, evidence) = prefill_no_speech_probability(&[logprob], 0);
+        assert_eq!(public.to_bits(), f64::from(logprob.exp()).to_bits());
+        assert_eq!(evidence, Some(public));
+        assert!(admit(evidence, 0.6));
+        assert!(!admit(evidence, 0.1), "a stricter request gate still wins");
+        assert!(admit(Some(0.59), 0.9));
+        assert!(
+            !admit(Some(0.6), 0.9),
+            "a relaxed gate cannot admit silence"
+        );
+        assert!(!admit(None, 0.6));
+        for p in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.1] {
+            assert!(!admit(Some(p), 0.6));
+        }
+        for threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert!(!admit(Some(0.0), threshold));
+        }
+        for token in [-1, 1] {
+            assert_eq!(
+                prefill_no_speech_probability(&[logprob], token),
+                (0.0, None)
+            );
+        }
+        for lp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0] {
+            let (public, evidence) = prefill_no_speech_probability(&[lp], 0);
+            let original = f64::from(lp.exp());
+            assert_eq!(public, if original.is_finite() { original } else { 0.0 });
+            assert!(
+                evidence.is_none(),
+                "invalid posterior cannot masquerade as speech"
+            );
+        }
+        // The softmax sanitizes malformed raw logits to -inf. That retained
+        // public 0.0 is not valid no-speech evidence for the vocabulary gate.
+        for raw in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let logprobs = compute_logprobs(&[0.0, raw]);
+            assert_eq!(prefill_no_speech_probability(&logprobs, 1), (0.0, None));
+        }
+        let logprobs = compute_logprobs(&[f32::NEG_INFINITY; 2]);
+        assert_eq!(prefill_no_speech_probability(&logprobs, 1), (0.0, None));
+        // Finite very unlikely evidence may legitimately underflow to zero.
+        assert_eq!(
+            prefill_no_speech_probability(&[-1000.0], 0),
+            (0.0, Some(0.0))
+        );
+    }
+
+    #[test]
+    fn custom_vocabulary_changes_selection_without_inflating_confidence() {
+        let tk = synth_tokenizer();
+        let mut cfg = base_cfg(&tk);
+        cfg.no_timestamps = true;
+        let vocabulary = decode_test_vocabulary(&tk, "hello world", 2.0);
+        let mut raw = vec![f32::NEG_INFINITY; tk.vocab_size() as usize];
+        raw[2] = 0.0;
+        raw[3] = -1.0;
+        let baseline = process_logits(&tk, &cfg, raw.clone(), &[2], false, CHUNK_CS, 1);
+        let processed = process_logits_with_vocabulary(
+            &tk,
+            &cfg,
+            raw,
+            &[2],
+            false,
+            CHUNK_CS,
+            1,
+            Some(&vocabulary),
+        );
+        assert!(processed.vocabulary_applied);
+        assert_eq!(argmax(&baseline.0, &baseline.1).0, 2);
+        let (token, confidence) = argmax(&processed.logits, &processed.model_logprobs);
+        assert_eq!(token, 3);
+        assert_eq!(confidence.to_bits(), baseline.1[3].to_bits());
+        assert_eq!(
+            logit_bits(&processed.model_logprobs),
+            logit_bits(&baseline.1)
+        );
+        assert_eq!(top_k_logprob_indices(&baseline.1, 1), vec![2]);
+        let ranking = processed.ranking_logprobs();
+        assert_eq!(
+            top_k_logprob_indices(&ranking, 1),
+            vec![3],
+            "beam pruning uses adjusted scores"
+        );
+        assert!(ranking[3] > processed.model_logprobs[3]);
+
+        // A sharp finite temperature makes the two opposite maxima decisive;
+        // both samplers still return the unadjusted confidence for their token.
+        for seed in 0..16 {
+            let mut plain_rng = seed;
+            let mut biased_rng = seed;
+            let (plain_token, _) =
+                sample_token_at_temperature(&baseline.0, &baseline.1, 0.001, &mut plain_rng);
+            let (biased_token, plog) = sample_token_at_temperature(
+                &processed.logits,
+                &processed.model_logprobs,
+                0.001,
+                &mut biased_rng,
+            );
+            assert_eq!((plain_token, biased_token), (2, 3));
+            assert_eq!(plog.to_bits(), baseline.1[3].to_bits());
+        }
+    }
+
+    #[test]
+    fn custom_vocabulary_cannot_reopen_timestamp_budget_or_symbol_masks() {
+        let tk = synth_tokenizer();
+        let vocabulary = decode_test_vocabulary(&tk, "hello world", CustomVocabulary::MAX_BIAS);
+        let cfg = base_cfg(&tk);
+        let baseline = process_logits(&tk, &cfg, zeros(&tk), &[2], false, CHUNK_CS, 1);
+        let forced = process_logits_with_vocabulary(
+            &tk,
+            &cfg,
+            zeros(&tk),
+            &[2],
+            false,
+            CHUNK_CS,
+            1,
+            Some(&vocabulary),
+        );
+        assert!(
+            !forced.vocabulary_applied,
+            "timestamp mass is decided before bias"
+        );
+        assert!(is_suppressed(&forced.logits, 3));
+        assert!(argmax(&forced.logits, &forced.model_logprobs).0 >= tk.timestamp_begin);
+        assert_eq!(logit_bits(&forced.logits), logit_bits(&baseline.0));
+        assert_eq!(logit_bits(&forced.model_logprobs), logit_bits(&baseline.1));
+
+        let mut budget_cfg = base_cfg(&tk);
+        budget_cfg.max_tokens = Some(1);
+        let budget = process_logits_with_vocabulary(
+            &tk,
+            &budget_cfg,
+            text_dominant(&tk),
+            &[2],
+            false,
+            CHUNK_CS,
+            1,
+            Some(&vocabulary),
+        );
+        assert!(is_suppressed(&budget.logits, 3));
+        assert!(!budget.vocabulary_applied);
+
+        let symbols = decode_test_vocabulary(&tk, "hello(", 5.0);
+        let mut symbol_cfg = base_cfg(&tk);
+        symbol_cfg.no_timestamps = true;
+        symbol_cfg.suppress_nst = true;
+        let symbol = process_logits_with_vocabulary(
+            &tk,
+            &symbol_cfg,
+            text_dominant(&tk),
+            &[2],
+            false,
+            CHUNK_CS,
+            1,
+            Some(&symbols),
+        );
+        assert!(
+            is_suppressed(&symbol.logits, 4),
+            "non-speech suppression is authoritative"
+        );
+        assert!(!symbol.vocabulary_applied);
+        for token in [tk.sot, tk.no_speech, tk.no_timestamps, tk.timestamp_begin] {
+            assert!(is_suppressed(&symbol.logits, token));
+        }
+    }
+
+    #[test]
+    fn custom_vocabulary_beam_histories_retries_and_timestamp_resets_are_isolated() {
+        let tk = synth_tokenizer();
+        let mut cfg = base_cfg(&tk);
+        cfg.no_timestamps = true;
+        let vocabulary = decode_test_vocabulary(&tk, "hello world", 2.0);
+        let mut active_bits = None;
+        // The same immutable trie is reused by separate hypotheses and retry
+        // attempts. Only that call's own decoded prefix can activate a bonus.
+        for history in [
+            vec![2],
+            vec![3],
+            vec![],
+            vec![2, tk.timestamp_begin],
+            vec![2],
+        ] {
+            let raw = text_dominant(&tk);
+            let baseline = process_logits(&tk, &cfg, raw.clone(), &history, false, CHUNK_CS, 0);
+            let processed = process_logits_with_vocabulary(
+                &tk,
+                &cfg,
+                raw,
+                &history,
+                false,
+                CHUNK_CS,
+                0,
+                Some(&vocabulary),
+            );
+            if history == [2] {
+                assert!(processed.vocabulary_applied);
+                let bits = logit_bits(&processed.logits);
+                if let Some(previous) = &active_bits {
+                    assert_eq!(&bits, previous);
+                } else {
+                    active_bits = Some(bits);
+                }
+            } else {
+                assert!(!processed.vocabulary_applied);
+                assert_eq!(logit_bits(&processed.logits), logit_bits(&baseline.0));
+            }
+        }
+    }
+
+    #[test]
+    fn custom_vocabulary_beam_winner_keeps_selection_scores_and_model_confidence_separate() {
+        let first: WindowDecode = (vec![2], vec![-0.1, -99.0], false, CHUNK_CS, 1);
+        let second: WindowDecode = (vec![3], vec![-3.0, -99.0], false, CHUNK_CS, 1);
+        let baseline = select_beam_result(vec![(first.clone(), None), (second.clone(), None)]);
+        assert_eq!(baseline.0, vec![2]);
+        let selected = select_beam_result(vec![
+            (first, Some(vec![-4.0, 0.0])),
+            (second.clone(), Some(vec![-0.2, -999.0])),
+        ]);
+        assert_eq!(
+            selected, second,
+            "the final winner must not undo adjusted beam pruning"
+        );
+        assert_eq!(
+            selected.1,
+            vec![-3.0, -99.0],
+            "confidence remains the model's"
+        );
+        // Only result_len contributes; the trailing closer is excluded from
+        // either objective, including best-of sampling's shared scorer.
+        assert!(
+            selection_sequence_score(&[-3.0, -99.0], Some(&[-0.2, -999.0]), 1)
+                > selection_sequence_score(&[-0.1, -99.0], Some(&[-4.0, 0.0]), 1)
+        );
+        assert_eq!(
+            selection_sequence_score(&[-0.1, -99.0], None, 1),
+            f64::from(-0.1_f32)
+        );
+        assert_eq!(
+            selection_sequence_score(&[], Some(&[]), 0),
+            EMPTY_WINDOW_AVG_LOGPROB
+        );
+    }
+
+    #[test]
+    fn custom_vocabulary_separates_cache_identity_without_using_prompt_context() {
+        let audio = [0.25, -0.5];
+        let plain = DecodeParams {
+            initial_prompt: Some("existing context".to_owned()),
+            ..DecodeParams::default()
+        };
+        assert!(plain.custom_vocab.is_none());
+        let configured = DecodeParams {
+            custom_vocab: Some(CustomVocabulary::new(vec!["hello world".to_owned()], 2.0).unwrap()),
+            ..plain.clone()
+        };
+        let canonical = DecodeParams {
+            custom_vocab: Some(
+                CustomVocabulary::new(
+                    vec![" hello world ".to_owned(), "hello world".to_owned()],
+                    2.0,
+                )
+                .unwrap(),
+            ),
+            ..plain.clone()
+        };
+        let stronger = DecodeParams {
+            custom_vocab: Some(CustomVocabulary::new(vec!["hello world".to_owned()], 3.0).unwrap()),
+            ..plain.clone()
+        };
+        let other = DecodeParams {
+            custom_vocab: Some(
+                CustomVocabulary::new(vec!["different term".to_owned()], 2.0).unwrap(),
+            ),
+            ..plain.clone()
+        };
+        assert_eq!(configured.initial_prompt, plain.initial_prompt);
+        assert!(!batch_jobs_identical(
+            (&audio, &plain),
+            (&audio, &configured)
+        ));
+        assert!(batch_jobs_identical(
+            (&audio, &configured),
+            (&audio, &canonical)
+        ));
+        assert_eq!(
+            batch_job_fingerprint(&audio, &configured),
+            batch_job_fingerprint(&audio, &canonical)
+        );
+        assert!(!batch_jobs_identical(
+            (&audio, &configured),
+            (&audio, &stronger)
+        ));
+        assert!(!batch_jobs_identical(
+            (&audio, &configured),
+            (&audio, &other)
+        ));
+        assert_eq!(
+            std::collections::HashSet::from([plain, configured, canonical, stronger, other]).len(),
+            4
+        );
     }
 
     // ----- Rule 1: blank + eot suppression at step 0 only -----

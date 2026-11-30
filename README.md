@@ -920,6 +920,42 @@ accepted or rejected the same way everywhere; one file named twice (`a.wav`,
 
 ---
 
+### Custom vocabulary for domain phrases
+
+Native transcription and both live interfaces accept a bounded vocabulary
+without adding the phrases to the initial prompt or consuming its token budget:
+
+```bash
+fw transcribe --input interview.wav --custom-vocab 'Kubernetes,café,FrankenWhisper'
+fw transcribe --input first.wav --input second.wav --custom-vocab @domain-terms.txt
+fw robot listen --custom-vocab @domain-terms.txt --custom-vocab-bias 2
+fw tui listen --custom-vocab 'Kubernetes,FrankenWhisper'
+```
+
+An existing UTF-8 file is read once when the request or batch is prepared;
+`@FILE` makes a missing or unreadable file an error. Files accept one phrase
+per line, comma-separated fields, or both. CSV quotes preserve embedded commas
+and doubled quotes. Blank fields are ignored; duplicate phrases are collapsed.
+Limits are 512 phrases, 256 UTF-8 bytes per phrase, and 64 KiB of input.
+The source filename is not stored, but the parsed vocabulary is part of the
+persisted request unless `--no-persist` is set.
+
+`--custom-vocab-bias` defaults to 2 and accepts finite values from 0 through 5.
+The native decoder compiles phrases into model-specific BPE prefixes and boosts
+only continuations of a phrase prefix it has already emitted. Matching is
+case-sensitive; the first token and a phrase represented by only one token
+receive no boost. A whitespace-only prefix cannot start a boost. This is a
+bounded preference, not a forced substitution or a guarantee of recognition.
+
+Timestamp and suppression rules retain priority, and the model's unbiased
+no-speech estimate gates the preference. Reported confidence and quality gates
+use unbiased model probabilities. The same configuration reaches greedy,
+sampling, and beam decoding, and both fast and quality live lanes. External
+subprocess backends return `FW-UNSUPPORTED` because they cannot honor this
+native logit control. Defaults remain unchanged when no vocabulary is supplied.
+Domain accuracy, silence behavior, and latency still require real-model corpus
+qualification; deterministic tests cover the matching and request contracts.
+
 ## YouTube Ingestion
 
 `franken_whisper youtube run` downloads YouTube audio and transcribes each video into a clean, deep-linked **markdown + JSON** pair. Hand it individual video URLs, playlist URLs (auto-expanded to their videos), or a file of URLs — it downloads, transcribes, and writes one transcript per video into `youtube_transcripts/` (override with `--output-dir`). Because the transcription runs on the same engine as `transcribe`, this pairs naturally with the in-process native engine: **no cloud, no API keys, your audio never leaves the machine.**
@@ -1268,6 +1304,8 @@ franken_whisper transcribe [OPTIONS]
 | `--normalize-segment-text` | `false` | Opt in to rule-based segment-text normalization (sentence-casing + terminal periods); off by default so `segments[].text` stays byte-faithful to the transcript |
 | `--prompt <TEXT>` | — | Initial prompt to guide transcription style |
 | `--carry-initial-prompt` | `false` | Keep the prompt as a prefix of every 30 s window's context, not just the first |
+| `--custom-vocab <FILE_OR_CSV>` | — | Native phrase-continuation bias from a UTF-8 file (`@FILE` requires one) or comma-separated phrases; also supported by `robot listen` and `tui listen` |
+| `--custom-vocab-bias <F>` | 2 | Finite native continuation bias from 0 through 5; requires `--custom-vocab` and does not consume prompt context |
 
 **Audio Windowing (whisper.cpp):**
 
@@ -5636,3 +5674,4 @@ reimplemented where appropriate.
 MIT License with OpenAI/Anthropic Rider. See [LICENSE](LICENSE) for the full text.
 
 In short: standard MIT terms apply, with an additional restriction that no rights are granted to OpenAI, Anthropic, or their affiliates without express prior written permission from the author. This rider must be preserved in all copies and derivative works.
+

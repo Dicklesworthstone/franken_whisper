@@ -261,6 +261,8 @@ with `fw pull tiny` / `fw pull tiny-en`.
 | `--mic-device` | system default | input device name |
 | `--list-devices` | off | enumerate input devices as NDJSON and exit (metadata only; never triggers a macOS TCC prompt) |
 | `--fast-model` | auto | fast-lane model override (default tiny.en/tiny per language rule) |
+| `--custom-vocab` | none | existing UTF-8 file, `@FILE`, or comma-separated phrases; shared by fast and quality native decodes without consuming prompt context |
+| `--custom-vocab-bias` | 2 | finite continuation-logit bonus in `[0, 5]`; requires `--custom-vocab` |
 | `--policy` | `alignatt` | `alignatt` \| `endpoint-commit` \| `local-agreement` |
 | `--alignatt-holdback-ms` | 200 | danger-zone width behind the live edge before tokens commit |
 | `--alignatt-grain` | `segment` | `segment` \| `word`; word mode uses additional DTW alignment and requires the AlignAtt policy |
@@ -287,6 +289,36 @@ with `fw pull tiny` / `fw pull tiny-en`.
 
 Library note: `ListenConfig`'s library default has persistence OFF; the CLI
 turns it on unless `--no-persist`.
+
+### Domain vocabulary
+
+Both live surfaces accept the same vocabulary input as `transcribe`:
+
+```bash
+fw robot listen --custom-vocab @domain-terms.txt --custom-vocab-bias 2
+fw tui listen --custom-vocab 'Kubernetes,café,FrankenWhisper'
+```
+
+The file or CSV is read and validated before the session starts, then shared
+by the fast decoder and every quality-confirm job. Each model compiles the
+phrases against its own tokenizer; an unencodable phrase is an explicit error.
+Files may contain newline-separated phrases and quoted CSV fields. `@FILE`
+requires a readable file instead of interpreting a missing filename as a
+phrase. Limits are 512 phrases, 256 UTF-8 bytes each, and 64 KiB of input.
+
+Bias begins only after a non-whitespace BPE prefix has already been emitted
+at a text boundary. It cannot choose a phrase's first token, boost a one-token
+phrase, unmask a suppressed token, or override mandatory timestamp selection.
+Matching is case-sensitive. The model's valid, unbiased prefill no-speech
+estimate must indicate speech; this remains required with `--no-vad` and
+is separate from the live energy gate. Reported model confidence and quality
+gates exclude the vocabulary bonus.
+
+Vocabulary does not occupy the carried-prompt token budget and does not reset
+with `--no-context`. Parsed phrases are persisted with the request unless
+`--no-persist` is used; the source filename is not retained. No vocabulary is
+active by default. Domain WER, silence-hallucination rates, and latency have
+not been qualified by these model-free contract regressions.
 
 ## 5. Failure modes and structured diagnostics
 

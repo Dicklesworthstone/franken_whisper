@@ -2804,6 +2804,7 @@ fn transcribe_args_rejects_no_input() {
     use franken_whisper::cli::TranscribeArgs;
 
     let args = TranscribeArgs {
+        vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: Vec::new(),
         inputs_from: None,
         stdin: false,
@@ -2900,6 +2901,7 @@ fn transcribe_args_rejects_multiple_inputs() {
     use franken_whisper::cli::TranscribeArgs;
 
     let args = TranscribeArgs {
+        vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: vec![PathBuf::from("file.wav")],
         inputs_from: None,
         stdin: true,
@@ -3711,6 +3713,7 @@ fn transcribe_args_maps_output_formats_to_backend_params() {
     use franken_whisper::cli::TranscribeArgs;
 
     let args = TranscribeArgs {
+        vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: vec![PathBuf::from("test.wav")],
         inputs_from: None,
         stdin: false,
@@ -4951,6 +4954,7 @@ fn transcribe_args_maps_mic_line_in_envelope_into_request() {
     use franken_whisper::cli::TranscribeArgs;
 
     let args = TranscribeArgs {
+        vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: Vec::new(),
         inputs_from: None,
         stdin: false,

@@ -26,6 +26,7 @@ pub fn run(
     timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<TranscriptionResult> {
+    super::reject_external_custom_vocabulary(request)?;
     let binary = binary();
     validate_external_speaker_count(request)?;
     let output_path = output_path_for(request, work_dir);

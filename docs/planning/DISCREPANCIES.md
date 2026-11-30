@@ -374,3 +374,38 @@
   `bd-longform-window-drop-silent-nqzf` to the live driver in
   `bd-rt-listen-epic-polh`; it does not certify their performance gates.
 - **Review date:** 2026-11-30
+
+## DISC-015: Opt-in custom vocabulary biases native phrase continuations
+
+- **Previous behavior:** Domain phrases could only enter the initial prompt,
+  consuming text-context capacity. There was no bounded, model-specific
+  vocabulary preference shared by batch and both live lanes.
+- **Opt-in behavior:** `--custom-vocab FILE_OR_CSV` accepts a validated UTF-8
+  phrase list; `@FILE` requires a file. `--custom-vocab-bias` defaults to 2
+  and accepts finite values from 0 through 5. Limits bound input bytes,
+  phrase count, and individual phrase length. Duplicate phrases collapse
+  before cache identity or model-specific BPE compilation. Parsed text,
+  rather than a host filename, is stored with persisted requests.
+- **Decoder contract:** Only continuations of an already emitted,
+  non-whitespace phrase prefix at a text boundary receive a bonus. First
+  tokens and one-token phrases are unchanged. Matching is case-sensitive;
+  timestamp forcing and suppression masks run before the preference. Valid
+  unbiased per-window no-speech evidence is required; this is not a new
+  independent framewise VAD. Confidence and quality gates use model scores
+  without the bonus. Beam and sampling candidate ranking use separate
+  selection scores so the final winner does not silently discard the bias.
+- **Integration:** Native adapters, independent no-context windows, batch
+  requests, `robot listen`, and `tui listen` share the configuration. Fast
+  and quality models compile it against their own tokenizers. Vocabulary
+  does not consume prompt context. External subprocess backends reject
+  it explicitly with `FW-UNSUPPORTED`. Requests without vocabulary retain
+  their existing default decoding behavior and serialized shape.
+- **Evidence scope:** Deterministic regressions cover configuration and CSV
+  parsing, bounded UTF-8 file input, serde validation, prefix matching,
+  masking and speech admission, selection-versus-confidence separation,
+  and native parameter forwarding. Full application builds and real-model
+  domain WER, silence behavior, and latency remain unqualified in this
+  constrained executor; these tests do not establish an accuracy gain.
+- **Tracked by:** GitHub issue #21 (custom-vocabulary request); its stable
+  toolchain and real-model acceptance work remain separate.
+- **Review date:** 2026-11-30

@@ -23,6 +23,7 @@ pub fn run(
     timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<TranscriptionResult> {
+    super::reject_external_custom_vocabulary(request)?;
     let python = python_bin();
     let script = script_path();
     if !script.exists() {

@@ -31,6 +31,7 @@ pub fn run(
     timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<TranscriptionResult> {
+    super::reject_external_custom_vocabulary(request)?;
     let binary = binary();
     let output_prefix = work_dir.join("whispercpp_output");
     // `build_args` renders paths into String argv; reject any path that would

@@ -3802,7 +3802,8 @@ pub struct SourceSeparationConfig {
 
 /// Aggregated backend-specific parameters for Phase 3 parity.
 ///
-/// Each backend picks the fields it supports and ignores the rest.
+/// Backend-specific options retain their individual support contracts. Custom
+/// vocabulary must be honored by native inference or explicitly rejected.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BackendParams {
     /// Additional output formats to request from whisper.cpp (beyond JSON).
@@ -3843,6 +3844,10 @@ pub struct BackendParams {
     /// Disable GPU acceleration (whisper.cpp: -ng).
     #[serde(default)]
     pub no_gpu: bool,
+    /// Optional bounded phrase-continuation bias for native inference.
+    /// External engines reject this control instead of silently ignoring it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_vocab: Option<crate::native_engine::tokenizer::CustomVocabulary>,
     /// Initial text prompt for biasing transcription (whisper.cpp: --prompt).
     pub prompt: Option<String>,
     /// Always prepend initial prompt to every segment (whisper.cpp: --carry-initial-prompt).
@@ -4323,6 +4328,7 @@ mod tests {
     #[test]
     fn backend_params_default_is_empty() {
         let bp = BackendParams::default();
+        assert!(bp.custom_vocab.is_none());
         assert!(bp.output_formats.is_empty());
         assert!(bp.timestamp_level.is_none());
         assert!(bp.decoding.is_none());
@@ -4335,6 +4341,36 @@ mod tests {
         assert!(!bp.detect_language_only);
         assert!(bp.batch_size.is_none());
         assert!(!bp.split_on_word);
+    }
+
+    #[test]
+    fn backend_custom_vocabulary_round_trips_with_validated_defaults() {
+        let mut value = serde_json::to_value(BackendParams::default()).unwrap();
+        assert!(value.get("custom_vocab").is_none());
+        let legacy: BackendParams = serde_json::from_value(value.clone()).unwrap();
+        assert!(legacy.custom_vocab.is_none());
+        value["custom_vocab"] = json!({"phrases": ["café", "Kubernetes", "café"]});
+        let configured: BackendParams = serde_json::from_value(value).unwrap();
+        let vocabulary = configured.custom_vocab.as_ref().unwrap();
+        assert_eq!(vocabulary.phrases(), &["Kubernetes", "café"]);
+        assert_eq!(vocabulary.bias(), 2.0);
+        let restored: BackendParams =
+            serde_json::from_value(serde_json::to_value(&configured).unwrap()).unwrap();
+        assert_eq!(restored.custom_vocab, configured.custom_vocab);
+    }
+
+    #[test]
+    fn backend_custom_vocabulary_rejects_invalid_persisted_configuration() {
+        for config in [
+            json!({"phrases": []}),
+            json!({"phrases": [""]}),
+            json!({"phrases": ["café"], "bias": 6.0}),
+            json!({"phrases": ["café"], "unknown": true}),
+        ] {
+            let mut value = serde_json::to_value(BackendParams::default()).unwrap();
+            value["custom_vocab"] = config;
+            assert!(serde_json::from_value::<BackendParams>(value).is_err());
+        }
     }
 
     #[test]

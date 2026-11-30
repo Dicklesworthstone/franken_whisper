@@ -759,6 +759,8 @@ pub struct ListenConfig {
     /// Fast model spec; `None` = language-keyed default (en => tiny.en,
     /// otherwise multilingual tiny; bd-rt-model-provision contract).
     pub fast_model: Option<String>,
+    /// Native phrase-continuation bias shared by fast and confirmation lanes.
+    pub custom_vocab: Option<crate::native_engine::tokenizer::CustomVocabulary>,
     pub language: Option<String>,
     pub step_ms: u64,
     pub buffer: SessionBufferConfig,
@@ -1387,6 +1389,7 @@ impl Default for ListenConfig {
                 channels: 1,
             },
             fast_model: None,
+            custom_vocab: None,
             language: None,
             step_ms: 300,
             buffer: SessionBufferConfig::default(),
@@ -2415,6 +2418,30 @@ impl DecodeOutcome {
 pub(crate) type QualityDecoder =
     Box<dyn FnMut(&ConfirmJob, &str, &(dyn Fn() -> bool + Sync)) -> DecodeOutcome + Send>;
 
+/// Batch-grade confirmation keeps its language and compute share pinned.
+/// Prompt carry is independently optional; domain vocabulary never consumes
+/// the prompt budget and remains active with `--no-context`.
+fn confirm_decode_params(
+    job: &ConfirmJob,
+    previous_confirmed: &str,
+    carry_prompt: bool,
+    custom_vocab: Option<&crate::native_engine::tokenizer::CustomVocabulary>,
+    n_threads: usize,
+) -> crate::native_engine::decode::DecodeParams {
+    use crate::native_engine::decode::{AudioCtxPolicy, DecodeParams};
+    DecodeParams {
+        language: job.language.clone(),
+        timestamps: true,
+        audio_ctx: AudioCtxPolicy::Full,
+        bypass_transcript_cache: true,
+        initial_prompt: (carry_prompt && !previous_confirmed.is_empty())
+            .then(|| previous_confirmed.to_owned()),
+        custom_vocab: custom_vocab.cloned(),
+        n_threads,
+        ..DecodeParams::default()
+    }
+}
+
 struct ConfirmQueueState {
     jobs: std::collections::VecDeque<ConfirmJob>,
     bound: usize,
@@ -3307,6 +3334,8 @@ pub fn run_listen_session(
     );
     let confirm_lane = confirm_label.as_ref().map(|spec| {
         let spec_owned = spec.clone();
+        let custom_vocab = config.custom_vocab.clone();
+        let carry_prompt = config.buffer.prompt_carry;
         let mut loaded: Option<(
             std::sync::Arc<crate::native_engine::NativeWhisperModel>,
             String,
@@ -3348,21 +3377,13 @@ pub fn run_listen_session(
             if is_abort() {
                 return DecodeOutcome::Aborted;
             }
-            // Batch-grade decode contract: full 30 s padding semantics
-            // (AudioCtxPolicy::Full), no cache (rolling audio can never
-            // hit), language pinned to the fast lane's choice, and the
-            // previous confirmed utterance as prompt continuity.
-            let params = DecodeParams {
-                language: job.language.clone(),
-                timestamps: true,
-                audio_ctx: AudioCtxPolicy::Full,
-                bypass_transcript_cache: true,
-                initial_prompt: (!prev_confirmed.is_empty()).then(|| prev_confirmed.to_owned()),
-                // This lane's share of the process default width (see
-                // `live_lane_compute_threads`).
-                n_threads: confirm_lane_threads,
-                ..DecodeParams::default()
-            };
+            let params = confirm_decode_params(
+                job,
+                prev_confirmed,
+                carry_prompt,
+                custom_vocab.as_ref(),
+                confirm_lane_threads,
+            );
             let checkpoint = || -> FwResult<()> {
                 if is_abort() {
                     Err(FwError::Cancelled("confirm lane abandoned".to_owned()))
@@ -3401,6 +3422,7 @@ pub fn run_listen_session(
         "kind": "listen",
         "source": source_label,
         "fast_model": config.fast_model,
+        "custom_vocab": config.custom_vocab,
         "language": config.language,
         "step_ms": config.step_ms,
         "policy": match config.policy {
@@ -3653,6 +3675,7 @@ pub fn run_listen_session(
             record_token_attn_text: word_timestamps,
             word_timestamps,
             initial_prompt: buffer.prompt(),
+            custom_vocab: config.custom_vocab.clone(),
             // This lane's share of the process default width (see
             // `live_lane_compute_threads`).
             n_threads: fast_lane_threads,
@@ -5663,6 +5686,36 @@ mod tests {
         assert_eq!(seen[1].1, "hello world");
         let (_, abandoned) = lane.drain(0.05, &|| false);
         assert_eq!(abandoned, 0);
+    }
+
+    #[test]
+    fn quality_decode_parameters_honor_no_context_without_disabling_vocabulary() {
+        use crate::native_engine::decode::AudioCtxPolicy;
+        use crate::native_engine::tokenizer::CustomVocabulary;
+
+        let mut job = fake_job(1, "current utterance");
+        job.language = Some("ja".to_owned());
+        let vocabulary = CustomVocabulary::new(vec!["Kubernetes".to_owned()], 3.0).unwrap();
+        for (carry_prompt, previous, expected_prompt) in [
+            (true, "previous utterance", Some("previous utterance")),
+            (false, "previous utterance", None),
+            (true, "", None),
+            (false, "", None),
+        ] {
+            let params = confirm_decode_params(&job, previous, carry_prompt, Some(&vocabulary), 3);
+            assert_eq!(params.initial_prompt.as_deref(), expected_prompt);
+            assert_eq!(params.custom_vocab.as_ref(), Some(&vocabulary));
+            assert_eq!(params.language.as_deref(), Some("ja"));
+            assert!(params.timestamps && params.bypass_transcript_cache);
+            assert_eq!(params.audio_ctx, AudioCtxPolicy::Full);
+            assert_eq!(params.n_threads, 3);
+        }
+        let defaults = confirm_decode_params(&job, "previous utterance", true, None, 1);
+        assert!(defaults.custom_vocab.is_none());
+        assert_eq!(
+            defaults.initial_prompt.as_deref(),
+            Some("previous utterance")
+        );
     }
 
     #[test]

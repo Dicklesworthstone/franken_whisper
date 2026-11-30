@@ -23,7 +23,9 @@
 //! (`time = (id - timestamp_begin) * 0.02`).
 
 use super::WhisperHParams;
-use std::collections::{HashMap, HashSet};
+use crate::error::{FwError, FwResult};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Language list ported verbatim from whisper.cpp's `g_lang` map
 /// (`whisper.cpp` lines 280-381). Each entry is `(code, id, english_name)`.
@@ -100,6 +102,296 @@ const NON_SPEECH_SYMBOLS: &[&str] = &[
 /// Seconds of audio represented by one timestamp-token step (whisper uses
 /// `0.02 s`, i.e. 20 ms, per timestamp granularity).
 pub const TIMESTAMP_STEP_SEC: f32 = 0.02;
+
+/// Bounded, per-request vocabulary continuations. This is separate from the
+/// decoder prompt: no vocabulary phrase consumes text-context capacity.
+///
+/// The first text token of a phrase is always selected without this bias.
+/// Only an already-emitted BPE prefix can favor its remaining tokens, and
+/// decoder speech/timestamp/suppression rules still take precedence. A phrase
+/// encoded as one token therefore receives no boost. Matching is case-sensitive.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "CustomVocabularyConfig", into = "CustomVocabularyConfig")]
+pub struct CustomVocabulary {
+    phrases: Vec<String>,
+    // Preserve exact finite f32 values while keeping DecodeParams Eq + Hash
+    // for the transcription cache. Both signed zeros canonicalize to +0.
+    bias_bits: u32,
+}
+
+impl std::fmt::Debug for CustomVocabulary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CustomVocabulary")
+            .field("phrase_count", &self.phrases.len())
+            .field("bias", &self.bias())
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomVocabularyConfig {
+    phrases: Vec<String>,
+    #[serde(default = "default_custom_vocab_bias")]
+    bias: f32,
+}
+
+fn default_custom_vocab_bias() -> f32 {
+    CustomVocabulary::DEFAULT_BIAS
+}
+
+impl TryFrom<CustomVocabularyConfig> for CustomVocabulary {
+    type Error = FwError;
+
+    fn try_from(config: CustomVocabularyConfig) -> FwResult<Self> {
+        Self::new(config.phrases, config.bias)
+    }
+}
+
+impl From<CustomVocabulary> for CustomVocabularyConfig {
+    fn from(config: CustomVocabulary) -> Self {
+        let bias = config.bias();
+        Self {
+            phrases: config.phrases,
+            bias,
+        }
+    }
+}
+
+impl CustomVocabulary {
+    pub const DEFAULT_BIAS: f32 = 2.0;
+    pub const MAX_BIAS: f32 = 5.0;
+    pub const MAX_PHRASES: usize = 512;
+    pub const MAX_PHRASE_BYTES: usize = 256;
+    pub const MAX_TOTAL_BYTES: usize = 64 * 1024;
+
+    /// Validate and canonicalize the request before model work. Duplicate
+    /// phrases and their ordering cannot stack bias or split cache identity.
+    /// Tokenizer coverage is checked separately against the loaded model.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-finite/negative/excessive bias, an empty vocabulary, blank
+    /// or control-character phrases, and requests over the bounded limits.
+    pub fn new(phrases: Vec<String>, bias: f32) -> FwResult<Self> {
+        if !bias.is_finite() || !(0.0..=Self::MAX_BIAS).contains(&bias) {
+            return Err(FwError::InvalidRequest(format!(
+                "custom vocabulary bias must be finite and between 0 and {}",
+                Self::MAX_BIAS
+            )));
+        }
+        if phrases.is_empty() || phrases.len() > Self::MAX_PHRASES {
+            return Err(FwError::InvalidRequest(format!(
+                "custom vocabulary requires 1..={} phrases",
+                Self::MAX_PHRASES
+            )));
+        }
+        let mut normalized = Vec::with_capacity(phrases.len());
+        let mut total_bytes = 0usize;
+        for (index, phrase) in phrases.into_iter().enumerate() {
+            if phrase.len() > Self::MAX_PHRASE_BYTES
+                || phrase.chars().any(char::is_control)
+                || phrase.trim().is_empty()
+            {
+                return Err(FwError::InvalidRequest(format!(
+                    "custom vocabulary phrase {} must contain 1..={} UTF-8 bytes and no control characters",
+                    index + 1,
+                    Self::MAX_PHRASE_BYTES
+                )));
+            }
+            total_bytes += phrase.len();
+            if total_bytes > Self::MAX_TOTAL_BYTES {
+                return Err(FwError::InvalidRequest(format!(
+                    "custom vocabulary exceeds {} phrase bytes",
+                    Self::MAX_TOTAL_BYTES
+                )));
+            }
+            normalized.push(phrase.trim().to_owned());
+        }
+        normalized.sort_unstable();
+        normalized.dedup();
+        Ok(Self {
+            phrases: normalized,
+            bias_bits: if bias == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                bias.to_bits()
+            },
+        })
+    }
+
+    #[must_use]
+    pub fn phrases(&self) -> &[String] {
+        &self.phrases
+    }
+
+    #[must_use]
+    pub fn bias(&self) -> f32 {
+        f32::from_bits(self.bias_bits)
+    }
+
+    /// Compile the validated text against this model, once per decode call.
+    /// The ordinary prompt encoder intentionally skips unknown bytes; custom
+    /// vocabulary must instead fail closed rather than bias a different word.
+    pub(crate) fn compile(
+        &self,
+        tokenizer: &Tokenizer,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<CompiledVocabulary> {
+        let mut compiled = CompiledVocabulary {
+            nodes: vec![VocabularyNode::default()],
+            max_prefix_tokens: 0,
+            bias: self.bias(),
+        };
+        for (index, phrase) in self.phrases.iter().enumerate() {
+            checkpoint()?;
+            // Whisper has distinct BPE pieces at a text origin and after a
+            // space. Both variants share the trie and never stack bonuses.
+            for text in [phrase.clone(), format!(" {phrase}")] {
+                let tokens = tokenizer.encode(&text);
+                let complete = !tokens.is_empty()
+                    && tokens.iter().all(|&token| !tokenizer.is_special(token))
+                    && tokens
+                        .iter()
+                        .flat_map(|&token| {
+                            tokenizer.token_bytes(token).into_iter().flatten().copied()
+                        })
+                        .eq(text.bytes());
+                if !complete {
+                    return Err(FwError::InvalidRequest(format!(
+                        "custom vocabulary phrase {} cannot be fully encoded by this model",
+                        index + 1
+                    )));
+                }
+                compiled.max_prefix_tokens = compiled
+                    .max_prefix_tokens
+                    .max(tokens.len().saturating_sub(1));
+                let mut node = 0usize;
+                let mut has_text = false;
+                for token in tokens {
+                    has_text |= tokenizer
+                        .token_bytes(token)
+                        .is_some_and(|bytes| bytes.iter().any(|byte| !byte.is_ascii_whitespace()));
+                    let next = match compiled.nodes[node].next.get(&token).copied() {
+                        Some(next) => next,
+                        None => {
+                            let next = compiled.nodes.len();
+                            compiled.nodes.push(VocabularyNode::default());
+                            compiled.nodes[node].next.insert(token, next);
+                            next
+                        }
+                    };
+                    compiled.nodes[next].has_text |= has_text;
+                    node = next;
+                }
+            }
+        }
+        checkpoint()?;
+        Ok(compiled)
+    }
+}
+
+#[derive(Default)]
+struct VocabularyNode {
+    next: BTreeMap<i32, usize>,
+    has_text: bool,
+}
+
+/// Immutable model-specific trie; each beam/candidate supplies its own emitted
+/// history. There is no mutable match state to leak between hypotheses,
+/// windows, retries, or concurrent independent-window workers.
+pub(crate) struct CompiledVocabulary {
+    nodes: Vec<VocabularyNode>,
+    max_prefix_tokens: usize,
+    bias: f32,
+}
+
+impl CompiledVocabulary {
+    /// Apply at most one bounded bonus to each already-permitted continuation.
+    /// Returns true only if a finite text logit changed, so the caller can
+    /// preserve the original probability bits whenever this is a no-op.
+    pub(super) fn apply(
+        &self,
+        tokenizer: &Tokenizer,
+        previous: &[i32],
+        logits: &mut [f32],
+    ) -> bool {
+        if self.bias == 0.0
+            || self.max_prefix_tokens == 0
+            || previous.is_empty()
+            || previous
+                .last()
+                .is_some_and(|&token| tokenizer.is_special(token))
+        {
+            return false;
+        }
+        let mut continuations = Vec::new();
+        let first = previous.len().saturating_sub(self.max_prefix_tokens);
+        for start in first..previous.len() {
+            if !vocabulary_prefix_boundary(tokenizer, previous, start) {
+                continue;
+            }
+            let mut node = Some(0usize);
+            for token in &previous[start..] {
+                node = node.and_then(|index| self.nodes[index].next.get(token).copied());
+                if node.is_none() {
+                    break;
+                }
+            }
+            if let Some(index) = node
+                && self.nodes[index].has_text
+            {
+                continuations.extend(self.nodes[index].next.keys().copied());
+            }
+        }
+        continuations.sort_unstable();
+        continuations.dedup();
+        let mut changed = false;
+        for token in continuations {
+            if tokenizer.is_special(token) {
+                continue;
+            }
+            if let Ok(index) = usize::try_from(token)
+                && let Some(logit) = logits.get_mut(index)
+                && logit.is_finite()
+            {
+                let biased = *logit + self.bias;
+                if biased.is_finite() && biased != *logit {
+                    *logit = biased;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+/// A bare first piece must start at a text boundary, not inside an unrelated
+/// word that happens to share its suffix. Space-prefixed tokens carry their
+/// own boundary. Timestamp/control tokens break the match and reset origin.
+fn vocabulary_prefix_boundary(tokenizer: &Tokenizer, tokens: &[i32], start: usize) -> bool {
+    if tokenizer
+        .token_bytes(tokens[start])
+        .is_some_and(|bytes| bytes.first().is_some_and(u8::is_ascii_whitespace))
+        || start == 0
+    {
+        return true;
+    }
+    let previous = tokens[start - 1];
+    if tokenizer.is_special(previous) {
+        return true;
+    }
+    tokenizer.token_bytes(previous).is_some_and(|bytes| {
+        bytes
+            .last()
+            .is_some_and(|byte| byte.is_ascii_whitespace() || byte.is_ascii_punctuation())
+            || std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| text.chars().next_back())
+                .is_some_and(char::is_whitespace)
+    })
+}
 
 /// Whisper tokenizer: raw-byte vocabulary plus the derived special-token map.
 ///
@@ -736,6 +1028,213 @@ mod tests {
             v.push(vec![b'.']);
         }
         v
+    }
+
+    fn vocabulary_tokenizer() -> Tokenizer {
+        let mut vocab = vec![
+            b" ".to_vec(),
+            b"ZB".to_vec(),
+            b"45".to_vec(),
+            b"KCE".to_vec(),
+            b" ZB".to_vec(),
+            b"MTR".to_vec(),
+            b" MTR".to_vec(),
+            b"-".to_vec(),
+            b"4482".to_vec(),
+            b"alpha".to_vec(),
+            b" alpha".to_vec(),
+            b"beta".to_vec(),
+            b" beta".to_vec(),
+            b"noise".to_vec(),
+            b" noise".to_vec(),
+            b"care".to_vec(),
+            b"free".to_vec(),
+            b"zer".to_vec(),
+            b" free".to_vec(),
+            b"caf".to_vec(),
+            vec![0xc3],
+            vec![0xa9],
+            b" caf".to_vec(),
+            b".".to_vec(),
+        ];
+        vocab.resize(51864, Vec::new());
+        Tokenizer::from_vocab(&hp(51864, 4), vocab)
+    }
+
+    fn vocabulary(phrases: &[&str], bias: f32) -> CustomVocabulary {
+        CustomVocabulary::new(
+            phrases.iter().map(|text| (*text).to_owned()).collect(),
+            bias,
+        )
+        .expect("valid vocabulary")
+    }
+
+    #[test]
+    fn custom_vocabulary_validation_is_bounded_and_rejects_controls_before_trimming() {
+        for bias in [-0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 5.01] {
+            assert!(CustomVocabulary::new(vec!["ZB45KCE".into()], bias).is_err());
+        }
+        for phrases in [
+            Vec::new(),
+            vec![String::new()],
+            vec!["   ".into()],
+            vec!["\tZB45KCE".into()],
+            vec!["ZB45KCE\n".into()],
+            vec!["ZB\0KCE".into()],
+            vec!["x".repeat(CustomVocabulary::MAX_PHRASE_BYTES + 1)],
+            vec!["x".into(); CustomVocabulary::MAX_PHRASES + 1],
+            vec!["x".repeat(CustomVocabulary::MAX_PHRASE_BYTES); 257],
+        ] {
+            assert!(CustomVocabulary::new(phrases, 2.0).is_err());
+        }
+        assert!(CustomVocabulary::new(vec!["x".into()], CustomVocabulary::MAX_BIAS).is_ok());
+        assert_eq!(vocabulary(&["x"], -0.0), vocabulary(&["x"], 0.0));
+    }
+
+    #[test]
+    fn custom_vocabulary_serde_and_cache_identity_are_canonical() {
+        let first = vocabulary(&[" ZB45KCE ", "MTR-4482", "ZB45KCE"], 0.125);
+        let reordered = vocabulary(&["MTR-4482", "ZB45KCE"], 0.125);
+        assert_eq!(first, reordered);
+        assert_eq!(first.phrases(), &["MTR-4482", "ZB45KCE"]);
+        let encoded = serde_json::to_value(&first).unwrap();
+        assert_eq!(encoded["bias"], 0.125);
+        assert_eq!(
+            serde_json::from_value::<CustomVocabulary>(encoded).unwrap(),
+            first
+        );
+        let defaulted: CustomVocabulary =
+            serde_json::from_str(r#"{"phrases":["ZB45KCE"]}"#).unwrap();
+        assert_eq!(defaulted.bias(), CustomVocabulary::DEFAULT_BIAS);
+        assert!(
+            serde_json::from_str::<CustomVocabulary>(r#"{"phrases":["ZB45KCE"],"strength":2}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<CustomVocabulary>(r#"{"phrases":["ZB45KCE"],"bias":6}"#)
+                .is_err()
+        );
+        assert!(!format!("{first:?}").contains("ZB45KCE"));
+        let identities: HashSet<_> = [first, reordered, vocabulary(&["MTR-4482", "ZB45KCE"], 0.25)]
+            .into_iter()
+            .collect();
+        assert_eq!(identities.len(), 2);
+    }
+
+    #[test]
+    fn custom_vocabulary_compilation_rejects_lossy_tokenization_and_checks_cancellation() {
+        let tk = vocabulary_tokenizer();
+        assert!(
+            vocabulary(&["ZB45KCE💡"], 2.0)
+                .compile(&tk, &|| Ok(()))
+                .is_err()
+        );
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let config = vocabulary(&["MTR-4482", "ZB45KCE"], 2.0);
+        let result = config.compile(&tk, &|| {
+            if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                Err(FwError::Cancelled("stop vocabulary compilation".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(FwError::Cancelled(_))));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn custom_vocabulary_bias_requires_an_emitted_text_prefix() {
+        let tk = vocabulary_tokenizer();
+        let trie = vocabulary(&["ZB45KCE", "carefreezer", "noise"], 2.0)
+            .compile(&tk, &|| Ok(()))
+            .unwrap();
+        for history in [
+            vec![],
+            vec![0],
+            vec![13],
+            vec![tk.sot_prev],
+            vec![4, tk.timestamp_begin],
+        ] {
+            let mut logits = vec![0.0; tk.vocab_size() as usize];
+            assert!(
+                !trie.apply(&tk, &history, &mut logits),
+                "history {history:?}"
+            );
+            assert!(
+                logits
+                    .iter()
+                    .all(|value| value.to_bits() == 0.0f32.to_bits())
+            );
+        }
+        for prefix in [vec![1], vec![4], vec![tk.timestamp_begin, 1]] {
+            let mut logits = vec![0.0; tk.vocab_size() as usize];
+            assert!(trie.apply(&tk, &prefix, &mut logits));
+            assert_eq!(logits[2], 2.0);
+            assert_eq!(logits[3], 0.0);
+            assert_eq!(logits[tk.eot as usize], 0.0);
+        }
+        let mut logits = vec![0.0; tk.vocab_size() as usize];
+        assert!(trie.apply(&tk, &[4, 2], &mut logits));
+        assert_eq!(logits[3], 2.0);
+        let mut completed = vec![0.0; logits.len()];
+        assert!(!trie.apply(&tk, &[4, 2, 3], &mut completed));
+    }
+
+    #[test]
+    fn custom_vocabulary_does_not_match_inside_an_unrelated_word() {
+        let tk = vocabulary_tokenizer();
+        let trie = vocabulary(&["freezer"], 2.0)
+            .compile(&tk, &|| Ok(()))
+            .unwrap();
+        let mut logits = vec![0.0; tk.vocab_size() as usize];
+        assert!(!trie.apply(&tk, &[15, 16], &mut logits)); // "carefree", not "free" at a boundary
+        assert!(trie.apply(&tk, &[15, 18], &mut logits)); // "care free"
+        assert_eq!(logits[17], 2.0);
+        let mut after_punctuation = vec![0.0; logits.len()];
+        assert!(trie.apply(&tk, &[23, 16], &mut after_punctuation));
+        assert_eq!(after_punctuation[17], 2.0);
+    }
+
+    #[test]
+    fn custom_vocabulary_overlap_and_duplicate_phrases_never_stack_bias() {
+        let tk = vocabulary_tokenizer();
+        let trie = vocabulary(&["alpha beta", "alpha alpha beta", "alpha beta"], 2.0)
+            .compile(&tk, &|| Ok(()))
+            .unwrap();
+        let mut logits = vec![0.0; tk.vocab_size() as usize];
+        assert!(trie.apply(&tk, &[10, 10], &mut logits));
+        assert_eq!(
+            logits[12], 2.0,
+            "two overlapping prefixes still add only one bonus"
+        );
+        let mut completed = vec![0.0; logits.len()];
+        assert!(!trie.apply(&tk, &[10, 10, 12], &mut completed));
+    }
+
+    #[test]
+    fn custom_vocabulary_handles_utf8_fragments_and_never_revives_masked_logits() {
+        let tk = vocabulary_tokenizer();
+        let trie = vocabulary(&["café"], 2.0).compile(&tk, &|| Ok(())).unwrap();
+        assert_eq!(tk.encode(" café"), vec![22, 20, 21]);
+        let mut logits = vec![0.0; tk.vocab_size() as usize];
+        assert!(trie.apply(&tk, &[22, 20], &mut logits));
+        assert_eq!(logits[21], 2.0);
+        for blocked in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
+            let mut masked = vec![0.0; logits.len()];
+            masked[21] = blocked;
+            assert!(!trie.apply(&tk, &[22, 20], &mut masked));
+            assert_eq!(masked[21].to_bits(), blocked.to_bits());
+        }
+        let zero = vocabulary(&["café"], 0.0).compile(&tk, &|| Ok(())).unwrap();
+        let before: Vec<_> = logits.iter().map(|value| value.to_bits()).collect();
+        assert!(!zero.apply(&tk, &[22, 20], &mut logits));
+        assert_eq!(
+            logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            before
+        );
     }
 
     #[test]

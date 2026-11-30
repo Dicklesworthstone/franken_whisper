@@ -1211,12 +1211,173 @@ pub enum StdinFormatArg {
     F32le,
 }
 
+/// Shared vocabulary controls for batch transcription and live sessions.
+#[derive(Clone, Default, Args)]
+pub struct CustomVocabularyArgs {
+    /// Domain phrases as comma-separated text or an existing UTF-8 file.
+    /// Use @FILE to require a file; files accept commas or one phrase per line.
+    /// Quoted CSV fields may contain commas. Parsed phrases are persisted with
+    /// the request unless persistence is disabled; the source path is not retained.
+    #[arg(long, value_name = "FILE_OR_CSV")]
+    pub custom_vocab: Option<String>,
+
+    /// Bounded native logit bias (0..=5; default 2) for an already matched
+    /// phrase continuation. Does not consume prompt context.
+    #[arg(long, requires = "custom_vocab", allow_hyphen_values = true)]
+    pub custom_vocab_bias: Option<f32>,
+}
+
+impl fmt::Debug for CustomVocabularyArgs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CustomVocabularyArgs")
+            .field(
+                "custom_vocab",
+                &self.custom_vocab.as_ref().map(|_| "<redacted>"),
+            )
+            .field("custom_vocab_bias", &self.custom_vocab_bias)
+            .finish()
+    }
+}
+
+impl CustomVocabularyArgs {
+    fn resolve(&self) -> FwResult<Option<crate::native_engine::tokenizer::CustomVocabulary>> {
+        use crate::native_engine::tokenizer::CustomVocabulary;
+        let Some(spec) = self.custom_vocab.as_deref() else {
+            if self.custom_vocab_bias.is_some() {
+                return Err(FwError::InvalidRequest(
+                    "--custom-vocab-bias requires --custom-vocab".to_owned(),
+                ));
+            }
+            return Ok(None);
+        };
+        let text = if let Some(path) = spec.strip_prefix('@') {
+            read_custom_vocabulary_file(Path::new(path))?
+        } else if Path::new(spec).is_file() {
+            read_custom_vocabulary_file(Path::new(spec))?
+        } else {
+            spec.to_owned()
+        };
+        let phrases = parse_custom_vocabulary_text(&text)?;
+        CustomVocabulary::new(
+            phrases,
+            self.custom_vocab_bias
+                .unwrap_or(CustomVocabulary::DEFAULT_BIAS),
+        )
+        .map(Some)
+    }
+}
+
+fn read_custom_vocabulary_file(path: &Path) -> FwResult<String> {
+    use crate::native_engine::tokenizer::CustomVocabulary;
+    let invalid_file = |error: std::io::Error| {
+        FwError::InvalidRequest(format!("cannot read custom vocabulary file: {error}"))
+    };
+    let metadata = std::fs::metadata(path).map_err(invalid_file)?;
+    if !metadata.is_file() {
+        return Err(FwError::InvalidRequest(
+            "custom vocabulary file must be a regular UTF-8 file".to_owned(),
+        ));
+    }
+    if metadata.len() > CustomVocabulary::MAX_TOTAL_BYTES as u64 {
+        return Err(FwError::InvalidRequest(
+            "custom vocabulary input exceeds 64 KiB".to_owned(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(invalid_file)?
+        .take(CustomVocabulary::MAX_TOTAL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(invalid_file)?;
+    if bytes.len() > CustomVocabulary::MAX_TOTAL_BYTES {
+        return Err(FwError::InvalidRequest(
+            "custom vocabulary input exceeds 64 KiB".to_owned(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        FwError::InvalidRequest("custom vocabulary file must contain valid UTF-8".to_owned())
+    })
+}
+
+/// Parse a bounded comma/newline list with ordinary CSV quote escaping.
+fn parse_custom_vocabulary_text(text: &str) -> FwResult<Vec<String>> {
+    use crate::native_engine::tokenizer::CustomVocabulary;
+    if text.len() > CustomVocabulary::MAX_TOTAL_BYTES {
+        return Err(FwError::InvalidRequest(
+            "custom vocabulary input exceeds 64 KiB".to_owned(),
+        ));
+    }
+    let mut phrases = Vec::new();
+    let mut phrase = String::new();
+    let mut quoted = false;
+    let mut after_quote = false;
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    let finish = |phrases: &mut Vec<String>, phrase: &mut String| -> FwResult<()> {
+        let value = phrase.trim();
+        if !value.is_empty() {
+            if phrases.len() >= CustomVocabulary::MAX_PHRASES {
+                return Err(FwError::InvalidRequest(
+                    "custom vocabulary contains more than 512 phrases".to_owned(),
+                ));
+            }
+            phrases.push(value.to_owned());
+        }
+        phrase.clear();
+        Ok(())
+    };
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    phrase.push('"');
+                } else {
+                    quoted = false;
+                    after_quote = true;
+                }
+            } else {
+                phrase.push(ch);
+            }
+        } else if matches!(ch, ',' | '\n' | '\r') {
+            finish(&mut phrases, &mut phrase)?;
+            after_quote = false;
+        } else if after_quote {
+            if !ch.is_whitespace() {
+                return Err(FwError::InvalidRequest(
+                    "custom vocabulary has text after a closing CSV quote".to_owned(),
+                ));
+            }
+        } else if ch == '"' {
+            if !phrase.trim().is_empty() {
+                return Err(FwError::InvalidRequest(
+                    "custom vocabulary CSV quotes must surround a complete phrase".to_owned(),
+                ));
+            }
+            phrase.clear();
+            quoted = true;
+        } else {
+            phrase.push(ch);
+        }
+    }
+    if quoted {
+        return Err(FwError::InvalidRequest(
+            "custom vocabulary contains an unterminated CSV quote".to_owned(),
+        ));
+    }
+    finish(&mut phrases, &mut phrase)?;
+    Ok(phrases)
+}
+
 /// Live listen session controls (bd-rt-listen-cmd-i48i). The consolidated
 /// flag list lives on the driver bead; `--quality-model`/confirm controls
 /// landed with bd-rt-confirm-lane-3okr; `--db` lands with the persistence
 /// bead (bd-rt-persist-a66y).
 #[derive(Debug, Args)]
 pub struct ListenArgs {
+    #[command(flatten)]
+    pub vocabulary: CustomVocabularyArgs,
+
     /// Audio source.
     #[arg(long, value_enum, default_value_t = ListenSourceArg::Mic)]
     pub source: ListenSourceArg,
@@ -1442,6 +1603,7 @@ impl ListenArgs {
         Ok(ListenConfig {
             source,
             fast_model: self.fast_model.clone(),
+            custom_vocab: self.vocabulary.resolve()?,
             language: self.language.clone(),
             step_ms: self.step_ms,
             buffer,
@@ -1542,6 +1704,9 @@ pub struct SyncImportArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct TranscribeArgs {
+    #[command(flatten)]
+    pub vocabulary: CustomVocabularyArgs,
+
     /// Path to input audio/video file. Repeat it to transcribe several files in
     /// one process (batch mode: the native model loads once).
     #[arg(long, value_name = "PATH")]
@@ -2496,6 +2661,7 @@ impl TranscribeArgs {
             threads: self.threads,
             processors: self.processors,
             no_gpu: self.no_gpu,
+            custom_vocab: self.vocabulary.resolve()?,
             prompt: self.prompt.take(),
             carry_initial_prompt: self.carry_initial_prompt,
             no_fallback: self.no_fallback,
@@ -2676,8 +2842,209 @@ impl TranscribeArgs {
 mod tests {
     use super::*;
 
+    #[test]
+    fn custom_vocabulary_parses_utf8_csv_and_newlines_without_changing_prompt_text() {
+        let args = CustomVocabularyArgs {
+            custom_vocab: Some(
+                "\u{feff} café ,\r\n\"ACME, Inc.\", \"say \"\"hi\"\"\" ,日本語,café,,\n".to_owned(),
+            ),
+            custom_vocab_bias: None,
+        };
+        let vocab = args.resolve().unwrap().unwrap();
+        assert_eq!(
+            vocab.phrases(),
+            &["ACME, Inc.", "café", "say \"hi\"", "日本語"]
+        );
+        assert_eq!(vocab.bias(), 2.0);
+        assert!(CustomVocabularyArgs::default().resolve().unwrap().is_none());
+        assert!(!format!("{args:?}").contains("ACME"));
+    }
+
+    #[test]
+    fn custom_vocabulary_rejects_malformed_or_unbounded_inputs() {
+        for text in [
+            "\"unfinished",
+            "\"complete\"extra",
+            "part\"quote",
+            "\"line\nbreak\"",
+            ", ,\n",
+        ] {
+            let args = CustomVocabularyArgs {
+                custom_vocab: Some(text.to_owned()),
+                custom_vocab_bias: None,
+            };
+            assert!(args.resolve().is_err(), "must reject {text:?}");
+        }
+        for text in [
+            "a".repeat(65_537),
+            vec!["a"; 513].join(","),
+            "a".repeat(257),
+        ] {
+            let args = CustomVocabularyArgs {
+                custom_vocab: Some(text),
+                custom_vocab_bias: None,
+            };
+            assert!(args.resolve().is_err());
+        }
+    }
+
+    #[test]
+    fn custom_vocabulary_rejects_invalid_bias_even_without_clap() {
+        for bias in [-0.1, 5.01, f32::NAN, f32::INFINITY] {
+            let args = CustomVocabularyArgs {
+                custom_vocab: Some("Kubernetes".to_owned()),
+                custom_vocab_bias: Some(bias),
+            };
+            assert!(args.resolve().is_err());
+        }
+        assert!(
+            CustomVocabularyArgs {
+                custom_vocab: None,
+                custom_vocab_bias: Some(2.0),
+            }
+            .resolve()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn custom_vocabulary_clap_requires_phrases_and_accepts_explicit_bias() {
+        #[derive(Parser)]
+        struct VocabularyCli {
+            #[command(flatten)]
+            vocabulary: CustomVocabularyArgs,
+        }
+        assert!(VocabularyCli::try_parse_from(["fw", "--custom-vocab-bias", "2"]).is_err());
+        let args = VocabularyCli::try_parse_from([
+            "fw",
+            "--custom-vocab",
+            "Kubernetes,café",
+            "--custom-vocab-bias",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(args.vocabulary.resolve().unwrap().unwrap().bias(), 0.0);
+        let args = VocabularyCli::try_parse_from([
+            "fw",
+            "--custom-vocab",
+            "Kubernetes",
+            "--custom-vocab-bias",
+            "-1",
+        ])
+        .unwrap();
+        assert!(args.vocabulary.resolve().is_err());
+    }
+
+    #[test]
+    fn custom_vocabulary_files_are_bounded_utf8_and_source_paths_are_not_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE-vocabulary.txt");
+        std::fs::write(&path, "café\nKubernetes\n").unwrap();
+        for spec in [path.display().to_string(), format!("@{}", path.display())] {
+            let vocab = CustomVocabularyArgs {
+                custom_vocab: Some(spec),
+                custom_vocab_bias: None,
+            }
+            .resolve()
+            .unwrap()
+            .unwrap();
+            assert_eq!(vocab.phrases(), &["Kubernetes", "café"]);
+            let json = serde_json::to_string(&vocab).unwrap();
+            assert!(!json.contains("PRIVATE"));
+            assert!(json.contains("café"));
+        }
+        for bytes in [vec![0xff], vec![b'a'; 65_537]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(read_custom_vocabulary_file(&path).is_err());
+        }
+        assert!(read_custom_vocabulary_file(dir.path()).is_err());
+        assert!(
+            CustomVocabularyArgs {
+                custom_vocab: Some(format!("@{}", dir.path().join("missing.txt").display())),
+                custom_vocab_bias: None,
+            }
+            .resolve()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn custom_vocabulary_batch_snapshots_the_file_without_spending_prompt_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vocab.txt");
+        std::fs::write(&path, "Kubernetes,café").unwrap();
+        let mut args = minimal_args();
+        args.input = vec![PathBuf::from("first.wav"), PathBuf::from("second.wav")];
+        args.prompt = Some("previous transcript".to_owned());
+        args.vocabulary.custom_vocab = Some(format!("@{}", path.display()));
+        let batch = args.into_batch().unwrap();
+        std::fs::write(&path, "changed").unwrap();
+        for input in &batch.inputs {
+            let request = batch.request_for(input);
+            assert_eq!(
+                request.backend_params.prompt.as_deref(),
+                Some("previous transcript")
+            );
+            assert_eq!(
+                request.backend_params.custom_vocab.unwrap().phrases(),
+                &["Kubernetes", "café"]
+            );
+        }
+    }
+
+    #[test]
+    fn custom_vocabulary_reaches_transcribe_robot_and_tui_configuration() {
+        let cli = Cli::try_parse_from([
+            "fw",
+            "transcribe",
+            "--input",
+            "test.wav",
+            "--custom-vocab",
+            "Kubernetes,café",
+            "--custom-vocab-bias",
+            "3",
+        ])
+        .unwrap();
+        let Command::Transcribe(args) = cli.command else {
+            panic!("expected transcribe")
+        };
+        let expected = args
+            .into_request()
+            .unwrap()
+            .backend_params
+            .custom_vocab
+            .unwrap();
+        assert_eq!(expected.bias(), 3.0);
+        for surface in ["robot", "tui"] {
+            let cli = Cli::try_parse_from([
+                "fw",
+                surface,
+                "listen",
+                "--custom-vocab",
+                "Kubernetes,café",
+                "--custom-vocab-bias",
+                "3",
+            ])
+            .unwrap();
+            let args = match cli.command {
+                Command::Robot {
+                    command: RobotCommand::Listen(args),
+                }
+                | Command::Tui {
+                    command: TuiCommand::Listen(args),
+                } => args,
+                _ => panic!("expected live listen"),
+            };
+            assert_eq!(
+                args.to_listen_config().unwrap().custom_vocab,
+                Some(expected.clone())
+            );
+        }
+    }
+
     fn minimal_args() -> TranscribeArgs {
         TranscribeArgs {
+            vocabulary: CustomVocabularyArgs::default(),
             input: vec![PathBuf::from("test.wav")],
             inputs_from: None,
             stdin: false,
