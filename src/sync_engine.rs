@@ -775,7 +775,8 @@ const DELETED_RUNS_STEM: &str = "deleted_runs";
 /// An incremental snapshot carries only changed aggregates, so a run's absence
 /// from it never implies deletion. A run whose newest database mutation is its
 /// own deletion is instead published as a [`DeletedRunRecord`] in
-/// `deleted_runs.jsonl`, and an importer removes exactly the listed aggregates.
+/// `deleted_runs.jsonl`. Import removes listed aggregates only under an explicit
+/// overwrite policy; `Reject` and `Skip` preserve existing target runs.
 /// Archives without this entry delete nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletedRunsChannel {
@@ -1827,12 +1828,14 @@ fn load_deleted_runs_channel(
     Ok(records)
 }
 
-/// Remove the run aggregates the archive explicitly lists as deleted.
+/// Remove run aggregates only with an explicit overwrite policy.
 ///
-/// A run listed as deleted cannot also be carried by the same snapshot. Under
-/// [`ConflictPolicy::Skip`] an existing target run is preserved and reported as
-/// a conflict; every other policy mirrors the source deletion. Runs absent from
-/// the target are already in the deleted state.
+/// A v1 tombstone carries no prior aggregate hash with which to verify the
+/// target. An existing run could have diverged or been recreated since the
+/// source deletion, so Reject and Skip preserve it as a conflict. Reject's
+/// caller rolls back the complete import; Skip imports other rows. A run
+/// absent from the target is already deleted and remains a no-op for every
+/// policy.
 fn apply_deleted_runs(
     connection: &Connection,
     deleted_runs: &[DeletedRunRecord],
@@ -1856,12 +1859,16 @@ fn apply_deleted_runs(
         if !exists {
             continue;
         }
-        if conflict_policy == ConflictPolicy::Skip {
+        if matches!(conflict_policy, ConflictPolicy::Reject | ConflictPolicy::Skip) {
+            let reason = if conflict_policy == ConflictPolicy::Reject {
+                "run deleted at source; target content cannot be verified from a v1 tombstone; use overwrite or overwrite-strict to authorize deletion"
+            } else {
+                "run deleted at source; existing target run preserved by skip policy"
+            };
             conflicts.push(SyncConflict {
                 table: "runs".to_owned(),
                 key: record.run_id.clone(),
-                reason: "run deleted at source; existing target run preserved by skip policy"
-                    .to_owned(),
+                reason: reason.to_owned(),
             });
             continue;
         }
@@ -14829,8 +14836,13 @@ mod tests {
             serde_json::from_str(records.trim()).expect("one tombstone record");
         assert_eq!(record.run_id, "run-gone");
 
-        let imported =
-            import(&target, &second, &target_state, ConflictPolicy::Reject).expect("import 2");
+        let imported = import(
+            &target,
+            &second,
+            &target_state,
+            ConflictPolicy::OverwriteStrict,
+        )
+        .expect("explicitly authorize source deletion");
         assert_eq!(imported.runs_deleted, 1);
         assert_eq!(run_ids_in(&target), ["run-keep"]);
         let target_store = RunStore::open(&target).expect("target");
@@ -14906,6 +14918,188 @@ mod tests {
         assert_eq!(imported.conflicts.len(), 1);
         assert_eq!(imported.conflicts[0].key, "run-gone");
         assert_eq!(run_ids_in(&target), ["run-gone"]);
+    }
+
+    #[test]
+    fn deleted_run_import_respects_every_conflict_policy() {
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite3");
+        let store = RunStore::open(&source).expect("source");
+        store
+            .persist_report(&fixture_report("run-gone", &source))
+            .expect("persist source");
+        drop(store);
+        delete_run_aggregate(&source, "run-gone");
+        let archive = dir.path().join("deleted");
+        let manifest = export_incremental(&source, &archive, &dir.path().join("source-state"))
+            .expect("export deletion");
+        assert_eq!(manifest.deleted_runs.expect("deleted channel").count, 1);
+
+        for policy in [
+            ConflictPolicy::Reject,
+            ConflictPolicy::Skip,
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::OverwriteStrict,
+        ] {
+            for target_exists in [false, true] {
+                let target = dir
+                    .path()
+                    .join(format!("target-{policy:?}-{target_exists}.sqlite3"));
+                if target_exists {
+                    let store = RunStore::open(&target).expect("target");
+                    let mut local = fixture_report("run-gone", &target);
+                    local.result.raw_output = json!({"newer_local_revision": true});
+                    store
+                        .persist_report(&local)
+                        .expect("persist local aggregate");
+                }
+                let result = crate::sync::import(
+                    &target,
+                    &archive,
+                    &dir.path().join("target-state"),
+                    policy,
+                );
+                let preserves = target_exists
+                    && matches!(policy, ConflictPolicy::Reject | ConflictPolicy::Skip);
+                if target_exists && policy == ConflictPolicy::Reject {
+                    let error = result.expect_err("v1 tombstones cannot verify target content");
+                    assert!(error.to_string().contains("import rejected"), "{error}");
+                } else {
+                    let imported = result.expect("authorized deletion or absent target");
+                    assert_eq!(imported.runs_deleted, u64::from(target_exists && !preserves));
+                    assert_eq!(imported.conflicts.len(), usize::from(preserves));
+                    if preserves {
+                        assert_eq!(imported.conflicts[0].key, "run-gone");
+                    }
+                }
+                let store = RunStore::open(&target).expect("reopen target");
+                let run = store.load_run_details("run-gone").expect("load target run");
+                assert_eq!(run.is_some(), preserves, "policy={policy:?}");
+                if let Some(run) = run {
+                    assert_eq!(run.segments.len(), 2);
+                    assert_eq!(run.events.len(), 2);
+                    let rows = store
+                        .connection()
+                        .query("SELECT result_json FROM runs WHERE id = 'run-gone'")
+                        .expect("retained result");
+                    let result: serde_json::Value =
+                        serde_json::from_str(&value_to_string_sqlite(rows[0].get(0)))
+                            .expect("result JSON");
+                    assert_eq!(result["raw_output"]["newer_local_revision"], true);
+                } else {
+                    let connection = store.connection();
+                    for table in ["runs", "segments", "events"] {
+                        assert!(
+                            connection
+                                .query(&format!("SELECT * FROM {table}"))
+                                .expect("no orphan rows")
+                                .is_empty()
+                        );
+                    }
+                }
+                drop(store);
+                if !preserves {
+                    let replay = crate::sync::import(
+                        &target,
+                        &archive,
+                        &dir.path().join("target-state"),
+                        ConflictPolicy::Reject,
+                    )
+                    .expect("already-deleted run is a no-op on an existing database");
+                    assert_eq!(replay.runs_deleted, 0);
+                    assert!(replay.conflicts.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_tombstone_rolls_back_other_imports_and_all_target_state() {
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite3");
+        let store = RunStore::open(&source).expect("source");
+        store
+            .persist_report(&fixture_report("run-gone", &source))
+            .expect("persist source");
+        store
+            .persist_report(&fixture_report("run-new", &source))
+            .expect("persist new run");
+        drop(store);
+        delete_run_aggregate(&source, "run-gone");
+        let archive = dir.path().join("delta");
+        export_incremental(&source, &archive, &dir.path().join("source-state"))
+            .expect("export mixed live and deleted delta");
+
+        let target = dir.path().join("target.sqlite3");
+        let store = RunStore::open(&target).expect("target");
+        let mut local = fixture_report("run-gone", &target);
+        local.result.raw_output = json!({"newer_local_revision": true});
+        attach_fixture_diarization(&mut local);
+        store
+            .persist_report(&local)
+            .expect("persist local diarized aggregate");
+        drop(store);
+        let snapshot = || {
+            let connection = Connection::open(target.display().to_string()).expect("snapshot DB");
+            [
+                ("runs", "id"),
+                ("segments", "run_id, idx"),
+                ("events", "run_id, seq"),
+                ("diarization_reports", "run_id"),
+                ("diarization_turns", "run_id, idx"),
+                ("speaker_hints", "run_id, idx"),
+                ("speaker_profile_summaries", "run_id, idx"),
+                ("sync_run_mutations", "run_id"),
+                ("_meta", "key"),
+            ]
+            .into_iter()
+            .map(|(table, order)| {
+                let width = connection
+                    .query(&format!("PRAGMA table_info({table});"))
+                    .expect("table columns")
+                    .len();
+                assert!(width > 0);
+                connection
+                    .query(&format!("SELECT * FROM {table} ORDER BY {order};"))
+                    .expect("snapshot rows")
+                    .iter()
+                    .map(|row| {
+                        (0..width)
+                            .map(|column| row.get(column).expect("column").clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+        };
+        let before = snapshot();
+        assert!(
+            before.iter().all(|rows| !rows.is_empty()),
+            "seed every canonical, derived and authority table checked below"
+        );
+        let error = crate::sync::import(
+            &target,
+            &archive,
+            &dir.path().join("target-state"),
+            ConflictPolicy::Reject,
+        )
+        .expect_err("the destructive tombstone is a conflict");
+        assert!(error.to_string().contains("import rejected"), "{error}");
+        assert_eq!(
+            snapshot(),
+            before,
+            "roll back runs, children, indexes and mutation authority"
+        );
+        assert_eq!(run_ids_in(&target), ["run-gone"]);
+        let conflicts: Vec<SyncConflict> =
+            fs::read_to_string(archive.join("sync_conflicts.jsonl"))
+                .expect("conflict artifact")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("conflict JSON"))
+                .collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].key, "run-gone");
+        assert!(conflicts[0].reason.contains("overwrite"));
     }
 
     #[test]

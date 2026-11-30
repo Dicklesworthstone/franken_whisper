@@ -2281,7 +2281,31 @@ fn sync_cli_incremental_gzip_export_import_and_validate() {
         "--state-root",
         &path(&target_state),
     ]);
-    assert!(ok, "tombstone import failed: {stdout}{stderr}");
+    assert!(!ok, "default import must reject an unverifiable deletion");
+    assert!(stderr.contains("import rejected"), "{stdout}{stderr}");
+    let preserved = RunStore::open(&target_db).expect("target after rejection");
+    assert_eq!(preserved.list_recent_runs(0).expect("preserved runs").len(), 2);
+    assert!(
+        preserved
+            .load_run_details("cli-gone")
+            .expect("preserved aggregate")
+            .is_some()
+    );
+    drop(preserved);
+
+    let (ok, stdout, stderr) = fw(&[
+        "sync",
+        "import-jsonl",
+        "--db",
+        &path(&target_db),
+        "--input",
+        &path(&inc2),
+        "--state-root",
+        &path(&target_state),
+        "--conflict-policy",
+        "overwrite-strict",
+    ]);
+    assert!(ok, "authorized tombstone import failed: {stdout}{stderr}");
     let result: serde_json::Value = serde_json::from_str(&stdout).expect("import json");
     assert_eq!(result["runs_deleted"], 1);
     let remaining: Vec<String> = RunStore::open(&target_db)

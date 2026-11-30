@@ -111,11 +111,19 @@ from a partial snapshot never implies deletion, and a stray undeclared
 `deleted_runs.jsonl` is ignored. A declared channel fails closed on an unknown
 format version, a non-canonical file name, a missing file, a checksum or count
 mismatch, a malformed or duplicate record, or a run that the same archive both
-carries and deletes. Inside the import transaction each listed run that exists
-in the target is removed with its segments and events (derived diarization
-rows are rebuilt from the surviving canonical runs). Under `skip`, an existing
-target run is preserved and reported as a conflict instead. The import result
-reports `runs_deleted`.
+carries and deletes. A v1 tombstone identifies a deleted run but has no prior
+aggregate hash with which to verify the target's content. A local run may have
+changed or been recreated since that source deletion. Under the default
+`reject` policy, a tombstone targeting an existing run is therefore a conflict
+and the entire import is rolled back, including unrelated rows from the same
+archive. Under `skip`, the target run is preserved and reported as a conflict
+while other rows can be imported.
+
+Use `overwrite` or `overwrite-strict` explicitly to apply source deletions.
+Inside the import transaction each listed existing run is then removed with its
+segments and events; derived diarization rows are rebuilt from the surviving
+canonical runs. A run already absent from the target is a no-op under every
+policy. The import result reports `runs_deleted`.
 
 ### Import (`jsonl -> db`)
 1. Acquire lock.

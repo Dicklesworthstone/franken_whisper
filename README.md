@@ -1636,7 +1636,9 @@ franken_whisper sync import-jsonl --input ./snapshot \
 franken_whisper sync validate-jsonl --input ./snapshot [--db <PATH>]
 ```
 
-An export produces `runs.jsonl`, `segments.jsonl`, `events.jsonl`, and `manifest.json` (with row counts and SHA-256 checksums over the uncompressed bytes). An incremental export also writes `deleted_runs.jsonl`, declared in the manifest, so runs deleted at the source are removed downstream; absence from a partial snapshot never implies deletion. Import of a full snapshot automatically runs `validate_sync()` after the row inserts and reports `validation_ok` plus per-table count comparison; for an incremental archive it reports `archive_mode: "incremental"`, `runs_deleted`, and skips the full-snapshot comparison (`validation_ok: null`).
+An export produces `runs.jsonl`, `segments.jsonl`, `events.jsonl`, and `manifest.json` (with row counts and SHA-256 checksums over the uncompressed bytes). An incremental export also writes `deleted_runs.jsonl`, declared in the manifest; absence from a partial snapshot never implies deletion. Applying a listed deletion to an existing target run requires `--conflict-policy overwrite` or `overwrite-strict`. The default `reject` policy rolls back the import because a v1 tombstone cannot verify whether the target was changed or recreated; `skip` preserves that run and reports a conflict. An already-absent run is a no-op under every policy.
+
+Import of a full snapshot automatically runs `validate_sync()` after the row inserts and reports `validation_ok` plus per-table count comparison; for an incremental archive it reports `archive_mode: "incremental"`, `runs_deleted`, and skips the full-snapshot comparison (`validation_ok: null`).
 
 ### `tty-audio`
 
