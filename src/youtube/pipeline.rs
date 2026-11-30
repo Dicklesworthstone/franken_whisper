@@ -601,6 +601,66 @@ pub(crate) fn run_with_info(
     finalize_run(events.as_ref(), outcome)
 }
 
+/// Keep a stable lock inode beside the manifest for the whole transaction,
+/// including downloads, rendering, cleanup, and every atomic manifest rename.
+/// Dropping the handle (or exiting the process) releases ownership.
+fn lock_output_directory(output_dir: &Path) -> FwResult<std::fs::File> {
+    let path = output_dir.join(".fw_youtube_manifest.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(&path)?;
+    let opened = file.metadata()?;
+    let named = std::fs::symlink_metadata(&path)?;
+    if !opened.is_file() || !named.is_file() {
+        return Err(FwError::Storage(
+            "YouTube output lock must be a regular file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return Err(FwError::Storage(
+                "YouTube output lock changed while opening it".to_owned(),
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (opened.file_attributes() | named.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(FwError::Storage(
+                "YouTube output lock must not be a reparse point".to_owned(),
+            ));
+        }
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(FwError::Storage(format!(
+            "another YouTube run is using output directory {}",
+            output_dir.display()
+        ))),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 fn run_with_info_body(
     opts: &YoutubeRunOptions,
     info: &YtdlpInfo,
@@ -608,6 +668,7 @@ fn run_with_info_body(
     events: &std::sync::Arc<YoutubeEventEmitter>,
 ) -> FwResult<YoutubeRunSummary> {
     std::fs::create_dir_all(&opts.output_dir).map_err(FwError::Io)?;
+    let _output_lock = lock_output_directory(&opts.output_dir)?;
     let audio_dir = opts.output_dir.join("audio");
     std::fs::create_dir_all(&audio_dir).map_err(FwError::Io)?;
     let manifest_path = opts.output_dir.join(MANIFEST_NAME);
@@ -2518,6 +2579,31 @@ https://youtu.be/ccccccccccc
     fn seed_transcript_outputs(paths: &OutputPaths) {
         std::fs::write(&paths.md, b"# transcript").expect("write Markdown");
         std::fs::write(&paths.json, b"{}").expect("write JSON");
+    }
+
+    #[test]
+    fn concurrent_runs_cannot_modify_the_same_output_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = lock_output_directory(dir.path()).expect("first writer");
+        let (opts, events) = capturing_opts(vec![vr("locked00001").url], dir.path());
+        let error = run_with_info(&opts, &stub_info()).expect_err("contending run");
+        assert!(
+            matches!(error, FwError::Storage(message) if message.contains("another YouTube run"))
+        );
+        assert!(!dir.path().join(MANIFEST_NAME).exists());
+        assert_eq!(
+            parse_events(&events)
+                .iter()
+                .map(|event| event["event"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["youtube.run_start", "youtube.run_complete"]
+        );
+
+        let independent_dir = tempfile::tempdir().expect("independent directory");
+        let _independent =
+            lock_output_directory(independent_dir.path()).expect("independent writer");
+        drop(first);
+        let _next = lock_output_directory(dir.path()).expect("lock released for next run");
     }
 
     #[test]
