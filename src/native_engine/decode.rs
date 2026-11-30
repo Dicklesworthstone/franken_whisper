@@ -695,7 +695,10 @@ impl TranscriptionCache {
 // ---------------------------------------------------------------------------
 
 /// Configuration the logit filter needs that does not change per step.
+#[derive(Clone, Copy)]
 struct FilterConfig {
+    /// Maximum seek advance and timestamp span for this encoder pass.
+    window_cs: i64,
     /// Suppress the leading blank (`" "`) + `eot` on the first step
     /// (whisper.cpp 6217-6222). `space_token` is the id of the `" "` token, if
     /// present in the vocab.
@@ -717,6 +720,23 @@ struct FilterConfig {
     /// disables the filter (matching upstream's `params.max_tokens > 0` guard).
     /// Inert in no-timestamps mode (the `!params.no_timestamps` guard).
     max_tokens: Option<usize>,
+}
+
+impl FilterConfig {
+    fn for_window(self, mel_frames: usize, real_frames: usize) -> Self {
+        // Only a fixed encoder context can cut through real audio. Trimming
+        // zero padding alone keeps the historical end-of-window semantics.
+        let window_cs = if mel_frames < real_frames {
+            mel_frames as i64
+        } else {
+            CHUNK_CS
+        };
+        Self { window_cs, ..self }
+    }
+
+    fn reached_window_end(self, delta_cs: i64, covers_audio_end: bool) -> bool {
+        covers_audio_end || (self.window_cs < CHUNK_CS && delta_cs >= self.window_cs)
+    }
 }
 
 /// Apply whisper's logit-filter suite IN ORDER and return the (mutated) logits
@@ -821,6 +841,15 @@ fn process_logits(
     if is_initial && let Some(tid0) = cfg.max_initial_tid {
         for i in (beg + tid0 + 1)..(n as i32) {
             set(&mut logits, i);
+        }
+    }
+
+    // Fixed contexts keep absolute 20 ms timestamp steps. Suppress times the
+    // encoder never observed before summing timestamp probability mass.
+    if cfg.window_cs < CHUNK_CS {
+        let first_unheard = (beg + (cfg.window_cs / 2) as i32 + 1) as usize;
+        if let Some(unheard) = logits.get_mut(first_unheard..) {
+            unheard.fill(f32::NEG_INFINITY);
         }
     }
 
@@ -1383,7 +1412,7 @@ fn beam_decode_window(
         plogs: Vec::new(),
         sum_logprob: 0.0,
         has_ts: false,
-        seek_delta_cs: CHUNK_CS,
+        seek_delta_cs: cfg.window_cs,
         result_len: 0,
         next_logits: prefill_logits,
     }];
@@ -1453,7 +1482,7 @@ fn beam_decode_window(
 
             let budget_reached = user_max_tokens.is_some_and(|mt| i >= mt);
             let covers_audio_end = seek_cs + seek_delta_cs + DELTA_MIN >= seek_end_cs;
-            let reached_end = has_ts && covers_audio_end;
+            let reached_end = has_ts && cfg.reached_window_end(seek_delta_cs, covers_audio_end);
             let terminate = bail || tok == tk.eot || budget_reached || reached_end;
 
             if terminate {
@@ -3062,6 +3091,7 @@ fn transcribe_samples_uncached(
 
     let cfg = FilterConfig {
         suppress_blank: true,
+        window_cs: CHUNK_CS,
         space_token,
         suppress_nst: params.suppress_nst, // whisper.cpp default false (5970); honor --suppress-nst.
         no_timestamps: !params.timestamps,
@@ -3322,6 +3352,7 @@ fn transcribe_samples_uncached(
                 .min(FRAMES_PER_CHUNK);
             let enc_ctx = resolve_window_enc_ctx(params, real_frames, seek_cs == 0, tail_truncate);
             let mel_frames = enc_ctx * 2;
+            let cfg = cfg.for_window(mel_frames, real_frames);
             if mel_frames < FRAMES_PER_CHUNK {
                 tracing::debug!(
                     target: "franken_whisper::native_engine::decode",
@@ -3516,7 +3547,7 @@ fn transcribe_samples_uncached(
                 let mut decoded: Vec<i32> = Vec::new();
                 let mut plogs: Vec<f32> = Vec::new();
                 let mut has_ts = false;
-                let mut seek_delta_cs = CHUNK_CS; // default: advance full window.
+                let mut seek_delta_cs = cfg.window_cs;
                 let mut result_len = 0usize;
                 let mut step_logits = prefill_logits;
                 // Deterministic per-(window, rung, candidate) sampling stream
@@ -3574,7 +3605,8 @@ fn transcribe_samples_uncached(
                     // the window completes here with `decoded.len() == mt + 1`.
                     let budget_reached = user_max_tokens.is_some_and(|mt| i >= mt);
                     let covers_audio_end = seek_cs + seek_delta_cs + DELTA_MIN >= seek_end_cs;
-                    let reached_end = has_ts && covers_audio_end;
+                    let reached_end =
+                        has_ts && cfg.reached_window_end(seek_delta_cs, covers_audio_end);
                     if tok == tk.eot || budget_reached || reached_end {
                         if result_len == 0 && params.timestamps {
                             // Retain an end-covering unclosed transcript only when
@@ -3798,7 +3830,7 @@ fn transcribe_samples_uncached(
             // `RunReport.warnings` / robot output, not only stderr.
             // Transcript-unchanged ⇒ byte-exact.
             if result_len == 0 && !is_no_speech && seek_cs > 0 {
-                let dropped_end_cs = (seek_cs + CHUNK_CS).min(seek_end_cs);
+                let dropped_end_cs = (seek_cs + cfg.window_cs).min(seek_end_cs);
                 dropped_windows.push(DroppedWindow {
                     start_sec: seek_cs as f64 / 100.0,
                     end_sec: dropped_end_cs as f64 / 100.0,
@@ -3813,7 +3845,8 @@ fn transcribe_samples_uncached(
                     no_speech_prob,
                     avg_logprob,
                     prompt_reset_retried = was_prompt_reset_retry,
-                    "long-form window closed no timestamp — ~30 s of audio dropped \
+                    dropped_seconds = (dropped_end_cs - seek_cs) as f64 / 100.0,
+                    "long-form window closed no timestamp — audio dropped \
                      (prompt-reset retry is default-on via FW_RETRY_FAILED_WINDOW; \
                       set FW_TEMP_FALLBACK=1 for sampling-ladder recovery; see bd-r0qd)"
                 );
@@ -3849,7 +3882,7 @@ fn transcribe_samples_uncached(
                 user_max_tokens,
             );
             let seek_advance_cs = if single_ts_ending {
-                (seek_end_cs - seek_cs).min(CHUNK_CS)
+                (seek_end_cs - seek_cs).min(cfg.window_cs)
             } else {
                 seek_delta_cs
             };
@@ -4998,6 +5031,7 @@ mod tests {
             suppress_nst: false,
             no_timestamps: false,
             max_initial_tid: None,
+            window_cs: CHUNK_CS,
             max_tokens: None,
         }
     }
@@ -5636,6 +5670,7 @@ mod tests {
             suppress_nst: false,
             no_timestamps: false,
             max_initial_tid: None,
+            window_cs: CHUNK_CS,
             max_tokens: Some(3),
         };
         // A strong text logit, so the timestamp-FORCING rule (logsumexp over
@@ -6076,6 +6111,32 @@ mod tests {
     }
 
     #[test]
+    fn fixed_context_limits_timestamp_mass_and_seek_to_encoded_audio() {
+        let tk = synth_tokenizer();
+        let full = base_cfg(&tk);
+        let fixed = full.for_window(1024, 3000);
+        assert_eq!(fixed.window_cs, 1024);
+        assert!(fixed.reached_window_end(1024, false));
+        assert!(!fixed.reached_window_end(1022, false));
+
+        // Plant a timestamp beyond the encoder horizon. It must neither win
+        // nor force timestamps by contributing to the timestamp mass.
+        let mut scores = text_dominant(&tk);
+        scores[(tk.timestamp_begin + 513) as usize] = 100.0;
+        let filter = |cfg| process_logits(&tk, cfg, scores.clone(), &[2], false, 0, 1).0;
+        let bounded = filter(&fixed);
+        assert!(!is_suppressed(&bounded, 2));
+        assert!(!is_suppressed(&bounded, tk.timestamp_begin + 512));
+        assert!(is_suppressed(&bounded, tk.timestamp_begin + 513));
+
+        // A window containing all remaining real audio still follows the
+        // original timestamp rules, even if the encoder trimmed padding.
+        let tail = full.for_window(1024, 1000);
+        assert_eq!(tail.window_cs, CHUNK_CS);
+        assert!(is_suppressed(&filter(&tail), 2));
+    }
+
+    #[test]
     fn audio_ctx_effective_enc_ctx_bands() {
         // Auto = ceil(real/2) clamped, then floored at AUTO_MIN_ENC_CTX for
         // decode QUALITY (bd-rt-audio-ctx-auto-empty: repetition loops below
@@ -6461,6 +6522,38 @@ mod tests {
             max_text_ctx: None,
             ..DecodeParams::default()
         }
+    }
+
+    #[test]
+    fn gated_fixed_context_revisits_every_unencoded_interval() {
+        let Some(model) = load_tiny_en() else {
+            eprintln!("SKIP fixed context coverage: tiny.en model missing");
+            return;
+        };
+        let tiled =
+            read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk3_tiled.bin"))
+                .unwrap();
+        let clip = &tiled[..11 * SAMPLE_RATE];
+        let params = DecodeParams {
+            audio_ctx: AudioCtxPolicy::fixed(256),
+            max_text_ctx: Some(12),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        // Force an unclosed window. Before the fix its default 30 s advance
+        // finished the 11 s recording after encoding only its first 5.12 s.
+        unclosed_window_seam::arm(Some(0));
+        let decoded = transcribe_samples_uncached(&model, clip, &params, &noop, None);
+        let steps = unclosed_window_seam::masked_steps();
+        unclosed_window_seam::arm(None);
+        assert!(steps > 0);
+        let out = decoded.unwrap();
+        let seeks: Vec<_> = out
+            .windows
+            .iter()
+            .map(|w| (w.window_offset_sec * 100.0).round() as i64)
+            .collect();
+        assert_eq!(seeks, [0, 512, 1024]);
     }
 
     #[test]
