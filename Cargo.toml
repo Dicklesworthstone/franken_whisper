@@ -205,8 +205,8 @@ name = "native_engine_bench"
 harness = false
 
 # Profiling build: full optimization + symbols/frame pointers so samplers
-# (samply/Instruments) can attribute frames. Never profile the size-optimized
-# `release` profile (opt-level="z", strip=true → useless flames).
+# (samply/Instruments) can attribute frames. The distribution profile strips
+# symbols, so use this profile when collecting attributed stack samples.
 [profile.release-perf]
 inherits = "release"
 opt-level = 3
@@ -214,11 +214,12 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 strip = false
-panic = "unwind" # deliberate override of release's abort: scoped-thread panics must unwind for clean bench/profiler teardown
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# Batch isolation, robot terminal events, and finalizers recover Rust panics.
+# Aborting here bypasses every catch_unwind and worker-join recovery boundary.
+panic = "unwind"
 strip = true

@@ -393,6 +393,8 @@ pub(crate) struct PipelineCx {
     budget: Budget,
     evidence: Vec<Value>,
     finalizers: FinalizerRegistry,
+    /// Preserve this run's cleanup budget when unwinding skips normal cleanup.
+    cleanup_budget_ms: u64,
     /// The caller's handle for cancelling this run (batch mode), copied into
     /// every token this context hands out.
     run_cancel: Option<RunCancel>,
@@ -423,6 +425,7 @@ impl PipelineCx {
             budget,
             evidence: Vec::new(),
             finalizers: FinalizerRegistry::new(),
+            cleanup_budget_ms: 5_000,
             run_cancel: None,
         }
     }
@@ -566,7 +569,17 @@ impl PipelineCx {
     /// If a finalizer exceeds its budget, it is logged and skipped so that
     /// subsequent finalizers can still run.
     pub(crate) fn run_finalizers_bounded(&mut self, budget_ms: u64) {
+        self.cleanup_budget_ms = budget_ms;
         self.finalizers.run_all_bounded(budget_ms);
+    }
+}
+
+impl Drop for PipelineCx {
+    fn drop(&mut self) {
+        // Normal completion drains the registry explicitly. A panic in the
+        // pipeline body skips that call, so retain the same cleanup behavior
+        // on unwind. Each custom finalizer isolates its own panic.
+        self.finalizers.run_all_bounded(self.cleanup_budget_ms);
     }
 }
 
@@ -863,7 +876,7 @@ impl FinalizerRegistry {
                         label = %label,
                         "finalizer: executing custom cleanup"
                     );
-                    f();
+                    run_custom_finalizer(&label, f);
                 }
             }
         }
@@ -908,12 +921,11 @@ impl FinalizerRegistry {
                         budget_ms = budget_ms,
                         "finalizer(bounded): executing custom cleanup"
                     );
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        f();
-                        let _ = tx.send(());
+                    run_bounded_custom_finalizer(&label, f, budget, |worker| {
+                        std::thread::Builder::new()
+                            .name("fw-cleanup".to_owned())
+                            .spawn(worker)
                     });
-                    let _ = rx.recv_timeout(budget);
                 }
             }
             let elapsed = start.elapsed();
@@ -932,6 +944,55 @@ impl FinalizerRegistry {
     #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+fn run_custom_finalizer(label: &str, cleanup: Box<dyn FnOnce() + Send>) {
+    // The registry owns each callback and never reuses it after a panic. Its
+    // failure must not suppress cleanup for independently owned resources.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup)).is_err() {
+        tracing::warn!(label = %label, "custom finalizer panicked; continuing cleanup");
+    }
+}
+
+fn run_bounded_custom_finalizer<S>(
+    label: &str,
+    cleanup: Box<dyn FnOnce() + Send>,
+    budget: Duration,
+    spawn: S,
+) where
+    S: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+{
+    // Retain the callback until spawning succeeds. Builder::spawn returns an
+    // error on OS resource exhaustion; std::thread::spawn would panic, which
+    // could abort the process if cleanup itself is running during unwinding.
+    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(1);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker_label = label.to_owned();
+    let caller = asupersync::Cx::current();
+    match spawn(Box::new(move || {
+        let _guard = asupersync::Cx::set_current(caller);
+        if let Ok(cleanup) = work_rx.recv() {
+            run_custom_finalizer(&worker_label, cleanup);
+        }
+        let _ = done_tx.send(());
+    })) {
+        Ok(_worker) => match work_tx.send(cleanup) {
+            Ok(()) => {
+                let _ = done_rx.recv_timeout(budget);
+            }
+            Err(error) => {
+                tracing::warn!(label = %label, "cleanup worker exited; running cleanup inline");
+                run_custom_finalizer(label, error.0);
+            }
+        },
+        Err(error) => {
+            // Without a worker there is no way to bound an arbitrary FnOnce.
+            // Preserve cleanup and caller authority with the same synchronous
+            // fallback as a zero budget, without introducing a second panic.
+            tracing::warn!(label = %label, %error, "cannot spawn cleanup worker; running cleanup inline");
+            run_custom_finalizer(label, cleanup);
+        }
     }
 }
 
@@ -1853,8 +1914,8 @@ impl BatchTranscriber {
     /// A panic inside the run becomes this input's
     /// [`FwError::ContractViolation`] (`input run panicked: ...`), so the batch
     /// goes on with the next input (bd-batch-panic-isolation-p7fa). That takes
-    /// an unwinding build: the shipped release profile sets `panic = "abort"`,
-    /// where a panic still ends the process.
+    /// an unwinding build, as used by the shipped CLI. Library embedders that
+    /// choose `panic = "abort"` cannot recover panics.
     pub fn transcribe(&self, request: TranscribeRequest) -> FwResult<RunReport> {
         self.run(request, None)
     }
@@ -1945,13 +2006,16 @@ async fn run_pipeline(
     let run_id = Uuid::new_v4().to_string();
     let started_at = Utc::now().to_rfc3339();
     tracing::info!(run_id = %run_id, "Starting transcription run");
-    let mut pcx = PipelineCx::new(request.timeout_ms);
-    pcx.run_cancel = run_cancel;
     let stage_budgets = StageBudgetPolicy::from_env();
 
+    // Declare the directory before the context so unwinding runs registered
+    // cleanup before the TempDir guard removes resources it may still need.
     let run_tmp_dir = tempfile::Builder::new()
         .prefix("fw-run-")
         .tempdir_in(state_root.join("tmp"))?;
+    let mut pcx = PipelineCx::new(request.timeout_ms);
+    pcx.run_cancel = run_cancel;
+    pcx.cleanup_budget_ms = stage_budgets.cleanup_budget_ms;
     pcx.register_finalizer(
         "run_tmp_dir",
         Finalizer::TempDir(run_tmp_dir.path().to_path_buf()),
@@ -14547,6 +14611,138 @@ mod tests {
             vec!["fin_4", "fin_3", "fin_2", "fin_1", "fin_0"],
             "bounded finalizers should run in LIFO order"
         );
+    }
+
+    #[test]
+    fn panicking_finalizer_preserves_lifo_cleanup_for_every_execution_mode() {
+        for budget in [None, Some(0), Some(5_000)] {
+            let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut registry = FinalizerRegistry::new();
+            for index in 0..3 {
+                let order = std::sync::Arc::clone(&order);
+                registry.register(
+                    &format!("cleanup_{index}"),
+                    Finalizer::Custom(Box::new(move || {
+                        // Release the mutex before panicking: the assertion
+                        // is about cleanup isolation, not poisoned-lock policy.
+                        order.lock().unwrap().push(index);
+                        if index == 1 {
+                            panic!("cleanup failed");
+                        }
+                    })),
+                );
+            }
+
+            match budget {
+                None => registry.run_all(),
+                Some(budget_ms) => registry.run_all_bounded(budget_ms),
+            }
+
+            assert_eq!(*order.lock().unwrap(), [2, 1, 0], "budget={budget:?}");
+            assert_eq!(registry.len(), 0, "budget={budget:?}");
+            registry.run_all();
+            assert_eq!(*order.lock().unwrap(), [2, 1, 0], "cleanup ran twice");
+        }
+    }
+
+    #[test]
+    fn pipeline_unwind_runs_finalizers_without_replacing_the_original_panic() {
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cleanup_order = std::sync::Arc::clone(&order);
+        let panic = std::panic::catch_unwind(move || {
+            let mut pcx = PipelineCx::new(None);
+            // Exercise the inline zero-budget fallback during unwinding as
+            // well as normal cleanup; a second uncaught panic would abort.
+            pcx.cleanup_budget_ms = 0;
+            for index in 0..3 {
+                let order = std::sync::Arc::clone(&cleanup_order);
+                pcx.register_finalizer(
+                    &format!("cleanup_{index}"),
+                    Finalizer::Custom(Box::new(move || {
+                        order.lock().unwrap().push(index);
+                        if index == 1 {
+                            panic!("cleanup panic must be isolated");
+                        }
+                    })),
+                );
+            }
+            panic!("original pipeline panic");
+        })
+        .expect_err("the pipeline panic must reach its caller");
+
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"original pipeline panic")
+        );
+        assert_eq!(*order.lock().unwrap(), [2, 1, 0]);
+    }
+
+    #[test]
+    fn normal_pipeline_cleanup_is_not_repeated_on_drop() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut pcx = PipelineCx::new(None);
+            let calls = std::sync::Arc::clone(&calls);
+            pcx.register_finalizer(
+                "once",
+                Finalizer::Custom(Box::new(move || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            );
+            pcx.run_finalizers_bounded(0);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bounded_finalizer_spawn_failure_keeps_cleanup_and_isolates_its_panic() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cleanup_calls = std::sync::Arc::clone(&calls);
+        super::run_bounded_custom_finalizer(
+            "resource_exhaustion",
+            Box::new(move || {
+                cleanup_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("inline fallback must isolate cleanup panics too");
+            }),
+            Duration::from_secs(5),
+            |_worker| Err(std::io::Error::other("injected thread creation failure")),
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bounded_finalizer_retains_restricted_cancelled_caller_context() {
+        use asupersync::{Budget, Cx, cx::cap, types::CancelKind};
+
+        let runtime = RuntimeBuilder::new().worker_threads(1).build().unwrap();
+        let parent = runtime.request_cx_with_budget(Budget::INFINITE.with_cost_quota(17));
+        let _restricted = parent.restrict::<cap::None>().set_current_restricted();
+        let expected = Cx::current().expect("restricted caller context");
+        parent.cancel_with(CancelKind::User, Some("cleanup after cancellation"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut registry = FinalizerRegistry::new();
+        registry.register(
+            "observe_context",
+            Finalizer::Custom(Box::new(move || {
+                tx.send(Cx::current()).unwrap();
+            })),
+        );
+        registry.run_all_bounded(5_000);
+
+        // Assert outside the cleanup callback: panics inside it are isolated
+        // by design and must not turn a failed assertion into a passing test.
+        let actual = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cleanup must run")
+            .expect("cleanup must retain caller authority");
+        assert_eq!(actual.task_id(), expected.task_id());
+        assert_eq!(actual.region_id(), expected.region_id());
+        assert_eq!(actual.budget(), expected.budget());
+        assert_eq!(actual.capabilities(), expected.capabilities());
+        assert!(!actual.capabilities().spawn);
+        assert!(actual.cancelled_by(CancelKind::User));
+        assert!(actual.checkpoint().is_err());
+        assert_eq!(Cx::current().unwrap().task_id(), expected.task_id());
     }
 
     // -----------------------------------------------------------------------

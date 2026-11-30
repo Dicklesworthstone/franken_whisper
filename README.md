@@ -375,7 +375,7 @@ matrix operations automatically use the target-gated Metal kernel when a Metal
 device is available; `FRANKEN_WHISPER_GPU=0` forces CPU execution. The only
 production Cargo feature is `tui`; `fj-oracle` enables a test-only FrankenJAX
 differential oracle and is not a runtime acceleration backend. The release
-profile uses `opt-level = 3`, full LTO, one codegen unit, `panic = "abort"`, and
+profile uses `opt-level = 3`, full LTO, one codegen unit, `panic = "unwind"`, and
 stripped symbols.
 
 ### Prerequisites
@@ -890,9 +890,9 @@ robot stream below. `--timeout` bounds each input separately, not the batch: an
 input that runs past it fails on its own and the next input starts with a fresh
 budget (wrap the command in `timeout(1)` for a whole-batch limit). A panic
 inside one input's run fails only that input, with `FW-CONTRACT-VIOLATION`, in
-both commands, in an unwinding build (debug builds, library use); the shipped
-release binary is built with `panic = "abort"`, so there a panic still ends the
-process. `fw robot run` accepts the same flags: each input's `run_start`,
+both commands, including the shipped release binary. The CLI requires panic
+unwinding so its recovery boundaries remain active; library embedders must also
+use unwinding to recover panics. `fw robot run` accepts the same flags: each input's `run_start`,
 `run_complete` and `run_error` carry `"batch":{"index","total","input"}`, and
 the stream ends with a `batch.complete` event, which carries
 `"code":"FW-BATCH-INCOMPLETE"` when an input failed. Ctrl+C stops the batch
@@ -2253,7 +2253,7 @@ In robot mode the pipeline emits events in real time via an `mpsc` channel:
                   +-------------------+
 ```
 
-The CLI thread polls the receive end of the channel every 40 ms, formatting each event as a single NDJSON line on stdout. The pipeline worker thread runs `transcribe_with_stream()` which emits `StreamedRunEvent` wrappers containing `(run_id, RunEvent)` pairs. When the worker completes, the CLI emits a final `run_complete` or `run_error` event (in batch mode each input ends that way and the stream's last event is `batch.complete`). If the worker thread itself panics, the CLI emits a structured `run_error` envelope on stdout (the panic message goes to stderr). That recovery needs an unwinding build: the shipped release binary is built with `panic = "abort"`, so there a panic aborts the process and the stream ends without a terminal event.
+The CLI thread polls the receive end of the channel every 40 ms, formatting each event as a single NDJSON line on stdout. The pipeline worker thread runs `transcribe_with_stream()` which emits `StreamedRunEvent` wrappers containing `(run_id, RunEvent)` pairs. When the worker completes, the CLI emits a final `run_complete` or `run_error` event (in batch mode each input ends that way and the stream's last event is `batch.complete`). If the worker thread itself panics, the CLI emits a structured `run_error` envelope on stdout (the panic message goes to stderr). The shipped release binary enables unwinding so these recovery boundaries remain active; the CLI rejects aborting builds at compile time.
 
 **Schema Contract Guarantees:**
 
@@ -2264,7 +2264,7 @@ The CLI thread polls the receive end of the channel every 40 ms, formatting each
 | `ts` non-decreasing per run | Generated from `Utc::now().to_rfc3339()` |
 | `run_complete` is always the final success event | Emitted only after pipeline returns |
 | Stage events follow pipeline order | Orchestrator executes stages sequentially |
-| Worker-thread panics emit `run_error`, not a panic (unwinding builds only; the release binary aborts) | `emit_robot_error_from_fw` wraps panic recovery |
+| Worker-thread panics emit `run_error`, including release builds | `emit_robot_error_from_fw` wraps panic recovery; the CLI requires unwinding |
 
 ### TTY Handshake Protocol
 
@@ -2750,8 +2750,8 @@ The `FinalizerRegistry` ensures resources are cleaned up even on cancellation or
 
 ```rust
 enum Finalizer {
-    TempDir(PathBuf),       // Remove temporary directory
-    Custom(Box<dyn Fn()>),  // User-provided cleanup function
+    TempDir(PathBuf),       // Record cleanup; the TempDir guard owns removal
+    Custom(Box<dyn FnOnce() + Send>), // User-provided cleanup function
     Process(u32),           // Kill subprocess by PID
 }
 ```
@@ -2759,11 +2759,12 @@ enum Finalizer {
 **Execution semantics:**
 
 - Finalizers run in **LIFO order** (last registered, first cleaned up).
-- `run_all_bounded(budget_ms)` enforces a per-finalizer timeout, so a hung cleanup cannot block shutdown indefinitely.
+- `run_all_bounded(budget_ms)` bounds the wait for each custom finalizer. A callback that exceeds its budget continues on its worker thread while later finalizers start. A zero budget uses synchronous cleanup.
 - The default cleanup budget is 5 seconds (from the pipeline's `Cleanup` stage budget).
 - Process finalizers send `SIGKILL` (immediate termination, no graceful shutdown for subprocesses).
-- Temp directory finalizers use `std::fs::remove_dir_all`.
-- If a finalizer panics, remaining finalizers still run (`catch_unwind`).
+- Temp directory entries record cleanup; the owning `tempfile::TempDir` guard removes the directory on drop.
+- Custom finalizer panics are caught in synchronous, zero-budget, and worker-thread cleanup, so later finalizers still run.
+- Dropping a pipeline context drains any remaining finalizers with that run's cleanup budget, including when a pipeline panic skips the normal cleanup call. Explicitly drained finalizers do not run twice.
 
 ### Dependency Graph
 
@@ -3300,11 +3301,11 @@ The release profile is aggressively optimized for deployment:
 opt-level = 3          # Optimize runtime performance
 lto = true             # Full link-time optimization across all crates
 codegen-units = 1      # Single codegen unit for maximum optimization opportunity
-panic = "abort"        # Abort on panic (no unwinding overhead, smaller binary)
+panic = "unwind"       # Preserve per-input isolation and robot error recovery
 strip = true           # Strip debug symbols from final binary
 ```
 
-This prioritizes runtime performance while retaining a stripped distribution binary. The tradeoff is slower compilation (`codegen-units = 1` + LTO) and no panic unwinding (acceptable for a CLI tool where panics are fatal regardless).
+This prioritizes runtime performance while retaining a stripped distribution binary. The tradeoff is slower compilation (`codegen-units = 1` + LTO). Unwinding preserves batch isolation, terminal robot errors, and cleanup when Rust code panics. Binary-size and inference-performance comparisons against older aborting releases must be measured again; earlier ratios do not establish the cost of this profile change.
 
 ### Glossary
 

@@ -1,3 +1,8 @@
+// The CLI promises per-input panic isolation and terminal robot events. Rust
+// abort builds bypass those recovery boundaries, including worker joins.
+#[cfg(panic = "abort")]
+compile_error!("fw requires panic = \"unwind\" for batch isolation and robot error recovery");
+
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -382,8 +387,8 @@ fn pull_models(model: PullModelArg, json_output: bool) -> FwResult<()> {
 /// model residency serve every input. With `--json`, stdout carries exactly
 /// one compact batch record per attempted input, in input order; otherwise
 /// each transcript prints under a `==> INPUT <==` header and failures go to
-/// stderr. A failed input never stops the batch; neither does a panicking one
-/// in an unwinding build, since [`BatchTranscriber`] returns its panic as the
+/// stderr. A failed input never stops the batch; neither does a panicking one,
+/// since [`BatchTranscriber`] returns its panic as the
 /// input's error, exactly as for `fw robot run`.
 /// Tell a CLI user that `--threads` asked for more CPUs than this process may
 /// use and the run computes on fewer (bd-threads-unclamped-pools-never-retired-7kuk).
