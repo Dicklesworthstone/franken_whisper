@@ -2324,23 +2324,47 @@ impl ConfirmLane {
                         let job = {
                             let mut state = queue_mtx.lock().expect("confirm queue poisoned");
                             loop {
+                                if state.shutdown {
+                                    break None;
+                                }
                                 if let Some(job) = state.jobs.pop_front() {
                                     // A slot just freed: wake a producer blocked
                                     // under `ConfirmBackpressure::Block`.
                                     queue_cv.notify_all();
                                     break Some(job);
                                 }
-                                if state.shutdown {
-                                    break None;
-                                }
                                 state = queue_cv.wait(state).expect("confirm queue poisoned");
                             }
                         };
                         let Some(job) = job else { break };
                         let queue_depth = worker_depth.load(std::sync::atomic::Ordering::Relaxed);
-                        let is_abort = || worker_abort.load(std::sync::atomic::Ordering::Relaxed);
+                        let is_abort = || worker_abort.load(std::sync::atomic::Ordering::Acquire);
                         let decode_started = std::time::Instant::now();
-                        match decoder(&job, &prev_confirmed_text, &is_abort) {
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            decoder(&job, &prev_confirmed_text, &is_abort)
+                        }));
+                        let outcome = match outcome {
+                            Ok(outcome) => outcome,
+                            Err(_) => {
+                                // A failed quality pass must not strand a replay producer
+                                // or silently disable corrections for the rest of a live
+                                // session. Do not include the panic payload: decoders may
+                                // include transcript or model contents in it.
+                                let _ = results_tx.send(ConfirmLaneEvent::Warning {
+                                    reason: "confirm_worker_failed".to_owned(),
+                                    detail: serde_json::json!({
+                                        "detail": "quality decoder panicked; confirmation disabled; fast transcript retained",
+                                        "utterance_id": job.utterance_id,
+                                    }),
+                                });
+                                let mut state = queue_mtx.lock().expect("confirm queue poisoned");
+                                state.shutdown = true;
+                                state.jobs.clear();
+                                worker_depth.store(0, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
+                        };
+                        match outcome {
                             DecodeOutcome::Aborted => break,
                             DecodeOutcome::Unavailable(detail) => {
                                 // Locked graceful-degradation shape: warn once,
@@ -2498,22 +2522,18 @@ impl ConfirmLane {
                     }
                 })
         };
-        if spawned.is_err() {
+        if let Err(error) = spawned {
             // Worker threads are best-effort infrastructure; if the OS
             // refuses the thread the session degrades to fast-only.
-            if backpressure == ConfirmBackpressure::Block {
-                // No consumer will ever free a slot: refuse jobs rather than
-                // block the fast lane forever.
-                shared.0.lock().expect("confirm queue poisoned").shutdown = true;
-            }
-            return Self {
-                shared,
-                backpressure,
-                abort,
-                results_tx: std::sync::mpsc::channel().0,
-                results_rx: std::sync::mpsc::channel().1,
-                depth,
-            };
+            // Disable BOTH backpressure modes. Otherwise the live path keeps
+            // allocating PCM jobs for a queue that can never be consumed.
+            shared.0.lock().expect("confirm queue poisoned").shutdown = true;
+            let _ = results_tx.send(ConfirmLaneEvent::Warning {
+                reason: "confirm_worker_unavailable".to_owned(),
+                detail: serde_json::json!({
+                    "detail": format!("could not start quality worker: {error}"),
+                }),
+            });
         }
         Self {
             shared,
@@ -2528,17 +2548,26 @@ impl ConfirmLane {
     /// this NEVER blocks: when the queue is at its bound, the oldest
     /// unconfirmed job is dropped and reported so the session loop can emit
     /// the `confirm_lag` warning. Under [`ConfirmBackpressure::Block`] it waits
-    /// for the worker to take a job (or for the lane to shut down).
-    pub(crate) fn submit(&self, job: ConfirmJob) {
+    /// for the worker to take a job, cancellation, or lane shutdown. Returns
+    /// whether the job was accepted so the caller only tracks pending work
+    /// that can actually produce a verdict.
+    pub(crate) fn submit(&self, job: ConfirmJob, is_cancelled: &dyn Fn() -> bool) -> bool {
         let (queue_mtx, queue_cv) = &*self.shared;
         let mut state = queue_mtx.lock().expect("confirm queue poisoned");
         if self.backpressure == ConfirmBackpressure::Block {
             while !state.shutdown && state.jobs.len() >= state.bound.max(1) {
-                state = queue_cv.wait(state).expect("confirm queue poisoned");
+                if is_cancelled() {
+                    return false;
+                }
+                // Cancellation is not a queue notification. A bounded poll
+                // keeps Ctrl-C responsive even while the decoder is busy.
+                (state, _) = queue_cv
+                    .wait_timeout(state, std::time::Duration::from_millis(50))
+                    .expect("confirm queue poisoned");
             }
         }
-        if state.shutdown {
-            return;
+        if state.shutdown || is_cancelled() {
+            return false;
         }
         let mut dropped = None;
         while state.jobs.len() >= state.bound {
@@ -2561,6 +2590,7 @@ impl ConfirmLane {
                 queue_bound: self.bound(),
             });
         }
+        true
     }
 
     fn bound(&self) -> usize {
@@ -2576,10 +2606,14 @@ impl ConfirmLane {
     /// decode checkpoints out promptly). Returns the collected events plus
     /// the number of jobs abandoned unfinished (0 when the lane drained
     /// cleanly). Never blocks past `drain_sec`.
-    pub(crate) fn drain(&self, drain_sec: f64) -> (Vec<ConfirmLaneEvent>, usize) {
+    pub(crate) fn drain(
+        &self,
+        drain_sec: f64,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> (Vec<ConfirmLaneEvent>, usize) {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs_f64(drain_sec.max(0.0));
-        self.drain_inner(Some(deadline), &|| false)
+        self.drain_inner(Some(deadline), is_cancelled)
     }
 
     /// Session-end collection for unpaced file replay (bd-fdk6): wait for
@@ -2643,17 +2677,39 @@ impl ConfirmLane {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        {
-            let (queue_mtx, queue_cv) = &*self.shared;
-            let mut state = queue_mtx.lock().expect("confirm queue poisoned");
-            state.shutdown = true;
-            state.jobs.clear();
-            drop(state);
-            queue_cv.notify_all();
-        }
-        self.abort.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.shutdown();
         let abandoned = self.depth.load(std::sync::atomic::Ordering::Acquire);
+        if abandoned == 0 {
+            // The final decode can finish while the deadline/cancellation
+            // check is running, after the last sweep above. Its Release
+            // publication proves the result was sent before this idle read.
+            events.extend(self.results_rx.try_iter());
+        }
         (events, abandoned)
+    }
+
+    fn shutdown(&self) {
+        // Also used by Drop on capture, persistence, emitter, and decoder
+        // errors. Publish cancellation before waking the worker so it cannot
+        // start another expensive decode while its owner is unwinding.
+        self.abort.store(true, std::sync::atomic::Ordering::Release);
+        let (queue_mtx, queue_cv) = &*self.shared;
+        let mut state = queue_mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.shutdown = true;
+        state.jobs.clear();
+        drop(state);
+        queue_cv.notify_all();
+    }
+}
+
+impl Drop for ConfirmLane {
+    fn drop(&mut self) {
+        // No blocking join: in-flight inference exits through its checkpoint,
+        // and an idle worker is explicitly awakened to release its model.
+        // Previously every early-return path could leak the worker forever.
+        self.shutdown();
     }
 }
 
@@ -3342,8 +3398,11 @@ pub fn run_listen_session(
                     &pinned_language,
                 ) {
                     Ok(job) => {
-                        pending_confirm_since.insert(utterance_id, std::time::Instant::now());
-                        lane.submit(job);
+                        let submitted_at = std::time::Instant::now();
+                        if lane.submit(job, &|| is_cancelled()) {
+                            pending_confirm_since.insert(utterance_id, submitted_at);
+                        }
+                        cancelled |= is_cancelled();
                     }
                     Err(event) => handle_confirm_event(
                         event,
@@ -3908,8 +3967,11 @@ pub fn run_listen_session(
         let (events, abandoned) = if drain_until_idle {
             lane.drain_until_idle(&|| is_cancelled())
         } else {
-            lane.drain(config.confirm_drain_sec)
+            lane.drain(config.confirm_drain_sec, &|| is_cancelled())
         };
+        // Ctrl-C can arrive during the final quality pass, after the capture
+        // loop has already finished. Preserve its interrupted exit status.
+        cancelled |= is_cancelled();
         for event in events {
             handle_confirm_event(
                 event,
@@ -4037,6 +4099,22 @@ fn handle_confirm_event(
             }
         }
         ConfirmLaneEvent::Warning { reason, detail } => {
+            match reason.as_str() {
+                "quality_model_unavailable"
+                | "confirm_worker_unavailable"
+                | "confirm_worker_failed" => {
+                    pending_since.clear();
+                }
+                "confirm_job_failed" => {
+                    if let Some(id) = detail["utterance_id"]
+                        .as_u64()
+                        .and_then(|id| u32::try_from(id).ok())
+                    {
+                        pending_since.remove(&id);
+                    }
+                }
+                _ => {}
+            }
             robot::listen_warning_value(run_id, *seq, &now_ts(), &reason, detail)
         }
         ConfirmLaneEvent::DroppedOldest {
@@ -5128,8 +5206,8 @@ mod tests {
             DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::DropOldest, decoder);
-        lane.submit(fake_job(1, "hello world"));
-        lane.submit(fake_job(2, "second utterance"));
+        assert!(lane.submit(fake_job(1, "hello world"), &|| false));
+        assert!(lane.submit(fake_job(2, "second utterance"), &|| false));
         let events = collect(&lane, 2, 5);
         let verdicts: Vec<&ConfirmVerdict> = events
             .iter()
@@ -5150,7 +5228,7 @@ mod tests {
         // second carries the first's confirmed text.
         assert!(seen[0].1.is_empty());
         assert_eq!(seen[1].1, "hello world");
-        let (_, abandoned) = lane.drain(0.05);
+        let (_, abandoned) = lane.drain(0.05, &|| false);
         assert_eq!(abandoned, 0);
     }
 
@@ -5166,7 +5244,7 @@ mod tests {
             )
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::DropOldest, decoder);
-        lane.submit(fake_job(1, "hello"));
+        assert!(lane.submit(fake_job(1, "hello"), &|| false));
         let events = collect(&lane, 1, 5);
         assert_eq!(events.len(), 1, "expected exactly one event: {events:?}");
         match &events[0] {
@@ -5200,7 +5278,7 @@ mod tests {
             DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::DropOldest, decoder);
-        lane.submit(fake_job(1, "text"));
+        assert!(lane.submit(fake_job(1, "text"), &|| false));
         assert_eq!(
             started_rx.recv_timeout(Duration::from_secs(30)),
             Ok(1),
@@ -5209,7 +5287,7 @@ mod tests {
         // Job 1 in flight, queue empty: 2-5 fill the bound of 4, then 6 and 7
         // each push out the oldest queued job.
         for id in 2..=7 {
-            lane.submit(fake_job(id, "text"));
+            assert!(lane.submit(fake_job(id, "text"), &|| false));
         }
         release_tx.send(()).expect("worker alive");
         let events = collect(&lane, 7, 30);
@@ -5278,7 +5356,7 @@ mod tests {
         });
         let lane = ConfirmLane::spawn(1, ConfirmBackpressure::Block, decoder);
         for id in 1..=5 {
-            lane.submit(fake_job(id, "text"));
+            assert!(lane.submit(fake_job(id, "text"), &|| false));
         }
         let (events, abandoned) = lane.drain_until_idle(&|| false);
         assert_eq!(abandoned, 0);
@@ -5300,13 +5378,188 @@ mod tests {
             DecodeOutcome::Aborted
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::Block, decoder);
-        lane.submit(fake_job(1, "never finishes"));
+        assert!(lane.submit(fake_job(1, "never finishes"), &|| false));
         let started = Instant::now();
         let (events, abandoned) =
             lane.drain_until_idle(&|| started.elapsed() > Duration::from_millis(100));
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(abandoned, 1);
         assert!(verdict_ids(&events).is_empty());
+    }
+
+    #[test]
+    fn block_backpressure_observes_cancellation_without_a_queue_notification() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let decoder: QualityDecoder = Box::new(move |_job, _prev, abort| {
+            started_tx.send(()).expect("test receiver alive");
+            while !abort() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            DecodeOutcome::Aborted
+        });
+        let lane = ConfirmLane::spawn(1, ConfirmBackpressure::Block, decoder);
+        assert!(lane.submit(fake_job(1, "in flight"), &|| false));
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+        assert!(lane.submit(fake_job(2, "queued"), &|| false));
+
+        // The first cancellation check permits a wait. The second cancels,
+        // without the decoder completing or notifying the queue condvar.
+        let polls = std::cell::Cell::new(0);
+        let started = Instant::now();
+        assert!(!lane.submit(fake_job(3, "must not enqueue"), &|| {
+            let previous = polls.replace(polls.get() + 1);
+            previous > 0
+        }));
+        assert!(polls.get() >= 2);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(lane.depth.load(std::sync::atomic::Ordering::Acquire), 2);
+        let (_, abandoned) = lane.drain(60.0, &|| true);
+        assert_eq!(abandoned, 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancelled drain waited its full budget"
+        );
+    }
+
+    #[test]
+    fn confirm_drain_keeps_verdict_published_at_cancellation_boundary() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let decoder: QualityDecoder = Box::new(move |job, _prev, _abort| {
+            release_rx.recv().expect("release final decode");
+            DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
+        });
+        let lane = ConfirmLane::spawn(1, ConfirmBackpressure::Block, decoder);
+        assert!(lane.submit(fake_job(1, "finished at cancellation"), &|| false));
+        let (events, abandoned) = lane.drain_until_idle(&|| {
+            // Finish real worker processing after drain's initial channel
+            // sweep and nonzero-depth observation, but before shutdown.
+            release_tx.send(()).expect("worker waiting for release");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lane.depth.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not publish completion"
+                );
+                std::thread::yield_now();
+            }
+            true
+        });
+        assert_eq!(abandoned, 0);
+        assert_eq!(
+            verdict_ids(&events),
+            vec![1],
+            "completed verdict was lost at shutdown"
+        );
+    }
+
+    struct ConfirmWorkerLifetime(std::sync::mpsc::Sender<()>);
+
+    impl Drop for ConfirmWorkerLifetime {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[test]
+    fn dropping_idle_confirm_lane_releases_the_worker_and_loaded_state() {
+        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        let lifetime = ConfirmWorkerLifetime(released_tx);
+        let decoder: QualityDecoder = Box::new(move |job, _prev, _abort| {
+            let _keep_alive = &lifetime;
+            DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
+        });
+        let lane = ConfirmLane::spawn(1, ConfirmBackpressure::DropOldest, decoder);
+        // This is the same cleanup path as a failed session_start emitter:
+        // no job was ever submitted and the normal drain was never reached.
+        drop(lane);
+        released_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle worker and its model state were stranded after owner exit");
+    }
+
+    #[test]
+    fn dropping_busy_confirm_lane_cancels_inference_and_discards_queued_audio() {
+        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_calls = std::sync::Arc::clone(&calls);
+        let lifetime = ConfirmWorkerLifetime(released_tx);
+        let decoder: QualityDecoder = Box::new(move |_job, _prev, abort| {
+            let _keep_alive = &lifetime;
+            worker_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            started_tx.send(()).expect("test receiver alive");
+            while !abort() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            DecodeOutcome::Aborted
+        });
+        let lane = ConfirmLane::spawn(1, ConfirmBackpressure::DropOldest, decoder);
+        assert!(lane.submit(fake_job(1, "in flight"), &|| false));
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+        assert!(lane.submit(fake_job(2, "queued"), &|| false));
+        // A capture or stdout failure exits without the terminal drain.
+        drop(lane);
+        released_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("active inference never observed owner cancellation");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn confirm_failures_retire_pending_latency_tracking() {
+        let mut pending =
+            std::collections::HashMap::from([(1, Instant::now()), (2, Instant::now())]);
+        let mut seq = 0;
+        let mut emitted = Vec::new();
+        let mut stats = ListenSessionStats::default();
+        let mut lag = Vec::new();
+        let mut warnings = Vec::new();
+        for (reason, detail, remaining) in [
+            (
+                "confirm_job_failed",
+                serde_json::json!({"utterance_id": 1}),
+                1,
+            ),
+            (
+                "confirm_worker_failed",
+                serde_json::json!({"utterance_id": 2}),
+                0,
+            ),
+        ] {
+            handle_confirm_event(
+                ConfirmLaneEvent::Warning {
+                    reason: reason.to_owned(),
+                    detail,
+                },
+                "failed-confirm-session",
+                &mut seq,
+                &|| "2026-11-30T00:00:00Z".to_owned(),
+                &mut |value| {
+                    emitted.push(value);
+                    Ok(())
+                },
+                &mut stats,
+                &mut lag,
+                &mut pending,
+                &mut None,
+                &mut warnings,
+            )
+            .expect("failure warning remains observable");
+            assert_eq!(pending.len(), remaining);
+        }
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(
+            warnings,
+            vec!["confirm_job_failed", "confirm_worker_failed"]
+        );
+        assert!(
+            lag.is_empty(),
+            "failed work must not masquerade as confirmed latency"
+        );
     }
 
     #[test]
@@ -5318,10 +5571,17 @@ mod tests {
         // The first job crashes the worker; later submissions must return
         // (refused) instead of waiting on a lane with no consumer.
         for id in 1..=3 {
-            lane.submit(fake_job(id, "text"));
+            lane.submit(fake_job(id, "text"), &|| false);
         }
-        let (events, _abandoned) = lane.drain_until_idle(&|| false);
+        let (events, abandoned) = lane.drain_until_idle(&|| false);
         assert!(verdict_ids(&events).is_empty());
+        assert_eq!(abandoned, 0, "failed work is reported by the warning");
+        assert_eq!(events.len(), 1, "one visible lane failure: {events:?}");
+        assert!(
+            matches!(&events[0], ConfirmLaneEvent::Warning { reason, .. }
+            if reason == "confirm_worker_failed")
+        );
+        assert!(!lane.submit(fake_job(4, "after crash"), &|| false));
     }
 
     #[test]
@@ -5330,8 +5590,8 @@ mod tests {
             DecodeOutcome::Unavailable("package not installed".to_owned())
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::DropOldest, decoder);
-        lane.submit(fake_job(1, "one"));
-        lane.submit(fake_job(2, "two"));
+        assert!(lane.submit(fake_job(1, "one"), &|| false));
+        lane.submit(fake_job(2, "two"), &|| false);
         let events = collect(&lane, 1, 5);
         let warnings: Vec<(&str, &serde_json::Value)> = events
             .iter()
@@ -5351,9 +5611,9 @@ mod tests {
         );
         // Once the worker disables itself, later producers must not be able to strand new work
         // in its now-consumerless queue.
-        lane.submit(fake_job(3, "submitted after disable"));
+        assert!(!lane.submit(fake_job(3, "submitted after disable"), &|| false));
         // The handle still drains cleanly (session keeps running fast-only).
-        let (extra, abandoned) = lane.drain(0.05);
+        let (extra, abandoned) = lane.drain(0.05, &|| false);
         assert_eq!(abandoned, 0);
         assert!(
             !extra
@@ -5375,9 +5635,9 @@ mod tests {
             }
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::DropOldest, decoder);
-        lane.submit(fake_job(1, "stuck"));
+        assert!(lane.submit(fake_job(1, "stuck"), &|| false));
         let started = Instant::now();
-        let (events, abandoned) = lane.drain(0.2);
+        let (events, abandoned) = lane.drain(0.2, &|| false);
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "drain must be bounded"
@@ -5396,7 +5656,7 @@ mod tests {
                 DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
             });
             let lane = ConfirmLane::spawn(1, ConfirmBackpressure::DropOldest, decoder);
-            lane.submit(fake_job(utterance_id, "finished before drain"));
+            assert!(lane.submit(fake_job(utterance_id, "finished before drain"), &|| false));
 
             let deadline = Instant::now() + Duration::from_secs(5);
             while lane.depth.load(std::sync::atomic::Ordering::Acquire) != 0
@@ -5410,7 +5670,7 @@ mod tests {
                 "worker must complete before exercising the idle-boundary drain"
             );
 
-            let (events, abandoned) = lane.drain(0.05);
+            let (events, abandoned) = lane.drain(0.05, &|| false);
             assert_eq!(abandoned, 0);
             assert!(
                 events.iter().any(|event| matches!(

@@ -154,10 +154,19 @@ Unpaced `--source file-replay` (no `--realtime-pace`) is the deterministic
 evaluation mode and has no real-time deadline, so there the lane is lossless
 (bd-fdk6): a full queue makes the fast lane wait instead of dropping the
 oldest job, and a session that ends on its own drains every queued and
-in-flight confirm with no wall-clock cap. `--confirm-drain-sec` then applies
-only to an interrupted (Ctrl-C) replay. The verdict stream of an unpaced
+in-flight confirm with no wall-clock cap. Queue waits and both terminal drain
+modes observe Ctrl-C; cancellation stops waiting for quality work while
+retaining the fast transcript. The verdict stream of an unpaced
 replay therefore no longer depends on host speed. The `confirm_drain_timeout`
 detail records which drain ran (`"drain": "bounded" | "until_idle"`).
+
+Capture, persistence, or output errors also shut down the quality queue:
+queued audio is released, an idle worker wakes and exits, and in-flight
+inference receives cancellation at its next checkpoint. If a worker cannot
+start or its decoder panics, the session emits a structured warning and
+continues with the fast transcript. It does not keep accepting jobs into a
+queue without a consumer. Cancellation during the terminal quality drain
+retains the interrupted exit status.
 
 Enablement matrix (resolved up front so `session_start` is truthful):
 `auto` ⇒ ON iff the turbo package is installed AND the fast lane did not fall
@@ -244,6 +253,9 @@ never stderr prose. Taxonomy:
 | `fallback_capture_backend` | cpal could not open device; ffmpeg took over | expect higher latency; fix host audio for cpal if possible |
 | `fast_model_fallback` | tiny package missing; turbo loaded instead | `fw pull tiny` / `fw pull tiny-en`; confirm lane disabled itself |
 | `quality_model_unavailable` | turbo package missing for confirm lane | `fw pull whisper` (or accept fast-lane-only output) |
+| `confirm_worker_unavailable` | the operating system could not start the quality worker | keep the fast transcript; check available system resources before retrying |
+| `confirm_worker_failed` | quality decoder panicked and confirmation was disabled | keep the fast transcript; retry the recording separately and inspect the diagnostic |
+| `confirm_job_failed` | one quality decode failed | keep that utterance's fast text; later utterances can still receive quality verdicts |
 | `confirm_lag` | queue exceeded bound; oldest unconfirmed utterance dropped | raise `--confirm-queue-bound`; faster host; smaller `--max-utterance-sec` |
 | `forced_trim` | the rolling buffer evicted older audio outside the current utterance | use `dropped_sec` to track how much history the cap removed |
 | `decode_behind` | step decodes lagging real time | reduce encode cost (quiet host, fewer threads competing); larger `--step-ms` |
