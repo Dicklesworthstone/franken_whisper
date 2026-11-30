@@ -58,6 +58,26 @@ Rules:
 - stale lock detection based on timestamp + PID verification.
 - sync aborts if lock is active and not stale.
 
+Export also takes an OS advisory writer lock keyed by the canonical output
+directory. This excludes another exporter using the same resolved path, even
+with a different state root or a relative/symlink alias. Contention fails
+immediately, before opening the source database or changing archive channels or
+cursors. Both locks stay held through compression and incremental cursor
+publication. Subsequent writes use the resolved destination so retargeting the
+original symlink cannot redirect that exporter.
+
+The persistent `.fw-export-<path-hash>.lock` file lives beside the output
+directory, whose parent must be writable; filesystem roots are not valid export
+destinations. The file is not an archive channel and is never removed on normal
+release: the OS releases ownership on handle close or process exit. Do not
+remove it while an exporter may be active. Reuse also requires read/write access
+to that guard file. Separate destinations can export concurrently.
+
+This is cooperative exclusion by canonical path, not universal directory
+identity across alternate mounts or volume aliases. Replacing the directory or
+guard outside this protocol is not protected. Imports using other state roots
+still authenticate archive bytes; they do not hold this writer lock.
+
 ## Snapshot Semantics
 
 ### Export (`db -> jsonl`)
@@ -91,8 +111,9 @@ and ending mutation positions are equal. Invalid or foreign manifests, and
 final channel files without a usable manifest, fail closed; preserve those
 files and retry into a new directory. Full-on-full replacement remains supported.
 
-These checks use the existing state-root sync lock. They do not provide
-cross-state-root destination locking or atomic publication of a whole directory.
+These checks run under both the state-root sync lock and the destination writer
+lock. Publication of a whole directory is still not atomic; imports using other
+state roots continue to validate the archive and reject inconsistent bytes.
 
 Schema v6 triggers replace the single `sync_run_mutations` row for a run when
 its parent, segment, or event rows change. The resulting SQLite-assigned

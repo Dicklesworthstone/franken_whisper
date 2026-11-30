@@ -491,14 +491,57 @@ fn pid_is_alive(pid: u32) -> bool {
 // Export (db -> jsonl)
 // ---------------------------------------------------------------------------
 
-pub fn export(db_path: &Path, output_dir: &Path, state_root: &Path) -> FwResult<SyncManifest> {
-    let _lock = SyncLock::acquire(state_root, "export")?;
-    export_inner(db_path, output_dir)
+/// Hold a kernel-managed writer lock for an archive's canonical path, even
+/// when callers use different state roots or relative/symlink path aliases.
+/// Keep the stable lock inode beside the archive: failed admission and copied
+/// archives do not acquire an extra channel. Never unlink it on release; open
+/// handles must keep referring to the same inode. The OS releases ownership on
+/// drop or process exit. Return the resolved path so a later symlink retarget
+/// cannot redirect this exporter through the caller's original spelling.
+fn export_destination_lock(output_dir: &Path) -> FwResult<(PathBuf, fs::File)> {
+    fs::create_dir_all(output_dir)?;
+    let destination = fs::canonicalize(output_dir)?;
+    let parent = destination.parent().ok_or_else(|| {
+        FwError::Storage("export destination must be a directory below a filesystem root".to_owned())
+    })?;
+    let identity = Sha256::digest(destination.as_os_str().as_encoded_bytes());
+    let path = parent.join(format!(".fw-export-{identity:x}.lock"));
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| {
+            FwError::Storage(format!(
+                "failed to open export destination lock {}: {error}",
+                path.display()
+            ))
+        })?;
+    match lock.try_lock() {
+        Ok(()) => Ok((destination, lock)),
+        Err(fs::TryLockError::WouldBlock) => Err(FwError::Storage(format!(
+            "export destination is busy: {}; retry after its current writer finishes",
+            output_dir.display()
+        ))),
+        Err(fs::TryLockError::Error(error)) => Err(FwError::Storage(format!(
+            "failed to lock export destination {}: {error}",
+            output_dir.display()
+        ))),
+    }
 }
 
-/// [`export`], then compress the archive per `compression`, all under ONE
-/// sync lock: no concurrent export or import can interleave with (or read)
-/// the window between publishing plain JSONL and replacing it with `.gz`.
+pub fn export(db_path: &Path, output_dir: &Path, state_root: &Path) -> FwResult<SyncManifest> {
+    let _lock = SyncLock::acquire(state_root, "export")?;
+    let (destination, _destination_lock) = export_destination_lock(output_dir)?;
+    export_inner(db_path, &destination)
+}
+
+/// [`export`], then compress the archive per `compression`, all under one
+/// state-root sync lock and one destination writer lock. Other exporters cannot
+/// interleave between publishing plain JSONL and replacing it with `.gz`, even
+/// when they use a different state root. Imports sharing this state root are
+/// also excluded; readers using other state roots still validate checksums.
 /// Returns the manifest plus the compressed file names (empty for
 /// [`CompressionMode::None`]).
 pub fn export_with_compression(
@@ -508,10 +551,11 @@ pub fn export_with_compression(
     compression: CompressionMode,
 ) -> FwResult<(SyncManifest, Vec<String>)> {
     let _lock = SyncLock::acquire(state_root, "export")?;
-    let manifest = export_inner(db_path, output_dir)?;
+    let (destination, _destination_lock) = export_destination_lock(output_dir)?;
+    let manifest = export_inner(db_path, &destination)?;
     let compressed = match compression {
         CompressionMode::None => Vec::new(),
-        CompressionMode::Gzip => gzip_export_files(output_dir)?,
+        CompressionMode::Gzip => gzip_export_files(&destination)?,
     };
     Ok((manifest, compressed))
 }
@@ -935,10 +979,11 @@ pub fn export_incremental(
     state_root: &Path,
 ) -> FwResult<IncrementalExportManifest> {
     let _lock = SyncLock::acquire(state_root, "export_incremental")?;
-    export_incremental_inner(db_path, output_dir, state_root)
+    let (destination, _destination_lock) = export_destination_lock(output_dir)?;
+    export_incremental_inner(db_path, &destination, state_root)
 }
 
-/// [`export_incremental`] plus compression under the same single sync lock;
+/// [`export_incremental`] plus compression under the same pair of locks;
 /// see [`export_with_compression`].
 ///
 /// The incremental cursor is persisted only after compression succeeds so a
@@ -966,13 +1011,14 @@ fn export_incremental_with_compression_and_hook(
     before_compress: impl FnOnce() -> FwResult<()>,
 ) -> FwResult<(IncrementalExportManifest, Vec<String>)> {
     let _lock = SyncLock::acquire(state_root, "export_incremental")?;
+    let (destination, _destination_lock) = export_destination_lock(output_dir)?;
     let (manifest, cursor_path, cursor_after) =
-        export_incremental_stage_with_after_runs(db_path, output_dir, state_root, || {})?;
+        export_incremental_stage_with_after_runs(db_path, &destination, state_root, || {})?;
     let compressed = match compression {
         CompressionMode::None => Vec::new(),
         CompressionMode::Gzip => {
             before_compress()?;
-            gzip_export_files(output_dir)?
+            gzip_export_files(&destination)?
         }
     };
     save_cursor(&cursor_path, &cursor_after)?;
@@ -5809,6 +5855,183 @@ mod tests {
     }
 
     #[test]
+    fn destination_lock_excludes_aliases_and_releases_without_changing_archive() {
+        let dir = tempdir().expect("tempdir");
+        let archive = dir.path().join("archive");
+        let lock = export_destination_lock(&archive).expect("first destination lock");
+        fs::write(archive.join("keep.jsonl"), "preserved\n").expect("archive data");
+        let before = incremental_archive_bytes(&archive);
+
+        let error = export_destination_lock(&archive.join("."))
+            .expect_err("an alternate path must not bypass destination ownership");
+        assert!(error.to_string().contains("export destination is busy"));
+        let other = export_destination_lock(&dir.path().join("other"))
+            .expect("independent destination remains usable");
+        drop(other);
+        assert_eq!(incremental_archive_bytes(&archive), before);
+        drop(lock);
+
+        let _retry = export_destination_lock(&archive).expect("drop releases ownership");
+        assert_eq!(incremental_archive_bytes(&archive), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_lock_excludes_symlink_aliases() {
+        let dir = tempdir().expect("tempdir");
+        let archive = dir.path().join("archive");
+        let alias = dir.path().join("alias");
+        let lock = export_destination_lock(&archive).expect("destination lock");
+        std::os::unix::fs::symlink(&archive, &alias).expect("directory alias");
+        let error = export_destination_lock(&alias).expect_err("same canonical archive");
+        assert!(error.to_string().contains("export destination is busy"));
+        drop(lock);
+        let (resolved, _retry) =
+            export_destination_lock(&alias).expect("alias can acquire after release");
+        assert_eq!(resolved, fs::canonicalize(&archive).unwrap());
+    }
+
+    #[test]
+    fn destination_lock_grants_exactly_one_concurrent_writer() {
+        const CONTENDERS: usize = 8;
+        let dir = tempdir().expect("tempdir");
+        let archive = dir.path().join("archive");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(CONTENDERS));
+        let handles: Vec<_> = (0..CONTENDERS)
+            .map(|_| {
+                let archive = archive.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    export_destination_lock(&archive)
+                })
+            })
+            .collect();
+        // Retain the winning file handle until all contenders have returned.
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("contender"))
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        for error in results.iter().filter_map(|result| result.as_ref().err()) {
+            assert!(error.to_string().contains("export destination is busy"));
+        }
+        drop(results);
+        let _retry = export_destination_lock(&archive).expect("winner releases ownership");
+    }
+
+    #[test]
+    fn every_export_route_excludes_other_state_roots_before_touching_data() {
+        let dir = tempdir().expect("tempdir");
+        let archive = dir.path().join("archive");
+        let db = dir.path().join("must-not-be-created.sqlite3");
+        let _owner = export_destination_lock(&archive).expect("active writer");
+        fs::write(archive.join("runs.jsonl.tmp"), "in-progress bytes\n")
+            .expect("writer's temporary channel");
+        let before = incremental_archive_bytes(&archive);
+
+        for route in 0..6 {
+            let state = dir.path().join(format!("state-{route}"));
+            fs::create_dir_all(&state).expect("state directory");
+            let cursor_path = state.join(CURSOR_FILENAME);
+            fs::write(&cursor_path, "cursor must remain unread and unchanged")
+                .expect("cursor sentinel");
+            let result = match route {
+                0 => export(&db, &archive, &state).map(|_| ()),
+                1 => export_incremental(&db, &archive, &state).map(|_| ()),
+                2 | 3 => export_with_compression(
+                    &db,
+                    &archive,
+                    &state,
+                    if route == 2 {
+                        CompressionMode::None
+                    } else {
+                        CompressionMode::Gzip
+                    },
+                )
+                .map(|_| ()),
+                _ => export_incremental_with_compression(
+                    &db,
+                    &archive,
+                    &state,
+                    if route == 4 {
+                        CompressionMode::None
+                    } else {
+                        CompressionMode::Gzip
+                    },
+                )
+                .map(|_| ()),
+            };
+            let error = result.expect_err("all public exporters must reject an active writer");
+            assert!(
+                error.to_string().contains("export destination is busy"),
+                "route {route}: {error}"
+            );
+            assert!(
+                !db.exists(),
+                "route {route} must reject before opening the source DB"
+            );
+            assert_eq!(incremental_archive_bytes(&archive), before);
+            assert_eq!(
+                fs::read_to_string(&cursor_path).unwrap(),
+                "cursor must remain unread and unchanged"
+            );
+            assert!(
+                !state.join("locks/sync.lock").exists(),
+                "source lock must release on contention"
+            );
+        }
+    }
+
+    #[test]
+    fn destination_lock_covers_compression_and_cursor_publication() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("source.sqlite3");
+        let archive = dir.path().join("archive");
+        let state = dir.path().join("state");
+        let contender_state = dir.path().join("contender-state");
+        let store = RunStore::open(&db).expect("source");
+        store
+            .persist_report(&fixture_report("guarded-run", &db))
+            .expect("persist");
+        drop(store);
+
+        let (manifest, compressed) = export_incremental_with_compression_and_hook(
+            &db,
+            &archive,
+            &state,
+            CompressionMode::Gzip,
+            || {
+                let before = incremental_archive_bytes(&archive);
+                assert!(!state.join(CURSOR_FILENAME).exists());
+                let error = export_with_compression(
+                    &db,
+                    &archive,
+                    &contender_state,
+                    CompressionMode::None,
+                )
+                .expect_err("ownership must survive plain-channel publication");
+                assert!(error.to_string().contains("export destination is busy"));
+                assert_eq!(incremental_archive_bytes(&archive), before);
+                Ok(())
+            },
+        )
+        .expect("owning exporter completes");
+        assert_eq!(manifest.row_counts.runs, 1);
+        assert!(!compressed.is_empty());
+        assert_eq!(
+            serde_json::to_value(load_cursor(&state.join(CURSOR_FILENAME)).unwrap()).unwrap(),
+            serde_json::to_value(&manifest.cursor_after).unwrap()
+        );
+        assert!(
+            validate_sync(&db, &archive)
+                .expect("compressed archive validates")
+                .is_valid
+        );
+        let _retry = export_destination_lock(&archive).expect("success releases ownership");
+    }
+
+    #[test]
     fn export_error_releases_lock_via_drop_guard() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("missing-schema.sqlite3");
@@ -5823,6 +6046,8 @@ mod tests {
             !lock_path.exists(),
             "lock file should be removed even when export fails"
         );
+        let _destination_retry = export_destination_lock(&export_dir)
+            .expect("destination lock must also release after an export failure");
     }
 
     #[test]
