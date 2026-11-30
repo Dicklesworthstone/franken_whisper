@@ -987,20 +987,7 @@ final class LabModel {
             return
         }
 
-        // Both native handles share process-wide progress and cancellation
-        // plumbing. Queue the latency lane behind an already-running batch
-        // hydration instead of running the two engines concurrently.
-        if case .loading = engineState {
-            liveDictationState = .starting("Finishing local model setup…")
-            publishLiveSnapshot(state: .idle, message: "Finishing local model setup…")
-            return
-        }
-
-        if liveEngineState == .ready {
-            beginKeyboardDictationIfReady()
-        } else {
-            assembleLiveEngine()
-        }
+        prepareKeyboardStart()
     }
 
     func dismissKeyboardHandoff() {
@@ -1026,7 +1013,14 @@ final class LabModel {
         }
         keyboardStartPending = true
         liveDictationState = .idle
-        if case .loading = engineState {
+        prepareKeyboardStart()
+    }
+
+    /// URL handoffs and explicit retries share the same admission rule as
+    /// in-app Start. A ready independent tiny model can acquire the mic while
+    /// the batch engine is loading; a cold or shared model must wait.
+    private func prepareKeyboardStart() {
+        if waitsForLiveModelDuringBatchLoad {
             liveDictationState = .starting("Finishing local model setup…")
             publishLiveSnapshot(state: .idle, message: "Finishing local model setup…")
             return
@@ -1036,6 +1030,11 @@ final class LabModel {
         } else {
             assembleLiveEngine()
         }
+    }
+
+    private var waitsForLiveModelDuringBatchLoad: Bool {
+        guard case .loading = engineState else { return false }
+        return !Self.usesFastLiveModel || liveEngineState != .ready
     }
 
     private func beginKeyboardDictationIfReady() {
@@ -1093,9 +1092,7 @@ final class LabModel {
         // The default iPhone path owns a separate warm tiny engine. A
         // background large-model hydration must not delay an already-ready
         // realtime lane; only queue when Live still depends on that load.
-        if case .loading = engineState,
-           !Self.usesFastLiveModel || liveEngineState != .ready
-        {
+        if waitsForLiveModelDuringBatchLoad {
             keyboardStartPending = true
             liveDictationState = .starting("Finishing local model setup…")
             publishLiveSnapshot(state: .idle, message: "Finishing local model setup…")
