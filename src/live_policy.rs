@@ -272,11 +272,12 @@ pub fn alignatt_word_step(
     let Some((text, words)) = aligned_words(out) else {
         return fallback;
     };
-    if !out
-        .windows
-        .iter()
-        .any(|window| window.token_attn.iter().any(|tap| !tap.text_bytes.is_empty()))
-    {
+    if !out.windows.iter().any(|window| {
+        window
+            .token_attn
+            .iter()
+            .any(|tap| !tap.text_bytes.is_empty())
+    }) {
         return fallback;
     }
     let limit_frames = ((slice_sec * 50.0) as u32).saturating_sub(holdback_frames.max(1));
@@ -447,11 +448,7 @@ mod tests {
         assert!(closed.partial_tail.is_none());
     }
 
-    fn word_output(
-        text: &str,
-        words: &[(f64, f64, &str)],
-        taps: &[(&[u8], u32)],
-    ) -> DecodeOutput {
+    fn word_output(text: &str, words: &[(f64, f64, &str)], taps: &[(&[u8], u32)]) -> DecodeOutput {
         let frames: Vec<u32> = taps.iter().map(|(_, frame)| *frame).collect();
         let end = words.last().map_or(0.0, |word| word.1);
         let mut out = output(&[(0.0, end, text)], &[(0.0, &frames)]);
@@ -461,11 +458,13 @@ mod tests {
         out.word_timings = Some(vec![
             words
                 .iter()
-                .map(|&(start_sec, end_sec, text)| crate::native_engine::dtw::WordTiming {
-                    text: text.to_owned(),
-                    start_sec,
-                    end_sec,
-                })
+                .map(
+                    |&(start_sec, end_sec, text)| crate::native_engine::dtw::WordTiming {
+                        text: text.to_owned(),
+                        start_sec,
+                        end_sec,
+                    },
+                )
                 .collect(),
         ]);
         out
@@ -516,7 +515,12 @@ mod tests {
         let mut out = word_output(
             "refrigerator ready",
             &[(0.0, 1.0, "refrigerator"), (1.0, 2.0, "ready")],
-            &[(b" ref", 10), (b"riger", 20), (b"ator", 120), (b" ready", 50)],
+            &[
+                (b" ref", 10),
+                (b"riger", 20),
+                (b"ator", 120),
+                (b" ready", 50),
+            ],
         );
         assert!(alignatt_word_step(&out, 2.5, 10).commit_text.is_empty());
         out.windows[0].token_attn[2].attn_frame = 30;
@@ -564,7 +568,11 @@ mod tests {
     fn word_grain_preserves_internal_whitespace_and_punctuation() {
         let out = word_output(
             "  alpha,\t beta!  gamma?  ",
-            &[(0.0, 1.0, "alpha,"), (1.0, 2.0, "beta!"), (2.0, 3.0, "gamma?")],
+            &[
+                (0.0, 1.0, "alpha,"),
+                (1.0, 2.0, "beta!"),
+                (2.0, 3.0, "gamma?"),
+            ],
             &[(b" alpha,\t", 10), (b" beta! ", 60), (b" gamma?", 110)],
         );
         let step = alignatt_word_step(&out, 3.5, 10);
@@ -580,10 +588,11 @@ mod tests {
             &[(0.0, &[25]), (30.0, &[35, 49, 10])],
         );
         out.windows[0].token_attn[0].text_bytes = b" first".to_vec();
-        for (tap, bytes) in out.windows[1]
-            .token_attn
-            .iter_mut()
-            .zip([b" second".as_slice(), b" third", b" tail"])
+        for (tap, bytes) in
+            out.windows[1]
+                .token_attn
+                .iter_mut()
+                .zip([b" second".as_slice(), b" third", b" tail"])
         {
             tap.text_bytes = bytes.to_vec();
         }
@@ -593,14 +602,20 @@ mod tests {
                 start_sec: 0.0,
                 end_sec: 1.0,
             }],
-            [(30.0, 30.4, "second"), (30.4, 30.6, "third"), (30.6, 31.0, "tail")]
-                .into_iter()
-                .map(|(start_sec, end_sec, text)| crate::native_engine::dtw::WordTiming {
+            [
+                (30.0, 30.4, "second"),
+                (30.4, 30.6, "third"),
+                (30.6, 31.0, "tail"),
+            ]
+            .into_iter()
+            .map(
+                |(start_sec, end_sec, text)| crate::native_engine::dtw::WordTiming {
                     text: text.into(),
                     start_sec,
                     end_sec,
-                })
-                .collect(),
+                },
+            )
+            .collect(),
         ]);
         let step = alignatt_word_step(&out, 31.0, 10);
         assert_eq!(step.commit_text, "first second");
@@ -621,7 +636,10 @@ mod tests {
 
     #[test]
     fn word_grain_missing_or_invalid_alignment_uses_the_segment_fallback() {
-        let mut out = output(&[(0.0, 1.0, "alpha"), (1.0, 2.0, "beta")], &[(0.0, &[70, 85])]);
+        let mut out = output(
+            &[(0.0, 1.0, "alpha"), (1.0, 2.0, "beta")],
+            &[(0.0, &[70, 85])],
+        );
         out.windows[0].token_attn[0].text_bytes = b" alpha".to_vec();
         out.windows[0].token_attn[1].text_bytes = b" beta".to_vec();
         let fallback = serde_json::to_value(alignatt_step(&out, 3.0, 10)).unwrap();
@@ -662,7 +680,11 @@ mod tests {
             &[(0.0, 1.0, "こんにちは世界")],
             &[("こんにちは世界".as_bytes(), 20)],
         );
-        assert!(alignatt_word_step(&one_word, 3.0, 10).commit_text.is_empty());
+        assert!(
+            alignatt_word_step(&one_word, 3.0, 10)
+                .commit_text
+                .is_empty()
+        );
         assert_eq!(finalize(&one_word).commit_text, "こんにちは世界");
 
         let mut out = word_output(

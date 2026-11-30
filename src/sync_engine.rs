@@ -502,7 +502,9 @@ fn export_destination_lock(output_dir: &Path) -> FwResult<(PathBuf, fs::File)> {
     fs::create_dir_all(output_dir)?;
     let destination = fs::canonicalize(output_dir)?;
     let parent = destination.parent().ok_or_else(|| {
-        FwError::Storage("export destination must be a directory below a filesystem root".to_owned())
+        FwError::Storage(
+            "export destination must be a directory below a filesystem root".to_owned(),
+        )
     })?;
     let identity = Sha256::digest(destination.as_os_str().as_encoded_bytes());
     let path = parent.join(format!(".fw-export-{identity:x}.lock"));
@@ -6004,13 +6006,9 @@ mod tests {
             || {
                 let before = incremental_archive_bytes(&archive);
                 assert!(!state.join(CURSOR_FILENAME).exists());
-                let error = export_with_compression(
-                    &db,
-                    &archive,
-                    &contender_state,
-                    CompressionMode::None,
-                )
-                .expect_err("ownership must survive plain-channel publication");
+                let error =
+                    export_with_compression(&db, &archive, &contender_state, CompressionMode::None)
+                        .expect_err("ownership must survive plain-channel publication");
                 assert!(error.to_string().contains("export destination is busy"));
                 assert_eq!(incremental_archive_bytes(&archive), before);
                 Ok(())

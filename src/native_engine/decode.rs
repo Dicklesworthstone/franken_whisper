@@ -6837,11 +6837,12 @@ mod tests {
         };
         let out = transcribe_samples(&loaded, &samples, &params, &noop).expect("transcribe");
         assert!(!out.windows.is_empty());
-        assert!(
-            out.windows
+        assert!(out.windows.iter().any(|window| {
+            window
+                .token_attn
                 .iter()
-                .any(|window| window.token_attn.iter().any(|tap| !tap.text_bytes.is_empty()))
-        );
+                .any(|tap| !tap.text_bytes.is_empty())
+        }));
         let mut tap_times: Vec<f64> = Vec::new();
         for window in &out.windows {
             assert!(
