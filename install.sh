@@ -870,6 +870,8 @@ binary_reported_version() {
         fi
         return 1
     fi
+    # Version-looking output does not make a failed probe runnable.
+    [ "$status" -eq 0 ] || return 1
     reported=$(printf '%s\n' "$reported" | head -1)
     if [[ "$reported" =~ ([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?) ]]; then
         printf 'v%s\n' "${BASH_REMATCH[1]}"
@@ -896,17 +898,20 @@ write_installed_version() {
     printf '%s\n' "${1:-unknown}" > "$VERSION_MARKER" 2>/dev/null || true
 }
 
-# Already-installed short-circuit. The binary self-report wins, with the marker
-# retained only for legacy/manual installations. Honors --force.
+# Skip replacement only when both installed commands run and report the
+# requested version. A marker is useful for display, not proof of a healthy
+# installation. Honors --force.
 already_installed() {
     [ "$FORCE_INSTALL" -eq 1 ] && return 1
     [ -n "$OFFLINE_TARBALL" ] && return 1   # offline: caller knows what they want
     [ -z "$VERSION" ] && return 1
     [ -x "$DEST/$BINARY_NAME" ] || return 1
     [ -x "$DEST/$ALIAS_NAME" ] || return 1
-    local installed
-    installed=$(read_installed_version)
-    [ "$installed" = "$VERSION" ]
+    local installed alias_version
+    installed=$(binary_reported_version "$DEST/$BINARY_NAME") || return 1
+    [ "$installed" = "$VERSION" ] || return 1
+    alias_version=$(binary_reported_version "$DEST/$ALIAS_NAME") || return 1
+    [ "$alias_version" = "$VERSION" ]
 }
 
 # ============================================================================
@@ -1391,6 +1396,47 @@ download_release() {
 }
 
 # ============================================================================
+# Model command identity
+# ============================================================================
+# Reset the shared command and cache context on every call. Model provisioning
+# and --verify must inspect the same user's cache, including after --no-pull.
+# MODEL_COMMAND is always nonempty, so its expansion is safe on Bash 3.2.
+prepare_model_commands() {
+    MODEL_CACHE_HOME="$HOME"
+    MODEL_PULL_USER=""
+    MODEL_COMMAND=("$DEST/$ALIAS_NAME")
+
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        if ! command -v sudo >/dev/null 2>&1 || ! id -u "$SUDO_USER" >/dev/null 2>&1; then
+            die "Cannot safely identify the invoking sudo user for native model provisioning"
+        fi
+        MODEL_CACHE_HOME=$(sudo -H -u "$SUDO_USER" sh -c 'printf "%s" "$HOME"') || {
+            die "Cannot resolve the invoking sudo user's home for native model provisioning"
+        }
+        if [ -z "$MODEL_CACHE_HOME" ] || [[ "$MODEL_CACHE_HOME" != /* ]]; then
+            die "The invoking sudo user's home is not an absolute path"
+        fi
+        MODEL_PULL_USER="$SUDO_USER"
+        local -a forwarded_env=()
+        local env_name
+        for env_name in \
+            FRANKEN_WHISPER_MODEL_DIR \
+            HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
+            http_proxy https_proxy all_proxy no_proxy
+        do
+            if [ "${!env_name+x}" = "x" ]; then
+                forwarded_env+=("$env_name=${!env_name}")
+            fi
+        done
+        MODEL_COMMAND=(sudo -H -u "$MODEL_PULL_USER")
+        if [ "${#forwarded_env[@]}" -gt 0 ]; then
+            MODEL_COMMAND+=(env "${forwarded_env[@]}")
+        fi
+        MODEL_COMMAND+=("$DEST/$ALIAS_NAME")
+    fi
+}
+
+# ============================================================================
 # Self-test
 # ============================================================================
 # Validate the installed binary, stable agent-discovery surfaces, and both
@@ -1398,12 +1444,13 @@ download_release() {
 run_self_test() {
     log_step "Verifying installed agent contracts..."
     local long_version alias_version capabilities schema doctor
+    prepare_model_commands
     long_version=$(binary_reported_version "$DEST/$BINARY_NAME") || die "Installed franken_whisper cannot report its version"
     alias_version=$(binary_reported_version "$DEST/$ALIAS_NAME") || die "Installed fw alias cannot report its version"
     [ "$long_version" = "$alias_version" ] || die "Installed binary names report different versions"
     capabilities=$("$DEST/$ALIAS_NAME" capabilities --json) || die "Installed fw capabilities probe failed"
     schema=$("$DEST/$ALIAS_NAME" robot schema) || die "Installed fw robot schema probe failed"
-    doctor=$("$DEST/$ALIAS_NAME" doctor --json) || die "Installed fw doctor probe failed"
+    doctor=$("${MODEL_COMMAND[@]}" doctor --json) || die "Installed fw doctor probe failed"
     [[ "$capabilities" == *'"schema_version":"franken-whisper-capabilities-v1"'* ]] || die "Capabilities probe returned an unexpected schema"
     [[ "$schema" == *'"schema_version"'* ]] || die "Robot schema probe returned an unexpected payload"
     [[ "$doctor" == *'"schema_version":"franken-whisper-doctor-v1"'* ]] || die "Doctor probe returned an unexpected schema"
@@ -1452,48 +1499,10 @@ provision_default_models() {
         return 0
     fi
 
-    local bin="$DEST/$ALIAS_NAME"
-    local cache_home="$HOME"
-    local pull_user=""
-    local -a pull_command=("$bin" pull all)
-    local -a doctor_command=("$bin" doctor --json)
-
-    # A system install commonly runs under sudo. Pulling as root would populate
-    # root's private cache, leaving the invoking user unable to use the model.
-    # Drop only model provisioning back to that validated user, retain a
-    # target-user HOME, and forward only the model/proxy variables the pull
-    # contract documents.
-    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-        if ! command -v sudo >/dev/null 2>&1 || ! id -u "$SUDO_USER" >/dev/null 2>&1; then
-            die "Cannot safely identify the invoking sudo user for native model provisioning"
-        fi
-        cache_home=$(sudo -H -u "$SUDO_USER" sh -c 'printf "%s" "$HOME"') || {
-            die "Cannot resolve the invoking sudo user's home for native model provisioning"
-        }
-        if [ -z "$cache_home" ] || [[ "$cache_home" != /* ]]; then
-            die "The invoking sudo user's home is not an absolute path"
-        fi
-        pull_user="$SUDO_USER"
-        local -a forwarded_env=()
-        local env_name
-        for env_name in \
-            FRANKEN_WHISPER_MODEL_DIR \
-            HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
-            http_proxy https_proxy all_proxy no_proxy
-        do
-            if [ "${!env_name+x}" = "x" ]; then
-                forwarded_env+=("$env_name=${!env_name}")
-            fi
-        done
-        local -a user_prefix=(sudo -H -u "$pull_user")
-        if [ "${#forwarded_env[@]}" -gt 0 ]; then
-            user_prefix+=(env "${forwarded_env[@]}")
-        fi
-        pull_command=("${user_prefix[@]}" "$bin" pull all)
-        doctor_command=("${user_prefix[@]}" "$bin" doctor --json)
-    fi
-
-    local cache_root="${FRANKEN_WHISPER_MODEL_DIR:-$cache_home/.cache/franken_whisper/models}"
+    # A sudo install provisions and verifies the invoking user's cache rather
+    # than root's private cache. The same context is used by run_self_test.
+    prepare_model_commands
+    local cache_root="${FRANKEN_WHISPER_MODEL_DIR:-$MODEL_CACHE_HOME/.cache/franken_whisper/models}"
     if [[ "$cache_root" != /* ]]; then
         die "FRANKEN_WHISPER_MODEL_DIR must be absolute"
     fi
@@ -1503,7 +1512,7 @@ provision_default_models() {
     # the missing-model choice explicit with --no-pull.
     if [ -n "$OFFLINE_TARBALL" ]; then
         local offline_doctor
-        offline_doctor=$("${doctor_command[@]}") || die "Could not inspect the offline model cache"
+        offline_doctor=$("${MODEL_COMMAND[@]}" doctor --json) || die "Could not inspect the offline model cache"
         if [[ "$offline_doctor" != *'"ready":true'* ]]; then
             die "Offline install requires both model packages to be preseeded and verified, or explicit --no-pull"
         fi
@@ -1524,7 +1533,7 @@ provision_default_models() {
         # A complete cache needs no additional capacity. Ask the binary to hash
         # both compiled trust roots before rejecting a low-free-space host.
         local cached_doctor
-        cached_doctor=$("${doctor_command[@]}") || die "Could not verify the existing native model cache"
+        cached_doctor=$("${MODEL_COMMAND[@]}" doctor --json) || die "Could not verify the existing native model cache"
         if [[ "$cached_doctor" == *'"ready":true'* ]]; then
             log_success "Verified existing native Whisper and Sortformer models under $cache_root"
             return 0
@@ -1535,16 +1544,16 @@ provision_default_models() {
     fi
 
     log_step "Provisioning native Whisper and Sortformer models (about 2.12 GB)..."
-    if [ -n "$pull_user" ]; then
-        log_info "The model pull will run as the invoking user: $pull_user"
+    if [ -n "$MODEL_PULL_USER" ]; then
+        log_info "The model pull will run as the invoking user: $MODEL_PULL_USER"
     fi
     if [ "$QUIET" -eq 1 ]; then
-        "${pull_command[@]}" >/dev/null 2>&1 || die "Native model provisioning failed; retry with: fw pull all"
+        "${MODEL_COMMAND[@]}" pull all >/dev/null 2>&1 || die "Native model provisioning failed; retry with: fw pull all"
     else
-        "${pull_command[@]}" || die "Native model provisioning failed; retry with: fw pull all"
+        "${MODEL_COMMAND[@]}" pull all || die "Native model provisioning failed; retry with: fw pull all"
     fi
     local doctor
-    doctor=$("${doctor_command[@]}") || die "Native model verification failed after download"
+    doctor=$("${MODEL_COMMAND[@]}" doctor --json) || die "Native model verification failed after download"
     [[ "$doctor" == *'"ready":true'* ]] || die "Native model packages did not satisfy the compiled trust roots"
     log_success "Verified native Whisper and Sortformer models under $cache_root"
 }
@@ -1651,7 +1660,7 @@ main() {
 
     preflight_checks
 
-    # Already-installed short-circuit (binary self-report, marker fallback).
+    # Already-installed short-circuit requires both commands to self-report.
     if already_installed; then
         log_success "franken_whisper $VERSION is already installed at $DEST/$BINARY_NAME"
         log_info "Use --force to reinstall the binary"

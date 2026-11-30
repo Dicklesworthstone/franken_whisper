@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Link the tracked fake `fw` into `root/bin` and record its outcome beside it.
+/// Link the tracked fake under both command names and record its outcome beside it.
 ///
 /// The test never writes a script it then execs (bd-wijg): on Linux, execve
 /// fails with ETXTBSY while any process holds the file open for writing, and a
@@ -26,7 +26,9 @@ fn write_fake_fw(root: &Path, pull_status: i32, doctor_ready: bool) -> std::path
         format!("{pull_status} {doctor_ready}\n"),
     )
     .expect("write fake fw outcome");
-    std::os::unix::fs::symlink(&tracked, bin_dir.join("fw")).expect("link fake fw");
+    for name in ["fw", "franken_whisper"] {
+        std::os::unix::fs::symlink(&tracked, bin_dir.join(name)).expect("link fake command");
+    }
     bin_dir
 }
 
@@ -98,6 +100,8 @@ fn source_and_run_with_shell(
         .arg("installer-contract")
         .arg(install_script)
         .env("HOME", root)
+        .env("FW_INSTALLER_CALL_LOG", root.join("calls.log"))
+        .env("FW_INSTALLER_HOME_LOG", root.join("homes.log"))
         .env("FW_INSTALL_PROMPT_TIMEOUT", "1");
     for name in [
         "HTTPS_PROXY",
@@ -116,6 +120,9 @@ fn source_and_run_with_shell(
         "FW_INSTALL_DIR",
         "ARTIFACT_URL",
         "CHECKSUM",
+        "SUDO_USER",
+        "FRANKEN_WHISPER_MODEL_DIR",
+        "XDG_DATA_HOME",
     ] {
         command.env_remove(name);
     }
@@ -418,6 +425,150 @@ printf 'reached-after-main\n'
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn binary_version_probe_rejects_failed_commands_even_with_version_output() {
+    let body = r#"
+DEST="$HOME/bin"
+if reported=$(binary_reported_version "$DEST/franken_whisper"); then
+    printf 'version=%s\n' "$reported"
+else
+    printf 'rejected\n'
+fi
+"#;
+    for shell in installer_test_shells() {
+        for status in [0, 1, 126, 132] {
+            let root = tempfile::tempdir().expect("temporary version probe harness");
+            let bin_dir = write_fake_fw(root.path(), 0, true);
+            fs::write(
+                bin_dir.join("franken_whisper.version"),
+                format!("{status} 0.12.1\n"),
+            )
+            .expect("write version probe outcome");
+            let output = source_and_run_with_shell(&shell, root.path(), body, &[]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{} with probe status {status}: {stderr}",
+                shell.display()
+            );
+            let expected = if status == 0 {
+                "version=v0.12.1\n"
+            } else {
+                "rejected\n"
+            };
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert_eq!(stderr.contains("SIGILL"), status == 132, "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn failed_version_probe_preserves_both_installed_commands() {
+    let body = r#"
+DEST="$HOME/installed"
+VERSION=v0.12.1
+install_binary_pair "$HOME/bin/franken_whisper" "$HOME/bin/fw"
+"#;
+    for shell in installer_test_shells() {
+        for failed_command in ["franken_whisper", "fw"] {
+            let root = tempfile::tempdir().expect("temporary binary admission harness");
+            let bin_dir = write_fake_fw(root.path(), 0, true);
+            fs::write(
+                bin_dir.join(format!("{failed_command}.version")),
+                b"1 0.12.1\n",
+            )
+            .expect("write failed version probe");
+            let destination = root.path().join("installed");
+            fs::create_dir(&destination).expect("create old installation");
+            fs::write(destination.join("franken_whisper"), b"original primary")
+                .expect("write old primary");
+            fs::write(destination.join("fw"), b"original alias").expect("write old alias");
+
+            let output = source_and_run_with_shell(&shell, root.path(), body, &[]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{} with failed {failed_command}: {stderr}",
+                shell.display()
+            );
+            assert!(stderr.contains("existing installation was not replaced"));
+            assert_eq!(
+                fs::read(destination.join("franken_whisper")).expect("read old primary"),
+                b"original primary"
+            );
+            assert_eq!(
+                fs::read(destination.join("fw")).expect("read old alias"),
+                b"original alias"
+            );
+        }
+    }
+}
+
+#[test]
+fn installer_reinstalls_failed_or_mismatched_command_pairs() {
+    let body = r#"
+VERSION=v0.12.1
+DEST="$HOME/bin"
+QUIET=1
+FORCE_INSTALL="$FW_TEST_FORCE_INSTALL"
+LOCK_DIR="$HOME/installer.lock.d"
+INSTALLER_TEMP_ROOT="$HOME"
+INSTALLER_TEMP_TEMPLATE="$HOME/franken-whisper-install.XXXXXX"
+detect_platform() { PLATFORM=darwin_arm64; }
+check_disk_space() { :; }
+curl() { return 0; }
+download_release() { printf 'download\n'; }
+maybe_add_path() { :; }
+print_summary() { printf 'complete\n'; }
+main
+"#;
+    for shell in installer_test_shells() {
+        for (primary, alias, marker, force, needs_download) in [
+            ("0 0.12.1\n", "0 0.12.1\n", "v0.12.1\n", "0", false),
+            ("1 0.12.1\n", "0 0.12.1\n", "v0.12.1\n", "0", true),
+            ("1 unavailable\n", "0 0.12.1\n", "v0.12.1\n", "0", true),
+            ("0 0.12.0\n", "0 0.12.1\n", "v0.12.1\n", "0", true),
+            ("0 0.12.1\n", "1 0.12.1\n", "v0.12.1\n", "0", true),
+            ("0 0.12.1\n", "0 0.12.0\n", "v0.12.1\n", "0", true),
+            ("0 0.12.1\n", "0 0.12.1\n", "v0.12.0\n", "0", false),
+            ("0 0.12.1\n", "0 0.12.1\n", "v0.12.1\n", "1", true),
+        ] {
+            let root = tempfile::tempdir().expect("temporary reinstall harness");
+            let bin_dir = write_fake_fw(root.path(), 0, true);
+            fs::write(bin_dir.join("franken_whisper.version"), primary)
+                .expect("write primary outcome");
+            fs::write(bin_dir.join("fw.version"), alias).expect("write alias outcome");
+            let marker_dir = root.path().join(".local/share/franken_whisper");
+            fs::create_dir_all(&marker_dir).expect("create marker directory");
+            fs::write(marker_dir.join(".installed-version"), marker).expect("write stale marker");
+
+            let output = source_and_run_with_shell(
+                &shell,
+                root.path(),
+                body,
+                &[("FW_TEST_FORCE_INSTALL", force)],
+            );
+            assert!(
+                output.status.success(),
+                "{}: primary {primary:?}, alias {alias:?}, marker {marker:?}, force {force}: {}",
+                shell.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected = if needs_download {
+                "download\ncomplete\n"
+            } else {
+                "complete\n"
+            };
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert!(
+                !root.path().join("installer.lock.d").exists(),
+                "reinstall decision must not leak the installer lock"
+            );
         }
     }
 }
@@ -1126,55 +1277,134 @@ fn no_pull_is_an_explicit_network_free_escape() {
 }
 
 #[test]
-fn sudo_install_provisions_the_invoking_users_cache() {
-    let root = tempfile::tempdir().expect("temporary sudo installer harness");
-    let bin_dir = write_fake_fw(root.path(), 0, true);
-    let sudo_log = root.path().join("sudo.log");
-    let output = source_and_run(
-        root.path(),
-        &format!(
-            r#"
-id() {{
+fn sudo_install_verification_uses_the_provisioned_users_cache() {
+    let body = r#"
+id() {
     if [[ "$1" == "-u" && $# -eq 1 ]]; then printf '0\n'; return 0; fi
     if [[ "$1" == "-u" && "$2" == "installer-user" ]]; then printf '501\n'; return 0; fi
     command id "$@"
-}}
-sudo() {{
+}
+sudo() {
     [[ "$1" == "-H" ]] && shift
     [[ "$1" == "-u" ]] || return 97
     local user="$2"
     shift 2
+    [[ "$user" == "installer-user" ]] || return 96
     if [[ "$1" == "sh" ]]; then
         printf '/Users/installer-user'
         return 0
     fi
-    printf '%s|%s|%s\n' "$user" "/Users/installer-user" "$*" >> "{}"
-    HOME=/Users/installer-user "$@"
-}}
+    printf '%s|%s|%s\n' "$user" "/Users/installer-user" "$*" >> "$FW_INSTALLER_CALL_LOG.sudo"
+    (
+        # Model overrides survive only when the installer forwards them.
+        unset FRANKEN_WHISPER_MODEL_DIR
+        HOME=/Users/installer-user "$@"
+    )
+}
+available_kb_for_path() { printf '10000000\n'; }
 export SUDO_USER=installer-user
-DEST="{}"
+if [[ "$FW_TEST_CUSTOM_MODEL_DIR" == "1" ]]; then
+    export FRANKEN_WHISPER_MODEL_DIR="$HOME/model cache with spaces"
+fi
+DEST="$HOME/bin"
 NO_PULL=0
 QUIET=1
 OFFLINE_TARBALL=""
 provision_default_models
-"#,
-            sudo_log.display(),
-            bin_dir.display(),
-        ),
-    );
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let calls = fs::read_to_string(root.path().join("calls.log")).expect("read call log");
-    assert_eq!(calls, "pull all\ndoctor --json\n");
-    let sudo_calls = fs::read_to_string(sudo_log).expect("read sudo call log");
-    assert!(
-        sudo_calls
-            .lines()
-            .all(|line| line.starts_with("installer-user|/Users/installer-user|"))
-    );
-    let homes = fs::read_to_string(root.path().join("homes.log")).expect("read HOME log");
-    assert_eq!(homes, "/Users/installer-user\n/Users/installer-user\n");
+run_self_test
+printf 'verified\n'
+"#;
+    for shell in installer_test_shells() {
+        for custom_model_dir in [false, true] {
+            let root = tempfile::tempdir().expect("temporary sudo installer harness");
+            let bin_dir = write_fake_fw(root.path(), 0, true);
+            fs::write(
+                bin_dir.join("fake_fw_doctor_home"),
+                b"/Users/installer-user\n",
+            )
+            .expect("bind doctor to the invoking user's cache");
+            if custom_model_dir {
+                fs::write(
+                    bin_dir.join("fake_fw_doctor_model_dir"),
+                    format!("{}\n", root.path().join("model cache with spaces").display()),
+                )
+                .expect("bind doctor to the explicit model directory");
+            }
+            let output = source_and_run_with_shell(
+                &shell,
+                root.path(),
+                body,
+                &[(
+                    "FW_TEST_CUSTOM_MODEL_DIR",
+                    if custom_model_dir { "1" } else { "0" },
+                )],
+            );
+            assert!(
+                output.status.success(),
+                "{} with model override {custom_model_dir}: {}",
+                shell.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, b"verified\n");
+            let calls = fs::read_to_string(root.path().join("calls.log")).expect("read call log");
+            assert_eq!(
+                calls,
+                "pull all\ndoctor --json\n--version\n--version\ncapabilities --json\nrobot schema\ndoctor --json\n"
+            );
+            let sudo_calls =
+                fs::read_to_string(root.path().join("calls.log.sudo")).expect("read sudo call log");
+            assert_eq!(sudo_calls.lines().count(), 3);
+            assert!(
+                sudo_calls
+                    .lines()
+                    .all(|line| line.starts_with("installer-user|/Users/installer-user|"))
+            );
+            let homes = fs::read_to_string(root.path().join("homes.log")).expect("read HOME log");
+            let installer_home = root.path().to_str().expect("UTF-8 temporary path");
+            assert_eq!(
+                homes.lines().collect::<Vec<_>>(),
+                vec![
+                    "/Users/installer-user",
+                    "/Users/installer-user",
+                    installer_home,
+                    installer_home,
+                    installer_home,
+                    installer_home,
+                    "/Users/installer-user",
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn verification_rejects_an_invalid_sudo_identity_before_model_access() {
+    let body = r#"
+id() {
+    if [[ "$1" == "-u" && $# -eq 1 ]]; then printf '0\n'; return 0; fi
+    return 1
+}
+sudo() { return 98; }
+export SUDO_USER=missing-user
+DEST="$HOME/bin"
+QUIET=1
+run_self_test
+"#;
+    for shell in installer_test_shells() {
+        let root = tempfile::tempdir().expect("temporary invalid sudo harness");
+        write_fake_fw(root.path(), 0, true);
+        let output = source_and_run_with_shell(&shell, root.path(), body, &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}: {stderr}",
+            shell.display()
+        );
+        assert!(stderr.contains("Cannot safely identify the invoking sudo user"));
+        assert!(
+            !root.path().join("calls.log").exists(),
+            "invalid sudo identity must not probe root's model cache"
+        );
+    }
 }
