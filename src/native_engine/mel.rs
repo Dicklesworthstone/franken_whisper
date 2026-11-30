@@ -1093,16 +1093,40 @@ fn fft_simd8_twoforone(
 /// Returns `(padded, valid_len)` where `valid_len = n_samples + stage_2_pad` is
 /// the prefix the worker actually FFTs (frames past it are pure noise floor and
 /// whisper.cpp writes `log10(1e-10)` directly without an FFT).
-fn build_padded(samples: &[f32]) -> (Vec<f32>, usize) {
+fn build_padded(
+    samples: &[f32],
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<(Vec<f32>, usize)> {
+    checkpoint()?;
     let n_samples = samples.len();
     let stage_1_pad = N_SAMPLES_30S;
     let stage_2_pad = N_FFT / 2; // 200
 
-    let total = n_samples + stage_1_pad + 2 * stage_2_pad;
-    let mut padded = vec![0.0f32; total];
+    let total = n_samples
+        .checked_add(stage_1_pad + 2 * stage_2_pad)
+        .ok_or_else(|| FwError::InvalidRequest("mel padded sample count overflow".to_owned()))?;
+    let mut padded = Vec::new();
+    padded.try_reserve_exact(total).map_err(|error| {
+        FwError::InvalidRequest(format!("cannot allocate mel padded samples: {error}"))
+    })?;
+    padded.resize(stage_2_pad, 0.0);
 
-    // audio at offset stage_2_pad
-    padded[stage_2_pad..stage_2_pad + n_samples].copy_from_slice(samples);
+    // Audio at offset stage_2_pad. Bound copying and zero-initialization so
+    // cancellation is observed even before a long recording reaches its FFTs.
+    for block in samples.chunks(MEL_CHECKPOINT_VALUES) {
+        checkpoint()?;
+        padded.extend_from_slice(block);
+    }
+    while padded.len() < total {
+        checkpoint()?;
+        padded.resize(
+            padded
+                .len()
+                .saturating_add(MEL_CHECKPOINT_VALUES)
+                .min(total),
+            0.0,
+        );
+    }
 
     // leading reflective pad: reverse of samples[1..=stage_2_pad].
     // whisper.cpp: std::reverse_copy(samples + 1, samples + 1 + stage_2_pad, begin).
@@ -1116,9 +1140,9 @@ fn build_padded(samples: &[f32]) -> (Vec<f32>, usize) {
         padded[stage_2_pad - j] = samples[j];
     }
 
-    // trailing zeros already present from vec![0.0; total].
+    // trailing zeros already present from the bounded resize loop.
     let valid_len = n_samples + stage_2_pad;
-    (padded, valid_len)
+    Ok((padded, valid_len))
 }
 
 /// Number of mel frames whisper.cpp produces for a given raw sample count:
@@ -1448,19 +1472,6 @@ fn compute_8_columns(
     power_and_project_simd8(&scratch.fft_out, filters, out8);
 }
 
-/// Compute the log-mel spectrogram for the full padded input, exactly mirroring
-/// whisper.cpp's `log_mel_spectrogram` / `whisper_pcm_to_mel`.
-///
-/// `samples` is the raw 16 kHz mono f32 PCM. The returned [`Mel`] covers the
-/// full padded signal (`n_frames = (padded_len - N_FFT) / HOP`); callers slice
-/// 30 s windows (3000 frames) out of it with [`chunk_frames`]. Frames are
-/// computed independently and split across `n_threads` worker threads via
-/// `std::thread::scope` (no rayon dependency); the result is identical for any
-/// thread count.
-///
-/// # Errors
-/// Returns [`FwError::InvalidRequest`] if the filterbank's bin count does not
-/// match the expected `N_FFT/2 + 1 = 201`, or if it has zero mel bins.
 /// Optional `FW_MEL_THREADS` override for the mel worker count (A/B sweep).
 fn mel_threads_override() -> Option<usize> {
     use std::sync::OnceLock;
@@ -1473,7 +1484,57 @@ fn mel_threads_override() -> Option<usize> {
     })
 }
 
+/// At most 64 KiB of copying, initialization, or normalization between
+/// cancellation checks. FFT workers check once per eight-frame SIMD batch.
+const MEL_CHECKPOINT_VALUES: usize = 16_384;
+
+fn zeroed_mel_buffer(
+    len: usize,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Vec<f32>> {
+    checkpoint()?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|error| FwError::InvalidRequest(format!("cannot allocate mel values: {error}")))?;
+    while data.len() < len {
+        checkpoint()?;
+        data.resize(
+            data.len().saturating_add(MEL_CHECKPOINT_VALUES).min(len),
+            0.0,
+        );
+    }
+    Ok(data)
+}
+
+/// Compute the log-mel spectrogram for the full padded input.
+///
+/// `samples` is raw 16 kHz mono f32 PCM. The returned [`Mel`] covers the
+/// full padded signal (`n_frames = (padded_len - N_FFT) / HOP`); callers slice
+/// 30 s windows (3000 frames) out of it with [`chunk_frames`]. Frames are
+/// partitioned across the scoped compute pool, with identical results for
+/// every thread count. Use [`log_mel_with_checkpoint`] for cancellable work.
+///
+/// # Errors
+/// Returns [`FwError::InvalidRequest`] for invalid filterbank dimensions or
+/// an input whose buffers cannot be allocated.
 pub fn log_mel(samples: &[f32], filters: &MelFilterbank, n_threads: usize) -> FwResult<Mel> {
+    log_mel_with_checkpoint(samples, filters, n_threads, &|| Ok(()))
+}
+
+/// Compute the same spectrogram while observing cancellation throughout PCM
+/// preparation, FFT work, output assembly, and normalization. The callback
+/// may run concurrently on scoped workers; all workers are joined before an
+/// error returns, and no partial spectrogram is published.
+///
+/// # Errors
+/// Returns the errors from [`log_mel`] or the caller's checkpoint unchanged.
+pub fn log_mel_with_checkpoint(
+    samples: &[f32],
+    filters: &MelFilterbank,
+    n_threads: usize,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Mel> {
+    checkpoint()?;
     if filters.n_fft_bins != N_FREQ_BINS {
         return Err(FwError::InvalidRequest(format!(
             "mel filterbank has {} bins, expected {N_FREQ_BINS} (N_FFT/2+1)",
@@ -1490,11 +1551,14 @@ pub fn log_mel(samples: &[f32], filters: &MelFilterbank, n_threads: usize) -> Fw
     let twiddles = cached_fft_twiddles();
     // Precompute each mel filter's nonzero range once (real banks are sparse).
     let sparse_filters = SparseMelFilters::new(filters);
-    let (padded, valid_len) = build_padded(samples);
+    let (padded, valid_len) = build_padded(samples, checkpoint)?;
     let n_frames = (padded.len() - N_FFT) / HOP;
     let n_mel = filters.n_mel;
 
-    let mut data = vec![0.0f32; n_mel * n_frames];
+    let values = n_mel
+        .checked_mul(n_frames)
+        .ok_or_else(|| FwError::InvalidRequest("mel value count overflow".to_owned()))?;
+    let mut data = zeroed_mel_buffer(values, checkpoint)?;
 
     // mel is compute-bound FFT-per-frame (embarrassingly parallel) and the output
     // is bit-identical for any thread count, so it can use more workers than the
@@ -1512,98 +1576,121 @@ pub fn log_mel(samples: &[f32], filters: &MelFilterbank, n_threads: usize) -> Fw
     // and deterministic, so the result is identical for any thread count.
     let frames_per_thread = n_frames.div_ceil(n_threads);
 
-    let columns: Vec<(usize, usize, Vec<f32>)> = crate::native_engine::plat::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for t in 0..n_threads {
-            let start = t * frames_per_thread;
-            if start >= n_frames {
-                break;
-            }
-            let end = (start + frames_per_thread).min(n_frames);
-            let padded_ref = &padded;
-            // `hann` and `twiddles` are already `&'static`; copy the references
-            // into the worker closure. `sparse_filters` is built above and shared
-            // read-only across workers.
-            let hann_ref = hann;
-            let twiddles_ref = twiddles;
-            let filters_ref = &sparse_filters;
-            handles.push(scope.spawn(move || {
-                let len = end - start;
-                // frame-major local buffer: local[frame_local * n_mel + mel]
-                let mut local = vec![0.0f32; len * n_mel];
-                // Frames whose full N_FFT window fits inside valid_len can be
-                // FFT'd 8-at-a-time via the frame-batched SIMD path; the
-                // partial-window tail + noise-floor frames take the scalar path.
-                let n_full = if valid_len >= N_FFT {
-                    (valid_len - N_FFT) / HOP + 1
-                } else {
-                    0
-                };
-                let full_end = end.min(n_full);
-                let mut frame = start;
-                let mut fl = 0usize;
-                // Reuse one FFT scratch across this worker's batches (the win);
-                // FW_MEL_NOREUSE falls back to a fresh scratch per batch for A/B.
-                let mut worker_scratch = (!mel_scratch_noreuse()).then(MelFftScratch::new);
-                while frame + FFT_LANES <= full_end {
-                    let col8 = &mut local[fl * n_mel..(fl + FFT_LANES) * n_mel];
-                    let mut per_batch;
-                    let scratch = match worker_scratch.as_mut() {
-                        Some(s) => s,
-                        None => {
-                            per_batch = MelFftScratch::new();
-                            &mut per_batch
-                        }
+    let worker_results: Vec<FwResult<(usize, usize, Vec<f32>)>> =
+        crate::native_engine::plat::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for t in 0..n_threads {
+                let start = t * frames_per_thread;
+                if start >= n_frames {
+                    break;
+                }
+                let end = (start + frames_per_thread).min(n_frames);
+                let padded_ref = &padded;
+                // `hann` and `twiddles` are already `&'static`; copy the references
+                // into the worker closure. `sparse_filters` is built above and shared
+                // read-only across workers.
+                let hann_ref = hann;
+                let twiddles_ref = twiddles;
+                let filters_ref = &sparse_filters;
+                handles.push(scope.spawn(move || {
+                    let len = end - start;
+                    // frame-major local buffer: local[frame_local * n_mel + mel]
+                    let mut local = zeroed_mel_buffer(len * n_mel, checkpoint)?;
+                    // Frames whose full N_FFT window fits inside valid_len can be
+                    // FFT'd 8-at-a-time via the frame-batched SIMD path; the
+                    // partial-window tail + noise-floor frames take the scalar path.
+                    let n_full = if valid_len >= N_FFT {
+                        (valid_len - N_FFT) / HOP + 1
+                    } else {
+                        0
                     };
-                    compute_8_columns(
-                        frame,
-                        padded_ref,
-                        hann_ref,
-                        filters_ref,
-                        twiddles_ref,
-                        col8,
-                        scratch,
-                    );
-                    frame += FFT_LANES;
-                    fl += FFT_LANES;
-                }
-                while frame < end {
-                    let col = &mut local[fl * n_mel..fl * n_mel + n_mel];
-                    compute_frame_column(
-                        frame,
-                        padded_ref,
-                        valid_len,
-                        hann_ref,
-                        filters_ref,
-                        twiddles_ref,
-                        col,
-                    );
-                    frame += 1;
-                    fl += 1;
-                }
-                (start, end, local)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| match h.join() {
-                Ok(v) => v,
-                // A worker can only panic on an internal logic bug; re-raise it
-                // on the owning thread rather than silently dropping frames.
-                Err(payload) => std::panic::resume_unwind(payload),
-            })
-            .collect()
-    });
+                    let full_end = end.min(n_full);
+                    let mut frame = start;
+                    let mut fl = 0usize;
+                    // Reuse one FFT scratch across this worker's batches (the win);
+                    // FW_MEL_NOREUSE falls back to a fresh scratch per batch for A/B.
+                    let mut worker_scratch = (!mel_scratch_noreuse()).then(MelFftScratch::new);
+                    while frame + FFT_LANES <= full_end {
+                        checkpoint()?;
+                        let col8 = &mut local[fl * n_mel..(fl + FFT_LANES) * n_mel];
+                        let mut per_batch;
+                        let scratch = match worker_scratch.as_mut() {
+                            Some(s) => s,
+                            None => {
+                                per_batch = MelFftScratch::new();
+                                &mut per_batch
+                            }
+                        };
+                        compute_8_columns(
+                            frame,
+                            padded_ref,
+                            hann_ref,
+                            filters_ref,
+                            twiddles_ref,
+                            col8,
+                            scratch,
+                        );
+                        frame += FFT_LANES;
+                        fl += FFT_LANES;
+                    }
+                    while frame < end {
+                        if (frame - start).is_multiple_of(FFT_LANES) {
+                            checkpoint()?;
+                        }
+                        let col = &mut local[fl * n_mel..fl * n_mel + n_mel];
+                        compute_frame_column(
+                            frame,
+                            padded_ref,
+                            valid_len,
+                            hann_ref,
+                            filters_ref,
+                            twiddles_ref,
+                            col,
+                        );
+                        frame += 1;
+                        fl += 1;
+                    }
+                    checkpoint()?;
+                    Ok((start, end, local))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(v) => v,
+                    // Preserve a callback or kernel panic on the owning thread
+                    // rather than silently dropping frames.
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect()
+        });
+    // Join every handle before propagating any error. In particular, an early
+    // failed worker must not leave sibling work running after the caller sees
+    // cancellation (including the platform's deferred-scope implementation).
+    let columns = worker_results.into_iter().collect::<FwResult<Vec<_>>>()?;
 
     // Stitch frame-major locals into the mel-major global buffer.
     for (start, end, local) in columns {
         for (fl, frame) in (start..end).enumerate() {
+            if fl.is_multiple_of(FFT_LANES) {
+                checkpoint()?;
+            }
             for m in 0..n_mel {
                 data[m * n_frames + frame] = local[fl * n_mel + m];
             }
         }
     }
 
+    normalize_mel(&mut data, checkpoint)?;
+    checkpoint()?;
+    Ok(Mel {
+        n_mel,
+        n_frames,
+        data,
+    })
+}
+
+fn normalize_mel(data: &mut [f32], checkpoint: &(dyn Fn() -> FwResult<()> + Sync)) -> FwResult<()> {
     // Global clamp + normalize: log_spec = max(log_spec, max - 8); (x + 4) / 4.
     // SIMD over ~240k finite mel values: max-reduction is order-independent, and
     // `simd_max` matches the scalar clamp for finite data, so this is bit-exact.
@@ -1616,8 +1703,12 @@ pub fn log_mel(samples: &[f32], filters: &MelFilterbank, n_threads: usize) -> Fw
         let mut acc = V::splat(f32::NEG_INFINITY);
         let mut i = 0;
         while i < n8 {
-            acc = acc.simd_max(V::from_slice(&data[i..i + 8]));
-            i += 8;
+            checkpoint()?;
+            let end = i.saturating_add(MEL_CHECKPOINT_VALUES).min(n8);
+            while i < end {
+                acc = acc.simd_max(V::from_slice(&data[i..i + 8]));
+                i += 8;
+            }
         }
         let mut mmax = acc.reduce_max();
         for &v in &data[n8..] {
@@ -1631,9 +1722,13 @@ pub fn log_mel(samples: &[f32], filters: &MelFilterbank, n_threads: usize) -> Fw
         let four = V::splat(4.0);
         let mut i = 0;
         while i < n8 {
-            let v = V::from_slice(&data[i..i + 8]);
-            ((v.simd_max(floor_v) + four) / four).copy_to_slice(&mut data[i..i + 8]);
-            i += 8;
+            checkpoint()?;
+            let end = i.saturating_add(MEL_CHECKPOINT_VALUES).min(n8);
+            while i < end {
+                let v = V::from_slice(&data[i..i + 8]);
+                ((v.simd_max(floor_v) + four) / four).copy_to_slice(&mut data[i..i + 8]);
+                i += 8;
+            }
         }
         for v in &mut data[n8..] {
             if *v < floor {
@@ -1643,11 +1738,7 @@ pub fn log_mel(samples: &[f32], filters: &MelFilterbank, n_threads: usize) -> Fw
         }
     }
 
-    Ok(Mel {
-        n_mel,
-        n_frames,
-        data,
-    })
+    checkpoint()
 }
 
 /// Slice a window of `n_frames` frames from `mel` starting at `frame_offset`,
@@ -2190,7 +2281,7 @@ mod tests {
         let samples: Vec<f32> = (0..SAMPLE_RATE * 2)
             .map(|_| lcg.next_f32() * 0.75)
             .collect();
-        let (padded, valid_len) = build_padded(&samples);
+        let (padded, valid_len) = build_padded(&samples, &|| Ok(())).expect("padded samples");
         assert!(FFT_LANES * HOP + N_FFT <= valid_len);
 
         let mut got = vec![0.0f32; FFT_LANES * filters.n_mel];
@@ -2306,6 +2397,214 @@ mod tests {
         assert_eq!(a.n_frames, b.n_frames);
         assert_eq!(a.n_mel, b.n_mel);
         assert_eq!(a.data, b.data, "thread-count nondeterminism");
+    }
+
+    /// Scalar frame assembly and scalar normalization deliberately bypass the
+    /// cancellable buffer construction, worker batches, stitching, and scans.
+    fn scalar_mel_reference(samples: &[f32], filters: &MelFilterbank) -> Mel {
+        let pad = N_FFT / 2;
+        let mut padded = vec![0.0; samples.len() + N_SAMPLES_30S + 2 * pad];
+        padded[pad..pad + samples.len()].copy_from_slice(samples);
+        for j in 1..=pad.min(samples.len().saturating_sub(1)) {
+            padded[pad - j] = samples[j];
+        }
+        let n_frames = (padded.len() - N_FFT) / HOP;
+        let sparse_filters = SparseMelFilters::new(filters);
+        let mut data = vec![0.0; filters.n_mel * n_frames];
+        let mut column = vec![0.0; filters.n_mel];
+        for frame in 0..n_frames {
+            compute_frame_column(
+                frame,
+                &padded,
+                samples.len() + pad,
+                cached_hann_window(),
+                &sparse_filters,
+                cached_fft_twiddles(),
+                &mut column,
+            );
+            for m in 0..filters.n_mel {
+                data[m * n_frames + frame] = column[m];
+            }
+        }
+        let maximum = data.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for value in &mut data {
+            if *value < maximum - 8.0 {
+                *value = maximum - 8.0;
+            }
+            *value = (*value + 4.0) / 4.0;
+        }
+        Mel {
+            n_mel: filters.n_mel,
+            n_frames,
+            data,
+        }
+    }
+
+    #[test]
+    fn checkpointed_mel_preserves_scalar_reference_bits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut lcg = Lcg::new(0xABCD_1234);
+        let noise: Vec<f32> = (0..SAMPLE_RATE / 2).map(|_| lcg.next_f32() * 0.3).collect();
+        let tone: Vec<f32> = (0..SAMPLE_RATE)
+            .map(|n| (2.0 * PI * 440.0 * n as f64 / SAMPLE_RATE as f64).sin() as f32)
+            .collect();
+        let inputs = [Vec::new(), vec![0.0; 80], vec![0.25; 200], noise, tone];
+        for n_mel in [80, 128] {
+            let filters = dummy_filters(n_mel);
+            for samples in &inputs {
+                let reference = scalar_mel_reference(samples, &filters);
+                for threads in [1, 4] {
+                    let calls = AtomicUsize::new(0);
+                    let actual = log_mel_with_checkpoint(samples, &filters, threads, &|| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    })
+                    .expect("cancellable mel");
+                    assert!(calls.load(Ordering::Relaxed) > 1);
+                    assert_eq!(actual.n_mel, reference.n_mel);
+                    assert_eq!(actual.n_frames, reference.n_frames);
+                    assert_eq!(
+                        actual.data.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        reference
+                            .data
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .collect::<Vec<_>>(),
+                        "samples={}, mel={n_mel}, threads={threads}",
+                        samples.len(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checkpointed_mel_checks_before_accessing_filter_data() {
+        // This deliberately unusable filter payload would panic in sparse
+        // filter preparation if pre-cancellation failed to take precedence.
+        let filters = MelFilterbank {
+            n_mel: 80,
+            n_fft_bins: N_FREQ_BINS,
+            data: Vec::new(),
+        };
+        let result = log_mel_with_checkpoint(&[0.0; 80], &filters, 4, &|| {
+            Err(FwError::StageTimeout {
+                stage: "backend".to_owned(),
+                budget_ms: 17,
+            })
+        });
+        assert!(matches!(
+            result,
+            Err(FwError::StageTimeout { stage, budget_ms: 17 }) if stage == "backend"
+        ));
+    }
+
+    #[test]
+    fn padded_pcm_copy_observes_mid_copy_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let samples = vec![0.25; MEL_CHECKPOINT_VALUES * 4];
+        let calls = AtomicUsize::new(0);
+        let result = build_padded(&samples, &|| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                Err(FwError::Cancelled("PCM preparation stopped".to_owned()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(FwError::Cancelled(message)) if message == "PCM preparation stopped"
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn mel_normalization_cancels_during_both_full_buffer_passes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for stop_at in [2, 4] {
+            let mut data = vec![-2.0; MEL_CHECKPOINT_VALUES * 2 + 3];
+            let calls = AtomicUsize::new(0);
+            let result = normalize_mel(&mut data, &|| {
+                if calls.fetch_add(1, Ordering::Relaxed) + 1 == stop_at {
+                    Err(FwError::Cancelled("normalization stopped".to_owned()))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(
+                result,
+                Err(FwError::Cancelled(message)) if message == "normalization stopped"
+            ));
+            assert_eq!(calls.load(Ordering::Relaxed), stop_at);
+            if stop_at == 2 {
+                assert!(data.iter().all(|&value| value == -2.0));
+            } else {
+                assert!(
+                    data[..MEL_CHECKPOINT_VALUES]
+                        .iter()
+                        .all(|&value| value == 0.5)
+                );
+                assert!(
+                    data[MEL_CHECKPOINT_VALUES..]
+                        .iter()
+                        .all(|&value| value == -2.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn checkpointed_mel_cancels_parallel_long_recordings_without_orphans() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let filters = dummy_filters(8);
+        let samples = vec![0.25; 120 * SAMPLE_RATE];
+        let worker_calls = AtomicUsize::new(0);
+        let all_calls = AtomicUsize::new(0);
+        let returned = AtomicBool::new(false);
+        let late_calls = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        // Call from the libtest thread, outside every Rayon pool. The actual
+        // plat::scope implementation runs its jobs on pool workers while this
+        // caller waits; no scheduling choice can run all jobs on `owner`.
+        let owner = std::thread::current().id();
+        let result = log_mel_with_checkpoint(&samples, &filters, 4, &|| {
+            all_calls.fetch_add(1, Ordering::Relaxed);
+            if returned.load(Ordering::Acquire) {
+                late_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            if std::thread::current().id() != owner
+                && worker_calls.fetch_add(1, Ordering::Relaxed) >= 63
+            {
+                cancelled.store(true, Ordering::Release);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                Err(FwError::StageTimeout {
+                    stage: "backend".to_owned(),
+                    budget_ms: 123,
+                })
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(FwError::StageTimeout { stage, budget_ms: 123 }) if stage == "backend"
+        ));
+        // Worker-buffer initialization needs fewer than 64 checks here, so
+        // cancellation occurs during frame processing, after work has started.
+        assert!(worker_calls.load(Ordering::Relaxed) >= 64);
+        returned.store(true, Ordering::Release);
+        let checks_at_return = all_calls.load(Ordering::Relaxed);
+        // Re-enter every pool thread without a timing/sleep assertion. Work
+        // from the cancelled scope must have finished before this new work.
+        rayon::broadcast(|_| std::thread::yield_now());
+        assert_eq!(late_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(all_calls.load(Ordering::Relaxed), checks_at_return);
     }
 
     #[test]
@@ -2474,7 +2773,7 @@ mod tests {
         let pad = N_FFT / 2;
         for n in [0_usize, 1, 2, 80, pad, pad + 1, pad + 7] {
             let samples: Vec<f32> = (0..n).map(|k| k as f32 + 1.0).collect();
-            let (padded, valid_len) = build_padded(&samples);
+            let (padded, valid_len) = build_padded(&samples, &|| Ok(())).expect("padded samples");
             assert_eq!(valid_len, n + pad, "n={n}");
             assert_eq!(&padded[pad..pad + n], samples.as_slice(), "n={n}");
             let refl = pad.min(n.saturating_sub(1));

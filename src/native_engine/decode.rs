@@ -3037,7 +3037,8 @@ fn transcribe_samples_uncached(
     // `FW_MEL_THREADS` (inside `log_mel`) overrides the band count.
     let mel_threads = super::host_parallelism().min(16);
     let t_mel = crate::native_engine::plat::Instant::now();
-    let full_mel = mel::log_mel(samples_16k_mono, &m.filters, mel_threads)?;
+    let full_mel =
+        mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)?;
     super::perf_span("mel", t_mel.elapsed().as_secs_f64() * 1e3, "");
 
     // Window bounds in centiseconds: seek runs [0, seek_end) where seek_end is
@@ -4590,7 +4591,8 @@ pub fn detect_language_samples(
     let threads = super::effective_compute_threads(None);
     let logits = super::with_compute_threads(threads, || {
         let mel_threads = super::host_parallelism().min(16);
-        let full_mel = mel::log_mel(samples_16k_mono, &m.filters, mel_threads)?;
+        let full_mel =
+            mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)?;
         let frames = FRAMES_PER_CHUNK.min(full_mel.n_frames);
         // A language-only probe reports no encoder provenance.
         let (enc, _execution) = encoder::forward_from_full_mel_window(
