@@ -357,6 +357,38 @@ fn confirm_lane_e2e_quality_model_none_emits_zero_verdicts() {
     );
 }
 
+/// Opt-in word-grain mode keeps the existing robot transcript contract.
+#[test]
+fn word_grain_e2e_preserves_the_append_only_listen_contract() {
+    if !require_fast_model() {
+        return;
+    }
+    let (events, code, stderr) = run_listen(&[
+        "--fast-model",
+        "tiny.en",
+        "--language",
+        "en",
+        "--quality-model",
+        "none",
+        "--policy",
+        "alignatt",
+        "--alignatt-grain",
+        "word",
+        "--realtime-pace",
+    ]);
+    assert_eq!(code, 0, "word-grain listen failed: {stderr}");
+    NdjsonStreamValidator::new(StreamOutcome::Success)
+        .validate(&events)
+        .expect("word-grain deltas reconstruct each final utterance exactly");
+    assert_eq!(events[0]["policy"], "alignatt-word");
+    assert!(events.iter().any(|event| {
+        event["event"] == "transcript.delta"
+            && event["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+    }));
+}
+
 /// LocalAgreement-2 fallback policy (bd-rt-local-agreement-l5x8): the
 /// stream must be contract-valid and append-only, and session_start must
 /// announce the policy so agents can tell lanes apart. Event SHAPES are

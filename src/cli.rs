@@ -1198,6 +1198,14 @@ pub enum ListenPolicyArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AlignAttGrainArg {
+    /// Commit complete segments (default).
+    Segment,
+    /// Commit complete words using extra DTW alignment; keep the final word mutable.
+    Word,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StdinFormatArg {
     S16le,
     F32le,
@@ -1244,6 +1252,11 @@ pub struct ListenArgs {
     /// riskier; higher = safer, laggier.
     #[arg(long, default_value_t = 200)]
     pub alignatt_holdback_ms: u64,
+
+    /// AlignAtt commit grain. Word mode adds DTW alignment compute and keeps
+    /// an unfinished trailing word mutable; requires --policy alignatt.
+    #[arg(long, value_enum, default_value_t = AlignAttGrainArg::Segment)]
+    pub alignatt_grain: AlignAttGrainArg,
 
     /// Step decode cadence in milliseconds.
     #[arg(long, default_value_t = 300)]
@@ -1377,8 +1390,8 @@ impl ListenArgs {
     pub fn to_listen_config(&self) -> FwResult<crate::listen::ListenConfig> {
         use crate::capture::PcmFormat;
         use crate::listen::{
-            CaptureBackend, ListenConfig, ListenPolicy, ListenSource, QualityModelSetting,
-            SessionBufferConfig, StreamingVadConfig,
+            AlignAttGrain, CaptureBackend, ListenConfig, ListenPolicy, ListenSource,
+            QualityModelSetting, SessionBufferConfig, StreamingVadConfig,
         };
 
         let source = match self.source {
@@ -1441,6 +1454,10 @@ impl ListenArgs {
             capture_buffer_sec: self.capture_buffer_sec,
             policy,
             alignatt_holdback_ms: self.alignatt_holdback_ms,
+            alignatt_grain: match self.alignatt_grain {
+                AlignAttGrainArg::Segment => AlignAttGrain::Segment,
+                AlignAttGrainArg::Word => AlignAttGrain::Word,
+            },
             adaptive_controllers: self.adaptive,
             quality_model: match self.quality_model.as_str() {
                 "auto" => QualityModelSetting::Auto,
@@ -5219,6 +5236,48 @@ mod tests {
     }
 
     #[test]
+    fn robot_listen_word_grain_is_explicit_and_rejects_other_policies() {
+        let cli = Cli::try_parse_from(["fw", "robot", "listen", "--alignatt-grain", "word"])
+            .expect("word-grain option");
+        let Command::Robot {
+            command: RobotCommand::Listen(args),
+        } = cli.command
+        else {
+            panic!("expected robot listen");
+        };
+        let config = args.to_listen_config().unwrap();
+        assert_eq!(config.alignatt_grain, crate::listen::AlignAttGrain::Word);
+        config.validate().expect("alignatt word config");
+        assert!(
+            Cli::try_parse_from(["fw", "robot", "listen", "--alignatt-grain", "token"]).is_err()
+        );
+        for policy in ["endpoint-commit", "local-agreement"] {
+            let cli = Cli::try_parse_from([
+                "fw",
+                "robot",
+                "listen",
+                "--policy",
+                policy,
+                "--alignatt-grain",
+                "word",
+            ])
+            .unwrap();
+            let Command::Robot {
+                command: RobotCommand::Listen(args),
+            } = cli.command
+            else {
+                panic!("expected robot listen");
+            };
+            let error = args
+                .to_listen_config()
+                .unwrap()
+                .validate()
+                .expect_err("word grain requires alignatt");
+            assert!(error.to_string().contains("alignatt_grain"));
+        }
+    }
+
+    #[test]
     fn robot_listen_parses_defaults_and_full_flag_set() {
         // Defaults (bd-rt-listen-cmd-i48i consolidated flag list).
         let cli = Cli::try_parse_from(["fw", "robot", "listen"]).expect("bare listen");
@@ -5232,6 +5291,7 @@ mod tests {
         assert!(matches!(args.capture_backend, CaptureBackendArg::Auto));
         assert!(matches!(args.policy, ListenPolicyArg::Alignatt));
         assert_eq!(args.alignatt_holdback_ms, 200);
+        assert_eq!(args.alignatt_grain, AlignAttGrainArg::Segment);
         assert_eq!(args.step_ms, 300);
         assert_eq!(args.max_buffer_sec, 12.0);
         assert_eq!(args.max_utterance_sec, 90.0);

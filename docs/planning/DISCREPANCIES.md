@@ -326,3 +326,24 @@
   can expand to f32, and the default release stays f16. Real-model WER/RSS/timing
   qualification and the separate calibrated AWQ roadmap remain open.
 - **Review date:** 2026-11-29
+
+## DISC-013: Opt-in word-grain live commits use DTW audio boundaries
+
+- **Previous behavior:** AlignAtt emitted only complete segments and kept the
+  last segment mutable until audio closure.
+- **Opt-in behavior:** `--alignatt-grain word` permits a prefix inside that
+  segment when every accepted BPE token backing it has a safe attention tap.
+  Original token bytes are joined before UTF-8 decoding, matched against the
+  emitted word text, and cut only at a real DTW word end. Missing or inconsistent
+  timing metadata falls back to segment grain; the final word stays mutable.
+  The CLI and TUI share this configuration. Apple Live and all defaults retain
+  the existing segment policy.
+- **Evidence scope:** Model-free regressions exercise exact delta reconstruction,
+  safe audio-origin advances, UTF-8/BPE boundaries, token gaps, unsafe-prefix
+  termination, and later decoder windows. A gated real-model listen regression
+  uses the existing NDJSON contract validator. The optional DTW recording pass
+  adds compute; no WER, silence-hallucination, or latency improvement is claimed
+  without model/corpus measurements.
+- **Tracked by:** GitHub issue #21 (word-grain request); `bd-uwhx.2.2` remains open
+  for Apple token commits and recoverable quality corrections.
+- **Review date:** 2026-11-30

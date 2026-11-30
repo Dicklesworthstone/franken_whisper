@@ -381,6 +381,12 @@ pub struct DecodeParams {
     /// key => different cached output), and a separate options struct would
     /// churn every public transcribe call site for no safety gain.
     pub record_token_attn: bool,
+    /// Include each tapped text token's original BPE bytes for word-grain
+    /// live emission. Used with `record_token_attn`; special tokens carry no
+    /// bytes. Off by default so segment-grain callers pay no text-copy cost.
+    /// Bytes are joined before UTF-8 decoding because a token can end inside
+    /// a multibyte character.
+    pub record_token_attn_text: bool,
 }
 
 /// Per-request encoder-context policy for the audio encoder
@@ -490,12 +496,15 @@ fn fixed_enc_ctx_clamped(n: usize) -> usize {
 /// eot/budget/window-end before its forward), so it has no entry here —
 /// consumers must treat a missing tail entry as "at the edge", which is
 /// exactly the conservative reading a holdback policy wants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenAttn {
     /// Index into the window's decoded token stream.
     pub token_index: u32,
     /// Argmax encoder frame (1 frame = 20 ms, window-relative).
     pub attn_frame: u32,
+    /// Original text-token bytes when `record_token_attn_text` is enabled;
+    /// empty for special tokens or when text recording was not requested.
+    pub text_bytes: Vec<u8>,
 }
 
 /// Per-window quality-control statistics, surfaced for the evidence ledger.
@@ -3671,6 +3680,11 @@ fn transcribe_samples_uncached(
                         window_token_attn.push(TokenAttn {
                             token_index: i as u32,
                             attn_frame: frame,
+                            text_bytes: if params.record_token_attn_text && !tk.is_special(tok) {
+                                tk.token_bytes(tok).unwrap_or_default().to_vec()
+                            } else {
+                                Vec::new()
+                            },
                         });
                     }
                 }
@@ -6782,6 +6796,7 @@ mod tests {
     #[test]
     fn record_token_attn_defaults_off_and_rejects_beam() {
         assert!(!DecodeParams::default().record_token_attn);
+        assert!(!DecodeParams::default().record_token_attn_text);
         let Some(loaded) = load_tiny_en() else {
             eprintln!("SKIP record_token_attn beam guard: tiny.en not found");
             return;
@@ -6815,12 +6830,18 @@ mod tests {
         };
         let params = DecodeParams {
             record_token_attn: true,
+            record_token_attn_text: true,
             word_timestamps: true,
             bypass_transcript_cache: true,
             ..e2e_params()
         };
         let out = transcribe_samples(&loaded, &samples, &params, &noop).expect("transcribe");
         assert!(!out.windows.is_empty());
+        assert!(
+            out.windows
+                .iter()
+                .any(|window| window.token_attn.iter().any(|tap| !tap.text_bytes.is_empty()))
+        );
         let mut tap_times: Vec<f64> = Vec::new();
         for window in &out.windows {
             assert!(
@@ -6882,6 +6903,10 @@ mod tests {
         let out_off =
             transcribe_samples(&loaded, &samples, &e2e_params(), &noop).expect("transcribe off");
         assert!(out_off.windows.iter().all(|w| w.token_attn.is_empty()));
+        assert_eq!(
+            out.segments, out_off.segments,
+            "attention text taps do not alter decoding"
+        );
     }
 
     #[test]

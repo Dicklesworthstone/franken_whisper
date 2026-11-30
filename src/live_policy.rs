@@ -8,12 +8,23 @@
 
 use crate::native_engine::decode::DecodeOutput;
 
+/// Granularity of attention-gated live commits. Segment grain remains the
+/// default; word grain additionally requires DTW timings and BPE text taps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlignAttGrain {
+    #[default]
+    Segment,
+    Word,
+}
+
 /// One incremental decode's durable prefix and mutable tail.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct LivePolicyDecision {
     pub commit_text: String,
     pub commit_through_sec: Option<f64>,
     pub partial_tail: Option<String>,
+    /// Policy work counter: BPE text taps for word-grain step commits;
+    /// segment count for segment grain, its fallback, and finalization.
     pub commit_tokens: u64,
     pub commit_confidence: Option<f64>,
     pub holdback: bool,
@@ -119,6 +130,202 @@ pub fn alignatt_step(
     decision(out, committable)
 }
 
+struct AlignedWord<'a> {
+    text: &'a str,
+    text_end: usize,
+    end_sec: f64,
+    confidence: Option<f64>,
+}
+
+/// Bind every DTW word to an exact UTF-8 span of the emitted transcript.
+/// Timings alone are insufficient authority to cut audio: stale/misaligned
+/// word lists must not silently discard or duplicate transcript bytes.
+fn aligned_words(out: &DecodeOutput) -> Option<(String, Vec<AlignedWord<'_>>)> {
+    let timings = out.word_timings.as_ref()?;
+    if timings.len() != out.segments.len() {
+        return None;
+    }
+    let mut text = String::new();
+    let mut words = Vec::new();
+    let mut previous_end = 0.0_f64;
+    for (segment, timed) in out.segments.iter().zip(timings) {
+        let source = segment.text.trim();
+        if source.is_empty() {
+            if !timed.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        let start_sec = segment.start_sec?;
+        let end_sec = segment.end_sec?;
+        if timed.is_empty()
+            || !start_sec.is_finite()
+            || !end_sec.is_finite()
+            || start_sec < 0.0
+            || end_sec < start_sec
+        {
+            return None;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        let segment_start = text.len();
+        text.push_str(source);
+        let mut remaining = source;
+        for (index, word) in timed.iter().enumerate() {
+            let trimmed = remaining.trim_start();
+            if word.text.is_empty()
+                || word.text.trim() != word.text
+                || (index > 0 && trimmed.len() == remaining.len())
+                || !word.start_sec.is_finite()
+                || !word.end_sec.is_finite()
+                || word.start_sec < start_sec
+                || word.end_sec < word.start_sec
+                || word.end_sec > end_sec
+                || word.start_sec < previous_end
+            {
+                return None;
+            }
+            let suffix = trimmed.strip_prefix(word.text.as_str())?;
+            if suffix.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+                return None;
+            }
+            words.push(AlignedWord {
+                text: &word.text,
+                text_end: segment_start + source.len() - suffix.len(),
+                end_sec: word.end_sec,
+                confidence: segment.confidence,
+            });
+            previous_end = word.end_sec;
+            remaining = suffix;
+        }
+        if !remaining.trim().is_empty() {
+            return None;
+        }
+    }
+    Some((text, words))
+}
+
+/// Text is copied only while every preceding accepted token has a safe tap.
+/// A gap, missing final forward, or first unsafe token ends this prefix;
+/// later attention peaks must never make text beyond that hole committable.
+fn attended_text_prefix(out: &DecodeOutput, limit_sec: f64) -> (Vec<u8>, Vec<usize>) {
+    let mut bytes = Vec::new();
+    let mut token_starts = Vec::new();
+    for window in &out.windows {
+        if !window.window_offset_sec.is_finite() || window.window_offset_sec < 0.0 {
+            break;
+        }
+        let mut expected_index = 0usize;
+        for tap in &window.token_attn {
+            if tap.token_index as usize >= window.tokens {
+                break; // Discarded tokens after the last accepted timestamp.
+            }
+            let focus = window.window_offset_sec + f64::from(tap.attn_frame) * 0.02;
+            if tap.token_index as usize != expected_index || focus > limit_sec {
+                return (bytes, token_starts);
+            }
+            expected_index += 1;
+            if tap.text_bytes.is_empty() {
+                // Timestamp/special-token boundaries separate emitted
+                // segments, whose canonical text is joined with a space.
+                if !bytes.is_empty() && bytes.last() != Some(&b' ') {
+                    bytes.push(b' ');
+                }
+            } else {
+                token_starts.push(bytes.len());
+                bytes.extend_from_slice(&tap.text_bytes);
+            }
+        }
+        if expected_index < window.tokens {
+            break;
+        }
+        if !bytes.is_empty() && bytes.last() != Some(&b' ') {
+            bytes.push(b' ');
+        }
+    }
+    (bytes, token_starts)
+}
+
+/// Opt-in word-grain AlignAtt over the same uncommitted audio slice.
+///
+/// DTW supplies the audio cut boundary; attention argmaxes are only admission
+/// evidence, never guessed word ends. Every BPE token in the committed prefix
+/// must have a safe attention tap, and its joined bytes must match the emitted
+/// words exactly. The last word remains mutable even when its attention is
+/// safe, so an unfinished word or sentence close cannot become irreversible.
+/// Missing/malformed word metadata falls back to the segment-grain contract.
+///
+/// Callers request `word_timestamps`, `record_token_attn`, and
+/// `record_token_attn_text` together. The DTW recording pass adds compute;
+/// exposing earlier word boundaries is not a measured latency guarantee.
+#[must_use]
+pub fn alignatt_word_step(
+    out: &DecodeOutput,
+    slice_sec: f64,
+    holdback_frames: u32,
+) -> LivePolicyDecision {
+    let fallback = alignatt_step(out, slice_sec, holdback_frames);
+    if fallback.holdback || !slice_sec.is_finite() || slice_sec <= 0.0 {
+        return fallback;
+    }
+    let Some((text, words)) = aligned_words(out) else {
+        return fallback;
+    };
+    if !out
+        .windows
+        .iter()
+        .any(|window| window.token_attn.iter().any(|tap| !tap.text_bytes.is_empty()))
+    {
+        return fallback;
+    }
+    let limit_frames = ((slice_sec * 50.0) as u32).saturating_sub(holdback_frames.max(1));
+    let limit_sec = f64::from(limit_frames) * 0.02;
+    let (safe_bytes, token_starts) = attended_text_prefix(out, limit_sec);
+    // A tap can end halfway through UTF-8. Retain only the valid byte prefix;
+    // never fabricate replacement characters or split an emitted word.
+    let valid_len =
+        std::str::from_utf8(&safe_bytes).map_or_else(|error| error.valid_up_to(), str::len);
+    let safe_text = std::str::from_utf8(&safe_bytes[..valid_len]).unwrap_or_default();
+    let mut remaining = safe_text;
+    let mut count = 0usize;
+    let mut consumed_bytes = 0usize;
+    for word in words.iter().take(words.len().saturating_sub(1)) {
+        let Some(suffix) = remaining.trim_start().strip_prefix(word.text) else {
+            break;
+        };
+        if suffix.chars().next().is_some_and(|ch| !ch.is_whitespace()) || word.end_sec > limit_sec {
+            break;
+        }
+        count += 1;
+        consumed_bytes = safe_text.len() - suffix.len();
+        remaining = suffix;
+    }
+    let Some(last) = count.checked_sub(1).and_then(|index| words.get(index)) else {
+        return decision(out, 0);
+    };
+    if last.end_sec <= 0.0 {
+        return decision(out, 0); // A commit must advance the next audio origin.
+    }
+    let confidences: Vec<f64> = words[..count]
+        .iter()
+        .filter_map(|word| word.confidence)
+        .collect();
+    let tail = text[last.text_end..].trim_start();
+    LivePolicyDecision {
+        commit_text: text[..last.text_end].to_owned(),
+        commit_through_sec: Some(last.end_sec),
+        partial_tail: (!tail.is_empty()).then(|| tail.to_owned()),
+        commit_tokens: token_starts
+            .iter()
+            .take_while(|&&start| start < consumed_bytes)
+            .count() as u64,
+        commit_confidence: (!confidences.is_empty())
+            .then(|| confidences.iter().sum::<f64>() / confidences.len() as f64),
+        holdback: false,
+    }
+}
+
 /// Audio has closed: commit every decoded segment and clear the mutable tail.
 #[must_use]
 pub fn finalize(out: &DecodeOutput) -> LivePolicyDecision {
@@ -157,6 +364,7 @@ mod tests {
                         .map(|(index, &frame)| TokenAttn {
                             token_index: index as u32,
                             attn_frame: frame,
+                            text_bytes: Vec::new(),
                         })
                         .collect(),
                 })
@@ -237,5 +445,283 @@ mod tests {
         let closed = finalize(&out);
         assert_eq!(closed.commit_text, "stable sentence close");
         assert!(closed.partial_tail.is_none());
+    }
+
+    fn word_output(
+        text: &str,
+        words: &[(f64, f64, &str)],
+        taps: &[(&[u8], u32)],
+    ) -> DecodeOutput {
+        let frames: Vec<u32> = taps.iter().map(|(_, frame)| *frame).collect();
+        let end = words.last().map_or(0.0, |word| word.1);
+        let mut out = output(&[(0.0, end, text)], &[(0.0, &frames)]);
+        for (tap, (bytes, _)) in out.windows[0].token_attn.iter_mut().zip(taps) {
+            tap.text_bytes = bytes.to_vec();
+        }
+        out.word_timings = Some(vec![
+            words
+                .iter()
+                .map(|&(start_sec, end_sec, text)| crate::native_engine::dtw::WordTiming {
+                    text: text.to_owned(),
+                    start_sec,
+                    end_sec,
+                })
+                .collect(),
+        ]);
+        out
+    }
+
+    #[test]
+    fn word_grain_commits_inside_a_segment_at_dtw_boundaries() {
+        let out = word_output(
+            "alpha beta gamma",
+            &[(0.0, 1.0, "alpha"), (1.0, 2.0, "beta"), (2.0, 3.0, "gamma")],
+            &[(b" alpha", 10), (b" beta", 35), (b" gamma", 60)],
+        );
+        assert!(alignatt_step(&out, 3.0, 10).commit_text.is_empty());
+        let step = alignatt_word_step(&out, 3.0, 10);
+        assert_eq!(step.commit_text, "alpha beta");
+        assert_eq!(step.commit_through_sec, Some(2.0));
+        assert_eq!(step.commit_tokens, 2);
+        assert_eq!(step.partial_tail.as_deref(), Some("gamma"));
+        assert_eq!(finalize(&out).commit_text, "alpha beta gamma");
+    }
+
+    #[test]
+    fn word_grain_stops_at_unsafe_missing_and_discarded_tokens() {
+        let out = word_output(
+            "alpha beta gamma",
+            &[(0.0, 1.0, "alpha"), (1.0, 2.0, "beta"), (2.0, 3.0, "gamma")],
+            // The earlier safe focus lies beyond beta's DTW end. A mere
+            // maximum safe-time check would wrongly admit beta after its
+            // own tap enters the holdback zone.
+            &[(b" alpha", 110), (b" beta", 145), (b" gamma", 40)],
+        );
+        let step = alignatt_word_step(&out, 3.0, 10);
+        assert_eq!(step.commit_text, "alpha");
+        assert_eq!(step.commit_through_sec, Some(1.0));
+
+        let mut gap = out.clone();
+        gap.windows[0].token_attn.remove(1);
+        assert_eq!(alignatt_word_step(&gap, 3.0, 10).commit_text, "alpha");
+
+        let mut discarded = out;
+        discarded.windows[0].tokens = 1;
+        discarded.windows[0].token_attn[1].attn_frame = 50;
+        assert_eq!(alignatt_word_step(&discarded, 3.0, 10).commit_text, "alpha");
+    }
+
+    #[test]
+    fn word_grain_never_commits_a_partial_bpe_word() {
+        let mut out = word_output(
+            "refrigerator ready",
+            &[(0.0, 1.0, "refrigerator"), (1.0, 2.0, "ready")],
+            &[(b" ref", 10), (b"riger", 20), (b"ator", 120), (b" ready", 50)],
+        );
+        assert!(alignatt_word_step(&out, 2.5, 10).commit_text.is_empty());
+        out.windows[0].token_attn[2].attn_frame = 30;
+        let step = alignatt_word_step(&out, 2.5, 10);
+        assert_eq!(step.commit_text, "refrigerator");
+        assert_eq!(step.commit_tokens, 3);
+        assert_eq!(step.partial_tail.as_deref(), Some("ready"));
+    }
+
+    #[test]
+    fn word_grain_joins_utf8_bytes_before_deciding_a_word_is_complete() {
+        let mut out = word_output(
+            "café déjà 😊 ready",
+            &[
+                (0.0, 1.0, "café"),
+                (1.0, 2.0, "déjà"),
+                (2.0, 3.0, "😊"),
+                (3.0, 4.0, "ready"),
+            ],
+            &[
+                (b" caf", 10),
+                (b"\xc3", 15),
+                (b"\xa9", 20),
+                (b" d\xc3", 55),
+                (b"\xa9j\xc3\xa0", 65),
+                (b" \xf0\x9f", 90),
+                (b"\x98\x8a", 220),
+                (b" ready", 160),
+            ],
+        );
+        let held = alignatt_word_step(&out, 4.5, 10);
+        assert_eq!(held.commit_text, "café déjà");
+        assert_eq!(held.commit_tokens, 5);
+        assert_eq!(held.partial_tail.as_deref(), Some("😊 ready"));
+        assert!(!held.commit_text.contains('\u{fffd}'));
+
+        out.windows[0].token_attn[6].attn_frame = 100;
+        let complete = alignatt_word_step(&out, 4.5, 10);
+        assert_eq!(complete.commit_text, "café déjà 😊");
+        assert_eq!(complete.commit_tokens, 7);
+        assert_eq!(complete.commit_through_sec, Some(3.0));
+    }
+
+    #[test]
+    fn word_grain_preserves_internal_whitespace_and_punctuation() {
+        let out = word_output(
+            "  alpha,\t beta!  gamma?  ",
+            &[(0.0, 1.0, "alpha,"), (1.0, 2.0, "beta!"), (2.0, 3.0, "gamma?")],
+            &[(b" alpha,\t", 10), (b" beta! ", 60), (b" gamma?", 110)],
+        );
+        let step = alignatt_word_step(&out, 3.5, 10);
+        assert_eq!(step.commit_text, "alpha,\t beta!");
+        assert_eq!(step.commit_tokens, 2);
+        assert_eq!(step.partial_tail.as_deref(), Some("gamma?"));
+    }
+
+    #[test]
+    fn word_grain_rebases_each_windows_attention_before_the_holdback_test() {
+        let mut out = output(
+            &[(0.0, 1.0, "first"), (30.0, 31.0, "second third tail")],
+            &[(0.0, &[25]), (30.0, &[35, 49, 10])],
+        );
+        out.windows[0].token_attn[0].text_bytes = b" first".to_vec();
+        for (tap, bytes) in out.windows[1]
+            .token_attn
+            .iter_mut()
+            .zip([b" second".as_slice(), b" third", b" tail"])
+        {
+            tap.text_bytes = bytes.to_vec();
+        }
+        out.word_timings = Some(vec![
+            vec![crate::native_engine::dtw::WordTiming {
+                text: "first".into(),
+                start_sec: 0.0,
+                end_sec: 1.0,
+            }],
+            [(30.0, 30.4, "second"), (30.4, 30.6, "third"), (30.6, 31.0, "tail")]
+                .into_iter()
+                .map(|(start_sec, end_sec, text)| crate::native_engine::dtw::WordTiming {
+                    text: text.into(),
+                    start_sec,
+                    end_sec,
+                })
+                .collect(),
+        ]);
+        let step = alignatt_word_step(&out, 31.0, 10);
+        assert_eq!(step.commit_text, "first second");
+        assert_eq!(step.commit_through_sec, Some(30.4));
+        assert_eq!(step.partial_tail.as_deref(), Some("third tail"));
+
+        // The previous window's final accepted token may never have been
+        // forwarded. Even safe taps in the next window cannot bridge it.
+        out.windows[0].tokens = 2;
+        let missing_tail = alignatt_word_step(&out, 31.0, 10);
+        assert_eq!(missing_tail.commit_text, "first");
+        assert_eq!(missing_tail.commit_through_sec, Some(1.0));
+        assert_eq!(
+            missing_tail.partial_tail.as_deref(),
+            Some("second third tail")
+        );
+    }
+
+    #[test]
+    fn word_grain_missing_or_invalid_alignment_uses_the_segment_fallback() {
+        let mut out = output(&[(0.0, 1.0, "alpha"), (1.0, 2.0, "beta")], &[(0.0, &[70, 85])]);
+        out.windows[0].token_attn[0].text_bytes = b" alpha".to_vec();
+        out.windows[0].token_attn[1].text_bytes = b" beta".to_vec();
+        let fallback = serde_json::to_value(alignatt_step(&out, 3.0, 10)).unwrap();
+        assert_eq!(fallback["commit_text"], "alpha");
+        let mut cases = vec![out.clone()];
+        for (text, start_sec, end_sec) in [
+            ("wrong", 0.0, 1.0),
+            ("alpha", f64::NAN, 1.0),
+            ("alpha", 1.0, 0.0),
+        ] {
+            let mut invalid = out.clone();
+            invalid.word_timings = Some(vec![
+                vec![crate::native_engine::dtw::WordTiming {
+                    text: text.into(),
+                    start_sec,
+                    end_sec,
+                }],
+                vec![crate::native_engine::dtw::WordTiming {
+                    text: "beta".into(),
+                    start_sec: 1.0,
+                    end_sec: 2.0,
+                }],
+            ]);
+            cases.push(invalid);
+        }
+        for invalid in cases {
+            assert_eq!(
+                serde_json::to_value(alignatt_word_step(&invalid, 3.0, 10)).unwrap(),
+                fallback
+            );
+        }
+    }
+
+    #[test]
+    fn word_grain_keeps_the_final_word_and_low_confidence_text_mutable() {
+        let one_word = word_output(
+            "こんにちは世界",
+            &[(0.0, 1.0, "こんにちは世界")],
+            &[("こんにちは世界".as_bytes(), 20)],
+        );
+        assert!(alignatt_word_step(&one_word, 3.0, 10).commit_text.is_empty());
+        assert_eq!(finalize(&one_word).commit_text, "こんにちは世界");
+
+        let mut out = word_output(
+            "alpha beta",
+            &[(0.0, 1.0, "alpha"), (1.0, 2.0, "beta")],
+            &[(b" alpha", 20), (b" beta", 60)],
+        );
+        out.windows[0].no_speech_prob = 0.9;
+        assert!(alignatt_word_step(&out, 3.0, 10).holdback);
+        assert!(alignatt_word_step(&out, 3.0, 10).commit_text.is_empty());
+        out.windows[0].no_speech_prob = 0.01;
+        out.windows[0].avg_logprob = -2.0;
+        assert!(alignatt_word_step(&out, 3.0, 10).holdback);
+        assert!(alignatt_word_step(&out, 3.0, 10).commit_text.is_empty());
+    }
+
+    #[test]
+    fn word_grain_rejects_overlapping_and_out_of_segment_word_times() {
+        let out = word_output(
+            "alpha beta gamma",
+            &[(0.0, 1.0, "alpha"), (1.0, 2.0, "beta"), (2.0, 3.0, "gamma")],
+            &[(b" alpha", 10), (b" beta", 35), (b" gamma", 60)],
+        );
+        assert_eq!(alignatt_word_step(&out, 3.0, 10).commit_text, "alpha beta");
+        let mut cases = Vec::new();
+        for (index, start_sec, end_sec) in [
+            (0, 0.0, 2.0), // Overlaps beta even though ends stay monotonic.
+            (1, 0.5, 2.0), // A next word cannot begin before the cut boundary.
+            (0, -0.1, 1.0),
+            (2, 2.0, 3.1),
+            (1, f64::NAN, 2.0),
+            (2, 2.0, f64::INFINITY),
+        ] {
+            let mut invalid = out.clone();
+            let word = &mut invalid.word_timings.as_mut().unwrap()[0][index];
+            word.start_sec = start_sec;
+            word.end_sec = end_sec;
+            cases.push(invalid);
+        }
+        for (start, end) in [
+            (None, Some(3.0)),
+            (Some(0.0), None),
+            (Some(f64::NAN), Some(3.0)),
+            (Some(0.0), Some(f64::INFINITY)),
+            (Some(-1.0), Some(3.0)),
+            (Some(0.1), Some(3.0)), // First word predates its segment.
+            (Some(0.0), Some(2.9)), // Last word extends beyond its segment.
+            (Some(3.0), Some(0.0)),
+        ] {
+            let mut invalid = out.clone();
+            invalid.segments[0].start_sec = start;
+            invalid.segments[0].end_sec = end;
+            cases.push(invalid);
+        }
+        for invalid in cases {
+            let step = alignatt_word_step(&invalid, 3.0, 10);
+            assert!(step.commit_text.is_empty());
+            assert_eq!(step.commit_through_sec, None);
+            assert_eq!(step.partial_tail.as_deref(), Some("alpha beta gamma"));
+        }
     }
 }

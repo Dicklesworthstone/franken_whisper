@@ -1199,7 +1199,7 @@ pub struct ListenSessionInfo {
     pub fast_model: String,
     /// `None` when the confirm lane is disabled.
     pub quality_model: Option<String>,
-    /// `alignatt` | `local-agreement` | `endpoint-commit`.
+    /// `alignatt` | `alignatt-word` | `local-agreement` | `endpoint-commit`.
     pub policy: String,
     pub step_ms: u64,
     /// Whether mutable `transcript.partial` previews are emitted

@@ -721,6 +721,7 @@ fn frame_dbfs(frame: &[f32]) -> f64 {
 // ---------------------------------------------------------------------------
 
 use crate::error::{FwError, FwResult};
+pub use crate::live_policy::AlignAttGrain;
 use crate::robot::{self, ListenSessionInfo, ListenSessionStats, UtteranceEndReason};
 
 /// Where the session's audio comes from.
@@ -770,6 +771,8 @@ pub struct ListenConfig {
     pub capture_buffer_sec: f64,
     pub policy: ListenPolicy,
     pub alignatt_holdback_ms: u64,
+    /// Opt-in word commits use DTW boundaries in addition to attention taps.
+    pub alignatt_grain: AlignAttGrain,
     /// bd-rt-adaptive-contract-yw68: enable the two adaptive controllers
     /// (`--adaptive`). Default OFF; flipping the default later requires
     /// harness evidence per ledger discipline.
@@ -843,6 +846,12 @@ impl ListenConfig {
     /// Validate the complete live-session numeric contract before model
     /// resolution, capture startup, persistence, or event emission.
     pub fn validate(&self) -> FwResult<()> {
+        if self.alignatt_grain == AlignAttGrain::Word && self.policy != ListenPolicy::AlignAtt {
+            return Err(invalid_listen_config(
+                "alignatt_grain",
+                "word grain requires the alignatt policy",
+            ));
+        }
         if self.step_ms == 0 || self.step_ms > MAX_LISTEN_STEP_MS {
             return Err(invalid_listen_config(
                 "step_ms",
@@ -1390,6 +1399,7 @@ impl Default for ListenConfig {
             capture_buffer_sec: 30.0,
             policy: ListenPolicy::AlignAtt,
             alignatt_holdback_ms: 200,
+            alignatt_grain: AlignAttGrain::Segment,
             adaptive_controllers: false,
             quality_model: QualityModelSetting::Auto,
             confirm_queue_bound: CONFIRM_QUEUE_DEFAULT_BOUND,
@@ -1503,6 +1513,10 @@ pub trait EmissionPolicy: Send {
     fn needs_token_attn(&self) -> bool {
         false
     }
+    /// Whether the live policy needs DTW word boundaries and BPE text taps.
+    fn needs_word_timestamps(&self) -> bool {
+        false
+    }
     /// Reset per-utterance state.
     fn reset(&mut self);
     /// Stable policy name for listen.session_start.
@@ -1580,32 +1594,40 @@ impl EmissionPolicy for EndpointCommitPolicy {
     }
 }
 
-/// AlignAtt emission policy (bd-rt-alignatt-fry9), segment-grain v1.
+/// AlignAtt emission policy (bd-rt-alignatt-fry9), segment grain by default.
 ///
 /// The published policy (Simul-Whisper / SimulStreaming): a token whose
 /// alignment-head cross-attention focuses at least `holdback_frames`
 /// (20 ms encoder frames) before the live slice edge is stable; commit it.
-/// This v1 applies the rule at SEGMENT granularity: the attention prefix
+/// The default applies the rule at SEGMENT granularity: the attention prefix
 /// rule (walk tokens in order, stop at the first token past the safe
 /// limit — never commit past a hole) yields a safe TIME boundary, and
 /// whole segments ending before that boundary commit. Segment grain keeps
 /// append-only reconstruction trivial (utterance text == joined committed
-/// segments == joined deltas); token/word-grain commits need per-token
-/// text in the tap output and are this bead's recorded refinement.
+/// segments == joined deltas). Opt-in word grain additionally binds the safe
+/// BPE text prefix to DTW word ends; raw attention peaks never cut the audio.
 ///
-/// A boundary guard also keeps the slice's final segment mutable even when
-/// its attention appears safe; only audio closure lifts that guard.
+/// A boundary guard also keeps the slice's final segment (or final word in
+/// word mode) mutable even when its attention appears safe; audio closure
+/// lifts that guard.
 #[derive(Debug)]
 pub struct AlignAttPolicy {
     /// Danger-zone width in 20 ms encoder frames (default 10 = 200 ms).
     holdback_frames: u32,
+    grain: AlignAttGrain,
 }
 
 impl AlignAttPolicy {
     #[must_use]
     pub fn new(holdback_ms: u64) -> Self {
+        Self::with_grain(holdback_ms, AlignAttGrain::Segment)
+    }
+
+    #[must_use]
+    pub fn with_grain(holdback_ms: u64, grain: AlignAttGrain) -> Self {
         Self {
             holdback_frames: ((holdback_ms / 20).max(1)) as u32,
+            grain,
         }
     }
 
@@ -1634,11 +1656,14 @@ impl EmissionPolicy for AlignAttPolicy {
         // music-only negative fixture; endpoint-commit did not, because it
         // only ever emits VAD-closed utterance text). The tail still flows
         // as a mutable partial; finalize/utterance close is unaffected.
-        let decision = Self::shared(crate::live_policy::alignatt_step(
-            out,
-            slice_sec,
-            self.holdback_frames,
-        ));
+        let decision = Self::shared(match self.grain {
+            AlignAttGrain::Segment => {
+                crate::live_policy::alignatt_step(out, slice_sec, self.holdback_frames)
+            }
+            AlignAttGrain::Word => {
+                crate::live_policy::alignatt_word_step(out, slice_sec, self.holdback_frames)
+            }
+        });
         tracing::debug!(
             slice_sec,
             segments = out.segments.len(),
@@ -1665,11 +1690,18 @@ impl EmissionPolicy for AlignAttPolicy {
     }
 
     fn name(&self) -> &'static str {
-        "alignatt"
+        match self.grain {
+            AlignAttGrain::Segment => "alignatt",
+            AlignAttGrain::Word => "alignatt-word",
+        }
     }
 
     fn needs_token_attn(&self) -> bool {
         true
+    }
+
+    fn needs_word_timestamps(&self) -> bool {
+        self.grain == AlignAttGrain::Word
     }
 }
 
@@ -3107,11 +3139,15 @@ pub fn run_listen_session(
         ListenSource::FileReplay { .. } => "file-replay",
     };
     let mut policy: Box<dyn EmissionPolicy> = match config.policy {
-        ListenPolicy::AlignAtt => Box::new(AlignAttPolicy::new(config.alignatt_holdback_ms)),
+        ListenPolicy::AlignAtt => Box::new(AlignAttPolicy::with_grain(
+            config.alignatt_holdback_ms,
+            config.alignatt_grain,
+        )),
         ListenPolicy::EndpointCommit => Box::new(EndpointCommitPolicy),
         ListenPolicy::LocalAgreement => Box::new(LocalAgreementPolicy::new()),
     };
     let record_token_attn = policy.needs_token_attn();
+    let word_timestamps = policy.needs_word_timestamps();
     let confirm_disabled_by_fallback = fallback_warning.is_some();
     // Confirm lane (bd-rt-confirm-lane-3okr): resolve enablement + label
     // up front (cheap stat), spawn the worker; the model LOAD itself stays
@@ -3223,6 +3259,10 @@ pub fn run_listen_session(
             ListenPolicy::AlignAtt => "alignatt",
             ListenPolicy::EndpointCommit => "endpoint-commit",
             ListenPolicy::LocalAgreement => "local-agreement",
+        },
+        "alignatt_grain": match config.alignatt_grain {
+            AlignAttGrain::Segment => "segment",
+            AlignAttGrain::Word => "word",
         },
         "quality_model": match &config.quality_model {
             QualityModelSetting::Auto => "auto".to_owned(),
@@ -3447,6 +3487,8 @@ pub fn run_listen_session(
             suppress_nst: true,
             bypass_transcript_cache: true,
             record_token_attn,
+            record_token_attn_text: word_timestamps,
+            word_timestamps,
             initial_prompt: buffer.prompt(),
             // This lane's share of the process default width (see
             // `live_lane_compute_threads`).
@@ -4181,6 +4223,7 @@ mod tests {
                     .map(|(index, &attn_frame)| TokenAttn {
                         token_index: index as u32,
                         attn_frame,
+                        text_bytes: Vec::new(),
                     })
                     .collect(),
             }],
@@ -4963,6 +5006,72 @@ mod tests {
             ),
             policy.finalize(&live_decode_output(&[(0.0, 0.5, "café")], &[]), 0.5),
         ];
+        assert_live_deltas_reconstruct_text(decisions, "alignatt");
+    }
+
+    #[test]
+    fn word_commits_advance_exact_audio_boundaries_and_reconstruct_utf8_deltas() {
+        let mut buffer = SessionBuffer::new(cfg());
+        buffer.push(&vec![0.1; SAMPLE_RATE / 2]);
+        buffer.push(&vec![0.2; SAMPLE_RATE / 2]);
+        buffer.push(&vec![0.3; SAMPLE_RATE / 2]);
+        let make_output = |text: &str, words: &[&str], frames: &[u32]| {
+            let end = words.len() as f64 * 0.5;
+            let mut out = live_decode_output(&[(0.0, end, text)], frames);
+            out.word_timings = Some(vec![
+                words
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &word)| crate::native_engine::dtw::WordTiming {
+                        text: word.to_owned(),
+                        start_sec: index as f64 * 0.5,
+                        end_sec: (index + 1) as f64 * 0.5,
+                    })
+                    .collect(),
+            ]);
+            for (tap, word) in out.windows[0].token_attn.iter_mut().zip(words) {
+                tap.text_bytes = format!(" {word}").into_bytes();
+            }
+            out
+        };
+        let mut policy = AlignAttPolicy::with_grain(200, AlignAttGrain::Word);
+        assert!(policy.needs_token_attn() && policy.needs_word_timestamps());
+        let first = decode_listen_window(&buffer, 0.0, 1.5, |samples| {
+            assert_eq!(samples.len(), SAMPLE_RATE * 3 / 2);
+            Ok(make_output(
+                "alpha beta café",
+                &["alpha", "beta", "café"],
+                &[5, 70, 40],
+            ))
+        })
+        .unwrap();
+        let first_decision = policy.step(&first.output, first.duration_sec());
+        assert_eq!(first_decision.commit_text, "alpha");
+        let second_from = first.start_sec + first_decision.commit_through_sec.unwrap();
+        assert_eq!(second_from, 0.5);
+        let second = decode_listen_window(&buffer, second_from, 1.5, |samples| {
+            assert_eq!(samples.len(), SAMPLE_RATE);
+            assert_eq!(samples.first(), Some(&0.2));
+            Ok(make_output("beta café", &["beta", "café"], &[5, 30]))
+        })
+        .unwrap();
+        let second_decision = policy.step(&second.output, second.duration_sec());
+        assert_eq!(second_decision.commit_text, "beta");
+        let final_from = second.start_sec + second_decision.commit_through_sec.unwrap();
+        assert_eq!(final_from, 1.0);
+        let final_decode = decode_listen_window(&buffer, final_from, 1.5, |samples| {
+            assert_eq!(samples, vec![0.3; SAMPLE_RATE / 2]);
+            Ok(live_decode_output(&[(0.0, 0.5, "café")], &[]))
+        })
+        .unwrap();
+        let final_decision = policy.finalize(&final_decode.output, final_decode.duration_sec());
+        assert_live_deltas_reconstruct_text(
+            [first_decision, second_decision, final_decision],
+            policy.name(),
+        );
+    }
+
+    fn assert_live_deltas_reconstruct_text(decisions: [PolicyDecision; 3], policy: &str) {
         let info = ListenSessionInfo {
             source: "file-replay".to_owned(),
             capture_backend: "none".to_owned(),
@@ -4970,7 +5079,7 @@ mod tests {
             sample_rate_hz: 16_000,
             fast_model: "test-model".to_owned(),
             quality_model: None,
-            policy: "alignatt".to_owned(),
+            policy: policy.to_owned(),
             step_ms: 300,
             partials: false,
             vad: serde_json::json!({"enabled": true}),
@@ -6418,6 +6527,7 @@ mod alignatt_tests {
                     .map(|(i, f)| TokenAttn {
                         token_index: i as u32,
                         attn_frame: *f,
+                        text_bytes: Vec::new(),
                     })
                     .collect(),
             }],
@@ -6826,6 +6936,7 @@ mod adaptive_contract_tests {
                     .map(|(i, f)| TokenAttn {
                         token_index: i as u32,
                         attn_frame: *f,
+                        text_bytes: Vec::new(),
                     })
                     .collect(),
             }],

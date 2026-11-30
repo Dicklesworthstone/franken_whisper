@@ -54,10 +54,32 @@ word timestamps (`src/native_engine/dtw.rs`), so the marginal cost of the
 attention tap is small (`DecodeParams::record_token_attn`, greedy-only;
 requests with effective beam > 1 fail with `FW-UNSUPPORTED`).
 
-v1 applies the attention rule at SEGMENT grain: the token-prefix rule yields a
+The default applies the attention rule at SEGMENT grain: the token-prefix rule yields a
 safe time boundary, and whole segments ending before that boundary commit.
-Segment grain keeps append-only reconstruction trivial. Token/word-grain
-commits are the recorded refinement path.
+The final segment stays mutable until audio closes.
+
+`--alignatt-grain word` opts into sub-segment commits. It binds a contiguous
+safe BPE-token prefix to real DTW word boundaries, preserving UTF-8 characters
+split across tokens and holding the final word until its continuation is
+known. Every token backing a word must clear the attention holdback; a missing
+tap or unsafe token blocks everything after it. The next decode starts at the
+committed word's DTW end, never at a guessed attention-peak timestamp. If word
+timings are missing, overlap, fall outside their segment, or do not match the
+emitted text, the policy falls back to the existing segment rule. This
+conservative check can also hold valid text when DTW and segment timing
+disagree. Session headers identify this opt-in policy as
+`alignatt-word`; the `transcript.delta` and `utterance_end` schemas are unchanged.
+The existing token counter remains policy-dependent: a word step counts BPE
+text taps; segment fallback and audio-close finalization retain segment counts.
+
+Word grain adds a DTW alignment forward to fast-lane decodes. It enables earlier
+commit boundaries within a segment but is not a measured latency improvement:
+the extra compute can outweigh the reduction in waiting on a given host/model.
+Model-free regressions cover exact append-only reconstruction, BPE/UTF-8
+boundaries, missing/unsafe taps, and window offsets. Model-backed WER, silence
+hallucination, and end-to-end latency qualification remain required before any
+default change. The library exposes `AlignAttPolicy::with_grain` and the shared
+`live_policy::alignatt_word_step`; Apple Live keeps its segment default.
 
 LocalAgreement-2 (`--policy local-agreement`, arXiv 2307.14743, ~3.3 s average
 lag, double decode) ships as model-agnostic insurance and A/B baseline — never
@@ -217,6 +239,7 @@ with `fw pull tiny` / `fw pull tiny-en`.
 | `--fast-model` | auto | fast-lane model override (default tiny.en/tiny per language rule) |
 | `--policy` | `alignatt` | `alignatt` \| `endpoint-commit` \| `local-agreement` |
 | `--alignatt-holdback-ms` | 200 | danger-zone width behind the live edge before tokens commit |
+| `--alignatt-grain` | `segment` | `segment` \| `word`; word mode uses additional DTW alignment and requires the AlignAtt policy |
 | `--step-ms` | 300 | step decode cadence |
 | `--adaptive` | off | bd-rt-adaptive-contract-yw68: adapt step cadence (±50 ms within [200, 1000]) and AlignAtt holdback (±2 frames within [5, 25]) under the alien-artifact contract; Brier-gated deterministic fallback to these configured values; every decision emits a `listen.controller` event and live state rides `listen.session_stats.controllers` |
 | `--max-buffer-sec` | 12 | rolling buffer cap |
