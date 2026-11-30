@@ -83,6 +83,9 @@ fn parse_cli() -> Cli {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let command = args.get(1).and_then(|arg| arg.to_str());
     let robot_intent = command.is_some_and(|arg| matches!(arg, "robot" | "agent"));
+    let tty_listen_intent = robot_intent
+        && args.get(2).and_then(|arg| arg.to_str()) == Some("listen")
+        && args.iter().skip(3).any(|arg| arg == "--tty-frames");
     let sortformer_intent =
         command.is_some_and(|arg| matches!(arg, "sortformer-diarize" | "sortformer"));
     let json_pull_intent = command == Some("pull")
@@ -106,11 +109,21 @@ fn parse_cli() -> Cli {
                 "message": "invalid robot command-line arguments; run `fw robot --help` or the selected subcommand with `--help`",
                 "clap_error_kind": format!("{:?}", error.kind()),
             });
-            println!(
-                "{}",
-                serde_json::to_string(&value)
-                    .expect("the fixed robot parse-error envelope must serialize")
-            );
+            if tty_listen_intent {
+                if let Ok(mut output) = tty_audio::ListenFrameWriter::new(
+                    std::io::stdout().lock(),
+                    tty_audio::TRANSCRIPT_PROTOCOL_VERSION,
+                ) {
+                    let _ = output.emit_event(value);
+                    let _ = output.finish(tty_audio::SessionCloseReason::Error);
+                }
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&value)
+                        .expect("the fixed robot parse-error envelope must serialize")
+                );
+            }
             std::process::exit(error.exit_code());
         }
         Err(error)
@@ -165,6 +178,9 @@ fn parse_cli() -> Cli {
 fn command_uses_machine_output(command: &Command) -> bool {
     match command {
         Command::Robot { .. } => true,
+        Command::TtyAudio {
+            command: TtyAudioCommand::DecodeTranscript,
+        } => true,
         Command::Capabilities(args) => args.json,
         Command::Models(args) => args.json,
         Command::Pull(args) => args.json,
@@ -193,33 +209,153 @@ fn sortformer_audio_duration_ms(sample_count: usize) -> FwResult<u64> {
 }
 
 fn run_robot_listen(args: franken_whisper::cli::ListenArgs) -> FwResult<()> {
-    if args.list_devices {
-        for device in franken_whisper::capture::enumerate_input_devices()? {
-            emit_event_value(&listen_device_value(&device))?;
+    let stdout = std::io::stdout();
+    let mut framed = if args.tty_frames {
+        Some(tty_audio::ListenFrameWriter::new(
+            stdout.lock(),
+            tty_audio::TRANSCRIPT_PROTOCOL_VERSION,
+        )?)
+    } else {
+        None
+    };
+    let mut emit = |value: serde_json::Value| match framed.as_mut() {
+        Some(writer) => writer.emit_event(value),
+        None => emit_event_value(&value),
+    };
+    let result = (|| {
+        if args.list_devices {
+            for device in franken_whisper::capture::enumerate_input_devices()? {
+                emit(listen_device_value(&device))?;
+            }
+            return Ok(false);
         }
-        return Ok(());
-    }
 
-    let config = args.to_listen_config()?;
-
-    // NOTE: main() already installed the Ctrl-C handler; installing twice
-    // errors (ctrlc rejects a second handler).
-    let mut emit = |value: serde_json::Value| franken_whisper::robot::emit_event_value(&value);
-    match franken_whisper::listen::run_listen_session(
-        &config,
-        &mut emit,
-        &ShutdownController::is_shutting_down,
-    ) {
+        let config = args.to_listen_config()?;
+        // main() already installed Ctrl-C. Capture and decoding use exactly
+        // the ordinary driver; only its event sink differs for a TTY relay.
+        franken_whisper::listen::run_listen_session(
+            &config,
+            &mut emit,
+            &ShutdownController::is_shutting_down,
+        )
+    })();
+    match result {
         Ok(cancelled) => {
+            if let Some(writer) = framed.as_mut() {
+                writer.finish(if cancelled {
+                    tty_audio::SessionCloseReason::PeerRequested
+                } else {
+                    tty_audio::SessionCloseReason::Normal
+                })?;
+            }
             if cancelled {
                 std::process::exit(130);
             }
             Ok(())
         }
         Err(error) => {
-            // Fatal terminal: run_error is ALWAYS the last event.
-            let _ = franken_whisper::robot::emit_robot_error_from_fw(&error);
-            std::process::exit(1);
+            // Includes pre-session validation/model/capture failures. Keep
+            // every event in the selected wire format, including the terminal.
+            let _ = emit(serde_json::json!({
+                "event": "run_error",
+                "schema_version": franken_whisper::robot::ROBOT_SCHEMA_VERSION,
+                "code": error.error_code(),
+                "message": error.to_string(),
+            }));
+            if let Some(writer) = framed.as_mut() {
+                let _ = writer.finish(tty_audio::SessionCloseReason::Error);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn run_tty_transcript_decoder() -> FwResult<()> {
+    enum DecoderOutput {
+        Event(serde_json::Value),
+        Complete(FwResult<tty_audio::SessionCloseReason>),
+    }
+
+    // Stdin may stay open indefinitely on a stalled link. Keep its blocking
+    // read off the foreground thread so Ctrl+C still ends the CLI promptly.
+    // A one-event queue bounds memory; each flush is acknowledged before the
+    // decoder reads another frame, preserving the streaming sink contract.
+    let (output_tx, output_rx) = mpsc::sync_channel(1);
+    let (flushed_tx, flushed_rx) = mpsc::sync_channel(0);
+    let mut fatal_emitted = false;
+    let result = (|| {
+        // On cancellation this handle is intentionally detached: the CLI
+        // exits 130, terminating any stdin read still blocked in the worker.
+        let _worker = std::thread::Builder::new()
+            .name("fw-tty-transcript-input".to_owned())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                let result =
+                    tty_audio::decode_listen_frames_with_sink(&mut stdin.lock(), &mut |event| {
+                        output_tx
+                            .send(DecoderOutput::Event(event.clone()))
+                            .map_err(|_| {
+                                FwError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "tty transcript output closed",
+                                ))
+                            })?;
+                        flushed_rx.recv().map_err(|_| {
+                            FwError::Io(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "tty transcript output closed before flush",
+                            ))
+                        })
+                    });
+                let _ = output_tx.send(DecoderOutput::Complete(result));
+            })?;
+        loop {
+            if ShutdownController::is_shutting_down() {
+                return Err(FwError::Cancelled(
+                    "tty transcript relay interrupted".to_owned(),
+                ));
+            }
+            match output_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(DecoderOutput::Event(event)) => {
+                    emit_event_value(&event)?;
+                    fatal_emitted |=
+                        event.get("event").and_then(serde_json::Value::as_str) == Some("run_error");
+                    flushed_tx.send(()).map_err(|_| {
+                        FwError::ContractViolation(
+                            "tty transcript reader stopped before flush acknowledgment".to_owned(),
+                        )
+                    })?;
+                }
+                Ok(DecoderOutput::Complete(result)) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(FwError::ContractViolation(
+                        "tty transcript reader stopped without an outcome".to_owned(),
+                    ));
+                }
+            }
+        }
+    })();
+    drop(flushed_tx);
+    drop(output_rx);
+    match result {
+        Ok(tty_audio::SessionCloseReason::Normal) => Ok(()),
+        Ok(tty_audio::SessionCloseReason::PeerRequested) => std::process::exit(130),
+        Ok(tty_audio::SessionCloseReason::Error | tty_audio::SessionCloseReason::Timeout) => {
+            // The remote run_error has already been restored; do not replace
+            // its error code or append a second terminal event.
+            Err(FwError::ContractViolation(
+                "remote listen session ended with an error".to_owned(),
+            ))
+        }
+        Err(error) => {
+            // A truncated/corrupt link is a fatal stream, even if the last
+            // completely received event happened to be final statistics. An
+            // already restored remote error remains the sole fatal terminal.
+            if !fatal_emitted {
+                let _ = emit_robot_error_from_fw(&error);
+            }
+            Err(error)
         }
     }
 }
@@ -627,16 +763,7 @@ fn run(cli: Cli) -> FwResult<()> {
                     }
                 }
             }
-            RobotCommand::Listen(args) => match run_robot_listen(*args) {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    // Fatal terminal contract: run_error is ALWAYS the
-                    // last event on a listen stream, including failures
-                    // before the session opened.
-                    let _ = franken_whisper::robot::emit_robot_error_from_fw(&error);
-                    std::process::exit(1);
-                }
-            },
+            RobotCommand::Listen(args) => run_robot_listen(*args),
             RobotCommand::Schema => {
                 println!("{}", serde_json::to_string(&robot_schema_value())?);
                 Ok(())
@@ -1298,6 +1425,7 @@ fn run(cli: Cli) -> FwResult<()> {
             TtyAudioCommand::Decode { output, recovery } => {
                 tty_audio::decode_from_stdin_to_wav_with_policy(&output, recovery.into())
             }
+            TtyAudioCommand::DecodeTranscript => run_tty_transcript_decoder(),
             TtyAudioCommand::RetransmitPlan { recovery } => {
                 let plan = tty_audio::retransmit_plan_from_stdin(recovery.into())?;
                 println!("{}", serde_json::to_string(&plan)?);
@@ -1360,7 +1488,15 @@ fn run(cli: Cli) -> FwResult<()> {
         Command::Tui { command: None } => franken_whisper::tui::run_tui(),
         Command::Tui {
             command: Some(TuiCommand::Listen(args)),
-        } => franken_whisper::tui::run_live_listen_tui(args.to_listen_config()?),
+        } => {
+            if args.tty_frames {
+                return Err(FwError::InvalidRequest(
+                    "--tty-frames is a robot listen output mode; use fw robot listen --tty-frames"
+                        .to_owned(),
+                ));
+            }
+            franken_whisper::tui::run_live_listen_tui(args.to_listen_config()?)
+        }
         Command::Youtube(command) => match command {
             cli::YoutubeCommand::Run(args) => {
                 let opts = args.to_options()?;

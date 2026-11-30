@@ -39,6 +39,10 @@ pub const TRANSCRIPT_PROTOCOL_VERSION: u32 = 2;
 const SUPPORTED_PROTOCOL_VERSION: u32 = MIN_PROTOCOL_VERSION;
 const DEFAULT_PROTOCOL_VERSION: u32 = MIN_PROTOCOL_VERSION;
 const CODEC_MULAW_ZLIB_B64: &str = "mulaw+zlib+b64";
+/// Lossless live-listen event codec, carried by protocol-v2 control frames.
+pub const CODEC_LISTEN_EVENTS_JSON: &str = "listen-events+json";
+/// Includes the terminating newline. Live relays retain only one bounded frame.
+const MAX_LISTEN_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Wire-efficient transcript segment for TTY protocol.
 /// Field names are deliberately short to minimize bandwidth.
@@ -132,6 +136,15 @@ pub enum TtyControlFrame {
         segments: Vec<TranscriptSegmentCompact>,
         model_id: String,
         drift_wer: f64,
+    },
+    /// One original robot-listen event. Transport sequence is independent of
+    /// the live-session sequence (pre-session failures do not have the latter).
+    #[serde(rename = "listen_event")]
+    ListenEvent {
+        seq: u64,
+        event: serde_json::Value,
+        /// SHA-256 of the compact serde_json serialization of `event`.
+        payload_sha256: String,
     },
     /// Session close with a reason code.
     #[serde(rename = "session_close")]
@@ -240,6 +253,321 @@ pub fn emit_control_frame_to_writer<W: Write>(
     frame: &TtyControlFrame,
 ) -> FwResult<()> {
     write_control_frame(writer, frame)
+}
+
+/// Lossless, explicitly closed protocol-v2 output for the live driver's event
+/// sink. The audio producer keeps its v1 wire format; no capture or decoding
+/// behavior is changed by choosing this output transport.
+pub struct ListenFrameWriter<W: Write> {
+    writer: W,
+    next_seq: u64,
+    /// `Some(true)` is final stats; `Some(false)` is a fatal run_error.
+    terminal: Option<bool>,
+    closed: bool,
+}
+
+impl<W: Write> ListenFrameWriter<W> {
+    /// Open a transcript stream after version selection. A v1 peer must be
+    /// rejected before any transcript is written. In a one-way CLI pipe the
+    /// sender declares v2 and the receiver verifies that declaration itself.
+    pub fn new(mut writer: W, negotiated_version: u32) -> FwResult<Self> {
+        if negotiated_version != TRANSCRIPT_PROTOCOL_VERSION {
+            return Err(FwError::InvalidRequest(
+                "live transcript frames require tty protocol version 2".to_owned(),
+            ));
+        }
+        write_control_frame(
+            &mut writer,
+            &TtyControlFrame::Handshake {
+                min_version: TRANSCRIPT_PROTOCOL_VERSION,
+                max_version: TRANSCRIPT_PROTOCOL_VERSION,
+                supported_codecs: vec![CODEC_LISTEN_EVENTS_JSON.to_owned()],
+            },
+        )?;
+        writer.flush()?;
+        Ok(Self {
+            writer,
+            next_seq: 0,
+            terminal: None,
+            closed: false,
+        })
+    }
+
+    /// Publish one original event and flush immediately, preserving low-latency
+    /// partials, committed deltas, corrections, and fatal terminal envelopes.
+    pub fn emit_event(&mut self, mut event: serde_json::Value) -> FwResult<()> {
+        if self.closed {
+            return Err(FwError::InvalidRequest(
+                "tty listen event received after session_close".to_owned(),
+            ));
+        }
+        let terminal = validate_listen_relay_event(&event, self.next_seq, self.terminal)?;
+        let next_seq = next_sequence_number(self.next_seq)?;
+        // Embedders can unify serde_json's preserve_order feature into this
+        // build. The wire digest must not depend on that feature selection.
+        event.sort_all_objects();
+        let payload = serde_json::to_vec(&event)?;
+        let frame = TtyControlFrame::ListenEvent {
+            seq: self.next_seq,
+            payload_sha256: sha256_hex(&payload),
+            event,
+        };
+        let mut line = serde_json::to_vec(&frame)?;
+        line.push(b'\n');
+        if line.len() > MAX_LISTEN_FRAME_BYTES {
+            return Err(FwError::InvalidRequest(
+                "tty listen frame exceeds the 1 MiB limit".to_owned(),
+            ));
+        }
+        self.writer.write_all(&line)?;
+        self.writer.flush()?;
+        self.next_seq = next_seq;
+        self.terminal = terminal;
+        Ok(())
+    }
+
+    /// Close only after the matching robot terminal event was published. The
+    /// close sequence certifies that the receiver observed the complete stream.
+    pub fn finish(&mut self, reason: SessionCloseReason) -> FwResult<()> {
+        if self.closed {
+            return Err(FwError::InvalidRequest(
+                "duplicate tty listen session_close".to_owned(),
+            ));
+        }
+        validate_listen_relay_close(self.terminal, reason)?;
+        write_control_frame(
+            &mut self.writer,
+            &TtyControlFrame::SessionClose {
+                reason,
+                last_data_seq: self.next_seq.checked_sub(1),
+            },
+        )?;
+        self.writer.flush()?;
+        self.closed = true;
+        Ok(())
+    }
+}
+
+fn validate_listen_relay_event(
+    event: &serde_json::Value,
+    seq: u64,
+    previous_terminal: Option<bool>,
+) -> FwResult<Option<bool>> {
+    let kind = event.get("event").and_then(serde_json::Value::as_str);
+    if event
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        != Some(crate::robot::ROBOT_SCHEMA_VERSION)
+        || !matches!(
+            kind,
+            Some(
+                "listen.session_start"
+                    | "listen.session_stats"
+                    | "listen.warning"
+                    | "listen.controller"
+                    | "speech_started"
+                    | "transcript.delta"
+                    | "transcript.partial"
+                    | "utterance_end"
+                    | "transcript.confirm"
+                    | "transcript.correct"
+                    | "run_error"
+            )
+        )
+    {
+        return Err(FwError::InvalidRequest(
+            "tty listen frame must carry a supported robot listen event".to_owned(),
+        ));
+    }
+    if seq == 0 && !matches!(kind, Some("listen.session_start" | "run_error")) {
+        return Err(FwError::InvalidRequest(
+            "tty listen stream must begin with session_start or a pre-session run_error".to_owned(),
+        ));
+    }
+    if seq != 0 && kind == Some("listen.session_start") {
+        return Err(FwError::InvalidRequest(
+            "duplicate tty listen session_start".to_owned(),
+        ));
+    }
+    if previous_terminal == Some(false)
+        || (previous_terminal == Some(true) && kind != Some("run_error"))
+    {
+        return Err(FwError::InvalidRequest(
+            "tty listen event received after the terminal event".to_owned(),
+        ));
+    }
+    Ok(if kind == Some("run_error") {
+        Some(false)
+    } else if kind == Some("listen.session_stats")
+        && event.get("final").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        Some(true)
+    } else {
+        None
+    })
+}
+
+fn validate_listen_relay_close(terminal: Option<bool>, reason: SessionCloseReason) -> FwResult<()> {
+    let success = matches!(
+        reason,
+        SessionCloseReason::Normal | SessionCloseReason::PeerRequested
+    );
+    if terminal != Some(success) {
+        return Err(FwError::InvalidRequest(
+            "tty listen session_close must follow matching final stats or run_error".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Restore the exact robot events from a live transcript stream, one bounded
+/// frame at a time. Every restored event is flushed before reading the next
+/// frame. The returned close reason preserves the remote process outcome;
+/// malformed, corrupt, truncated, or v1 transcript streams return an error.
+pub fn decode_listen_frames_to_writer<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> FwResult<SessionCloseReason> {
+    decode_listen_frames_with_sink(reader, &mut |event| {
+        serde_json::to_writer(&mut *writer, event)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        Ok(())
+    })
+}
+
+/// Deliver each verified robot event immediately to an application sink.
+/// Events already delivered remain observable if a later frame fails, so the
+/// caller can preserve an original remote fatal terminal on transport failure.
+pub fn decode_listen_frames_with_sink<R: Read>(
+    reader: &mut R,
+    emit: &mut dyn FnMut(&serde_json::Value) -> FwResult<()>,
+) -> FwResult<SessionCloseReason> {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut negotiated = None;
+    let mut ack_seen = false;
+    let mut next_seq = 0;
+    let mut terminal = None;
+    let mut closed = None;
+    loop {
+        line.clear();
+        let count = (&mut reader)
+            .take((MAX_LISTEN_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if count == 0 {
+            break;
+        }
+        if line.len() > MAX_LISTEN_FRAME_BYTES {
+            return Err(FwError::InvalidRequest(
+                "tty listen frame exceeds the 1 MiB limit".to_owned(),
+            ));
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if closed.is_some() {
+            return Err(FwError::InvalidRequest(
+                "tty listen frame received after session_close".to_owned(),
+            ));
+        }
+        let frame: TtyControlFrame = serde_json::from_slice(&line)?;
+        match frame {
+            TtyControlFrame::Handshake {
+                min_version,
+                max_version,
+                supported_codecs,
+            } => {
+                if negotiated.is_some() {
+                    return Err(FwError::InvalidRequest(
+                        "duplicate tty listen handshake".to_owned(),
+                    ));
+                }
+                let version = negotiate_version(
+                    MIN_PROTOCOL_VERSION,
+                    TRANSCRIPT_PROTOCOL_VERSION,
+                    min_version,
+                    max_version,
+                )
+                .map_err(FwError::InvalidRequest)?;
+                if !supported_codecs
+                    .iter()
+                    .any(|codec| codec == CODEC_LISTEN_EVENTS_JSON)
+                {
+                    return Err(FwError::InvalidRequest(
+                        "tty listen handshake does not offer listen-events+json".to_owned(),
+                    ));
+                }
+                negotiated = Some(version);
+            }
+            TtyControlFrame::HandshakeAck {
+                negotiated_version,
+                negotiated_codec,
+            } => {
+                if negotiated != Some(negotiated_version)
+                    || negotiated_codec != CODEC_LISTEN_EVENTS_JSON
+                    || ack_seen
+                    || next_seq != 0
+                {
+                    return Err(FwError::InvalidRequest(
+                        "invalid or out-of-order tty listen handshake_ack".to_owned(),
+                    ));
+                }
+                ack_seen = true;
+            }
+            TtyControlFrame::ListenEvent {
+                seq,
+                mut event,
+                payload_sha256,
+            } => {
+                if negotiated != Some(TRANSCRIPT_PROTOCOL_VERSION) {
+                    return Err(FwError::InvalidRequest(
+                        "live transcript frames require a negotiated tty protocol version 2 handshake"
+                            .to_owned(),
+                    ));
+                }
+                if seq != next_seq {
+                    return Err(FwError::InvalidRequest(format!(
+                        "tty listen sequence mismatch: expected {next_seq}, got {seq}"
+                    )));
+                }
+                event.sort_all_objects();
+                let payload = serde_json::to_vec(&event)?;
+                if !sha256_hex(&payload).eq_ignore_ascii_case(&payload_sha256) {
+                    return Err(FwError::InvalidRequest(format!(
+                        "tty listen SHA-256 mismatch at seq {seq}"
+                    )));
+                }
+                terminal = validate_listen_relay_event(&event, seq, terminal)?;
+                next_seq = next_sequence_number(seq)?;
+                emit(&event)?;
+            }
+            TtyControlFrame::SessionClose {
+                reason,
+                last_data_seq,
+            } => {
+                if negotiated != Some(TRANSCRIPT_PROTOCOL_VERSION)
+                    || next_seq == 0
+                    || last_data_seq != next_seq.checked_sub(1)
+                {
+                    return Err(FwError::InvalidRequest(
+                        "tty listen session_close does not match the received event sequence"
+                            .to_owned(),
+                    ));
+                }
+                validate_listen_relay_close(terminal, reason)?;
+                closed = Some(reason);
+            }
+            _ => {
+                return Err(FwError::InvalidRequest(
+                    "unexpected control frame in tty listen stream".to_owned(),
+                ));
+            }
+        }
+    }
+    closed.ok_or_else(|| {
+        FwError::InvalidRequest("tty listen stream ended without session_close".to_owned())
+    })
 }
 
 /// Serialize one audio frame into a reusable contiguous NDJSON line buffer.
@@ -758,15 +1086,21 @@ fn parse_audio_frames_for_decode<R: Read>(reader: &mut R) -> FwResult<Vec<TtyAud
                 TtyControlFrame::RetransmitRequest { .. }
                 | TtyControlFrame::RetransmitResponse { .. }
                 | TtyControlFrame::Ack { .. }
-                | TtyControlFrame::Backpressure { .. }
-                | TtyControlFrame::TranscriptPartial { .. }
-                | TtyControlFrame::TranscriptRetract { .. }
-                | TtyControlFrame::TranscriptCorrect { .. } => {
+                | TtyControlFrame::Backpressure { .. } => {
                     if !handshake_seen && !audio_started {
                         return Err(FwError::InvalidRequest(
                             "tty-audio control frame received before handshake".to_owned(),
                         ));
                     }
+                }
+                TtyControlFrame::TranscriptPartial { .. }
+                | TtyControlFrame::TranscriptRetract { .. }
+                | TtyControlFrame::TranscriptCorrect { .. }
+                | TtyControlFrame::ListenEvent { .. } => {
+                    return Err(FwError::InvalidRequest(
+                        "transcript frames require tty protocol version 2; use tty-audio decode-transcript for live events"
+                            .to_owned(),
+                    ));
                 }
             },
         }
@@ -871,7 +1205,8 @@ fn write_control_frame<W: Write>(writer: &mut W, frame: &TtyControlFrame) -> FwR
         | TtyControlFrame::SessionClose { .. }
         | TtyControlFrame::TranscriptPartial { .. }
         | TtyControlFrame::TranscriptRetract { .. }
-        | TtyControlFrame::TranscriptCorrect { .. } => {
+        | TtyControlFrame::TranscriptCorrect { .. }
+        | TtyControlFrame::ListenEvent { .. } => {
             writeln!(writer, "{}", serde_json::to_string(frame)?)?;
         }
     }
@@ -2857,6 +3192,53 @@ mod tests {
 
         let audio = parse_frame_line(&audio_line).expect("audio parse");
         assert!(matches!(audio, super::FrameLine::Audio(_)));
+    }
+
+    #[test]
+    fn audio_decode_rejects_transcript_controls_without_changing_v1_audio() {
+        let audio = frames_to_ndjson(&[make_frame(0, b"audio")]);
+        let (_, raw) = decode_frames_to_raw(&mut audio.as_bytes()).expect("v1 audio");
+        assert_eq!(raw, b"audio");
+
+        for control in [
+            TtyControlFrame::TranscriptPartial {
+                seq: 0,
+                window_id: 0,
+                segments: vec![],
+                model_id: "fast".to_owned(),
+                speculative: true,
+            },
+            TtyControlFrame::TranscriptRetract {
+                retracted_seq: 0,
+                window_id: 0,
+                reason: "corrected".to_owned(),
+            },
+            TtyControlFrame::TranscriptCorrect {
+                correction_id: 1,
+                replaces_seq: 0,
+                window_id: 0,
+                segments: vec![],
+                model_id: "quality".to_owned(),
+                drift_wer: 0.5,
+            },
+            TtyControlFrame::ListenEvent {
+                seq: 0,
+                event: serde_json::json!({"event": "run_error"}),
+                payload_sha256: "unused by the v1 decoder".to_owned(),
+            },
+        ] {
+            let wire = format!(
+                "{audio}{}\n",
+                serde_json::to_string(&control).expect("control")
+            );
+            let error = decode_frames_to_raw(&mut wire.as_bytes())
+                .expect_err("v1 audio must never silently discard a transcript");
+            assert!(
+                error
+                    .to_string()
+                    .contains("transcript frames require tty protocol version 2")
+            );
+        }
     }
 
     #[test]

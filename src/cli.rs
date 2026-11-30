@@ -1278,6 +1278,11 @@ pub struct ListenArgs {
     #[arg(long)]
     pub no_partials: bool,
 
+    /// Relay robot listen events as integrity-checked TTY protocol-v2 frames.
+    /// Restore NDJSON with `fw tty-audio decode-transcript` (robot mode only).
+    #[arg(long, conflicts_with = "list_devices")]
+    pub tty_frames: bool,
+
     /// Periodic session_stats heartbeat interval (0 = final only).
     #[arg(long, default_value_t = 30.0)]
     pub stats_interval_sec: f64,
@@ -1949,6 +1954,10 @@ pub enum TtyAudioCommand {
         #[arg(long, value_enum, default_value_t = TtyAudioRecoveryPolicy::FailClosed)]
         recovery: TtyAudioRecoveryPolicy,
     },
+    /// Restore robot listen NDJSON from protocol-v2 transcript frames on stdin.
+    /// Reject missing/corrupt frames and incomplete sessions; flush each event.
+    #[command(name = "decode-transcript")]
+    DecodeTranscript,
     #[command(name = "retransmit-plan")]
     RetransmitPlan {
         /// Recovery policy used while scanning frame stream.

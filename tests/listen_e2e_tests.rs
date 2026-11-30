@@ -82,6 +82,77 @@ fn require_fast_model() -> bool {
     true
 }
 
+/// The production producer and receiver share an OS pipe. This gate uses the
+/// authenticated fast model and the shared invariant validator, so a transport
+/// implementation that drops committed text or lifecycle events fails here.
+#[test]
+fn live_listen_tty_relay_round_trips_through_the_receiver_cli() {
+    if !require_fast_model() {
+        return;
+    }
+    let mut sender = Command::new(env!("CARGO_BIN_EXE_fw"))
+        .args([
+            "robot",
+            "listen",
+            "--tty-frames",
+            "--source",
+            "file-replay",
+            "--input",
+        ])
+        .arg(jfk_wav())
+        .args([
+            "--fast-model",
+            "tiny.en",
+            "--language",
+            "en",
+            "--quality-model",
+            "none",
+            "--no-persist",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn live TTY producer");
+    let stderr = sender.stderr.take().expect("sender stderr");
+    let stderr_handle = std::thread::spawn(move || {
+        let mut tail = std::collections::VecDeque::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            tail.push_back(line);
+            if tail.len() > 40 {
+                tail.pop_front();
+            }
+        }
+        tail.into_iter().collect::<Vec<_>>().join("\n")
+    });
+    let restored = Command::new(env!("CARGO_BIN_EXE_fw"))
+        .args(["tty-audio", "decode-transcript"])
+        .stdin(sender.stdout.take().expect("sender stdout pipe"))
+        .output()
+        .expect("run transcript receiver");
+    let sender_status = sender.wait().expect("wait producer");
+    let sender_stderr = stderr_handle.join().expect("stderr reader");
+    assert!(sender_status.success(), "producer failed: {sender_stderr}");
+    assert!(
+        restored.status.success(),
+        "receiver failed: {}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let events: Vec<serde_json::Value> = String::from_utf8(restored.stdout)
+        .expect("UTF-8 events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("restored robot JSON"))
+        .collect();
+    NdjsonStreamValidator::new(StreamOutcome::Success)
+        .validate(&events)
+        .expect("real-model TTY round trip must retain the complete listen contract");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "transcript.delta"),
+        "a relay must carry real committed speech, not only lifecycle frames"
+    );
+}
+
 /// Spawn `fw robot listen` over the fixture (unpaced replay), capture all
 /// stdout NDJSON lines plus stderr (for failure artifacts), and return
 /// (parsed events, exit code, stderr tail).

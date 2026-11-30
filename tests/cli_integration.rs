@@ -472,6 +472,328 @@ fn release_model_sentinels_ignore_same_named_cwd_files() {
 }
 
 #[test]
+fn listen_tty_relay_keeps_pre_session_errors_in_one_wire_format() {
+    for extra_args in [
+        vec!["--source", "file-replay"], // semantic validation before model load
+        vec!["--step-ms", "not-a-number"], // Clap failure before dispatch
+        vec!["--list-devices"],          // output modes conflict
+    ] {
+        let mut sender = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+            .args(["robot", "listen", "--tty-frames"])
+            .args(&extra_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn TTY listen producer");
+        let receiver = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+            .args(["tty-audio", "decode-transcript"])
+            .stdin(sender.stdout.take().expect("sender pipe"))
+            .output()
+            .expect("run TTY receiver");
+        let sender = sender.wait_with_output().expect("reap sender");
+        assert!(
+            !sender.status.success(),
+            "invalid sender args: {extra_args:?}"
+        );
+        assert_eq!(
+            receiver.status.code(),
+            Some(1),
+            "remote failure must propagate"
+        );
+        let events: Vec<serde_json::Value> = String::from_utf8(receiver.stdout)
+            .expect("UTF-8 events")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("restored JSON"))
+            .collect();
+        assert_eq!(
+            events.len(),
+            1,
+            "exactly the original run_error: {events:?}"
+        );
+        assert_eq!(events[0]["event"], "run_error");
+        assert_eq!(events[0]["code"], "FW-INVALID-REQUEST");
+        assert!(
+            !events[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("tty listen"),
+            "receiver must preserve the producer's error instead of replacing it"
+        );
+    }
+}
+
+#[test]
+fn tty_transcript_receiver_preserves_success_cancellation_and_transport_failure_status() {
+    use franken_whisper::robot::{
+        self, ListenSessionInfo, ListenSessionStats, NdjsonStreamValidator, StreamOutcome,
+    };
+    use franken_whisper::tty_audio::{ListenFrameWriter, SessionCloseReason};
+    use std::io::Write;
+
+    let events = vec![
+        robot::listen_session_start_value(
+            "relay",
+            0,
+            "t0",
+            &ListenSessionInfo {
+                source: "file-replay".to_owned(),
+                capture_backend: "none".to_owned(),
+                device: "fixture".to_owned(),
+                sample_rate_hz: 16_000,
+                fast_model: "tiny.en".to_owned(),
+                quality_model: None,
+                policy: "alignatt".to_owned(),
+                step_ms: 300,
+                partials: true,
+                vad: json!({"enabled": true}),
+            },
+        ),
+        robot::listen_session_stats_value("relay", 1, "t1", &ListenSessionStats::default(), true),
+    ];
+    for (reason, expected_code) in [
+        (SessionCloseReason::Normal, 0),
+        (SessionCloseReason::PeerRequested, 130),
+    ] {
+        let mut wire = Vec::new();
+        let mut encoder = ListenFrameWriter::new(&mut wire, 2).expect("encoder");
+        for event in &events {
+            encoder.emit_event(event.clone()).expect("event");
+        }
+        encoder.finish(reason).expect("close");
+        let mut receiver = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+            .args(["tty-audio", "decode-transcript"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("receiver");
+        receiver
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(&wire)
+            .expect("write frames");
+        let output = receiver.wait_with_output().expect("wait receiver");
+        assert_eq!(output.status.code(), Some(expected_code));
+        let restored: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+            .expect("UTF-8 events")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("event"))
+            .collect();
+        assert_eq!(restored, events);
+        NdjsonStreamValidator::new(StreamOutcome::Success)
+            .validate(&restored)
+            .expect("restored terminal stream");
+    }
+
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+        .args(["tty-audio", "decode-transcript"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("truncated receiver");
+    assert_eq!(output.status.code(), Some(1));
+    let error: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("structured transport error");
+    assert_eq!(error["event"], "run_error");
+    assert_eq!(error["code"], "FW-INVALID-REQUEST");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("without session_close")
+    );
+
+    let remote_error = json!({
+        "event": "run_error",
+        "schema_version": robot::ROBOT_SCHEMA_VERSION,
+        "code": "FW-BACKEND-UNAVAILABLE",
+        "message": "original remote model failure",
+    });
+    for remote_events in [
+        vec![remote_error.clone()],
+        vec![events[0].clone(), remote_error],
+    ] {
+        let mut wire = Vec::new();
+        let mut encoder = ListenFrameWriter::new(&mut wire, 2).expect("encoder");
+        for event in &remote_events {
+            encoder.emit_event(event.clone()).expect("remote event");
+        }
+        encoder
+            .finish(SessionCloseReason::Error)
+            .expect("error close");
+        let close_start = wire[..wire.len() - 1]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .expect("close line")
+            + 1;
+        let open = &wire[..close_start];
+        for (case, damaged) in [
+            ("missing close", open.to_vec()),
+            ("malformed close", [open, b"{invalid close}\n"].concat()),
+            (
+                "post-close garbage",
+                [wire.as_slice(), b"unexpected garbage\n"].concat(),
+            ),
+        ] {
+            let mut receiver = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+                .args(["tty-audio", "decode-transcript"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("receiver");
+            receiver
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(&damaged)
+                .expect("write frames");
+            let output = receiver.wait_with_output().expect("wait receiver");
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            let restored: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+                .expect("UTF-8 events")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("event"))
+                .collect();
+            assert_eq!(
+                restored, remote_events,
+                "{case}: preserve the sole remote fatal terminal"
+            );
+            if remote_events.len() > 1 {
+                NdjsonStreamValidator::new(StreamOutcome::Fatal)
+                    .validate(&restored)
+                    .expect("restored fatal stream");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn tty_transcript_receiver_cancels_a_stalled_open_pipe_without_duplicate_terminals() {
+    use franken_whisper::robot::{self, ListenSessionInfo, NdjsonStreamValidator, StreamOutcome};
+    use franken_whisper::tty_audio::ListenFrameWriter;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let start = robot::listen_session_start_value(
+        "relay",
+        0,
+        "t0",
+        &ListenSessionInfo {
+            source: "file-replay".to_owned(),
+            capture_backend: "none".to_owned(),
+            device: "fixture".to_owned(),
+            sample_rate_hz: 16_000,
+            fast_model: "tiny.en".to_owned(),
+            quality_model: None,
+            policy: "alignatt".to_owned(),
+            step_ms: 300,
+            partials: true,
+            vad: json!({"enabled": true}),
+        },
+    );
+    let remote_error = json!({
+        "event": "run_error", "schema_version": robot::ROBOT_SCHEMA_VERSION,
+        "code": "FW-BACKEND-UNAVAILABLE", "message": "original remote failure",
+    });
+    for already_fatal in [false, true] {
+        let runtime = tempdir().expect("receiver output directory");
+        let output_path = runtime.path().join("events.ndjson");
+        let stdout = std::fs::File::create(&output_path).expect("receiver output file");
+        let mut receiver = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+            .args(["tty-audio", "decode-transcript"])
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("receiver");
+        let mut input = receiver.stdin.take().expect("keep stdin pipe open");
+        let mut expected = vec![start.clone()];
+        if already_fatal {
+            expected.push(remote_error.clone());
+        }
+        let mut wire = Vec::new();
+        let mut encoder = ListenFrameWriter::new(&mut wire, 2).expect("encoder");
+        for event in &expected {
+            encoder.emit_event(event.clone()).expect("event");
+        }
+        // Deliberately omit close and keep the OS pipe open.
+        input.write_all(&wire).expect("write framed prefix");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(&output_path).expect("receiver output");
+            let emitted = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .count();
+            if emitted == expected.len() {
+                break;
+            }
+            if let Some(status) = receiver.try_wait().expect("poll receiver") {
+                panic!("receiver exited before the framed prefix was flushed: {status}; {text}");
+            }
+            if Instant::now() >= ready_deadline {
+                let _ = receiver.kill();
+                let _ = receiver.wait();
+                panic!("receiver did not flush the framed prefix while stdin stayed open: {text}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            ProcessCommand::new("kill")
+                .arg("-INT")
+                .arg(receiver.id().to_string())
+                .status()
+                .expect("signal receiver")
+                .success()
+        );
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if receiver.try_wait().expect("poll cancellation").is_some() {
+                break;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = receiver.kill();
+                let _ = receiver.wait();
+                panic!("SIGINT did not stop the receiver while its stdin pipe remained open");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = receiver
+            .wait_with_output()
+            .expect("reap cancelled receiver");
+        assert_eq!(
+            output.status.code(),
+            Some(130),
+            "stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        drop(input); // Exit must not depend on this EOF.
+        let text = std::fs::read_to_string(output_path).expect("final receiver output");
+        let restored: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("restored JSON"))
+            .collect();
+        if already_fatal {
+            assert_eq!(
+                restored, expected,
+                "retain the sole remote fatal on local cancellation"
+            );
+        } else {
+            assert_eq!(&restored[..expected.len()], &expected);
+            assert_eq!(restored.len(), expected.len() + 1);
+            assert_eq!(restored.last().unwrap()["code"], "FW-CANCELLED");
+        }
+        NdjsonStreamValidator::new(StreamOutcome::Fatal)
+            .validate(&restored)
+            .expect("cancelled receiver has exactly one valid fatal terminal");
+    }
+}
+
+#[test]
 fn listen_pinned_fast_lane_names_reject_unauthenticated_cache_files() {
     let runtime = tempdir().expect("isolated runtime directory");
     let cache = tempdir().expect("isolated model cache");

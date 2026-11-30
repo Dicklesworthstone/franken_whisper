@@ -18,7 +18,12 @@ remains the wire-format source of truth.
 - Decoder behavior for the audio decode path (`decode_tty_audio_from_reader`):
   - accepts only `protocol_version == 1`
   - rejects any other audio-frame version with a deterministic non-zero error
-- Transcript correction control frames (`transcript_partial`, `transcript_retract`, `transcript_correct`) are parsed on the control channel and validated for framing/order; they are not negotiated via audio-frame `protocol_version`.
+- The live transcript receiver negotiates control protocol `1..2`; a v1-only
+  peer still negotiates `1`, but transcript frames then fail explicitly.
+  Audio-only producers continue to advertise and emit `1`.
+- Transcript control frames require a v2 session. The audio decoder rejects
+  transcript frames instead of silently discarding them; use
+  `tty-audio decode-transcript` for the live event stream below.
 
 ---
 
@@ -205,6 +210,59 @@ Sent to signal session termination with a reason code (defined by `TtyControlFra
 ```
 
 The decoder validates that `last_data_seq` is consistent with the highest data-frame sequence actually observed in the stream.
+
+### Live Listen Event (v2)
+
+`fw robot listen --tty-frames` transports the same live events as ordinary
+`robot listen`. Each event is carried losslessly in one additional v2 control
+frame, followed at the end of the session by `session_close`:
+
+| Field | Type | Description |
+|---|---|---|
+| `frame_type` | `string` | Always `"listen_event"` |
+| `seq` | `u64` | Contiguous transport sequence, starting at `0` |
+| `event` | `object` | The original robot event, including its schema, sequence, timestamp and payload |
+| `payload_sha256` | `string` | SHA-256 of the compact UTF-8 JSON serialization of `event` |
+
+The event object uses the robot schema's existing semantics: `transcript.delta`
+is committed text, `transcript.partial` is a mutable preview, `utterance_end`
+closes an utterance, and `transcript.confirm` / `transcript.correct` retain their
+quality-lane meaning. Lifecycle, warnings, controller decisions, and fatal
+`run_error` events travel through the same frame. Reusing that event contract
+preserves all metadata and avoids confusing append-only commits with the older
+speculative-window `transcript_partial` vocabulary. No robot schema change is
+needed. Transport sequence is separate because a pre-session `run_error` has
+no live-session sequence.
+
+The sender advertises `min_version = max_version = 2` and codec
+`listen-events+json`. A one-way pipe carries this declaration, not a reverse
+acknowledgment; the receiver independently verifies the supported intersection.
+An optional `handshake_ack` must agree with the selected version and codec and
+precede the first event. A v1 stream containing transcript frames is an error,
+never an implicit upgrade or a silently empty result.
+
+For the digest, serialize parsed JSON with compact `serde_json` encoding:
+object keys in lexicographic order, no extra whitespace, and round-trip float
+formatting. The receiver checks this digest before publishing each original
+event. It also requires contiguous transport sequence and an explicit final
+`session_close` whose `last_data_seq` equals the last event frame. Missing,
+duplicated, reordered, corrupt, oversized, and post-close frames fail closed.
+Each frame is capped at 1 MiB including the newline; the receiver holds only
+one frame at a time and flushes each restored event immediately.
+
+A normal close requires final `listen.session_stats`; an error/timeout close
+requires `run_error`. User cancellation closes with `peer_requested` after
+final statistics. The receiver preserves the remote error event and exits
+nonzero, and returns exit code 130 for `peer_requested`. Local Ctrl+C also
+exits 130, including when the input pipe stays open without sending more data.
+It emits a cancellation `run_error` unless a remote fatal was already restored.
+The CLI uses a bounded worker queue and acknowledges each output flush before
+the decoder advances to another frame. Transport failures
+produce a terminal `run_error` unless a remote `run_error` was already restored;
+that original error remains the sole fatal terminal even if the close frame is
+lost or corrupt. Either transport failure exits nonzero. This relay does not
+implement retransmission or FEC; those existing
+audio-frame mechanisms do not certify `listen_event` delivery.
 
 ---
 
@@ -432,6 +490,23 @@ cat frames.ndjson | cargo run -- tty-audio retransmit-plan --recovery fail_close
 
 Default recovery policy for retransmit-plan is `skip_missing` (to collect full gap telemetry).
 
+### Live Transcript Relay
+
+Send live microphone captions across SSH, or replay a file through the same
+transport, and restore standard robot NDJSON on the receiving end:
+
+```bash
+ssh caption-host 'fw robot listen --tty-frames --no-persist' \
+  | fw tty-audio decode-transcript
+
+fw robot listen --source file-replay --input recording.wav --tty-frames \
+  | fw tty-audio decode-transcript
+```
+
+`--tty-frames` changes only the robot listen output transport. Capture, decoding,
+emission policy, persistence, and the quality lane use the normal live driver.
+It cannot be combined with `--list-devices` and is not a TUI output mode.
+
 ### Control Frame Commands
 
 Emit individual control frames to stdout for scripted agent orchestration.
@@ -549,4 +624,6 @@ Violations that always fail regardless of policy:
 - New optional fields may be added in future minor revisions.
 - Behavior-changing protocol changes must increment `protocol_version`.
 - Decoder for protocol `1` must reject unknown major versions rather than attempting heuristic decode.
-- Control frames with unknown `frame_type` values should be ignored by consumers to allow forward-compatible extension.
+- The live transcript receiver rejects unknown control frames: dropping an
+  unknown event could lose committed text or its terminal status. Additive
+  fields inside a recognized `listen_event.event` are preserved unchanged.
