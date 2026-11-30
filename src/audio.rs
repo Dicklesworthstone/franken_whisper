@@ -188,48 +188,111 @@ pub(crate) fn read_normalized_wav_16k_mono_raw_with_checkpoint(
     .map_err(|_| FwError::InvalidRequest("normalized WAV byte ceiling exceeds u64".to_owned()))?
     .checked_add(MAX_WAV_CONTAINER_OVERHEAD_BYTES)
     .ok_or_else(|| FwError::InvalidRequest("normalized WAV byte ceiling overflows".to_owned()))?;
+    let bytes =
+        read_normalized_wav_bytes_with_checkpoint(path, Some(maximum_bytes), checkpoint, |_| {})?;
+    crate::native_engine::decode::read_wav_16k_mono_with_checkpoint(&bytes, checkpoint)
+}
+
+/// Read raw diarization input and hash the exact container bytes decoded.
+///
+/// Acoustic/ECAPA callers have no two-hour model limit; Sortformer's own
+/// admission still enforces its duration ceiling before model execution.
+/// The initial file size bounds this read, so a growing input cannot keep
+/// extending an in-flight stage. No optional denoiser changes the waveform.
+pub(crate) fn read_normalized_wav_16k_mono_with_hash_and_checkpoint(
+    path: &Path,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<(Vec<f32>, String)> {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    let bytes = read_normalized_wav_bytes_with_checkpoint(path, None, checkpoint, |chunk| {
+        hasher.update(chunk);
+    })?;
+    let samples =
+        crate::native_engine::decode::read_wav_16k_mono_with_checkpoint(&bytes, checkpoint)?;
+    Ok((samples, format!("{:x}", hasher.finalize())))
+}
+
+fn read_normalized_wav_bytes_with_checkpoint(
+    path: &Path,
+    maximum_bytes: Option<u64>,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    on_chunk: impl FnMut(&[u8]),
+) -> FwResult<Vec<u8>> {
+    checkpoint()?;
     let mut file = std::fs::File::open(path)?;
-    let file_bytes = file.metadata()?.len();
-    if file_bytes > maximum_bytes {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(FwError::InvalidRequest(
+            "normalized WAV must be a regular file".to_owned(),
+        ));
+    }
+    let file_bytes = metadata.len();
+    if maximum_bytes.is_some_and(|maximum| file_bytes > maximum) {
         return Err(FwError::InvalidRequest(
             "normalized WAV exceeds the native Sortformer two-hour byte ceiling".to_owned(),
         ));
     }
+    let bytes = read_normalized_wav_snapshot(&mut file, file_bytes, checkpoint, on_chunk)?;
     checkpoint()?;
-    let capacity = usize::try_from(file_bytes).map_err(|_| {
+    if file.metadata()?.len() != file_bytes {
+        return Err(FwError::InvalidRequest(
+            "normalized WAV size changed while being read".to_owned(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_normalized_wav_snapshot(
+    reader: &mut impl Read,
+    file_bytes: u64,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    mut on_chunk: impl FnMut(&[u8]),
+) -> FwResult<Vec<u8>> {
+    let expected_length = usize::try_from(file_bytes).map_err(|_| {
         FwError::InvalidRequest("normalized WAV byte length exceeds usize".to_owned())
     })?;
+    // Do not reserve an operator-controlled entire recording in one opaque
+    // allocation. Grow fallibly with each bounded, cancellable I/O chunk.
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(capacity).map_err(|_| {
-        FwError::InvalidRequest("normalized WAV buffer allocation failed".to_owned())
-    })?;
+    bytes
+        .try_reserve_exact(expected_length.min(64 * 1024))
+        .map_err(|_| {
+            FwError::InvalidRequest("normalized WAV buffer allocation failed".to_owned())
+        })?;
     let mut chunk = [0_u8; 64 * 1024];
     loop {
         checkpoint()?;
-        let read = std::io::Read::read(&mut file, &mut chunk)?;
+        let read = match reader.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
         if read == 0 {
             break;
         }
         let next_length = bytes.len().checked_add(read).ok_or_else(|| {
             FwError::InvalidRequest("normalized WAV byte length overflows usize".to_owned())
         })?;
-        let next_length_u64 = u64::try_from(next_length).map_err(|_| {
-            FwError::InvalidRequest("normalized WAV byte length exceeds u64".to_owned())
-        })?;
-        if next_length_u64 > maximum_bytes {
+        if next_length > expected_length {
             return Err(FwError::InvalidRequest(
-                "normalized WAV grew beyond the native Sortformer two-hour byte ceiling".to_owned(),
+                "normalized WAV size changed while being read".to_owned(),
             ));
         }
         bytes.try_reserve(read).map_err(|_| {
             FwError::InvalidRequest("normalized WAV buffer growth was refused".to_owned())
         })?;
         bytes.extend_from_slice(&chunk[..read]);
+        on_chunk(&chunk[..read]);
     }
     checkpoint()?;
-    let samples = crate::native_engine::decode::read_wav_16k_mono(&bytes)?;
-    checkpoint()?;
-    Ok(samples)
+    if bytes.len() != expected_length {
+        return Err(FwError::InvalidRequest(
+            "normalized WAV size changed while being read".to_owned(),
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn normalize_to_wav_with_timeout(
@@ -3308,6 +3371,135 @@ mod tests {
         assert!(!DEFAULT_STATE_DIR.is_empty());
         assert!(!FFMPEG_TOOLS_DIR.is_empty());
         assert!(DOWNLOAD_TIMEOUT.as_secs() > 0);
+    }
+
+    #[test]
+    fn diarization_wav_read_preserves_pcm_and_exact_container_hash() {
+        use sha2::{Digest as _, Sha256};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("diarization.wav");
+        // Cover the complete i16 domain and cross both I/O and PCM batches.
+        let pcm = (i16::MIN..=i16::MAX).collect::<Vec<_>>();
+        write_test_wav(&path, &pcm, 16_000);
+        let original = std::fs::read(&path).expect("original WAV bytes");
+        let (samples, digest) =
+            super::read_normalized_wav_16k_mono_with_hash_and_checkpoint(&path, &|| Ok(()))
+                .expect("raw diarization input");
+        let expected = pcm
+            .iter()
+            .map(|&sample| (f32::from(sample) / 32768.0).to_bits())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            samples
+                .iter()
+                .map(|sample| sample.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&original)));
+    }
+
+    #[test]
+    fn diarization_wav_read_checks_cancellation_before_opening() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("does-not-exist.wav");
+        let error = super::read_normalized_wav_16k_mono_with_hash_and_checkpoint(&path, &|| {
+            Err(FwError::Cancelled("cancel before opening WAV".to_owned()))
+        })
+        .expect_err("cancellation must precede filesystem access");
+        assert!(
+            matches!(error, FwError::Cancelled(message) if message == "cancel before opening WAV")
+        );
+    }
+
+    #[test]
+    fn normalized_wav_snapshot_stops_reading_when_cancelled() {
+        use std::io::{Cursor, Read};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Reader<'a> {
+            input: Cursor<Vec<u8>>,
+            reads: &'a AtomicUsize,
+        }
+        impl Read for Reader<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert_eq!(
+                    self.reads.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "cancelled input must not perform a second read"
+                );
+                self.input.read(buffer)
+            }
+        }
+
+        let reads = AtomicUsize::new(0);
+        let mut reader = Reader {
+            input: Cursor::new(vec![0_u8; 128 * 1024]),
+            reads: &reads,
+        };
+        let mut hashed_bytes = 0;
+        let error = super::read_normalized_wav_snapshot(
+            &mut reader,
+            128 * 1024,
+            &|| {
+                if reads.load(Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(FwError::Cancelled("cancel between WAV reads".to_owned()))
+                }
+            },
+            |chunk| hashed_bytes += chunk.len(),
+        )
+        .expect_err("mid-read cancellation must propagate");
+        assert!(
+            matches!(error, FwError::Cancelled(message) if message == "cancel between WAV reads")
+        );
+        assert_eq!(hashed_bytes, 64 * 1024);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn normalized_wav_snapshot_rejects_growth_and_truncation() {
+        for advertised_length in [3, 5] {
+            let mut reader = std::io::Cursor::new(b"four");
+            let error = super::read_normalized_wav_snapshot(
+                &mut reader,
+                advertised_length,
+                &|| Ok(()),
+                |_| {},
+            )
+            .expect_err("changed-size input must not become a report");
+            assert!(error.to_string().contains("size changed while being read"));
+        }
+    }
+
+    #[test]
+    fn diarization_wav_read_keeps_long_recordings_cancellable_without_a_new_duration_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("long-recording.wav");
+        let file = std::fs::File::create(&path).expect("sparse WAV placeholder");
+        let pcm_bytes = u64::try_from(
+            crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES * std::mem::size_of::<i16>(),
+        )
+        .expect("two-hour PCM payload fits u64");
+        file.set_len(pcm_bytes + 1024 * 1024 + 1)
+            .expect("extend sparse WAV placeholder");
+        let checkpoints = AtomicUsize::new(0);
+        let error = super::read_normalized_wav_16k_mono_with_hash_and_checkpoint(&path, &|| {
+            if checkpoints.fetch_add(1, Ordering::SeqCst) >= 2 {
+                Err(FwError::Cancelled("cancel after one WAV chunk".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("cancellation must stop the read before decoding the placeholder");
+        assert!(
+            matches!(error, FwError::Cancelled(message) if message == "cancel after one WAV chunk")
+        );
+        assert_eq!(checkpoints.load(Ordering::SeqCst), 3);
     }
 
     #[test]

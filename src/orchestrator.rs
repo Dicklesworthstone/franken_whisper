@@ -1337,6 +1337,7 @@ fn sha256_file_with_checkpoint(
     path: &Path,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<String> {
+    checkpoint()?;
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -1600,27 +1601,10 @@ pub(crate) const fn stage_thread_stack_bytes() -> usize {
     }
 }
 
-/// [`run_stage_with_budget`] for a stage that runs native compute kernels
-/// (acoustic diarization): the operation computes on the run's `--threads`
-/// pool, the same pool the native backends use
-/// (bd-threads-flag-unbounded-f4pq).
-fn run_compute_stage_with_budget<T, F>(
-    stage: &'static str,
-    budget_ms: u64,
-    compute_threads: usize,
-    operation: F,
-) -> FwResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> FwResult<T> + Send + 'static,
-{
-    run_stage_with_budget(stage, budget_ms, move || {
-        crate::native_engine::with_compute_threads(compute_threads, operation)?
-    })
-}
-
 /// [`run_stage_with_token_budget`] for a stage that runs native compute
-/// kernels (source separation); see [`run_compute_stage_with_budget`].
+/// kernels (source separation and diarization): the operation computes on
+/// the run's `--threads` pool, the same pool the native backends use
+/// (bd-threads-flag-unbounded-f4pq).
 fn run_compute_stage_with_token_budget<T, F>(
     stage: &'static str,
     budget_ms: u64,
@@ -5739,7 +5723,7 @@ async fn execute_diarize(
     );
 
     let diarize_budget_ms = stage_budgets.diarize_ms;
-    let diarize_token = pcx.stage_token(diarize_budget_ms); // ubs:ignore — cancellation token is not a secret
+    let diarize_token = pcx.named_stage_token("diarize", diarize_budget_ms); // ubs:ignore — cancellation token is not a secret
     let acoustic_request = request
         .backend_params
         .acoustic_diarization
@@ -5765,9 +5749,10 @@ async fn execute_diarize(
         .unwrap_or_default();
     let compute_threads = crate::backend::request_compute_threads(request);
 
-    let (updated_result, report, tiny_diarize_hint_evidence) = match run_compute_stage_with_budget(
+    let diarize_result = run_compute_stage_with_token_budget(
         "diarize",
         diarize_budget_ms,
+        diarize_token,
         compute_threads,
         move || {
             validate_diarization_execution_request(
@@ -5778,9 +5763,11 @@ async fn execute_diarize(
             match engine {
                 DiarizationEngine::Sortformer => {
                     let segments_total = result.segments.len();
-                    let wav_bytes = std::fs::read(&normalized_wav)?;
-                    let normalized_input_sha256 = sha256_bytes_hex(&wav_bytes);
-                    let samples = crate::native_engine::decode::read_wav_16k_mono(&wav_bytes)?;
+                    let (samples, normalized_input_sha256) =
+                        audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
+                            &normalized_wav,
+                            &|| diarize_token.checkpoint(),
+                        )?;
                     let word_aligned = has_canonical_word_alignment(&result.raw_output);
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
@@ -5870,9 +5857,11 @@ async fn execute_diarize(
                 }
                 DiarizationEngine::Auto | DiarizationEngine::Acoustic => {
                     let segments_total = result.segments.len();
-                    let wav_bytes = std::fs::read(&normalized_wav)?;
-                    let normalized_input_sha256 = sha256_bytes_hex(&wav_bytes);
-                    let samples = crate::native_engine::decode::read_wav_16k_mono(&wav_bytes)?;
+                    let (samples, normalized_input_sha256) =
+                        audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
+                            &normalized_wav,
+                            &|| diarize_token.checkpoint(),
+                        )?;
                     let word_aligned = has_canonical_word_alignment(&result.raw_output);
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
@@ -5985,7 +5974,9 @@ async fn execute_diarize(
                         let segments_total = result.segments.len();
                         let diarization_report = external_diarization_report(
                             &result,
-                            &sha256_file(&normalized_wav)?,
+                            &sha256_file_with_checkpoint(&normalized_wav, &|| {
+                                diarize_token.checkpoint()
+                            })?,
                             &acoustic_request,
                             None,
                         )?;
@@ -6022,7 +6013,9 @@ async fn execute_diarize(
                             segment.speaker = None;
                         }
                         let report = unknown_diarization_report(
-                            sha256_file(&normalized_wav)?,
+                            sha256_file_with_checkpoint(&normalized_wav, &|| {
+                                diarize_token.checkpoint()
+                            })?,
                             &acoustic_request.speaker_count,
                             crate::model::DIARIZATION_DIAGNOSTIC_EXTERNAL_BACKEND_UNAVAILABLE,
                         );
@@ -6053,10 +6046,12 @@ async fn execute_diarize(
                 }
                 DiarizationEngine::Ecapa | DiarizationEngine::EcapaFused => {
                     let segments_total = result.segments.len();
-                    let wav_bytes = std::fs::read(&normalized_wav)?;
-                    let normalized_input_sha256 = sha256_bytes_hex(&wav_bytes);
+                    let (samples, normalized_input_sha256) =
+                        audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
+                            &normalized_wav,
+                            &|| diarize_token.checkpoint(),
+                        )?;
                     let word_aligned = has_canonical_word_alignment(&result.raw_output);
-                    let samples = crate::native_engine::decode::read_wav_16k_mono(&wav_bytes)?;
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
                     } else {
@@ -6407,7 +6402,8 @@ async fn execute_diarize(
                 }
             }
         },
-    ) {
+    );
+    let (updated_result, report, tiny_diarize_hint_evidence) = match diarize_result {
         Ok(output) => output,
         Err(error) => {
             let code = stage_failure_code("diarize", &error);
@@ -6421,6 +6417,9 @@ async fn execute_diarize(
         }
     };
 
+    // Do not publish a completed report if cancellation arrived after the
+    // worker's final checkpoint but before the result reached this thread.
+    checkpoint_or_emit("diarize", pcx, log)?;
     inter.result = Some(updated_result);
     inter.warnings.extend(report.notes.iter().cloned());
     if let Some(evidence) = tiny_diarize_hint_evidence {
@@ -9204,6 +9203,86 @@ mod tests {
         })
         .expect_err("checkpoint cancellation must propagate");
         assert!(matches!(error, FwError::Cancelled(_)));
+    }
+
+    #[test]
+    fn checkpointed_file_hash_cancels_before_opening() {
+        let dir = tempdir().expect("tempdir should be available");
+        let path = dir.path().join("absent.bin");
+        let error = sha256_file_with_checkpoint(&path, &|| {
+            Err(FwError::Cancelled("cancel before hashing input".to_owned()))
+        })
+        .expect_err("a cancelled hash must not open its input");
+        assert!(
+            matches!(error, FwError::Cancelled(message) if message == "cancel before hashing input")
+        );
+    }
+
+    #[test]
+    fn diarization_stage_expired_budget_precedes_all_engine_input_reads() {
+        let directory = tempdir().expect("temporary directory");
+        let input = directory.path().join("not-opened.wav");
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+
+        for engine in [
+            DiarizationEngine::Sortformer,
+            DiarizationEngine::Acoustic,
+            DiarizationEngine::Ecapa,
+            DiarizationEngine::EcapaFused,
+            DiarizationEngine::External,
+        ] {
+            let mut request = vad_test_request();
+            request.input = InputSource::File {
+                path: input.clone(),
+            };
+            request.diarize = true;
+            request.backend_params.threads = Some(1);
+            request.backend_params.acoustic_diarization = Some(DiarizationRequest {
+                engine,
+                fallback: DiarizationFallbackPolicy::Unknown,
+                ..DiarizationRequest::default()
+            });
+            let mut inter = super::PipelineIntermediate::new();
+            inter.normalized_wav = Some(input.clone());
+            inter.normalized_duration = Some(1.0);
+            inter.result = Some(TranscriptionResult {
+                backend: BackendKind::WhisperCpp,
+                transcript: "unchanged".to_owned(),
+                language: Some("en".to_owned()),
+                segments: Vec::new(),
+                acceleration: None,
+                diarization: None,
+                raw_output: json!({}),
+                artifact_paths: Vec::new(),
+            });
+            let mut pcx = PipelineCx::new(None);
+            let mut log = EventLog::new(
+                "diarize-expired-budget".to_owned(),
+                "00000000000000000000000000000000".to_owned(),
+                None,
+            );
+            let mut budgets = StageBudgetPolicy::from_source(|_| None);
+            budgets.diarize_ms = 0;
+            let error = runtime
+                .block_on(super::execute_diarize(
+                    &mut pcx, &mut log, &request, budgets, &mut inter,
+                ))
+                .expect_err("expired diarization must not open an input or load a model");
+
+            assert!(
+                matches!(error, FwError::StageTimeout { ref stage, budget_ms: 0 } if stage == "diarize"),
+                "{engine:?}: expected the original stage timeout, got {error:?}"
+            );
+            assert!(
+                log.events
+                    .iter()
+                    .any(|event| event.code == "diarize.timeout")
+            );
+            assert!(!log.events.iter().any(|event| event.code == "diarize.ok"));
+            assert!(inter.result.is_none());
+        }
     }
 
     #[test]

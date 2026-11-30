@@ -4656,6 +4656,16 @@ fn detect_language_from_enc(
 /// self-contained; production input normalization lives in `crate::audio`.
 #[allow(dead_code)]
 pub(crate) fn read_wav_16k_mono(bytes: &[u8]) -> FwResult<Vec<f32>> {
+    read_wav_16k_mono_with_checkpoint(bytes, &|| Ok(()))
+}
+
+/// Decode the same PCM samples while checking cancellation between RIFF
+/// chunks and bounded batches of sample conversion.
+pub(crate) fn read_wav_16k_mono_with_checkpoint(
+    bytes: &[u8],
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Vec<f32>> {
+    checkpoint()?;
     let rd_u32 = |b: &[u8], o: usize| -> Option<u32> {
         b.get(o..o + 4)
             .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
@@ -4674,6 +4684,7 @@ pub(crate) fn read_wav_16k_mono(bytes: &[u8]) -> FwResult<Vec<f32>> {
     let mut bits = 0u16;
     let mut data: Option<&[u8]> = None;
     while bytes.len().saturating_sub(pos) >= 8 {
+        checkpoint()?;
         let id = &bytes[pos..pos + 4];
         let size = rd_u32(bytes, pos + 4).ok_or_else(|| bad("truncated chunk header"))? as usize;
         let body_start = pos
@@ -4732,7 +4743,13 @@ pub(crate) fn read_wav_16k_mono(bytes: &[u8]) -> FwResult<Vec<f32>> {
         return Err(bad("data chunk ends inside a PCM frame"));
     }
     let n_frames = data.len() / frame_bytes;
-    let mut out = Vec::with_capacity(n_frames);
+    checkpoint()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(n_frames)
+        .map_err(|_| bad("PCM sample buffer allocation failed"))?;
+    // Bound conversion work by input bytes, including multichannel frames.
+    // Keep each inner conversion unchanged so PCM values stay bit-identical.
+    let frames_per_checkpoint = (32 * 1024 / frame_bytes).max(1);
     if channels == 1 {
         // Mono fast path (the whisper input format, so the common case): a plain
         // i16→f32 map — `s as f32 / 32768.0` — that LLVM autovectorizes (vcvt + mul
@@ -4742,13 +4759,19 @@ pub(crate) fn read_wav_16k_mono(bytes: &[u8]) -> FwResult<Vec<f32>> {
         // mantissa), while `/1.0` is the identity and `/32768.0` (÷2¹⁵) is exact.
         let (samples, remainder) = data.as_chunks::<2>();
         debug_assert!(remainder.is_empty());
-        out.extend(
-            samples
-                .iter()
-                .map(|&sample| i16::from_le_bytes(sample) as f32 / 32768.0),
-        );
+        for chunk in samples.chunks(frames_per_checkpoint) {
+            checkpoint()?;
+            out.extend(
+                chunk
+                    .iter()
+                    .map(|&sample| i16::from_le_bytes(sample) as f32 / 32768.0),
+            );
+        }
     } else {
         for f in 0..n_frames {
+            if f.is_multiple_of(frames_per_checkpoint) {
+                checkpoint()?;
+            }
             let mut acc = 0i32;
             for c in 0..channels {
                 let o = (f * channels + c) * 2;
@@ -4758,6 +4781,7 @@ pub(crate) fn read_wav_16k_mono(bytes: &[u8]) -> FwResult<Vec<f32>> {
             out.push((acc as f32 / channels as f32) / 32768.0);
         }
     }
+    checkpoint()?;
     Ok(out)
 }
 
@@ -6248,6 +6272,59 @@ mod tests {
         assert_eq!(out.len(), 8);
         assert!((out[0] - 0.0).abs() < 1e-9);
         assert!((out[1] - 1000.0 / 32768.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wav_reader_checkpointed_conversion_is_exact_for_mono_and_stereo() {
+        for channels in [1_u16, 2] {
+            let pcm = (i16::MIN..=i16::MAX).collect::<Vec<_>>();
+            let data_bytes = pcm
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect::<Vec<_>>();
+            let wav = synthetic_pcm_wav(channels, &data_bytes);
+            let actual = read_wav_16k_mono_with_checkpoint(&wav, &|| Ok(()))
+                .expect("checkpointed WAV conversion");
+            let expected = pcm
+                .chunks_exact(usize::from(channels))
+                .map(|frame| {
+                    let sum = frame.iter().map(|sample| i32::from(*sample)).sum::<i32>();
+                    ((sum as f32 / f32::from(channels)) / 32768.0).to_bits()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|sample| sample.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn wav_reader_checks_cancellation_during_pcm_conversion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for channels in [1_u16, 2] {
+            let wav = synthetic_pcm_wav(channels, &vec![0_u8; 128 * 1024]);
+            let checkpoints = AtomicUsize::new(0);
+            let error = read_wav_16k_mono_with_checkpoint(&wav, &|| {
+                // Entry, fmt, data, allocation fence, then PCM batches.
+                if checkpoints.fetch_add(1, Ordering::SeqCst) == 5 {
+                    Err(FwError::Cancelled(
+                        "cancel during PCM conversion".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("sample conversion must not run to completion after cancellation");
+            assert!(
+                matches!(error, FwError::Cancelled(message) if message == "cancel during PCM conversion")
+            );
+            assert_eq!(checkpoints.load(Ordering::SeqCst), 6);
+        }
     }
 
     #[test]
