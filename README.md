@@ -2585,11 +2585,13 @@ output[i] = safe[i] / mass                 -- normalize to sum = 1.0
 Non-finite values (NaN, infinity) map to 0.0 in the output. If the sum is near zero (all values degenerate), the result falls back to a uniform distribution `1/N`. The `layer_norm_cpu` helper clamps its epsilon floor to a safe minimum to prevent division by zero on pathological inputs.
 
 `segments[].confidence` is therefore a share of the run's total, not a
-per-segment probability. (When native whisper.cpp diarization splits the run
-into per-word units and collapses them back into segments afterwards, each
-segment gets the mean of its words' shares (one common share when the engine
-segment reported a confidence; text-length fallback weights otherwise differ
-per word), so those values no longer sum to 1.)
+per-segment probability. When native whisper.cpp diarization collapses its
+temporary word units into speaker-split segments, normalization runs again
+using the regrouped backend confidences and each final segment's text-length
+fallback weight. The final shares sum to 1, and `acceleration.input_values`,
+`pre_mass`, and `post_mass` describe those final segments. The earlier
+`acceleration.ok` event still describes the word-unit stage that ran at that
+point in the pipeline.
 The backend's own per-segment values are kept in
 `acceleration.raw_confidences`, an array parallel to `segments` (`null` where
 the backend reported no usable value and step 2's fallback weight was used).
@@ -2764,6 +2766,7 @@ enum Finalizer {
 - Process finalizers send `SIGKILL` (immediate termination, no graceful shutdown for subprocesses).
 - Temp directory entries record cleanup; the owning `tempfile::TempDir` guard removes the directory on drop.
 - Custom finalizer panics are caught in synchronous, zero-budget, and worker-thread cleanup, so later finalizers still run.
+- Cleanup workers retain the caller's runtime context, including restricted capabilities and cancellation. If the OS cannot create a cleanup worker, cleanup falls back to the synchronous path instead of panicking during unwind; that fallback cannot bound an arbitrary callback's duration.
 - Dropping a pipeline context drains any remaining finalizers with that run's cleanup budget, including when a pipeline panic skips the normal cleanup call. Explicitly drained finalizers do not run twice.
 
 ### Dependency Graph

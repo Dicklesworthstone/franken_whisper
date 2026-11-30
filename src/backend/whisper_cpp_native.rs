@@ -2452,6 +2452,16 @@ mod tests {
             result.raw_output["projection_timeline"]["output_segments"],
             2
         );
+        assert!(result.acceleration.is_none());
+        assert_eq!(
+            result
+                .segments
+                .iter()
+                .map(|segment| segment.confidence)
+                .collect::<Vec<_>>(),
+            vec![Some(0.9), Some(0.9)],
+            "a pipeline that skipped acceleration keeps backend confidence semantics"
+        );
         // The unit list no longer matches the plan, so a second pass is a no-op.
         assert_eq!(
             crate::backend::regroup_diarization_word_units(&mut result),
@@ -2463,7 +2473,7 @@ mod tests {
     #[test]
     fn regroup_keeps_raw_confidences_parallel_to_the_segments() {
         // bd-raw-segment-confidence-isdm: the raw per-unit confidences are
-        // averaged over exactly the speaker runs the normalized ones are.
+        // averaged over the final speaker runs before shares are normalized.
         let (mut units, plan) = diarization_units();
         let (a, b) = (Some("SPEAKER_00"), Some("SPEAKER_01"));
         label(&mut units, &[a, a, b, b, b, b, None]);
@@ -2501,26 +2511,38 @@ mod tests {
             Some(7)
         );
         assert_eq!(result.segments.len(), 4);
+        let report = result.acceleration.expect("acceleration");
         assert_eq!(
-            result.acceleration.expect("acceleration").raw_confidences,
+            report.raw_confidences,
             vec![Some(0.5), Some(0.75), Some(0.25), None],
             "a run of units averages their raw values; an all-None run stays None"
         );
+        let weights = [0.5, 0.75, 0.25, 2.0_f64.ln_1p() + 1.0];
+        let mass: f64 = weights.iter().sum();
+        assert_eq!(report.input_values, 4);
+        assert!(report.normalized_confidences);
+        assert_eq!(report.pre_mass, Some(mass));
+        for (segment, weight) in result.segments.iter().zip(weights) {
+            assert_eq!(segment.confidence, Some(weight / mass));
+        }
+        let emitted_mass: f64 = result.segments.iter().filter_map(|s| s.confidence).sum();
+        assert!((emitted_mass - 1.0).abs() < 1e-12);
+        assert_eq!(report.post_mass, Some(emitted_mass));
 
         // A raw vector that no longer matches the units is dropped, never
-        // misaligned.
+        // misaligned or replaced with previously normalized word shares.
         let mut stale = result_with(vec![Some(0.5); 3]);
         assert_eq!(
             crate::backend::regroup_diarization_word_units(&mut stale),
             Some(7)
         );
-        assert!(
-            stale
-                .acceleration
-                .expect("acceleration")
-                .raw_confidences
-                .is_empty()
-        );
+        let report = stale.acceleration.expect("acceleration");
+        assert!(report.raw_confidences.is_empty());
+        assert!(!report.normalized_confidences);
+        assert_eq!(report.input_values, stale.segments.len());
+        assert_eq!(report.pre_mass, None);
+        assert_eq!(report.post_mass, None);
+        assert!(report.notes.iter().any(|note| note.contains("invalidated")));
     }
 
     #[test]
@@ -2537,25 +2559,20 @@ mod tests {
         for (index, unit) in units.iter_mut().enumerate() {
             unit.confidence = Some(if index < 5 { first } else { second });
         }
-        let raw: Vec<Option<f64>> = units.iter().map(|unit| unit.confidence).collect();
         let mut result = TranscriptionResult {
             backend: BackendKind::WhisperCpp,
             transcript: "ask not what your country can do".to_owned(),
             language: Some("en".to_owned()),
             segments: units,
-            acceleration: Some(crate::model::AccelerationReport {
-                backend: crate::model::AccelerationBackend::None,
-                input_values: 7,
-                normalized_confidences: true,
-                pre_mass: None,
-                post_mass: None,
-                notes: Vec::new(),
-                raw_confidences: raw,
-            }),
+            acceleration: None,
             diarization: None,
             raw_output: json!({ DIARIZATION_WORD_UNITS_KEY: plan }),
             artifact_paths: Vec::new(),
         };
+        // Exercise the production order: the acceleration stage first sees
+        // five copies of the first segment's confidence and two of the second.
+        let unit_report = crate::accelerate::apply(&mut result);
+        assert_eq!(unit_report.input_values, 7);
         assert_eq!(
             crate::backend::regroup_diarization_word_units(&mut result),
             Some(7)
@@ -2565,17 +2582,80 @@ mod tests {
             .iter()
             .map(|segment| segment.confidence)
             .collect();
-        assert_eq!(confidences, vec![Some(first), Some(second)]);
+        let mass = first + second;
         assert_eq!(
-            result.acceleration.expect("acceleration").raw_confidences,
+            confidences,
+            vec![Some(first / mass), Some(second / mass)],
+            "with no speaker split, final shares equal a run without diarization"
+        );
+        let report = result.acceleration.expect("acceleration");
+        assert_eq!(
+            report.raw_confidences,
             vec![Some(first), Some(second)],
             "the regrouped raw value is the engine segment's own value, bit for bit"
         );
+        assert_eq!(report.input_values, 2);
+        assert_eq!(report.pre_mass, Some(mass));
+        let emitted_mass: f64 = result.segments.iter().filter_map(|s| s.confidence).sum();
+        assert_eq!(report.post_mass, Some(emitted_mass));
+        assert!((emitted_mass - 1.0).abs() < 1e-12);
 
         // A run that mixes values still averages them.
         assert_eq!(super::run_confidence(&[0.5, 1.0]), Some(0.75));
         assert_eq!(super::run_confidence(&[0.1, 0.1, 0.1]), Some(0.1));
         assert_eq!(super::run_confidence(&[]), None);
+    }
+
+    #[test]
+    fn regroup_normalizes_missing_confidence_from_final_segment_text() {
+        let (mut units, plan) = diarization_units();
+        let (a, b) = (Some("SPEAKER_00"), Some("SPEAKER_01"));
+        label(&mut units, &[a, a, b, b, b, b, None]);
+        for (index, unit) in units.iter_mut().enumerate() {
+            unit.confidence = (index >= 5).then_some(0.25);
+        }
+        let mut result = TranscriptionResult {
+            backend: BackendKind::WhisperCpp,
+            transcript: "ask not what your country can do".to_owned(),
+            language: Some("en".to_owned()),
+            segments: units,
+            acceleration: None,
+            diarization: None,
+            raw_output: json!({ DIARIZATION_WORD_UNITS_KEY: plan }),
+            artifact_paths: Vec::new(),
+        };
+        crate::accelerate::apply(&mut result);
+        assert_eq!(
+            crate::backend::regroup_diarization_word_units(&mut result),
+            Some(7)
+        );
+
+        // The two missing values use the lengths of "ask not" (7) and
+        // "what your country" (17), not the means of their words' weights.
+        let weights = [7.0_f64.ln_1p() + 1.0, 17.0_f64.ln_1p() + 1.0, 0.25, 0.25];
+        let mass: f64 = weights.iter().sum();
+        assert_eq!(
+            result
+                .segments
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>(),
+            ["ask not", "what your country", "can", "do"]
+        );
+        for (segment, weight) in result.segments.iter().zip(weights) {
+            assert!((segment.confidence.unwrap() - weight / mass).abs() < 1e-12);
+        }
+        let report = result.acceleration.expect("acceleration");
+        assert_eq!(
+            report.raw_confidences,
+            vec![None, None, Some(0.25), Some(0.25)]
+        );
+        assert_eq!(report.input_values, 4);
+        assert_eq!(report.pre_mass, Some(mass));
+        assert!(report.normalized_confidences);
+        let emitted_mass: f64 = result.segments.iter().filter_map(|s| s.confidence).sum();
+        assert_eq!(report.post_mass, Some(emitted_mass));
+        assert!((emitted_mass - 1.0).abs() < 1e-12);
     }
 
     #[test]

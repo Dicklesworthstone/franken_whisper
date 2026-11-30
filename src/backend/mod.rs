@@ -1688,10 +1688,11 @@ pub(crate) fn regroup_diarization_word_units(result: &mut TranscriptionResult) -
         })?;
     let segments = plan.regroup(&result.segments)?;
     let units = result.segments.len();
-    // Keep the acceleration report's raw confidences parallel to the new
-    // segments: regroup a copy of the units carrying the raw values, which
-    // averages them over exactly the runs the normalized values were averaged
-    // over. Drop them rather than misalign when that is not possible.
+    // Recover the raw values on the final segment basis before normalizing
+    // again. Averaging word shares alone loses mass, and missing confidences
+    // need the final segment's text-length fallback rather than per-word
+    // fallback weights. Drop raw values rather than misalign them when their
+    // original unit vector is unavailable.
     if let Some(report) = result.acceleration.as_mut() {
         let regrouped_raw = (report.raw_confidences.len() == units)
             .then(|| {
@@ -1712,6 +1713,7 @@ pub(crate) fn regroup_diarization_word_units(result: &mut TranscriptionResult) -
         report.raw_confidences = regrouped_raw.unwrap_or_default();
     }
     result.segments = segments;
+    crate::accelerate::renormalize_after_regroup(result);
     // Keep the projection provenance truthful about what the run outputs.
     if let Some(timeline) = result
         .raw_output

@@ -8,6 +8,43 @@ pub fn apply(result: &mut TranscriptionResult) -> AccelerationReport {
     })
 }
 
+/// Recompute normalized shares after word units become speaker-split segments.
+/// The caller must regroup `raw_confidences` alongside the segments first:
+/// averaging the old normalized shares cannot recover the final text-length
+/// fallback weights or a truthful normalization report.
+pub(crate) fn renormalize_after_regroup(result: &mut TranscriptionResult) {
+    let Some(mut report) = result.acceleration.take() else {
+        return;
+    };
+    if report.normalized_confidences {
+        if report.raw_confidences.len() == result.segments.len() {
+            for (segment, raw) in result.segments.iter_mut().zip(&report.raw_confidences) {
+                segment.confidence = *raw;
+            }
+            let previous_notes = report.notes;
+            report = apply(result);
+            report.notes = previous_notes;
+            report.notes.push(
+                "recomputed deterministic CPU normalization over regrouped segments".to_owned(),
+            );
+        } else {
+            // Historical or malformed reports may lack the original values.
+            // Do not relabel an average of normalized word shares as raw
+            // backend confidence, or retain the old unit-level mass claim.
+            report.input_values = result.segments.len();
+            report.normalized_confidences = false;
+            report.pre_mass = None;
+            report.post_mass = None;
+            report.raw_confidences.clear();
+            report.notes.push(
+                "confidence normalization invalidated by regrouping: original confidences unavailable"
+                    .to_owned(),
+            );
+        }
+    }
+    result.acceleration = Some(report);
+}
+
 #[allow(clippy::vec_init_then_push)]
 pub(crate) fn apply_with_token(
     result: &mut TranscriptionResult,

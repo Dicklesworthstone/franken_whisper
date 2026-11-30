@@ -280,3 +280,29 @@
   `native_engine_e2e::gated_encoder_execution_reflects_every_int8_gate_tiny_en`
   and `gated_metal_encoder_execution_large_v3_turbo` (bd-nt0d).
 - **Review date:** 2026-10-08
+
+## DISC-011: Diarization regrouping restores normalized segment confidence mass
+
+- **Previous behavior:** The acceleration stage normalized temporary native
+  diarization word units. Regrouping then averaged those shares into final
+  speaker-split segments, so the emitted shares lost mass while
+  `acceleration.post_mass` still reported the earlier unit-level total of 1.
+- **Current behavior:** Regroup the saved backend confidences over the same
+  speaker runs, then apply the existing deterministic CPU normalization to
+  the final segments. Missing confidences use each final segment's text-length
+  fallback. The final `input_values`, `pre_mass`, and `post_mass` now describe
+  the emitted segments. The earlier stage event retains its historical
+  word-unit measurements.
+- **Impact:** Normalized values change for diarized native results that
+  regroup word units; without a speaker split, they equal normalization over
+  the original engine segments. Backend raw confidences, transcript text,
+  timestamps, speaker attribution, and pipelines without acceleration retain
+  their semantics. If a historical or malformed report has lost its parallel
+  raw values, regrouping clears the normalization claim and its masses rather
+  than presenting derived shares as backend confidence.
+- **Validation:** Regression tests compose the actual normalization and
+  regrouping paths for unequal source-segment lengths, speaker splits, missing
+  raw confidences, and a malformed raw vector. These are deterministic contract
+  tests, not model-accuracy or performance evidence.
+- **Tracked by:** `bd-regroup-normalized-share-sum-9h7w`.
+- **Review date:** 2026-11-29
