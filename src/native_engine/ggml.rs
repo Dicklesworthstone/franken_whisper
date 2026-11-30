@@ -1,4 +1,4 @@
-//! whisper.cpp ggml `.bin` model-file parser (f32 / f16).
+//! whisper.cpp ggml `.bin` model-file parser (dense and supported quantized types).
 //!
 //! This module ports the *exact* on-disk format read by whisper.cpp's
 //! `whisper_model_load()` (see `src/whisper.cpp` in the upstream repo). The
@@ -21,7 +21,8 @@
 //!    `name_len` (`i32`), `ttype` (`i32`), then `n_dims` dimension `i32`s in
 //!    **ggml order** (fastest axis first / reversed row-major), then
 //!    `name_len` name bytes, then the tensor payload (`n_elements * bpe`
-//!    bytes, `bpe` = 4 for f32, 2 for f16). **There is no padding/alignment
+//!    bytes for dense types, `bpe` = 4 for f32, 2 for f16; quantized types use
+//!    their block sizes). **There is no padding/alignment
 //!    between entries** — whisper.cpp reads each tensor's bytes immediately
 //!    after its name and loops; EOF is detected by the read of the next
 //!    `n_dims`/`name_len`/`ttype` triple coming up short. We assert the
@@ -29,12 +30,13 @@
 //!
 //! # ftype
 //!
-//! `hparams.ftype` selects the storage type of the "big" tensors: `0` = f32,
-//! `1` = f16. Quantized formats (any other value) are rejected with a
-//! structured [`FwError::Unsupported`] for now (bead bd-frp7 epic scope).
+//! `hparams.ftype` selects the storage type of the "big" tensors. Supported
+//! base types are f32, f16, Q4_0, Q4_1, Q8_0, Q5_0, Q5_1, and Q2_K–Q6_K.
+//! The quantization version is encoded as `version * 1000 + base_ftype`.
+//! Negative headers and unsupported base types return [`FwError::Unsupported`].
 //! Note: each tensor entry *also* carries its own per-tensor `ttype`, so a
-//! single file mixes f32 (e.g. biases, conv weights) and f16 (matmul
-//! weights); we honour the per-tensor type when dequantizing.
+//! single file can mix dense and quantized weights; we honour and validate
+//! the per-tensor type when dequantizing.
 //!
 //! # Memory
 //!
@@ -63,6 +65,34 @@ const GGML_MAX_DIMS: usize = 4;
 /// whisper.cpp/ggml packs the quantization version into `hparams.ftype` as
 /// `qnt_version * GGML_QNT_VERSION_FACTOR + base_ftype`; strip it to get the base.
 const GGML_QNT_VERSION_FACTOR: i32 = 1000;
+
+/// Whether a model-level `ftype` names a format this loader can decode.
+///
+/// Model discovery, capability probes, and both parsers share this decision.
+/// These are WHISPER_FTYPE values, not per-tensor GGML_TYPE values (for
+/// example, Q8_0 has model base type 7 but tensor type 8). Like whisper.cpp,
+/// strip the nonnegative quantization version; each tensor's dtype, shape,
+/// and payload still require independent validation before loading weights.
+#[must_use]
+pub(crate) const fn supports_model_ftype(ftype: i32) -> bool {
+    ftype >= 0
+        && matches!(
+            ftype % GGML_QNT_VERSION_FACTOR,
+            0 | 1 | 2 | 3 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14
+        )
+}
+
+fn validate_model_ftype(ftype: i32) -> FwResult<()> {
+    if supports_model_ftype(ftype) {
+        return Ok(());
+    }
+    let base_ftype = ftype % GGML_QNT_VERSION_FACTOR;
+    Err(FwError::Unsupported(format!(
+        "ggml ftype {ftype} (base {base_ftype}) is not supported \
+         (requires a nonnegative header with base 0=f32, 1=f16, 2=q4_0, 3=q4_1, \
+         7=q8_0, 8=q5_0, 9=q5_1, 10=q2_k, 11=q3_k, 12=q4_k, 13=q5_k, 14=q6_k)"
+    )))
+}
 
 /// ggml `Q8_0` block: 32 quantized values per block.
 const QK8_0: usize = 32;
@@ -899,7 +929,7 @@ impl GgmlModel {
     /// - [`FwError::Io`] if the file cannot be read.
     /// - [`FwError::InvalidRequest`] for a bad magic, a truncated/malformed
     ///   structure, or trailing bytes after the tensor directory.
-    /// - [`FwError::Unsupported`] for a quantized `ftype`.
+    /// - [`FwError::Unsupported`] for an unsupported `ftype` or tensor dtype.
     pub fn load(path: &Path) -> FwResult<Self> {
         Self::load_with_checkpoint(path, &|| Ok(()))
     }
@@ -1002,25 +1032,7 @@ impl GgmlModel {
             ftype: cur.read_i32()?,
         };
 
-        // ftype gates the "big tensor" storage type. whisper.cpp packs a
-        // quantization VERSION into ftype as `version * GGML_QNT_VERSION_FACTOR +
-        // base` (e.g. a q8_0 v2 model reports 2007, q5_0 v2 reports 2008), so
-        // strip the version before mapping. Base WHISPER_FTYPE: 0=f32, 1=f16,
-        // 7=q8_0, 8=q5_0 (quantized types dequantized to f32 on load). Any other
-        // base is a format we don't decode yet; the per-tensor parse is the real
-        // gate (it rejects unsupported GGML_TYPEs).
-        let base_ftype = hparams.ftype.rem_euclid(GGML_QNT_VERSION_FACTOR);
-        if !matches!(
-            base_ftype,
-            0 | 1 | 2 | 3 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14
-        ) {
-            return Err(FwError::Unsupported(format!(
-                "quantized ggml ftype {} (base {base_ftype}) is not supported \
-                 (only base 0=f32, 1=f16, 2=q4_0, 3=q4_1, 7=q8_0, 8=q5_0, 9=q5_1, \
-                 10=q2_k, 11=q3_k, 12=q4_k, 13=q5_k, 14=q6_k)",
-                hparams.ftype
-            )));
-        }
+        validate_model_ftype(hparams.ftype)?;
 
         // Mel filterbank.
         let n_mel = cur.read_i32()?;
@@ -1261,21 +1273,7 @@ impl GgmlModel {
             n_mels: cur.read_i32()?,
             ftype: cur.read_i32()?,
         };
-        // Same ftype envelope as [`Self::parse`] (the streamed scan predated
-        // quantized support; the per-tensor dtype gate below is the real
-        // arbiter either way — it rejects any GGML_TYPE we cannot decode).
-        let base_ftype = hparams.ftype.rem_euclid(GGML_QNT_VERSION_FACTOR);
-        if !matches!(
-            base_ftype,
-            0 | 1 | 2 | 3 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14
-        ) {
-            return Err(FwError::Unsupported(format!(
-                "quantized ggml ftype {} (base {base_ftype}) is not supported \
-                 (only base 0=f32, 1=f16, 2=q4_0, 3=q4_1, 7=q8_0, 8=q5_0, 9=q5_1, \
-                 10=q2_k, 11=q3_k, 12=q4_k, 13=q5_k, 14=q6_k)",
-                hparams.ftype
-            )));
-        }
+        validate_model_ftype(hparams.ftype)?;
 
         // Mel filterbank. Read the (n_mel, n_fft) pair before validating
         // either, as `parse` does.
@@ -2981,6 +2979,113 @@ mod tests {
         assert_eq!(model.filters.data, vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5]);
     }
 
+    /// Header admission must lead to real quantized tensor decoding. A model
+    /// ftype of 2007 means Q8_0 v2, but its tensor GGML_TYPE is 8, not 7.
+    #[test]
+    fn quantized_model_resolves_and_loads_real_q8_payload() {
+        let mut fixture = SyntheticModel::minimal();
+        fixture.bytes[44..48].copy_from_slice(&2007i32.to_le_bytes());
+        fixture.push_i32(2); // two dimensions
+        fixture.push_i32(4); // name length
+        fixture.push_i32(8); // GGML_TYPE_Q8_0
+        fixture.push_i32(32);
+        fixture.push_i32(2);
+        fixture.bytes.extend_from_slice(b"w_q8");
+        for scale_bits in [0x3800u16, 0x4000u16] {
+            // f16 scales 0.5 and 2.0
+            fixture.bytes.extend_from_slice(&scale_bits.to_le_bytes());
+            for quant in -16i8..16 {
+                fixture.bytes.push(quant as u8);
+            }
+        }
+        let expected: Vec<f32> = [0.5f32, 2.0]
+            .into_iter()
+            .flat_map(|scale| (-16i8..16).map(move |quant| scale * f32::from(quant)))
+            .collect();
+        let assert_weights = |model: &GgmlModel| {
+            assert_eq!(model.hparams.ftype, 2007);
+            let (shape, weights) = model.tensor_f32("w_q8").expect("dequantize Q8_0");
+            assert_eq!(shape, vec![2, 32]);
+            assert_eq!(weights, expected);
+            assert_eq!(
+                model.tensor_f32("w_f16").expect("dense tensor").1,
+                vec![1.0, 0.0, -2.0, 0.5]
+            );
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ggml-test-q8_0.bin");
+        std::fs::write(&path, &fixture.bytes).expect("write quantized model");
+        let spec = path.to_str().expect("utf8");
+        assert!(crate::native_engine::native_model_available(spec));
+        let resolved = crate::native_engine::resolve_model(spec).expect("resolve quantized path");
+        assert_eq!(resolved, path.canonicalize().expect("canonical path"));
+        let loaded = GgmlModel::load(&resolved).expect("load resolved quantized model");
+        assert_weights(&loaded);
+        let resident = GgmlModel::from_bytes(fixture.bytes.clone()).expect("resident model");
+        assert_weights(&resident);
+        #[cfg(unix)]
+        {
+            let streamed = GgmlModel::load_streamed(
+                std::fs::File::open(&resolved).expect("open model"),
+                &|| Ok(()),
+            )
+            .expect("streamed model");
+            assert_weights(&streamed);
+            assert_same_directory(&resident, &streamed, "quantized model");
+        }
+
+        // A supported header must not weaken payload validation.
+        fixture.bytes.truncate(fixture.bytes.len() - 1);
+        std::fs::write(&path, &fixture.bytes).expect("write truncated quantized model");
+        assert!(matches!(
+            GgmlModel::from_bytes(fixture.bytes),
+            Err(FwError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            GgmlModel::load(&path),
+            Err(FwError::InvalidRequest(_))
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            GgmlModel::load_streamed(
+                std::fs::File::open(&path).expect("open truncated model"),
+                &|| Ok(())
+            ),
+            Err(FwError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn supported_model_headers_parse_dense_and_quantized_mixed_files() {
+        let base = SyntheticModel::minimal().bytes;
+        for version in [0, 1, 2] {
+            for ftype in [0, 1, 2, 3, 7, 8, 9, 10, 11, 12, 13, 14] {
+                let header = version * 1000 + ftype;
+                let mut bytes = base.clone();
+                bytes[44..48].copy_from_slice(&i32::to_le_bytes(header));
+                let parsed = GgmlModel::from_bytes(bytes).expect("supported model header");
+                assert_eq!(parsed.hparams.ftype, header);
+                assert_eq!(
+                    parsed.tensor_f32("w_f16").expect("mixed dense tensor").1,
+                    vec![1.0, 0.0, -2.0, 0.5]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn negative_model_ftypes_never_alias_supported_formats() {
+        for ftype in [-993i32, -1000, -1999, i32::MIN] {
+            let mut bytes = SyntheticModel::minimal().bytes;
+            bytes[44..48].copy_from_slice(&ftype.to_le_bytes());
+            assert!(
+                matches!(GgmlModel::from_bytes(bytes), Err(FwError::Unsupported(_))),
+                "negative ftype {ftype} must not wrap to a supported base"
+            );
+        }
+    }
+
     #[test]
     fn absurd_filterbank_count_errors_without_huge_allocation() {
         // A crafted header with a valid magic + hparams that then claims an
@@ -3155,7 +3260,7 @@ mod tests {
         for v in [5i32, 1500, 384, 6, 4, 448, 384, 6, 4, 80, 1015] {
             b.push_i32(v);
         }
-        let err = GgmlModel::parse(b.bytes).expect_err("must reject quantized ftype");
+        let err = GgmlModel::parse(b.bytes).expect_err("must reject unsupported ftype");
         match err {
             FwError::Unsupported(msg) => {
                 assert!(
@@ -3582,6 +3687,11 @@ mod tests {
         let mut bad_ftype = base.clone();
         bad_ftype[4 + 10 * 4..4 + 11 * 4].copy_from_slice(&1015i32.to_le_bytes());
         cases.push(("unsupported ftype".into(), bad_ftype));
+        for ftype in [-993i32, -1000, -1999] {
+            let mut bytes = base.clone();
+            bytes[44..48].copy_from_slice(&ftype.to_le_bytes());
+            cases.push((format!("negative ftype {ftype}"), bytes));
+        }
         // The filterbank's (n_mel, n_fft) pair, right after the 11 hparams:
         // `parse` reads both before validating either.
         let n_mel_at = 4 + 11 * 4;

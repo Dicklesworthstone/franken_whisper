@@ -426,7 +426,7 @@ const GGML_MAGIC: u32 = 0x6767_6d6c;
 
 /// Sniff `path`'s 48-byte ggml header into [`WhisperHParams`], or `None` when the
 /// file is unreadable, too short, carries the wrong magic, or declares an
-/// unsupported (non-dense) `ftype`.
+/// unsupported `ftype`.
 ///
 /// Header-only: 48 bytes, no weight load, no network, never panics. The eleven
 /// `i32` hparams follow the magic in declaration order.
@@ -443,7 +443,7 @@ fn header_hparams(path: &Path) -> Option<WhisperHParams> {
         i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]])
     };
     let ftype = field(10);
-    if ftype != 0 && ftype != 1 {
+    if !native_engine::ggml::supports_model_ftype(ftype) {
         return None;
     }
     Some(WhisperHParams {
@@ -1310,6 +1310,30 @@ mod tests {
     use crate::orchestrator::CancellationToken;
 
     use super::*;
+
+    #[test]
+    fn quantized_model_header_preserves_capability_hparams() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ggml-capabilities.bin");
+        for ftype in [0i32, 1, 2, 3, 7, 8, 9, 10, 11, 12, 13, 14, 2002, 2007, 2014] {
+            let mut bytes = GGML_MAGIC.to_le_bytes().to_vec();
+            for field in [51865i32, 1500, 384, 6, 4, 448, 384, 6, 4, 80, ftype] {
+                bytes.extend_from_slice(&field.to_le_bytes());
+            }
+            std::fs::write(&path, &bytes).expect("write header");
+            let hparams = header_hparams(&path).expect("supported header");
+            assert_eq!(hparams.ftype, ftype);
+            assert_eq!(hparams.n_vocab, 51865);
+            assert_eq!(hparams.n_audio_layer, 4);
+            assert_eq!(hparams.n_audio_head, 6);
+        }
+        for ftype in [4i32, 2015, -993, -1000, -1999] {
+            let mut bytes = std::fs::read(&path).expect("read header");
+            bytes[44..48].copy_from_slice(&ftype.to_le_bytes());
+            std::fs::write(&path, bytes).expect("write invalid header");
+            assert!(header_hparams(&path).is_none(), "ftype {ftype}");
+        }
+    }
 
     #[test]
     fn language_detection_result_reports_language_without_transcript() {

@@ -1291,7 +1291,7 @@ pub fn resolve_model_source_with_cancel(
                 return Ok(ResolvedWhisperModel::Path(as_path.canonicalize()?));
             }
             return Err(FwError::InvalidRequest(format!(
-                "Whisper model `{spec}` does not have a supported dense ggml f16/f32 header"
+                "Whisper model `{spec}` does not have a supported ggml header"
             )));
         }
     }
@@ -1389,8 +1389,8 @@ const GGML_MAGIC: u32 = 0x6767_6d6c;
 ///
 /// This locates the explicit path or short-name candidate (no network) and
 /// reads only the first [`HEADER_SNIFF_LEN`] bytes, checking the magic and that
-/// `hparams.ftype` is a supported dense type (`0` = f32 or `1` = f16;
-/// quantized models are rejected, matching the parser). The execution resolver
+/// `hparams.ftype` is a supported dense or quantized type, matching the parser.
+/// This does not validate the tensor directory or payloads. The execution resolver
 /// separately authenticates the pinned release package before loading it. This
 /// function returns `false`—never panics or errors—for a miss, I/O failure, or
 /// unsupported header.
@@ -1408,7 +1408,7 @@ pub fn native_model_available(spec: &str) -> bool {
 /// Resolve only enough of a model specification for route and capability
 /// discovery.
 ///
-/// This helper validates the 48-byte dense GGML header but deliberately does
+/// This helper validates the 48-byte GGML header but deliberately does
 /// not authenticate the complete release artifact. The execution resolver
 /// remains responsible for the compiled size and SHA-256 check immediately
 /// before loading tensors. Keeping those authority levels separate prevents a
@@ -1457,7 +1457,7 @@ fn header_ftype_ok(path: &Path) -> bool {
     }
     // ftype is the 11th i32 after the magic: bytes [44..48).
     let ftype = i32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]);
-    ftype == 0 || ftype == 1
+    ggml::supports_model_ftype(ftype)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -3237,12 +3237,49 @@ mod tests {
     }
 
     #[test]
-    fn available_false_for_quantized_ftype() {
+    fn quantized_headers_are_available_and_resolve_by_path_and_short_name() {
         let dir = TempDir::new("quant");
-        let mut bytes = Vec::new();
-        push_valid_header(&mut bytes, 2); // ftype 2 = quantized, unsupported.
-        let path = write_file(dir.path(), "ggml-x.bin", &bytes);
-        assert!(!native_model_available(path.to_str().expect("utf8")));
+        let dirs = vec![dir.path().to_path_buf()];
+        for version in [0, 1, 2] {
+            for base in [2, 3, 7, 8, 9, 10, 11, 12, 13, 14] {
+                let ftype = version * 1000 + base;
+                let mut bytes = Vec::new();
+                push_valid_header(&mut bytes, ftype);
+                let path = write_file(dir.path(), "ggml-x.bin", &bytes);
+                let expected = path.canonicalize().expect("canonical path");
+                let spec = path.to_str().expect("utf8");
+                assert!(native_model_available(spec), "ftype {ftype}");
+                assert_eq!(
+                    resolve_model(spec).expect("explicit quantized path"),
+                    expected
+                );
+                assert_eq!(
+                    resolve_model_in_dirs("x", &dirs).expect("quantized short name"),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_model_headers_are_unavailable_and_never_resolve() {
+        let dir = TempDir::new("unsupported_quant");
+        let dirs = vec![dir.path().to_path_buf()];
+        for ftype in [4, 5, 6, 15, 2015, -993, -1000, -1999, i32::MIN, i32::MAX] {
+            let mut bytes = Vec::new();
+            push_valid_header(&mut bytes, ftype);
+            let path = write_file(dir.path(), "ggml-x.bin", &bytes);
+            let spec = path.to_str().expect("utf8");
+            assert!(!native_model_available(spec), "ftype {ftype}");
+            assert!(matches!(
+                resolve_model(spec),
+                Err(FwError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                resolve_model_in_dirs("x", &dirs),
+                Err(FwError::InvalidRequest(_))
+            ));
+        }
     }
 
     #[test]

@@ -306,3 +306,22 @@
   tests, not model-accuracy or performance evidence.
 - **Tracked by:** `bd-regroup-normalized-share-sum-9h7w`.
 - **Review date:** 2026-11-29
+
+## DISC-012: Quantized GGML files reach the native model loader
+
+- **Previous behavior:** Resident and streamed parsers already decoded legacy
+  and K-quant GGML tensors, but model discovery and capability probes still
+  admitted only f32/f16 headers. Operator-selected quantized files were rejected
+  before their implemented loader could run.
+- **Current behavior:** Discovery, capability probes, and both parsers share
+  the existing supported model-type set, including positive quantization-version
+  prefixes. Malformed negative headers no longer alias a supported base through
+  Euclidean remainder. Per-tensor dtype, shape, and payload validation remain
+  required; authenticated release aliases retain their existing trust checks.
+- **Evidence scope:** Hermetic regressions cover explicit paths, short names,
+  capability hyperparameters, versioned headers, malformed formats, and a real
+  synthetic Q8_0 payload decoded through resident and streamed loaders. They do
+  not establish speech accuracy or a performance improvement. Desktop weights
+  can expand to f32, and the default release stays f16. Real-model WER/RSS/timing
+  qualification and the separate calibrated AWQ roadmap remain open.
+- **Review date:** 2026-11-29

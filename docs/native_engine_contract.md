@@ -31,6 +31,31 @@ Native engines that support incremental segment delivery should also implement `
 
 Native engine names follow the pattern `"<backend>-native"` (e.g. `"whisper.cpp-native"`, `"insanely-fast-native"`). The bridge adapter retains the undecorated name (e.g. `"whisper.cpp"`). This allows shadow-run comparison to distinguish engine identity in `ReplayEnvelope.backend_identity`.
 
+### 1.3 Model File Formats
+
+Explicit model paths and short names use the same supported GGML header formats
+for native routing, capability probes, and resident/streamed parsing:
+
+| Model base `ftype` | Format |
+|---|---|
+| 0, 1 | f32, f16 |
+| 2, 3 | Q4_0, Q4_1 |
+| 7, 8, 9 | Q8_0, Q5_0, Q5_1 |
+| 10, 11, 12, 13, 14 | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
+
+The nonnegative quantization-version prefix (`version * 1000 + base`) is stripped
+before this check, matching whisper.cpp's model-type handling. Negative headers
+and unsupported base formats are rejected. Model file types and per-tensor
+GGML_TYPE values are different enums: Q8_0, for example, uses model base 7 and
+tensor type 8. Every tensor still passes its own dtype, shape, and payload-length
+validation. A header-only availability probe does not certify a complete model.
+
+Desktop inference can expand quantized file weights to f32. Accepting a compressed
+file does not establish lower resident memory, faster decoding, or equivalent
+transcripts; those require model-specific measurements. The default package
+remains the authenticated f16 release. This format integration does not promote
+the separate calibrated AWQ artifact roadmap or the opt-in encoder int8 policy.
+
 ## 2. Conformance Invariants
 
 All invariants from `docs/engine_compatibility_spec.md` apply. Key enforcement points:
