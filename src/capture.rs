@@ -12,7 +12,7 @@
 //!   thread/callback. This keeps the driver single-threaded and testable.
 //! - **The cpal callback never blocks and never allocates.** It only writes
 //!   into a preallocated lock-free ring ([`ringbuf`]) and bumps atomics.
-//! - **Overruns are visible, never silent.** When the ring is full, incoming
+//! - **Device overruns are visible, never silent.** When the ring is full, incoming
 //!   audio is dropped *frame-aligned* and counted; the driver surfaces the
 //!   cumulative count in `session_stats.capture_overruns`.
 //!   Deviation from the bead's "drop-oldest" wording, recorded here on
@@ -21,6 +21,8 @@
 //!   default ~30 s ring this only happens when the consumer stalls for tens
 //!   of seconds, at which point which end is dropped is immaterial — the
 //!   contract that matters (audio loss is counted and observable) holds.
+//!   Piped recordings on stdin can pause upstream, so their reader waits for
+//!   free frames when decoding falls behind.
 //! - **Device-native format.** The cpal source captures at the device's own
 //!   sample rate/channel count (macOS devices are typically 44.1/48 kHz);
 //!   conversion to 16 kHz mono is the streaming resampler's job
@@ -853,9 +855,15 @@ pub struct PipePcmSource {
     channels: u16,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipeInput {
+    Recording,
+    LiveDevice,
+}
+
 impl PipePcmSource {
-    /// Build over an arbitrary reader (tests use in-memory pipes; stdin and
-    /// ffmpeg-stdout are the production callers).
+    /// Read a PCM stream with bounded backpressure. Even when its producer
+    /// outruns the ring, every complete frame remains available in order.
     pub fn from_reader<R>(
         reader: R,
         format: PcmFormat,
@@ -866,6 +874,24 @@ impl PipePcmSource {
     where
         R: std::io::Read + Send + 'static,
     {
+        Self::open_reader(
+            reader,
+            format,
+            sample_rate,
+            channels,
+            ring_capacity_sec,
+            PipeInput::Recording,
+        )
+    }
+
+    fn open_reader<R: std::io::Read + Send + 'static>(
+        reader: R,
+        format: PcmFormat,
+        sample_rate: u32,
+        channels: u16,
+        ring_capacity_sec: f64,
+        input: PipeInput,
+    ) -> FwResult<Self> {
         let capacity_samples =
             capture_ring_capacity_samples(sample_rate, channels, ring_capacity_sec)?;
         let ring = HeapRb::<f32>::new(capacity_samples);
@@ -887,7 +913,20 @@ impl PipePcmSource {
                     if shared_reader.ended.load(Ordering::Acquire) {
                         break; // stop() requested
                     }
-                    match std::io::Read::read(&mut reader, &mut raw) {
+                    // Carry holds less than one interleaved frame. Reading up to
+                    // N frame-widths of bytes can therefore complete at most N
+                    // frames, including on a ragged sample or channel boundary.
+                    let read_len = if input == PipeInput::Recording {
+                        let free_frames = producer.vacant_len() / ch;
+                        if free_frames == 0 {
+                            std::thread::sleep(READ_POLL);
+                            continue;
+                        }
+                        raw.len().min(free_frames * ch * bps)
+                    } else {
+                        raw.len()
+                    };
+                    match std::io::Read::read(&mut reader, &mut raw[..read_len]) {
                         Ok(0) => {
                             let trailing_bytes = carry.len() + pending.len() * bps;
                             if trailing_bytes > 0 {
@@ -1153,10 +1192,15 @@ impl FfmpegCaptureSource {
             FwError::ContractViolation("streaming child spawned without a stdout pipe".into())
         })?;
         tracing::info!(command = %child.rendered_command(), "ffmpeg capture stream open");
-        Ok(
-            PipePcmSource::from_reader(stdout, PcmFormat::S16le, 16_000, 1, ring_capacity_sec)?
-                .with_child(child),
-        )
+        let source = PipePcmSource::open_reader(
+            stdout,
+            PcmFormat::S16le,
+            16_000,
+            1,
+            ring_capacity_sec,
+            PipeInput::LiveDevice,
+        )?;
+        Ok(source.with_child(child))
     }
 }
 
@@ -2084,6 +2128,51 @@ mod tests {
         assert_eq!(got.len(), 200);
         let expected: Vec<f32> = values.iter().map(|&v| f32::from(v) / 32_768.0).collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn piped_recording_larger_than_the_ring_preserves_every_frame() {
+        let values: Vec<i16> = (0..12_000).collect();
+        let reader = ChunkedReader {
+            data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            pos: 0,
+            sizes: vec![8193, 1, 77, 4001],
+            call: 0,
+        };
+        // The minimum ring holds just 1024 stereo frames. The reader's first
+        // requested chunk alone exceeds that in the absence of backpressure.
+        let mut src = PipePcmSource::from_reader(reader, PcmFormat::S16le, 1000, 2, 0.01).unwrap();
+        let expected: Vec<f32> = values.iter().map(|&v| f32::from(v) / 32_768.0).collect();
+        assert_eq!(drain_source(&mut src), expected);
+        assert_eq!(src.shared.overrun_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn live_device_pipe_counts_frames_dropped_when_the_consumer_stalls() {
+        let reader = std::io::Cursor::new(vec![0u8; 16_384]);
+        let mut src = PipePcmSource::open_reader(
+            reader,
+            PcmFormat::S16le,
+            1000,
+            2,
+            0.01,
+            PipeInput::LiveDevice,
+        )
+        .unwrap();
+        // Wait for this finite device fixture to finish before pulling.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !src.shared.ended.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "device reader blocked on the full ring"
+            );
+            std::thread::sleep(READ_POLL);
+        }
+        assert_eq!(drain_source(&mut src).len(), 1024 * 2);
+        assert_eq!(
+            src.shared.overrun_frames.load(Ordering::Relaxed),
+            4096 - 1024
+        );
     }
 
     #[test]
