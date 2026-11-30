@@ -629,17 +629,34 @@ struct LabView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Lab.panelStrong, in: RoundedRectangle(cornerRadius: 8))
-                    HStack(spacing: 10) {
-                        Button {
-                            UIPasteboard.general.string = model.liveDictationText
-                        } label: {
-                            Label("Copy", systemImage: "doc.on.doc")
-                        }
-                        .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
-                        Button("Clear") { model.clearLiveDictationText() }
-                            .buttonStyle(GhostButtonStyle(tint: Lab.danger))
-                            .disabled(model.isLiveDictationActive)
+                    Button {
+                        UIPasteboard.general.string = model.liveDictationText
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
                     }
+                    .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
+                }
+
+                if let previous = model.previousLiveDictation {
+                    DisclosureGroup("Previous dictation") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(previous.text)
+                                .textSelection(.enabled)
+                            Button {
+                                UIPasteboard.general.setItems(
+                                    [[UTType.plainText.identifier: previous.text]], options: [.localOnly: true])
+                            } label: {
+                                Label("Copy previous dictation", systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if !model.liveDictationText.isEmpty || model.previousLiveDictation != nil {
+                    Button("Clear dictation text") { model.clearLiveDictationText() }
+                        .buttonStyle(GhostButtonStyle(tint: Lab.danger))
+                        .disabled(model.isLiveDictationActive)
                 }
 
                 Text(

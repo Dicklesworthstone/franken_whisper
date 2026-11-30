@@ -341,6 +341,7 @@ final class LabModel {
         didSet { publishLiveActivityState() }
     }
     var liveDictationText = ""
+    private(set) var previousLiveDictation: PreviousDictation?
     var liveLastPhrase = ""
     /// Mutable AlignAtt tail. It is visible in the containing app but never
     /// crosses the App Group or enters the host text field until Rust commits
@@ -1228,6 +1229,12 @@ final class LabModel {
         _ = recorder.takeAvailable() // discard standby audio captured before the tap
         liveQueue = LiveEndpointQueue()
         liveBacklogMessage = nil
+        // A new keyboard Start supersedes the only live insertion transaction.
+        // Keep the last nonempty result available for deliberate recovery.
+        if let previous = PreviousDictation(sessionID: liveSessionID, text: liveDictationText) {
+            DictationBridge.writePrevious(previous)
+            previousLiveDictation = previous
+        }
         liveDictationText = ""
         liveLastPhrase = ""
         livePartialText = ""
@@ -1278,6 +1285,8 @@ final class LabModel {
 
     func clearLiveDictationText() {
         guard !isLiveDictationActive else { return }
+        DictationBridge.writePrevious(nil)
+        previousLiveDictation = nil
         liveDictationText = ""
         liveLastPhrase = ""
         livePartialText = ""
@@ -1554,7 +1563,8 @@ final class LabModel {
                 level: state == .listening ? liveMeterLevel : 0,
                 spectrum: state == .listening ? liveSpectrum : nil,
                 expiresAt: liveSessionExpiresAt?.timeIntervalSince1970,
-                updatedAt: Date().timeIntervalSince1970))
+                updatedAt: Date().timeIntervalSince1970,
+                previousSessionID: previousLiveDictation?.sessionID))
     }
 
     private func publishLiveActivityState() {

@@ -113,6 +113,7 @@ final class KeyboardViewController: UIInputViewController {
         let sessionID: String
         let revision: Int
         let receipt: DictationDelivery?
+        let previousSessionID: String?
         let storageAvailable: Bool
         let message: String?
     }
@@ -440,8 +441,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func updateRecoveryMenu(_ snapshot: DictationSnapshot) {
-        recoveryButton.isHidden = snapshot.text.isEmpty
-        guard !snapshot.text.isEmpty else {
+        let hasRecoverableText = !snapshot.text.isEmpty || snapshot.previousSessionID != nil
+        recoveryButton.isHidden = !hasRecoverableText
+        guard hasRecoverableText else {
             lastRecoveryMenu = nil
             recoveryButton.menu = nil
             return
@@ -449,6 +451,7 @@ final class KeyboardViewController: UIInputViewController {
         let receipt = delivery?.sessionID == snapshot.sessionID ? delivery : nil
         let menuState = RecoveryMenuState(
             sessionID: snapshot.sessionID, revision: snapshot.revision, receipt: receipt,
+            previousSessionID: snapshot.previousSessionID,
             storageAvailable: deliveryStorageAvailable, message: snapshot.message)
         guard lastRecoveryMenu != menuState else { return }
         lastRecoveryMenu = menuState
@@ -473,13 +476,22 @@ final class KeyboardViewController: UIInputViewController {
                 poll()
             })
         }
-        actions.append(UIAction(title: "Copy full dictation") { _ in
-            let current = DictationBridge.read()
-            if current.sessionID == snapshot.sessionID {
+        if !snapshot.text.isEmpty {
+            actions.append(UIAction(title: "Copy full dictation") { _ in
+                let current = DictationBridge.read()
+                guard current.sessionID == snapshot.sessionID, !current.text.isEmpty else { return }
                 UIPasteboard.general.setItems(
                     [[UTType.plainText.identifier: current.text]], options: [.localOnly: true])
-            }
-        })
+            })
+        }
+        if let id = snapshot.previousSessionID {
+            actions.append(UIAction(title: "Copy previous dictation") { _ in
+                guard DictationBridge.read().previousSessionID == id,
+                      let previous = DictationBridge.readPrevious(sessionID: id) else { return }
+                UIPasteboard.general.setItems(
+                    [[UTType.plainText.identifier: previous.text]], options: [.localOnly: true])
+            })
+        }
         recoveryButton.menu = UIMenu(title: snapshot.message ?? "", children: actions)
     }
 

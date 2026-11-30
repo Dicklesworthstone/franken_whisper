@@ -2,6 +2,42 @@ import XCTest
 import UIKit
 
 final class FrankenWhisperSharedStoreTests: XCTestCase {
+    func testRecoveryRollsOverWithoutReplayingPriorDictationIntoTheNewField() throws {
+        let suite = "frankenwhisper.dictation.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let previous = try XCTUnwrap(PreviousDictation(sessionID: "first", text: "First phrase 👩🏽‍🚀"))
+        DictationBridge.writePrevious(previous, in: defaults)
+
+        var next = DictationSnapshot.empty
+        next.sessionID = "next"
+        next.previousSessionID = previous.sessionID
+        let reopened = try JSONDecoder().decode(
+            DictationSnapshot.self, from: JSONEncoder().encode(next))
+        let id = try XCTUnwrap(reopened.previousSessionID)
+        XCTAssertEqual(DictationBridge.readPrevious(sessionID: id, in: defaults), previous)
+        let document = UUID()
+        var receipt = DictationDelivery(sessionID: next.sessionID, documentID: document)
+        XCTAssertNil(receipt.reserve(reopened, document: document, explicit: false))
+        next.text = "New text"
+        XCTAssertEqual(receipt.reserve(next, document: document, explicit: false), "New text")
+        XCTAssertNil(PreviousDictation(sessionID: "empty", text: ""))
+
+        let replacement = try XCTUnwrap(PreviousDictation(sessionID: next.sessionID, text: next.text))
+        DictationBridge.writePrevious(replacement, in: defaults)
+        XCTAssertNil(DictationBridge.readPrevious(sessionID: id, in: defaults))
+        XCTAssertEqual(DictationBridge.readPrevious(sessionID: next.sessionID, in: defaults), replacement)
+        DictationBridge.writePrevious(nil, in: defaults)
+        XCTAssertNil(DictationBridge.readPrevious(sessionID: next.sessionID, in: defaults))
+    }
+
+    func testOlderKeyboardSnapshotHasNoPreviousDictation() throws {
+        let data = Data(#"{"sessionID":"old","state":"idle","text":"original","revision":1,"updatedAt":0}"#.utf8)
+        let old = try JSONDecoder().decode(DictationSnapshot.self, from: data)
+        XCTAssertNil(old.previousSessionID)
+        XCTAssertEqual(old.text, "original")
+    }
+
     func testReopenedKeyboardDoesNotReplayAnUnconfirmedInsertion() throws {
         let document = UUID()
         var snapshot = DictationSnapshot.empty

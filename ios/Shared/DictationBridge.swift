@@ -29,10 +29,26 @@ struct DictationSnapshot: Codable, Equatable {
     var spectrum: [Float]?
     var expiresAt: TimeInterval?
     var updatedAt: TimeInterval
+    /// Only an identifier rides the metering lane. The keyboard reads the
+    /// previous transaction's actual text on a deliberate recovery action.
+    var previousSessionID: String? = nil
 
     static let empty = DictationSnapshot(
         sessionID: "", state: .idle, text: "", revision: 0,
         message: nil, level: nil, spectrum: nil, expiresAt: nil, updatedAt: 0)
+}
+
+/// One superseded transaction from this containing-app launch. It can be
+/// copied manually, but it never enters the extension's delivery receipt.
+struct PreviousDictation: Codable, Equatable {
+    let sessionID: String
+    let text: String
+
+    init?(sessionID: String, text: String) {
+        guard !sessionID.isEmpty, !text.isEmpty else { return nil }
+        self.sessionID = sessionID
+        self.text = text
+    }
 }
 
 /// Extension-private delivery receipt. The containing app still owns the
@@ -104,6 +120,34 @@ enum DictationBridge {
     static let appGroup = "group.com.frankenwhisper.dictation"
     private static let snapshotKey = "dictation.snapshot.v1"
     private static let commandKey = "dictation.command.v1"
+
+    private static let previousKey = "dictation.previous.v1"
+
+    /// Publish the text before advertising its ID. Readers verify that ID
+    /// again on selection, so a stale menu cannot copy a newer transaction.
+    static func writePrevious(
+        _ previous: PreviousDictation?, in defaults: UserDefaults? = UserDefaults(suiteName: appGroup)
+    ) {
+        guard let defaults else { return }
+        if let previous {
+            guard let data = try? JSONEncoder().encode(previous) else { return }
+            defaults.set(data, forKey: previousKey)
+        } else {
+            defaults.removeObject(forKey: previousKey)
+        }
+        defaults.synchronize()
+    }
+
+    static func readPrevious(
+        sessionID: String, in defaults: UserDefaults? = UserDefaults(suiteName: appGroup)
+    ) -> PreviousDictation? {
+        guard let defaults else { return nil }
+        defaults.synchronize()
+        guard let data = defaults.data(forKey: previousKey),
+              let previous = try? JSONDecoder().decode(PreviousDictation.self, from: data),
+              previous.sessionID == sessionID else { return nil }
+        return previous
+    }
 
     static func read() -> DictationSnapshot {
         guard let defaults = UserDefaults(suiteName: appGroup) else { return .empty }

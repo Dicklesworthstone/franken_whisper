@@ -35,6 +35,7 @@ struct FrankenWhisperApp: App {
         // A finished transcript remains available to the keyboard only for the
         // lifetime of this app session. Do not resurrect dictated text from a
         // prior launch merely because the App Group defaults are persistent.
+        DictationBridge.writePrevious(nil)
         DictationBridge.write(.empty)
     }
 
