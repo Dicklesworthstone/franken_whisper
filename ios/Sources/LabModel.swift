@@ -301,6 +301,11 @@ final class LabModel {
         case running(windowsDone: Int, windowsTotal: Int, stage: String)
         case done
         case failed(String)
+
+        func acceptsWindowSegments(forLoad: Bool) -> Bool {
+            guard !forLoad, case .running = self else { return false }
+            return true
+        }
     }
     var runState: RunState = .idle {
         didSet {
@@ -2184,7 +2189,12 @@ final class LabModel {
                     let batch = try? Engine.decoder().decode([TranscriptSegment].self, from: data)
                 else { return }
                 Task { @MainActor in
-                    guard let self, self.generation == gen else { return }
+                    // The native callback is process-wide. A quality review
+                    // can finish a window while the batch model is loading
+                    // or after the visible batch has already completed.
+                    guard let self, self.generation == gen,
+                        self.runState.acceptsWindowSegments(forLoad: forLoad)
+                    else { return }
                     self.liveSegments.append(contentsOf: batch)
                     self.runActivity.transition(
                         to: self.runState,
