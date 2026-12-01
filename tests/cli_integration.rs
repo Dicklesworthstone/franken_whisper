@@ -6524,12 +6524,22 @@ fn native_insanely_fast_robot_previews_cover_parallel_ranges_at_source_timestamp
     assert_native_file_previews_match_batch(BackendKind::InsanelyFast);
 }
 
+/// Speaker labels depend on the full clip. The pipeline must expose useful
+/// ASR text first without presenting those provisional words as labeled turns.
+#[cfg(unix)]
+#[test]
+fn native_diarization_robot_previews_are_unlabeled_before_final_speaker_assignment() {
+    assert_native_file_previews_match_batch(BackendKind::WhisperDiarization);
+}
+
 #[cfg(unix)]
 fn assert_native_file_previews_match_batch(backend: BackendKind) {
     let parallel = backend == BackendKind::InsanelyFast;
+    let pending_speakers = backend == BackendKind::WhisperDiarization;
     let backend_arg = match backend {
         BackendKind::WhisperCpp => "whisper-cpp",
         BackendKind::InsanelyFast => "insanely-fast",
+        BackendKind::WhisperDiarization => "whisper-diarization",
         _ => panic!("unsupported backend in native preview fixture"),
     };
     let explicitly_enabled = std::env::var_os("FRANKEN_WHISPER_TEST_MODEL_DIR").is_some()
@@ -6576,9 +6586,13 @@ fn assert_native_file_previews_match_batch(backend: BackendKind) {
         "--no-persist",
     ];
     if parallel {
-        // Fixed worker partition in both invocations; grouped DTW output
-        // exercises the subtitle tail that may span the range seam.
-        arguments.extend(["--batch-size", "2", "--max-segment-length", "24"]);
+        // Keep the worker partition identical in both invocations.
+        arguments.extend(["--batch-size", "2"]);
+    }
+    if parallel || pending_speakers {
+        // Grouped DTW output can span a worker seam; the diarization backend
+        // may additionally split the final groups at speaker changes.
+        arguments.extend(["--max-segment-length", "24"]);
     }
     let run = |robot: bool| {
         let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
@@ -6627,6 +6641,12 @@ fn assert_native_file_previews_match_batch(backend: BackendKind) {
         let payload = &preview["payload"];
         assert_eq!(payload["backend"], backend.as_str());
         assert_eq!(payload["implementation"], "native");
+        if pending_speakers {
+            assert!(
+                payload["speaker"].is_null(),
+                "ASR previews have no speaker evidence"
+            );
+        }
         let start = payload["start_sec"].as_f64().expect("source timestamp");
         let end = payload["end_sec"].as_f64().expect("source timestamp");
         assert!(start >= previous_end - 1e-6 && end >= start, "{payload}");
@@ -6657,9 +6677,28 @@ fn assert_native_file_previews_match_batch(backend: BackendKind) {
         assert_eq!(raw["ranges"].as_array().unwrap().len(), 2);
         assert_eq!(raw["ranges"][0]["start_window"], 0);
         assert_eq!(raw["ranges"][1]["start_window"], 1);
+    }
+    if parallel || pending_speakers {
+        let raw = &report["result"]["raw_output"];
         assert_eq!(
             raw["word_timestamps"], "dtw",
             "fixture must use real DTW output"
+        );
+    }
+    if pending_speakers {
+        let final_event = events.last().unwrap();
+        assert!(
+            final_event["segments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|segment| segment["speaker"].is_string()),
+            "whole-clip native labels must remain in the final result"
+        );
+        assert!(
+            report["result"]["raw_output"]
+                .get("streaming_preview_segments")
+                .is_none()
         );
     }
     assert_eq!(

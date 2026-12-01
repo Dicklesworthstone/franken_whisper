@@ -2216,6 +2216,122 @@ mod tests {
     }
 
     #[test]
+    fn gated_parallel_streaming_matches_cached_batch_word_projection() {
+        if std::env::var("FW_TRANSCRIPT_CACHE").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        }) {
+            eprintln!("SKIP parallel streaming cache: transcript cache disabled");
+            return;
+        }
+        let Some(model_path) = native_engine::find_model_file("tiny.en") else {
+            eprintln!("SKIP parallel streaming cache: tiny.en model missing");
+            return;
+        };
+        let Some(samples) = load_jfk_samples() else {
+            eprintln!("SKIP parallel streaming cache: jfk.wav missing");
+            return;
+        };
+        let mut request = request();
+        request.backend_params.threads = Some(10);
+        request.backend_params.batch_size = Some(2);
+        request.backend_params.no_gpu = true;
+        request.backend_params.offset_ms = Some(1_001);
+        request.backend_params.word_timestamps = Some(crate::model::WordTimestampParams {
+            max_len: Some(24),
+            ..Default::default()
+        });
+        if plan_workers(2, Some(2), total_threads_for(&request)).0 != 2 {
+            eprintln!(
+                "SKIP parallel streaming cache: configured compute budget lacks two-range headroom"
+            );
+            return;
+        }
+
+        let directory = tempfile::tempdir().expect("temporary input directory");
+        // The model cache is keyed by canonical path. Give this test its own
+        // entry so parallel model tests cannot evict its primed range results.
+        let isolated_model = directory.path().join("ggml-tiny.en.bin");
+        std::fs::hard_link(&model_path, &isolated_model)
+            .or_else(|_| std::fs::copy(&model_path, &isolated_model).map(|_| ()))
+            .expect("link or copy tiny.en into the temporary model path");
+        request.model = Some(isolated_model.to_string_lossy().into_owned());
+        let wav = directory.path().join("streaming-ranges.wav");
+        // The source prefix is excluded by --offset-ms. Three JFK copies leave
+        // two real decoder windows, partitioned into two contiguous ranges.
+        let mut pcm = vec![0_i16; 16_016];
+        for _ in 0..3 {
+            pcm.extend(samples.iter().map(|sample| {
+                (sample * 32_768.0)
+                    .round()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+            }));
+        }
+        write_pcm16_mono_wav(&wav, 16_000, &pcm);
+        // Ordinary backend calls keep only weak residency. Holding this Arc is
+        // necessary for a later invocation to exercise the transcript cache.
+        let held_model = NativeWhisperModel::load(&isolated_model).expect("load isolated tiny.en");
+        let stream_once = || {
+            let emitted = Mutex::new(Vec::new());
+            let callback = |segment| emitted.lock().unwrap().push(segment);
+            let result = run_streaming(
+                &request,
+                &wav,
+                directory.path(),
+                Duration::from_secs(120),
+                None,
+                &callback,
+            )
+            .expect("stream parallel ranges");
+            (result, emitted.into_inner().unwrap())
+        };
+        let (initial, initial_segments) = stream_once();
+        let batch = run(
+            &request,
+            &wav,
+            directory.path(),
+            Duration::from_secs(120),
+            None,
+        )
+        .expect("batch parallel ranges");
+        let (cached, cached_segments) = stream_once();
+        assert!(!batch.segments.is_empty());
+        assert!(batch.raw_output.get("streaming_emitted_segments").is_none());
+        for (result, emitted) in [(&initial, &initial_segments), (&cached, &cached_segments)] {
+            assert_eq!(result.raw_output["workers"].as_u64(), Some(2));
+            assert_eq!(result.raw_output["ranges"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                result.raw_output["streaming_emitted_segments"].as_u64(),
+                Some(emitted.len() as u64)
+            );
+            assert_eq!(result.transcript, batch.transcript);
+            assert_eq!(
+                serde_json::to_value(emitted).unwrap(),
+                serde_json::to_value(&result.segments).unwrap(),
+                "every callback must equal its finalized projected segment"
+            );
+            assert_eq!(
+                serde_json::to_value(&result.segments).unwrap(),
+                serde_json::to_value(&batch.segments).unwrap(),
+                "streaming must preserve the fixed-worker batch output"
+            );
+            assert!(
+                emitted
+                    .iter()
+                    .all(|segment| segment.start_sec.is_some_and(|start| start >= 1.001))
+            );
+        }
+        assert_eq!(
+            cached.raw_output["encoder_execution"],
+            json!([]),
+            "primed range cache must perform no physical encoder calls"
+        );
+        drop(held_model);
+    }
+
+    #[test]
     fn gated_single_window_matches_whisper_cpp_native() {
         if !tiny_en_available() {
             eprintln!("SKIP gated_single_window: tiny.en model missing");

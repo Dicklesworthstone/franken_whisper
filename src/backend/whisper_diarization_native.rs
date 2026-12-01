@@ -45,6 +45,7 @@
 //! agree).
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -53,11 +54,14 @@ use crate::error::{FwError, FwResult};
 use crate::model::{
     BackendKind, SpeakerCountRequest, TranscribeRequest, TranscriptionResult, TranscriptionSegment,
 };
+use crate::native_engine::dtw::WordTiming;
 use crate::native_engine::{self, decode};
 use crate::orchestrator::{self, DiarizeReport};
 
 use super::native_audio::analyze_wav;
-use super::whisper_cpp_native::{project_native_segments, request_needs_dtw};
+use super::whisper_cpp_native::{
+    NativeStreamProjector, project_native_segments, request_needs_dtw,
+};
 
 /// Stable schema tag for the honest native raw-output metadata (shared with the
 /// other native engines so the evidence ledger has one schema).
@@ -220,8 +224,48 @@ pub fn run(
     // `--threads` bounds the model load, the decode and the diarizer alike
     // (bd-threads-flag-unbounded-f4pq).
     native_engine::with_compute_threads(super::request_compute_threads(request), || {
-        run_in_compute_pool(request, normalized_wav, work_dir, timeout, token)
+        run_in_compute_pool(request, normalized_wav, work_dir, timeout, token, None)
     })?
+}
+
+/// Deliver provisional, unlabeled ASR segments to the pipeline while native
+/// decoding is still running. The shared projector preserves source timestamps
+/// and word/subtitle shaping, then flushes its final tail before the whole-clip
+/// heuristic assigns speakers. Speaker boundaries can change subtitle groups,
+/// so these previews need not match the final segment count or speaker labels.
+///
+/// This pipeline-only contract is distinct from [`run_streaming`], whose
+/// callbacks replay the exact finalized, speaker-labeled segments.
+pub(crate) fn run_with_progress(
+    request: &TranscribeRequest,
+    normalized_wav: &Path,
+    work_dir: &Path,
+    timeout: Duration,
+    token: Option<&crate::orchestrator::CancellationToken>,
+    on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
+) -> FwResult<TranscriptionResult> {
+    let mut result =
+        native_engine::with_compute_threads(super::request_compute_threads(request), || {
+            run_in_compute_pool(
+                request,
+                normalized_wav,
+                work_dir,
+                timeout,
+                token,
+                Some(on_segment),
+            )
+        })??;
+    // Silence, empty slices, and language-only detection return before the ASR
+    // projector is constructed, but still identify their zero-preview path.
+    if result
+        .raw_output
+        .get("streaming_preview_segments")
+        .is_none()
+    {
+        result.raw_output["streaming_preview_segments"] = json!(0);
+    }
+    result.raw_output["streaming_preview_kind"] = json!("asr_before_diarization");
+    Ok(result)
 }
 
 fn run_in_compute_pool(
@@ -230,6 +274,7 @@ fn run_in_compute_pool(
     _work_dir: &Path,
     _timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
+    on_segment: Option<&(dyn Fn(TranscriptionSegment) + Sync)>,
 ) -> FwResult<TranscriptionResult> {
     if let Some(tok) = token {
         tok.checkpoint()?;
@@ -308,7 +353,41 @@ fn run_in_compute_pool(
 
     // Real ASR: the engine decides what (and when) words were spoken.
     let params = decode_params(request);
-    let mut output = model.transcribe(&samples, &params, &checkpoint)?;
+    let stream = on_segment.map(|callback| {
+        Mutex::new(NativeStreamProjector::new(
+            request,
+            token,
+            callback,
+            window_offset_ms as f64 / 1000.0,
+        ))
+    });
+    let window_hook = |segments: &[TranscriptionSegment], timings: Option<&[Vec<WordTiming>]>| {
+        stream
+            .as_ref()
+            .expect("window hook requires a stream")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_window(segments, timings)
+    };
+    let mut output = decode::transcribe_samples_with_window_hook(
+        model.loaded(),
+        &samples,
+        &params,
+        &checkpoint,
+        stream
+            .as_ref()
+            .map(|_| &window_hook as decode::WindowHook<'_>),
+    )?;
+    // Even a retained subtitle tail must arrive before speaker clustering.
+    // This count describes ASR previews, not the later speaker-shaped result.
+    let preview_segments = stream
+        .map(|stream| {
+            stream
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finish()
+        })
+        .transpose()?;
 
     if let Some(tok) = token {
         tok.checkpoint()?;
@@ -371,6 +450,9 @@ fn run_in_compute_pool(
     }
     projected.annotate_raw_output(&mut raw_output);
     super::tag_audio_window(&mut raw_output, audio_window, false);
+    if let Some(emitted) = preview_segments {
+        raw_output["streaming_preview_segments"] = json!(emitted);
+    }
 
     Ok(TranscriptionResult {
         backend: BackendKind::WhisperDiarization,
@@ -386,11 +468,11 @@ fn run_in_compute_pool(
 
 /// Streaming entry point.
 ///
-/// The native decoder is batch-only and diarization needs the whole-clip segment
-/// set to cluster speakers, so this runs the full [`run`] pathway and then
-/// replays the diarized segments through `on_segment` in order (mirroring the
-/// sibling native engines). The cancellation token is honored between emitted
-/// segments.
+/// Diarization needs the whole-clip segment set to cluster speakers, so this
+/// runs the full [`run`] pathway and then replays the finalized diarized
+/// segments through `on_segment` in order. The cancellation token is honored
+/// between emitted segments. The pipeline uses [`run_with_progress`] for early
+/// unlabeled ASR previews while decoding.
 ///
 /// # Errors
 ///
@@ -866,6 +948,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_streaming_diarization_silence_reports_zero_previews() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav = dir.path().join("silence.wav");
+        write_pcm16_mono_wav(&wav, 16_000, &vec![0_i16; 16_000]);
+        let mut req = request();
+        req.model = Some("definitely-not-a-real-model-zzz".to_owned());
+
+        let batch = run(&req, &wav, dir.path(), Duration::from_secs(5), None)
+            .expect("silence avoids loading a model");
+        let mut progress = run_with_progress(
+            &req,
+            &wav,
+            dir.path(),
+            Duration::from_secs(5),
+            None,
+            &|_| panic!("silence must not publish an ASR preview"),
+        )
+        .expect("silence progress avoids loading a model");
+
+        assert_eq!(progress.raw_output["streaming_preview_segments"], json!(0));
+        assert_eq!(
+            progress.raw_output["streaming_preview_kind"],
+            json!("asr_before_diarization")
+        );
+        assert!(
+            progress
+                .raw_output
+                .get("streaming_emitted_segments")
+                .is_none()
+        );
+        let raw = progress.raw_output.as_object_mut().expect("raw metadata");
+        raw.remove("streaming_preview_segments");
+        raw.remove("streaming_preview_kind");
+        assert_eq!(
+            serde_json::to_value(&progress).expect("progress JSON"),
+            serde_json::to_value(&batch).expect("batch JSON"),
+            "progress preserves the silence result apart from preview metadata"
+        );
+    }
+
     // ── Cancellation ──────────────────────────────────────────────────────
 
     #[test]
@@ -891,6 +1014,22 @@ mod tests {
             start.elapsed() < Duration::from_secs(2),
             "cancellation should be fast"
         );
+    }
+
+    #[test]
+    fn native_streaming_diarization_expired_token_stops_before_previews() {
+        let req = request();
+        let token = CancellationToken::with_deadline_from_now(Duration::ZERO);
+        let error = run_with_progress(
+            &req,
+            Path::new("definitely-not-an-audio-file.wav"),
+            Path::new("."),
+            Duration::from_secs(1),
+            Some(&token),
+            &|_| panic!("an expired request must not publish ASR previews"),
+        )
+        .expect_err("cancellation precedes model resolution and audio access");
+        assert!(matches!(error, FwError::Cancelled(_)), "{error}");
     }
 
     // ── Speaker-label format + raw_output schema (hermetic) ───────────────
@@ -1128,6 +1267,173 @@ mod tests {
     }
 
     #[test]
+    fn native_streaming_diarization_rejects_soft_external_counts_before_previews() {
+        for speaker_count in [
+            SpeakerCountRequest::Range {
+                minimum: 2,
+                maximum: 4,
+            },
+            SpeakerCountRequest::Prior {
+                bins: vec![crate::model::SpeakerCountPriorMass {
+                    count: 2,
+                    probability: 1.0,
+                }],
+            },
+        ] {
+            let mut req = request();
+            req.model = Some("definitely-not-a-real-model-zzz".to_owned());
+            req.backend_params.acoustic_diarization = Some(DiarizationRequest {
+                engine: crate::model::DiarizationEngine::External,
+                speaker_count,
+                ..DiarizationRequest::default()
+            });
+
+            let error = run_with_progress(
+                &req,
+                Path::new("definitely-not-an-audio-file.wav"),
+                Path::new("."),
+                Duration::from_secs(1),
+                None,
+                &|_| panic!("invalid speaker-count requests must not publish ASR previews"),
+            )
+            .expect_err("unsupported counts fail before model resolution and audio access");
+            assert!(matches!(error, FwError::InvalidRequest(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("native in-process diarization engine"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn gated_diarization_progress_preserves_final_labels_and_unlabeled_source_times() {
+        let Some(model_path) = native_engine::find_model_file("tiny.en") else {
+            eprintln!("SKIP diarization progress: tiny.en model missing");
+            return;
+        };
+        let samples = read_normalized_wav(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/native/jfk.wav"
+        )))
+        .expect("JFK fixture");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav = dir.path().join("source-offset.wav");
+        let mut pcm = vec![0_i16; 16_016];
+        pcm.extend(samples.iter().map(|sample| {
+            (sample * 32_768.0)
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+        }));
+        write_pcm16_mono_wav(&wav, 16_000, &pcm);
+
+        let mut req = request();
+        req.model = Some(model_path.to_string_lossy().into_owned());
+        req.diarize = false;
+        req.backend_params.no_gpu = true;
+        req.backend_params.threads = Some(2);
+        req.backend_params.offset_ms = Some(1_001);
+        // Reuse one actual model across identical decodes. Word grouping is
+        // postprocessing, so later calls can reuse decoder output when caching
+        // is enabled; this test does not require a cache hit.
+        let held_model =
+            native_engine::NativeWhisperModel::load(&model_path).expect("load tiny.en");
+        for max_len in [1, 24] {
+            req.backend_params.word_timestamps = Some(crate::model::WordTimestampParams {
+                max_len: Some(max_len),
+                ..Default::default()
+            });
+            let emitted = Mutex::new(Vec::new());
+            let progress = run_with_progress(
+                &req,
+                &wav,
+                dir.path(),
+                Duration::from_secs(120),
+                None,
+                &|segment| emitted.lock().expect("preview lock").push(segment),
+            )
+            .expect("native diarization progress");
+            let batch = run(&req, &wav, dir.path(), Duration::from_secs(120), None)
+                .expect("native diarization batch");
+            let emitted = emitted.into_inner().expect("previews");
+
+            assert!(!emitted.is_empty(), "JFK produces real ASR previews");
+            assert!(emitted.iter().all(|segment| segment.speaker.is_none()));
+            assert!(
+                batch
+                    .segments
+                    .iter()
+                    .all(|segment| segment.speaker.is_some())
+            );
+            assert_eq!(progress.backend, batch.backend);
+            assert_eq!(progress.transcript, batch.transcript);
+            assert_eq!(progress.language, batch.language);
+            assert_eq!(
+                serde_json::to_value(&progress.segments).expect("progress segments"),
+                serde_json::to_value(&batch.segments).expect("batch segments"),
+                "early ASR delivery must preserve final speaker labels and grouping"
+            );
+            assert_eq!(
+                progress.raw_output["streaming_preview_segments"],
+                json!(emitted.len())
+            );
+            assert_eq!(
+                progress.raw_output["streaming_preview_kind"],
+                json!("asr_before_diarization")
+            );
+            assert!(batch.raw_output.get("streaming_preview_segments").is_none());
+            assert!(batch.raw_output.get("streaming_preview_kind").is_none());
+            assert!(
+                progress
+                    .raw_output
+                    .get("streaming_emitted_segments")
+                    .is_none()
+            );
+            assert_eq!(progress.raw_output["word_timestamps"], json!("dtw"));
+            let preview_text = emitted
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(preview_text, batch.transcript);
+            let mut previous_end = 1.001;
+            for segment in &emitted {
+                let start = segment.start_sec.expect("source start");
+                let end = segment.end_sec.expect("source end");
+                assert!(start >= previous_end, "preview times remain monotonic");
+                assert!(end >= start, "preview span remains nonnegative");
+                previous_end = end;
+            }
+            assert_eq!(
+                emitted.first().and_then(|segment| segment.start_sec),
+                batch.segments.first().and_then(|segment| segment.start_sec)
+            );
+            assert_eq!(
+                emitted.last().and_then(|segment| segment.end_sec),
+                batch.segments.last().and_then(|segment| segment.end_sec)
+            );
+            if max_len == 1 {
+                let unlabeled_final = batch
+                    .segments
+                    .iter()
+                    .cloned()
+                    .map(|mut segment| {
+                        segment.speaker = None;
+                        segment
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    serde_json::to_value(&emitted).expect("preview segments"),
+                    serde_json::to_value(&unlabeled_final).expect("unlabeled final segments"),
+                    "word previews preserve exact final text, times, and confidence"
+                );
+            }
+        }
+        drop(held_model);
+    }
+
+    #[test]
     fn gated_e2e_streaming_replays_all_segments() {
         if !tiny_en_available() {
             eprintln!("SKIP gated_e2e_streaming: tiny.en model missing");
@@ -1157,5 +1463,12 @@ mod tests {
         );
         // Replayed segments carry their speaker labels.
         assert!(emitted.iter().all(|s| s.speaker.is_some()));
+        assert!(
+            result
+                .raw_output
+                .get("streaming_preview_segments")
+                .is_none()
+        );
+        assert!(result.raw_output.get("streaming_preview_kind").is_none());
     }
 }

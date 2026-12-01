@@ -1098,9 +1098,10 @@ franken_whisper deliberately downloads with the forgiving `bestaudio/best` forma
 `fw robot listen` is **true live streaming**: speak into a microphone (or pipe raw PCM / replay a WAV) and act on transcript events while the speaker is still talking. It calls the native engine directly in a bounded rolling-buffer loop (capture → resample → VAD → step decode → emission policy → NDJSON), with utterance boundaries and fast/quality model lanes designed for an unbounded session.
 
 For an existing recording, ordinary `fw robot run` also delivers text during
-native whisper.cpp or insanely-fast inference: completed decode windows produce
-sequenced `stage` events with `code: "transcript.partial"`. It uses the normal file pipeline
-and one model, with no `--speculative` flag required. The final `run_complete`
+native inference: completed ASR windows produce sequenced `stage` events with
+`code: "transcript.partial"`. The native diarization backend delivers this text
+with `speaker: null` while speaker assignment is still pending. It uses the normal
+file pipeline and one ASR model, with no `--speculative` flag required. The final `run_complete`
 contains the authoritative transcript after alignment and speaker processing.
 External backends that only return a completed batch deliver previews after that
 batch finishes. See the robot interface below for the preview and retry contract.
@@ -1635,11 +1636,13 @@ decode window without emitting a transcript; the same drop is recorded in
 `result.raw_output.dropped_windows` and in the run's `warnings`, so a content
 gap is never stderr-only.
 
-**File transcript previews.** Ordinary `robot run` emits native whisper.cpp and
-insanely-fast segments as decode windows finish. Parallel insanely-fast workers
+**File transcript previews.** Ordinary `robot run` emits native ASR segments as
+decode windows finish. Parallel insanely-fast workers
 publish the completed prefix in recording order, preserving word timestamps and
-subtitle groups across worker boundaries. Select the existing stage envelope and
-read the payload text:
+subtitle groups across worker boundaries. Native whisper-diarization emits
+unlabeled text before whole-clip speaker assignment; final labels and subtitle
+groups arrive in `run_complete`. Select the existing stage envelope and read the
+payload text:
 
 ```bash
 fw robot run --input recording.wav --backend whisper-cpp \

@@ -2228,6 +2228,15 @@ fn run_backend(
                     (BackendKind::InsanelyFast, Some(emit)) => {
                         insanely_fast_native::run_streaming(request, wav, dir, timeout, token, emit)
                     }
+                    (BackendKind::WhisperDiarization, Some(emit)) => {
+                        // Whole-clip speaker assignment may change labels and
+                        // subtitle boundaries. Pipeline previews are explicitly
+                        // provisional, so expose the unlabeled ASR prefix here;
+                        // the public StreamingEngine still delivers final labels.
+                        whisper_diarization_native::run_with_progress(
+                            request, wav, dir, timeout, token, emit,
+                        )
+                    }
                     _ => {
                         let result = native_runner(request, wav, dir, timeout, token)?;
                         replay_completed_segments(&result, emit, token)?;

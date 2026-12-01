@@ -57,8 +57,20 @@ The payload contains `text`, `start_sec`, `end_sec`, `confidence`, and `speaker`
 plus zero-based `attempt` and `segment_index`, `backend`, `implementation`, and
 `provisional: true`. Payload `run_id`, `seq`, and `ts` match the outer envelope.
 Native whisper.cpp and insanely-fast emit these previews between decode windows;
-adapters without incremental inference emit them after their batch result is
-available.
+native whisper-diarization emits the ASR text before whole-clip speaker
+assignment, with `speaker: null`. Its preview subtitle groups may differ from
+the final speaker-separated groups. That pipeline-only path does not change the
+public `StreamingEngine` contract: `WhisperDiarizationNativeEngine::run_streaming`
+still delivers the final labeled segments after whole-clip processing and
+reports `supports_streaming: false`. Bridge adapters emit previews after their
+batch result is available.
+
+The native diarization progress path records `streaming_preview_segments` and
+`streaming_preview_kind: "asr_before_diarization"` in `raw_output`. This is the
+number of provisional ASR segments, which need not equal the final labeled
+segment count; it is separate from `streaming_emitted_segments` used by the
+exact-final-segment streaming APIs. Silence and language-only requests produce
+no text previews.
 
 A failed attempt that emitted previews publishes `transcript.reset` before a
 fallback can publish another attempt. Its payload identifies the discarded
