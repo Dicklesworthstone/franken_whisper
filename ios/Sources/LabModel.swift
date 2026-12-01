@@ -361,7 +361,7 @@ final class LabModel {
     private var liveDecodeTask: Task<Void, Never>?
     private var liveStartTask: Task<Void, Never>?
     private var liveQueue = LiveEndpointQueue()
-    private var liveBacklogMessage: String?
+    private var liveCaptureFailure: String?
     private(set) var liveTranscriptIncomplete = false
     private var liveUtteranceCounter = 0
     private var activeLiveUtteranceID: Int?
@@ -724,6 +724,14 @@ final class LabModel {
         return recorder.isRecording && liveSessionExpiresAt != nil
     }
 
+    var isRecordingBatchAudio: Bool {
+        recorder.isRecording && !hasArmedDictationSession
+    }
+
+    var canToggleBatchRecording: Bool {
+        !isLiveDictationActive && (isRecordingBatchAudio || !isBusy)
+    }
+
     var liveSessionMinutesRemaining: Int {
         guard let liveSessionExpiresAt else { return 0 }
         return max(0, Int(ceil(liveSessionExpiresAt.timeIntervalSinceNow / 60)))
@@ -923,7 +931,7 @@ final class LabModel {
     }
 
     func toggleRecording() {
-        guard !isLiveDictationActive else { return }
+        guard canToggleBatchRecording else { return }
         if recorder.isRecording {
             let pcm = recorder.stop()
             if pcm.count >= 8_000 {  // half a second minimum
@@ -1071,7 +1079,7 @@ final class LabModel {
         liveSessionExpiresAt = nil
         liveEndSessionRequested = false
         liveQueue = LiveEndpointQueue()
-        liveBacklogMessage = nil
+        liveCaptureFailure = nil
         liveDetector.reset()
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
@@ -1190,6 +1198,7 @@ final class LabModel {
                         self.liveCaptureTask = nil
                     }
                 }
+                var watchdog = LiveCaptureWatchdog()
                 while !Task.isCancelled, self.recorder.isRecording {
                     try? await Task.sleep(for: .milliseconds(100))
                     guard !Task.isCancelled else { break }
@@ -1199,6 +1208,9 @@ final class LabModel {
                         self.lastHandledDictationCommandID = command.id
                         switch command.action {
                         case .start:
+                            // Start discards standby PCM, including buffers
+                            // accumulated while the containing app was suspended.
+                            if self.liveDictationState == .armed { watchdog = LiveCaptureWatchdog() }
                             self.beginArmedUtterance()
                         case .stop:
                             self.stopLiveDictation()
@@ -1207,6 +1219,10 @@ final class LabModel {
                         }
                     }
                     let fresh = self.recorder.takeAvailable()
+                    if watchdog.isStalled(receivedSamples: !fresh.isEmpty) {
+                        self.finishInterruptedLiveCapture()
+                        break
+                    }
                     if self.liveDictationState == .listening {
                         self.updateLiveMeter(fresh)
                         self.consumeLiveSamples(fresh)
@@ -1238,7 +1254,7 @@ final class LabModel {
         liveDetector.reset()
         _ = recorder.takeAvailable() // discard standby audio captured before the tap
         liveQueue = LiveEndpointQueue()
-        liveBacklogMessage = nil
+        liveCaptureFailure = nil
         // A new keyboard Start supersedes the only live insertion transaction.
         // Keep the last nonempty result available for deliberate recovery.
         if let previous = PreviousDictation(
@@ -1273,13 +1289,37 @@ final class LabModel {
     /// service stays armed, so the next keyboard Start does not leave the app.
     func stopLiveDictation() {
         guard liveDictationState == .listening else { return }
+        finishLiveUtterance(tail: recorder.takeAvailable())
+    }
+
+    private func finishInterruptedLiveCapture() {
+        guard recorder.isRecording else { return }
+        let tail = recorder.stop()
+        liveSessionExpiresAt = nil
+        let message = "Microphone input stopped. Review the captured text and restart dictation to continue."
+        switch liveDictationState {
+        case .listening:
+            liveTranscriptIncomplete = true
+            liveCaptureFailure = message
+            finishLiveUtterance(tail: tail)
+        case .finishing:
+            liveCaptureFailure = message
+            publishLiveSnapshot(state: .finishing, message: message)
+            finishLiveDictationIfReady()
+        case .armed:
+            failLiveDictation(message)
+        case .idle, .starting, .failed:
+            break
+        }
+    }
+
+    private func finishLiveUtterance(tail: [Float]) {
         liveStopRequested = true
         liveDictationState = .finishing
         liveMeterLevel = 0
         liveSpectrum = [Float](repeating: 0, count: LiveSpectrumAnalyzer.bandCount)
         publishLiveSnapshot(state: .finishing, message: nil)
         beginLiveFinishBackgroundTask()
-        let tail = recorder.takeAvailable()
         consumeLiveSamples(tail)
         if let final = liveDetector.flush() {
             enqueueLiveUtterance(final)
@@ -1351,7 +1391,7 @@ final class LabModel {
             // Keep already accepted audio and its transaction alive until the
             // decoder drains it. Stop the microphone before discarding any more
             // speech and make the missing suffix explicit to the user.
-            liveBacklogMessage = "Dictation stopped because speech arrived faster than it could be transcribed. Review the saved text, then restart and repeat any words after it."
+            liveCaptureFailure = "Dictation stopped because speech arrived faster than it could be transcribed. Review the saved text, then restart and repeat any words after it."
             liveStopRequested = true
             liveDictationState = .finishing
             beginLiveFinishBackgroundTask()
@@ -1360,7 +1400,7 @@ final class LabModel {
             if recorder.isRecording { _ = recorder.stop() }
             liveSessionExpiresAt = nil
             liveDetector.reset()
-            publishLiveSnapshot(state: .finishing, message: liveBacklogMessage)
+            publishLiveSnapshot(state: .finishing, message: liveCaptureFailure)
             finishLiveDictationIfReady()
             return false
         }
@@ -1489,7 +1529,7 @@ final class LabModel {
             endLiveFinishBackgroundTask()
             return
         }
-        if let message = liveBacklogMessage {
+        if let message = liveCaptureFailure {
             failLiveDictation(message)
             return
         }
@@ -1577,7 +1617,7 @@ final class LabModel {
                 state: state,
                 text: liveDictationText,
                 revision: liveRevision,
-                message: message ?? liveBacklogMessage
+                message: message ?? liveCaptureFailure
                     ?? (liveTranscriptIncomplete ? DictationSnapshot.incompleteMessage : nil),
                 level: state == .listening ? liveMeterLevel : 0,
                 spectrum: state == .listening ? liveSpectrum : nil,

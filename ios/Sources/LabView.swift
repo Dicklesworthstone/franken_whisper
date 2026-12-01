@@ -377,8 +377,7 @@ struct LabView: View {
                     model.transcribe()
                 },
                 stop: { model.cancelRun() },
-                canRecord: model.recorder.isRecording
-                    || (!model.isBusy && !model.isLiveDictationActive),
+                canRecord: model.canToggleBatchRecording,
                 canTranscribe: model.engineState == .ready && model.input != .none && !model.isBusy,
                 canStop: {
                     if case .running = model.runState { return true }
@@ -892,7 +891,7 @@ struct LabView: View {
             VStack(alignment: .leading, spacing: 12) {
                 LabLabel(text: "02 · The Signal")
 
-                if model.recorder.isRecording && !model.hasArmedDictationSession {
+                if model.isRecordingBatchAudio {
                     LevelMeter(level: model.recorder.level)
                     StatusLine(
                         kind: .warn,
@@ -1380,19 +1379,17 @@ struct LabView: View {
 
     @ViewBuilder private var inputButtons: some View {
         HStack(spacing: 16) {
-            RecordButton(isRecording: model.recorder.isRecording) {
+            RecordButton(isRecording: model.isRecordingBatchAudio) {
                 model.toggleRecording()
             }
-            .disabled(
-                model.engineState != .ready
-                    || (model.isBusy && !model.recorder.isRecording))
+            .disabled(model.engineState != .ready || !model.canToggleBatchRecording)
             .opacity(model.engineState == .ready ? 1 : 0.35)
 
-            Text(model.recorder.isRecording ? "listening…" : "record")
+            Text(model.isRecordingBatchAudio ? "listening…" : "record")
                 .font(.system(size: Lab.typeSize(11), weight: .black, design: .monospaced))
                 .kerning(1.5)
                 .textCase(.uppercase)
-                .foregroundStyle(model.recorder.isRecording ? Lab.danger : Lab.textSecondary)
+                .foregroundStyle(model.isRecordingBatchAudio ? Lab.danger : Lab.textSecondary)
         }
 
         Button {

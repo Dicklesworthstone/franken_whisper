@@ -2,6 +2,16 @@ import FwCore
 import XCTest
 
 final class LiveUtteranceDetectorTests: XCTestCase {
+    func testCaptureStallRequiresContinuousMissingBuffersEvenForSilentInput() {
+        let start = ContinuousClock.now
+        var watchdog = LiveCaptureWatchdog(startedAt: start)
+        XCTAssertFalse(watchdog.isStalled(receivedSamples: false, now: start + .seconds(2)))
+        // A tap full of zero samples still proves the microphone is running.
+        XCTAssertFalse(watchdog.isStalled(receivedSamples: true, now: start + .seconds(2)))
+        XCTAssertFalse(watchdog.isStalled(receivedSamples: false, now: start + .seconds(4)))
+        XCTAssertTrue(watchdog.isStalled(receivedSamples: false, now: start + .seconds(5)))
+    }
+
     func testLiveCommitGrainEncodesForTheRustABI() throws {
         var options = LiveDecodeOptions(language: "en", endOfUtterance: false)
         func grain() throws -> String? {

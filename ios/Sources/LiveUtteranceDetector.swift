@@ -1,5 +1,21 @@
 import Foundation
 
+/// An interrupted audio tap can stay installed without delivering buffers.
+/// Even a completely silent buffer proves capture is working. Tolerate
+/// transient input-route changes before finishing the user's dictation.
+struct LiveCaptureWatchdog {
+    private var lastBuffer: ContinuousClock.Instant
+
+    init(startedAt: ContinuousClock.Instant = .now) {
+        lastBuffer = startedAt
+    }
+
+    mutating func isStalled(receivedSamples: Bool, now: ContinuousClock.Instant = .now) -> Bool {
+        if receivedSamples { lastBuffer = now }
+        return lastBuffer.duration(to: now) >= .seconds(3)
+    }
+}
+
 /// Endpoint audio waiting behind the one native decode in flight. Only the
 /// still-uncommitted suffix needs an endpoint decode. Limit both latency from
 /// many small jobs and memory from long phrases (60 s at mono 16 kHz).
