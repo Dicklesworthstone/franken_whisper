@@ -147,6 +147,57 @@ final class DictationQualityReviewTests: XCTestCase {
 }
 
 final class DictationPhraseSelectionTests: XCTestCase {
+    func testMultipleCorrectionsSurviveRelaunchAndCanBeUndoneInAnyOrder() throws {
+        let document = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "session"
+        snapshot.state = .armed
+        snapshot.text = "one two three"
+        let history = [
+            DictationQualityReview.reviewed(sessionID: "session", utteranceID: 1, startCharacter: 0,
+                                           original: "one", candidate: "first 👩🏽‍🚀", confidence: nil),
+            .reviewed(sessionID: "session", utteranceID: 2, startCharacter: 4,
+                      original: "two", candidate: "2", confidence: nil),
+            .reviewed(sessionID: "session", utteranceID: 3, startCharacter: 8,
+                      original: "three", candidate: "third", confidence: nil)
+        ]
+        var receipt = DictationDelivery(sessionID: "session", documentID: document)
+        _ = receipt.reserve(snapshot, document: document, explicit: false)
+        receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
+        func action(_ i: Int, _ selection: String, _ before: String, _ after: String,
+                    using reviews: [DictationQualityReview]? = nil) -> DictationQualityReview.SelectionAction? {
+            history[i].selectionAction(in: snapshot, history: reviews ?? history, receipt: receipt,
+                                       document: document, selected: selection, before: before, after: after)
+        }
+        XCTAssertEqual(action(0, "one", "", " two three"), .apply)
+        let first = try XCTUnwrap(receipt.reserveReview(1))
+        // Termination may have happened on either side of the proxy write.
+        receipt = try JSONDecoder().decode(DictationDelivery.self, from: JSONEncoder().encode(receipt))
+        XCTAssertNil(receipt.reserveReview(2))
+        XCTAssertEqual(action(0, "one", "", " two three"), .confirmOriginal)
+        XCTAssertEqual(action(0, "first 👩🏽‍🚀", "", " two three"), .confirmCorrection)
+        XCTAssertNil(action(1, "two", "first 👩🏽‍🚀 ", " three"))
+        receipt.confirmReview(first, corrected: true)
+
+        XCTAssertEqual(action(2, "three", "first 👩🏽‍🚀 two ", ""), .apply)
+        let third = try XCTUnwrap(receipt.reserveReview(3))
+        receipt.confirmReview(first, corrected: false)
+        XCTAssertEqual(receipt.reviewAttempt?.id, third)
+        receipt.confirmReview(third, corrected: true)
+        XCTAssertNil(action(1, "two", "external change ", " third"))
+        XCTAssertNil(action(1, "two", "first 👩🏽‍🚀 ", " third", using: [history[1], history[2]]))
+        XCTAssertEqual(action(1, "two", "first 👩🏽‍🚀 ", " third"), .apply)
+        let second = try XCTUnwrap(receipt.reserveReview(2))
+        receipt.confirmReview(second, corrected: true)
+        receipt = try JSONDecoder().decode(DictationDelivery.self, from: JSONEncoder().encode(receipt))
+        XCTAssertEqual(action(0, "first 👩🏽‍🚀", "", " 2 third"), .undo)
+        XCTAssertEqual(action(1, "2", "first 👩🏽‍🚀 ", " third"), .undo)
+        let undo = try XCTUnwrap(receipt.reserveReview(2))
+        receipt.confirmReview(undo, corrected: false)
+        XCTAssertEqual(action(0, "first 👩🏽‍🚀", "", " two third"), .undo)
+        XCTAssertNil(action(1, "2", "first 👩🏽‍🚀 ", " third"))
+    }
+
     func testReplacementAndUndoRequireConfirmedDeliveryAndExactVisibleCharacters() throws {
         let document = UUID()
         let prefix = "🎙️ "

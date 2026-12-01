@@ -108,7 +108,7 @@ final class KeyboardViewController: UIInputViewController {
         var body: some View {
             if let history = history.value, !history.reviews.isEmpty || history.omittedCount > 0 {
                 if currentSession, history.reviews.contains(where: { $0.outcome == .corrected }) {
-                    Text("To replace or undo, select the exact phrase in the document, then tap Refresh.")
+                    Text("Select the exact original or correction in the document, then tap Refresh to replace, undo, or confirm an interrupted edit.")
                         .font(.footnote)
                 }
                 DictationQualityReviewList(history: history, selectionAction: selectionAction)
@@ -129,7 +129,6 @@ final class KeyboardViewController: UIInputViewController {
     private var micLinkHost: UIHostingController<DictationStartLink>?
     private var reviewHost: UIHostingController<AnyView>?
     private var reviewingSession: String?
-    private var lastReplacement: (document: UUID, session: String, phrase: Int, candidate: String)?
     private var letterButtons: [UIButton] = []
     private var pollTimer: Timer?
     private var delivery: DictationDelivery?
@@ -173,7 +172,6 @@ final class KeyboardViewController: UIInputViewController {
         lastDocument = nil
         observedSession = nil
         closePhraseReview()
-        lastReplacement = nil
     }
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
@@ -591,7 +589,8 @@ final class KeyboardViewController: UIInputViewController {
             }
             ScrollView {
                 ReviewContents(history: reviewHistory, currentSession: snapshot.sessionID == session) { [weak self] review in
-                    self?.selectionAction(review, snapshot: snapshot)
+                    guard let self else { return nil }
+                    return self.selectionAction(review, snapshot: snapshot, history: self.reviewHistory.value?.reviews ?? [])
                 }
             }
         }
@@ -628,38 +627,73 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func selectionAction(
-        _ review: DictationQualityReview, snapshot: DictationSnapshot
+        _ review: DictationQualityReview, snapshot: DictationSnapshot, history: [DictationQualityReview]
     ) -> (String, () -> Void)? {
-        guard let candidate = review.candidate, !candidate.isEmpty, review.outcome == .corrected else {
-            return nil
-        }
         let document = textDocumentProxy.documentIdentifier
-        let undo = lastReplacement.map {
-            $0.document == document && $0.session == review.sessionID
-                && $0.phrase == review.utteranceID && $0.candidate == candidate
-        } == true && textDocumentProxy.selectedText == candidate
-        let selected = undo ? candidate : review.original
-        guard ownsSelection(review, snapshot: snapshot, selected: selected, document: document) else { return nil }
-        return (undo ? "Undo selected correction" : "Replace selected original", { [weak self] in
-            guard let self,
-                  DictationQualityStore.read(sessionID: review.sessionID)?.reviews.contains(review) == true,
-                  self.changeDelivery({ _ in }),
-                  self.ownsSelection(review, snapshot: DictationBridge.read(), selected: selected, document: document)
-            else { self?.showPhraseReview(session: review.sessionID); return }
-            self.textDocumentProxy.insertText(undo ? review.original : candidate)
-            self.lastReplacement = undo ? nil : (document, review.sessionID, review.utteranceID, candidate)
-            self.showPhraseReview(session: review.sessionID)
+        guard let action = hostAction(review, snapshot: snapshot, history: history, receipt: delivery, document: document)
+        else { return nil }
+        let title: String
+        switch action {
+        case .apply: title = "Replace selected original"
+        case .undo: title = "Undo selected correction"
+        case .confirmOriginal: title = "Confirm original is in document"
+        case .confirmCorrection: title = "Confirm correction is in document"
+        }
+        return (title, { [weak self] in
+            guard let self else { return }
+            defer { self.showPhraseReview(session: review.sessionID) }
+            guard let current = DictationQualityStore.read(sessionID: review.sessionID),
+                  current.reviews.contains(review) else { return }
+            var reservation: UUID?
+            let saved = self.changeDelivery { receipt in
+                guard self.hostAction(review, snapshot: DictationBridge.read(), history: current.reviews,
+                                      receipt: receipt, document: document) == action else { return }
+                switch action {
+                case .confirmOriginal, .confirmCorrection:
+                    if let id = receipt?.reviewAttempt?.id {
+                        receipt?.confirmReview(id, corrected: action == .confirmCorrection)
+                    }
+                case .apply, .undo:
+                    reservation = receipt?.reserveReview(review.utteranceID)
+                }
+            }
+            guard saved, let reservation, let candidate = review.candidate else { return }
+            // Another controller may have settled the reservation meanwhile.
+            // Recheck the durable receipt and perform this single proxy edit
+            // under the same file coordination as any competing resolution.
+            _ = self.changeDelivery { receipt in
+                guard receipt?.reviewAttempt?.id == reservation,
+                      self.hostAction(review, snapshot: DictationBridge.read(), history: current.reviews,
+                                      receipt: receipt, document: document)
+                          == (action == .apply ? .confirmOriginal : .confirmCorrection)
+                else { return }
+                let replacement = action == .apply ? candidate : review.original
+                self.textDocumentProxy.insertText(replacement)
+                // If the host acknowledges asynchronously, retain the reservation
+                // so a deliberate selection can settle it even after restart.
+                guard self.textDocumentProxy.documentIdentifier == document,
+                      self.textDocumentProxy.selectedText?.isEmpty != false,
+                      let before = self.textDocumentProxy.documentContextBeforeInput,
+                      before.utf8.suffix(replacement.utf8.count).elementsEqual(replacement.utf8),
+                      review.ownsHostSelection(in: DictationBridge.read(), receipt: receipt, document: document,
+                                               expected: replacement, selected: replacement,
+                                               before: String(decoding: before.utf8.dropLast(replacement.utf8.count), as: UTF8.self),
+                                               after: self.textDocumentProxy.documentContextAfterInput, history: current.reviews)
+                else { return }
+                receipt?.confirmReview(reservation, corrected: action == .apply)
+            }
         })
     }
 
-    private func ownsSelection(
-        _ review: DictationQualityReview, snapshot: DictationSnapshot, selected: String, document: UUID
-    ) -> Bool {
-        guard deliveryStorageAvailable, textDocumentProxy.documentIdentifier == document else { return false }
-        return review.ownsHostSelection(
-            in: snapshot, receipt: delivery, document: document, expected: selected,
-            selected: textDocumentProxy.selectedText, before: textDocumentProxy.documentContextBeforeInput,
-            after: textDocumentProxy.documentContextAfterInput)
+    private func hostAction(
+        _ review: DictationQualityReview, snapshot: DictationSnapshot, history: [DictationQualityReview],
+        receipt: DictationDelivery?, document: UUID
+    ) -> DictationQualityReview.SelectionAction? {
+        guard deliveryStorageAvailable, textDocumentProxy.documentIdentifier == document else { return nil }
+        return review.selectionAction(in: snapshot, history: history, receipt: receipt, document: document,
+                                     selected: textDocumentProxy.selectedText,
+                                     before: textDocumentProxy.documentContextBeforeInput,
+                                     after: textDocumentProxy.documentContextAfterInput)
     }
 
     private func showStartLink(title: String) {

@@ -203,22 +203,74 @@ extension DictationQualityReview {
     /// Host text and surrounding context are read transiently, never stored.
     func ownsHostSelection(
         in snapshot: DictationSnapshot, receipt: DictationDelivery?, document: UUID,
-        expected: String, selected: String?, before: String?, after: String?
+        expected: String, selected: String?, before: String?, after: String?,
+        history: [DictationQualityReview] = []
     ) -> Bool {
         guard outcome == .corrected, snapshot.sessionID == sessionID,
               snapshot.state == .idle || snapshot.state == .armed || snapshot.state == .failed,
               let receipt, receipt.attempt == nil, receipt.sessionID == sessionID, receipt.documentID == document,
               receipt.confirmedCharacters == snapshot.text.count,
+              receipt.reviewAttempt == nil || receipt.reviewAttempt?.utteranceID == utteranceID,
               let selected, !expected.isEmpty, selected.utf8.elementsEqual(expected.utf8),
               startCharacter >= 0,
-              let start = snapshot.text.index(snapshot.text.startIndex, offsetBy: startCharacter,
-                                               limitedBy: snapshot.text.endIndex),
-              let end = snapshot.text.index(start, offsetBy: original.count, limitedBy: snapshot.text.endIndex),
-              snapshot.text[start..<end].utf8.elementsEqual(original.utf8),
               let before, let after else { return false }
-        let prefix = snapshot.text[..<start].utf8
-        let suffix = snapshot.text[end...].utf8
+        // Locate every edited span in the immutable fast transcript, where
+        // offsets stay valid even if a replacement changes grapheme boundaries.
+        let ids = (receipt.correctedPhrases ?? []).subtracting([utteranceID])
+        let edits = history.filter { ids.contains($0.utteranceID) }
+        guard Set(edits.map(\.utteranceID)) == ids, edits.count == ids.count else { return false }
+        var left = ""
+        var right = ""
+        var passedSelection = false
+        var cursor = snapshot.text.startIndex
+        var sourceOffset = 0
+        for edit in (edits + [self]).sorted(by: { $0.startCharacter < $1.startCharacter }) {
+            guard edit.sessionID == sessionID, edit.outcome == .corrected, let replacement = edit.candidate,
+                  edit.startCharacter >= sourceOffset,
+                  let lower = snapshot.text.index(cursor, offsetBy: edit.startCharacter - sourceOffset,
+                                                  limitedBy: snapshot.text.endIndex),
+                  let upper = snapshot.text.index(lower, offsetBy: edit.original.count,
+                                                  limitedBy: snapshot.text.endIndex),
+                  snapshot.text[lower..<upper].utf8.elementsEqual(edit.original.utf8)
+            else { return false }
+            let gap = snapshot.text[cursor..<lower]
+            if passedSelection { right.append(contentsOf: gap) } else { left.append(contentsOf: gap) }
+            if edit.utteranceID == utteranceID {
+                passedSelection = true
+            } else if passedSelection {
+                right += replacement
+            } else {
+                left += replacement
+            }
+            cursor = upper
+            sourceOffset = edit.startCharacter + edit.original.count
+        }
+        right.append(contentsOf: snapshot.text[cursor...])
+        let prefix = left.utf8
+        let suffix = right.utf8
         return before.utf8.suffix(prefix.count).elementsEqual(prefix)
             && after.utf8.prefix(suffix.count).elementsEqual(suffix)
+    }
+
+    enum SelectionAction: Equatable {
+        case apply, undo, confirmOriginal, confirmCorrection
+    }
+
+    func selectionAction(
+        in snapshot: DictationSnapshot, history: [DictationQualityReview], receipt: DictationDelivery?,
+        document: UUID, selected: String?, before: String?, after: String?
+    ) -> SelectionAction? {
+        guard let receipt, let candidate, !candidate.isEmpty, !original.isEmpty,
+              let selected else { return nil }
+        let pending = receipt.reviewAttempt?.utteranceID == utteranceID
+        let applied = receipt.correctedPhrases?.contains(utteranceID) == true
+        let isCandidate = selected.utf8.elementsEqual(candidate.utf8)
+        guard pending || applied == isCandidate,
+              ownsHostSelection(in: snapshot, receipt: receipt, document: document,
+                                expected: isCandidate ? candidate : original, selected: selected,
+                                before: before, after: after, history: history)
+        else { return nil }
+        if pending { return isCandidate ? .confirmCorrection : .confirmOriginal }
+        return isCandidate ? .undo : .apply
     }
 }

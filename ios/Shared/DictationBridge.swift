@@ -75,6 +75,30 @@ struct DictationDelivery: Codable, Equatable {
     var documentID: UUID
     private(set) var confirmedCharacters = 0
     private(set) var attempt: Attempt?
+    /// Transaction metadata only. The original and candidate text belong
+    /// to the containing app's immutable, bounded quality history.
+    private(set) var correctedPhrases: Set<Int>?
+    private(set) var reviewAttempt: ReviewAttempt?
+
+    struct ReviewAttempt: Codable, Equatable {
+        let id: UUID
+        let utteranceID: Int
+    }
+
+    mutating func reserveReview(_ utteranceID: Int) -> UUID? {
+        guard attempt == nil, reviewAttempt == nil else { return nil }
+        let id = UUID()
+        reviewAttempt = ReviewAttempt(id: id, utteranceID: utteranceID)
+        return id
+    }
+
+    mutating func confirmReview(_ id: UUID, corrected: Bool) {
+        guard let pending = reviewAttempt, pending.id == id else { return }
+        var ids = correctedPhrases ?? []
+        if corrected { ids.insert(pending.utteranceID) } else { ids.remove(pending.utteranceID) }
+        correctedPhrases = ids.isEmpty ? nil : ids
+        reviewAttempt = nil
+    }
 
     struct Attempt: Codable, Equatable {
         let id: UUID
