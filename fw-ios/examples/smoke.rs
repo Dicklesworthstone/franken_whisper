@@ -299,6 +299,17 @@ fn main() {
     );
     println!("PASS live AlignAtt segment + word previews and endpoint parity");
 
+    fw_request_cancel();
+    let mut cancelled_out = std::ptr::null_mut();
+    let code = unsafe {
+        fw_stage_pcm(engine, pcm.as_ptr(), pcm.len(), false, &raw mut cancelled_out)
+    };
+    assert_eq!(code, 6, "staging should honor host cancellation");
+    assert!(cancelled_out.is_null());
+    fw_reset_cancel();
+    let (code, _) = run(engine, "{}");
+    assert_eq!(code, 4, "cancelled PCM should not have been staged");
+
     let staged = stage(engine, &pcm);
     println!("PASS stage: {staged}");
     let (code, _) = run(engine, "{not json");

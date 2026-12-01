@@ -106,10 +106,20 @@ impl Denoiser {
         samples: &[f32],
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Vec<f32>> {
+        self.denoise_16k_with_progress_and_checkpoint(samples, |_, _| {}, checkpoint)
+    }
+
+    /// Report chunk progress while honoring cancellation on either side of inference.
+    pub fn denoise_16k_with_progress_and_checkpoint(
+        &self,
+        samples: &[f32],
+        progress: impl FnMut(usize, usize),
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Vec<f32>> {
         denoise_16k_chunks_with_controls(
             samples,
             |chunk| self.denoise_16k_whole(chunk),
-            |_, _| {},
+            progress,
             checkpoint,
         )
     }

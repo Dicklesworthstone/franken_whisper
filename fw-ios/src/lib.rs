@@ -849,12 +849,17 @@ pub unsafe extern "C" fn fw_engine_has_denoiser(engine: *const FwEngine) -> i32 
 /// Denoise (optional) + leading-silence trim + stage. The staged tuple is
 /// `(pcm, skipped_leading_sec)`; every emitted timestamp gets the offset
 /// added back so output times stay truthful to the ORIGINAL audio.
-fn stage_samples(engine: &mut FwEngine, mut samples: Vec<f32>, denoise: bool) -> String {
+fn stage_samples(engine: &mut FwEngine, mut samples: Vec<f32>, denoise: bool) -> FwResult<String> {
+    checkpoint()?;
     let denoised = denoise
         && if let Some(denoiser) = engine.denoiser.as_ref() {
-            samples = denoiser.denoise_16k_with_progress(&samples, |completed, total| {
-                emit_stage("audio:denoise", completed as f64 / (total.max(1)) as f64);
-            });
+            samples = denoiser.denoise_16k_with_progress_and_checkpoint(
+                &samples,
+                |completed, total| {
+                    emit_stage("audio:denoise", completed as f64 / (total.max(1)) as f64);
+                },
+                &checkpoint,
+            )?;
             true
         } else {
             false
@@ -872,13 +877,14 @@ fn stage_samples(engine: &mut FwEngine, mut samples: Vec<f32>, denoise: bool) ->
         samples.drain(..skip);
     }
     let audio_sec = samples.len() as f64 / 16_000.0;
+    checkpoint()?;
     engine.staged = Some((samples, offset_sec));
-    serde_json::json!({
+    Ok(serde_json::json!({
         "audio_sec": audio_sec,
         "skipped_leading_sec": offset_sec,
         "denoised": denoised,
     })
-    .to_string()
+    .to_string())
 }
 
 /// See `fw_ios.h`.
@@ -919,12 +925,17 @@ pub unsafe extern "C" fn fw_stage_audio_file(
         #[cfg(target_os = "ios")]
         {
             emit_stage("audio:decode", 0.0);
+            if let Err(err) = checkpoint() {
+                return fail("fw_stage_audio_file", &err);
+            }
             let samples = match crate::audio_decode::decode_to_16k_mono(bytes.to_vec(), ext) {
                 Ok(samples) => samples,
                 Err(err) => return fail("fw_stage_audio_file(decode)", &err),
             };
-            let json = stage_samples(engine, samples, denoise);
-            deliver_json("fw_stage_audio_file", json, out_json)
+            match stage_samples(engine, samples, denoise) {
+                Ok(json) => deliver_json("fw_stage_audio_file", json, out_json),
+                Err(err) => fail("fw_stage_audio_file", &err),
+            }
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -970,8 +981,13 @@ pub unsafe extern "C" fn fw_stage_pcm(
             set_error("fw_stage_pcm: pcm was empty");
             return EXIT_INPUT_DECODE;
         }
-        let json = stage_samples(engine, pcm.to_vec(), denoise);
-        deliver_json("fw_stage_pcm", json, out_json)
+        if let Err(err) = checkpoint() {
+            return fail("fw_stage_pcm", &err);
+        }
+        match stage_samples(engine, pcm.to_vec(), denoise) {
+            Ok(json) => deliver_json("fw_stage_pcm", json, out_json),
+            Err(err) => fail("fw_stage_pcm", &err),
+        }
     })
 }
 
