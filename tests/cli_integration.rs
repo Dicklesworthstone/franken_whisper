@@ -2284,7 +2284,10 @@ fn sync_cli_incremental_gzip_export_import_and_validate() {
     assert!(!ok, "default import must reject an unverifiable deletion");
     assert!(stderr.contains("import rejected"), "{stdout}{stderr}");
     let preserved = RunStore::open(&target_db).expect("target after rejection");
-    assert_eq!(preserved.list_recent_runs(0).expect("preserved runs").len(), 2);
+    assert_eq!(
+        preserved.list_recent_runs(0).expect("preserved runs").len(),
+        2
+    );
     assert!(
         preserved
             .load_run_details("cli-gone")
@@ -6173,6 +6176,262 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
         starts,
         [0.0, 1.0, 2.0],
         "each window's slice-relative segment must be shifted to its window start"
+    );
+}
+
+/// File previews share the run's stage ordering and remain provisional until
+/// the final result. This helper checks the wire contract, not inference speed.
+#[cfg(unix)]
+fn successful_backend_previews(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    assert_eq!(events.first().expect("run_start")["event"], "run_start");
+    assert_eq!(
+        events.last().expect("run_complete")["event"],
+        "run_complete"
+    );
+    let stages: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "stage")
+        .collect();
+    let mut previous_seq = 0;
+    for event in &stages {
+        let seq = event["seq"].as_u64().expect("stage sequence");
+        assert!(seq > previous_seq, "stage sequence must strictly increase");
+        previous_seq = seq;
+    }
+    let start_seq = stages
+        .iter()
+        .find(|event| event["code"] == "backend.start")
+        .expect("backend.start")["seq"]
+        .as_u64()
+        .unwrap();
+    let completed_seq = stages
+        .iter()
+        .find(|event| event["code"] == "backend.ok")
+        .expect("backend.ok")["seq"]
+        .as_u64()
+        .unwrap();
+    let previews: Vec<_> = stages
+        .into_iter()
+        .filter(|event| event["stage"] == "backend" && event["code"] == "transcript.partial")
+        .collect();
+    assert!(
+        !previews.is_empty(),
+        "ordinary robot run must expose backend segments"
+    );
+    for (index, preview) in previews.iter().enumerate() {
+        let payload = &preview["payload"];
+        assert_eq!(payload["event"], "transcript.partial");
+        for field in ["schema_version", "run_id", "seq", "ts"] {
+            assert_eq!(payload[field], preview[field], "payload identity {field}");
+        }
+        assert_eq!(payload["attempt"], 0);
+        assert_eq!(payload["segment_index"], index);
+        assert_eq!(payload["provisional"], true);
+        assert!(payload["text"].is_string());
+        let seq = preview["seq"].as_u64().unwrap();
+        assert!(start_seq < seq);
+        assert!(seq < completed_seq);
+    }
+    assert!(events.iter().all(|event| event["stage"] != "speculation"));
+    assert!(
+        events
+            .iter()
+            .all(|event| event["code"] != "transcript.reset")
+    );
+    previews
+}
+
+#[cfg(unix)]
+#[test]
+fn robot_backend_previews_persist_in_stream_order_without_changing_the_final_result() {
+    let dir = tempdir().expect("tempdir");
+    let state_root = dir.path().join("state");
+    let db_path = dir.path().join("previews.sqlite3");
+    let stub = write_whisper_cpp_stub_binary(dir.path());
+    let input = dir.path().join("input.wav");
+    generate_voiced_wav_without_ffmpeg(&input, 600);
+    let output = run_fw_with_stub(
+        &[
+            "robot",
+            "run",
+            "--input",
+            input.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+        None,
+        &stub,
+        &state_root,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = ndjson_lines(&output);
+    let previews = successful_backend_previews(&events);
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0]["payload"]["text"], "stub transcript");
+    assert_eq!(previews[0]["payload"]["backend"], "whisper_cpp");
+    assert_eq!(previews[0]["payload"]["implementation"], "bridge");
+    assert!(event_schema_violations(&robot_event_schema_fixture(), &events).is_empty());
+
+    let complete = events.last().unwrap();
+    let plain = run_transcribe_json_with_stub(
+        &[
+            "--input",
+            input.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--no-persist",
+            "--json",
+        ],
+        None,
+        &stub,
+        &state_root,
+    );
+    assert_eq!(
+        comparable_result(complete),
+        comparable_result(&plain["result"])
+    );
+    assert!(
+        plain["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| { event["stage"] != "backend" || event["code"] != "transcript.partial" }),
+        "the plain API must not request or retain streaming previews"
+    );
+
+    let store = RunStore::open(&db_path).expect("open persisted preview run");
+    let stored = store
+        .load_run_details(complete["run_id"].as_str().unwrap())
+        .expect("load run")
+        .expect("persisted run");
+    assert_eq!(stored.transcript, complete["transcript"].as_str().unwrap());
+    for preview in previews {
+        let persisted = stored
+            .events
+            .iter()
+            .find(|event| event.seq == preview["seq"].as_u64().unwrap())
+            .expect("preview must survive persistence");
+        assert_eq!(persisted.code, "transcript.partial");
+        assert_eq!(persisted.ts_rfc3339, preview["ts"].as_str().unwrap());
+        assert_eq!(persisted.payload, preview["payload"]);
+    }
+}
+
+/// Real model coverage for the file-preview wiring, including source-time
+/// offsets and the final-result equivalence contract. The native backend's
+/// scoped-hook tests separately prove delivery before the next window starts.
+#[cfg(unix)]
+#[test]
+fn native_robot_file_previews_cover_multiple_windows_at_source_timestamps() {
+    let explicitly_enabled = std::env::var_os("FRANKEN_WHISPER_TEST_MODEL_DIR").is_some()
+        || std::env::var("FRANKEN_WHISPER_ULTRA_STRESS").is_ok_and(|value| value == "1");
+    if !explicitly_enabled {
+        eprintln!(
+            "SKIP native_robot_file_previews: set FRANKEN_WHISPER_TEST_MODEL_DIR with tiny.en"
+        );
+        return;
+    }
+    let Some(model) = franken_whisper::native_engine::find_model_file("tiny.en") else {
+        eprintln!("SKIP native_robot_file_previews: tiny.en model missing");
+        return;
+    };
+    let dir = tempdir().expect("tempdir");
+    let input = dir.path().join("long.wav");
+    std::fs::write(&input, include_bytes!("fixtures/native/jfk3_tiled.bin"))
+        .expect("materialize the public multi-window WAV fixture");
+    let arguments = [
+        "--input",
+        input.to_str().unwrap(),
+        "--model",
+        model.to_str().unwrap(),
+        "--backend",
+        "whisper-cpp",
+        "--language",
+        "en",
+        "--threads",
+        "2",
+        "--offset-ms",
+        "1000",
+        "--duration-ms",
+        "31000",
+        "--beam-size",
+        "1",
+        "--no-fallback",
+        "--no-diarize",
+        "--no-persist",
+    ];
+    let run = |robot: bool| {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
+        if robot {
+            command.args(["robot", "run"]);
+        } else {
+            command.args(["transcribe", "--json"]);
+        }
+        let output = command
+            .args(arguments)
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "1")
+            .env("FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE", "sole")
+            .env(
+                "FRANKEN_WHISPER_WHISPER_CPP_BIN",
+                dir.path().join("absent-bridge"),
+            )
+            .env("FRANKEN_WHISPER_WAV_PASSTHROUGH", "1")
+            .env("FW_DENOISE", "0")
+            .output()
+            .expect("run native file transcription");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let stream = run(true);
+    let events = ndjson_lines(&stream);
+    let previews = successful_backend_previews(&events);
+    assert!(
+        previews.len() >= 2,
+        "long recording must expose multiple segments"
+    );
+    let mut previous_end = 1.0;
+    for preview in previews {
+        let payload = &preview["payload"];
+        assert_eq!(payload["backend"], "whisper_cpp");
+        assert_eq!(payload["implementation"], "native");
+        let start = payload["start_sec"].as_f64().expect("source timestamp");
+        let end = payload["end_sec"].as_f64().expect("source timestamp");
+        assert!(start >= previous_end - 1e-6 && end >= start, "{payload}");
+        assert!(
+            end <= 32.0 + 1e-6,
+            "segment extends beyond the requested source slice"
+        );
+        previous_end = end;
+    }
+    assert!(
+        previous_end > 30.0,
+        "previews must reach the second decode window"
+    );
+    let plain = run(false);
+    let report: serde_json::Value =
+        serde_json::from_slice(&plain.stdout).expect("plain JSON report");
+    assert!(
+        report["result"]["raw_output"]["windows"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 2,
+        "the native fixture must actually execute more than one decode window"
+    );
+    assert_eq!(
+        comparable_result(events.last().unwrap()),
+        comparable_result(&report["result"])
     );
 }
 
