@@ -879,7 +879,13 @@ pub trait StreamingEngine: Engine {
     ) -> FwResult<TranscriptionResult> {
         let result = self.run(request, normalized_wav, work_dir, timeout, token)?;
         for segment in &result.segments {
+            if let Some(token) = token {
+                token.checkpoint()?;
+            }
             on_segment(segment.clone());
+        }
+        if let Some(token) = token {
+            token.checkpoint()?;
         }
         Ok(result)
     }
@@ -956,8 +962,8 @@ impl Engine for WhisperCppNativeEngine {
     }
     /// Probed, not declared (bd-0522). Translation needs a multilingual vocab;
     /// word timestamps need resolvable DTW alignment heads; GPU needs the Metal
-    /// encoder compiled in and enabled. This engine never diarizes, and its
-    /// `run_streaming` is batch-then-replay rather than incremental delivery.
+    /// encoder compiled in and enabled. This engine never diarizes; its
+    /// streaming adapter delivers completed decode windows incrementally.
     fn capabilities(&self) -> EngineCapabilities {
         let probe = whisper_cpp_native::capability_probe();
         EngineCapabilities {
@@ -965,7 +971,7 @@ impl Engine for WhisperCppNativeEngine {
             supports_translation: probe.multilingual,
             supports_word_timestamps: probe.word_timestamps,
             supports_gpu: probe.gpu,
-            supports_streaming: false,
+            supports_streaming: true,
         }
     }
     fn is_available(&self) -> bool {
@@ -993,13 +999,21 @@ impl StreamingEngine for WhisperCppNativeEngine {
         token: Option<&crate::orchestrator::CancellationToken>,
         on_segment: Box<dyn Fn(TranscriptionSegment) + Send>,
     ) -> FwResult<TranscriptionResult> {
+        // The scoped decoder hook is Sync. Keep the public callback's weaker
+        // Send contract by serializing access rather than requiring consumers
+        // to make their UI/event sink concurrently callable.
+        let on_segment = Mutex::new(on_segment);
         whisper_cpp_native::run_streaming(
             request,
             normalized_wav,
             work_dir,
             timeout,
             token,
-            &on_segment,
+            &|segment| {
+                on_segment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)(segment);
+            },
         )
     }
 }
@@ -1303,6 +1317,27 @@ impl BackendImplementation {
     }
 }
 
+/// Provisional backend output before the pipeline's alignment, punctuation,
+/// and speaker stages. A failed attempt explicitly withdraws its previews
+/// before a fallback engine can publish anything under the same run ID.
+#[derive(Debug, Clone)]
+pub(crate) enum BackendStreamEvent {
+    Segment {
+        backend: BackendKind,
+        implementation: BackendImplementation,
+        segment_index: usize,
+        segment: TranscriptionSegment,
+    },
+    Reset {
+        backend: BackendKind,
+        implementation: BackendImplementation,
+        discarded_segments: usize,
+        reason: &'static str,
+    },
+}
+
+type BackendStreamSink<'a> = &'a (dyn Fn(BackendStreamEvent) + Sync);
+
 pub(crate) fn execute(
     request: &TranscribeRequest,
     normalized_wav: &Path,
@@ -1310,62 +1345,14 @@ pub(crate) fn execute(
     command_timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<BackendExecution> {
-    match request.backend {
-        BackendKind::Auto => {
-            let mut attempts = Vec::new();
-            for backend in auto_priority(request.diarize) {
-                let readiness = readiness_for(*backend, request);
-                if !readiness.available {
-                    let reason = readiness.reason.unwrap_or_else(|| "unavailable".to_owned());
-                    tracing::warn!(backend = backend.as_str(), reason = %reason, "Backend unavailable");
-                    attempts.push(format!("{}(missing: {})", backend.as_str(), reason));
-                    continue;
-                }
-
-                match run_backend(
-                    *backend,
-                    request,
-                    normalized_wav,
-                    work_dir,
-                    command_timeout,
-                    token,
-                ) {
-                    Ok(result) => {
-                        tracing::info!(backend = backend.as_str(), "Selected backend");
-                        return Ok(result);
-                    }
-                    Err(error) => {
-                        tracing::warn!(backend = backend.as_str(), error = %error, "Backend failed");
-                        attempts.push(format!("{}(failed: {})", backend.as_str(), error));
-                    }
-                }
-            }
-
-            Err(FwError::BackendUnavailable(format!(
-                "no backend could complete request; attempts: {}",
-                attempts.join(", ")
-            )))
-        }
-        selected => {
-            tracing::info!(backend = selected.as_str(), "Selected backend");
-            let readiness = readiness_for(selected, request);
-            if !readiness.available {
-                return Err(FwError::BackendUnavailable(format!(
-                    "selected backend `{}` is unavailable: {}",
-                    selected.as_str(),
-                    readiness.reason.unwrap_or_else(|| "unknown".to_owned())
-                )));
-            }
-            run_backend(
-                selected,
-                request,
-                normalized_wav,
-                work_dir,
-                command_timeout,
-                token,
-            )
-        }
-    }
+    execute_with_order(
+        request,
+        normalized_wav,
+        work_dir,
+        command_timeout,
+        auto_priority(request.diarize),
+        token,
+    )
 }
 
 pub(crate) fn execute_with_order(
@@ -1376,10 +1363,39 @@ pub(crate) fn execute_with_order(
     recommended_order: &[BackendKind],
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<BackendExecution> {
+    execute_with_progress(
+        request,
+        normalized_wav,
+        work_dir,
+        command_timeout,
+        Some(recommended_order),
+        token,
+        None,
+    )
+}
+
+/// Execute the same routing and rollout policy as batch transcription, with
+/// an optional observer. Native Whisper publishes accepted decode windows;
+/// other runners replay their completed result without claiming live decode.
+pub(crate) fn execute_with_progress(
+    request: &TranscribeRequest,
+    normalized_wav: &Path,
+    work_dir: &Path,
+    command_timeout: Duration,
+    recommended_order: Option<&[BackendKind]>,
+    token: Option<&CancellationToken>,
+    on_event: Option<BackendStreamSink<'_>>,
+) -> FwResult<BackendExecution> {
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
     match request.backend {
         BackendKind::Auto => {
             let mut attempts = Vec::new();
-            for backend in recommended_order {
+            for backend in recommended_order.unwrap_or_else(|| auto_priority(request.diarize)) {
+                if let Some(token) = token {
+                    token.checkpoint()?;
+                }
                 let readiness = readiness_for(*backend, request);
                 if !readiness.available {
                     let reason = readiness.reason.unwrap_or_else(|| "unavailable".to_owned());
@@ -1394,8 +1410,10 @@ pub(crate) fn execute_with_order(
                     work_dir,
                     command_timeout,
                     token,
+                    on_event,
                 ) {
                     Ok(result) => return Ok(result),
+                    Err(error) if backend_error_is_terminal(&error) => return Err(error),
                     Err(error) => {
                         attempts.push(format!("{}(failed: {})", backend.as_str(), error));
                     }
@@ -1423,9 +1441,17 @@ pub(crate) fn execute_with_order(
                 work_dir,
                 command_timeout,
                 token,
+                on_event,
             )
         }
     }
+}
+
+fn backend_error_is_terminal(error: &FwError) -> bool {
+    matches!(
+        error,
+        FwError::Cancelled(_) | FwError::StageTimeout { .. } | FwError::ContractViolation(_)
+    )
 }
 
 pub fn is_available(kind: BackendKind) -> bool {
@@ -2109,6 +2135,7 @@ fn run_backend(
     work_dir: &Path,
     command_timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
+    on_event: Option<BackendStreamSink<'_>>,
 ) -> FwResult<BackendExecution> {
     let rollout_stage = native_rollout_stage();
     let execution_mode = native_execution_mode(rollout_stage);
@@ -2116,62 +2143,137 @@ fn run_backend(
     let bridge_is_available = bridge_available(kind);
     let native_is_available = native_available_for_request(kind, request);
 
-    match kind {
-        BackendKind::Auto => Err(FwError::InvalidRequest(
-            "internal error: auto backend cannot be run directly".to_owned(),
-        )),
+    type Runner = fn(
+        &TranscribeRequest,
+        &Path,
+        &Path,
+        Duration,
+        Option<&CancellationToken>,
+    ) -> FwResult<TranscriptionResult>;
+    let (bridge_runner, native_runner): (Runner, Runner) = match kind {
+        BackendKind::Auto => {
+            return Err(FwError::InvalidRequest(
+                "internal error: auto backend cannot be run directly".to_owned(),
+            ));
+        }
         // The live listen lane persists sessions itself (bd-rt-persist-a66y)
         // and never executes through the bridge/native request runners.
-        BackendKind::NativeListen => Err(FwError::InvalidRequest(
-            "internal error: native listen sessions are not run through the backend pipeline"
-                .to_owned(),
-        )),
-        BackendKind::WhisperCpp => run_backend_with_mode_and_runners(
-            kind,
-            request,
-            normalized_wav,
-            work_dir,
-            command_timeout,
-            token,
-            execution_mode,
-            rollout_stage,
-            bridge_native_recovery,
-            bridge_is_available,
-            native_is_available,
-            whisper_cpp::run,
-            whisper_cpp_native::run,
-        ),
-        BackendKind::InsanelyFast => run_backend_with_mode_and_runners(
-            kind,
-            request,
-            normalized_wav,
-            work_dir,
-            command_timeout,
-            token,
-            execution_mode,
-            rollout_stage,
-            bridge_native_recovery,
-            bridge_is_available,
-            native_is_available,
-            insanely_fast::run,
-            insanely_fast_native::run,
-        ),
-        BackendKind::WhisperDiarization => run_backend_with_mode_and_runners(
-            kind,
-            request,
-            normalized_wav,
-            work_dir,
-            command_timeout,
-            token,
-            execution_mode,
-            rollout_stage,
-            bridge_native_recovery,
-            bridge_is_available,
-            native_is_available,
-            whisper_diarization::run,
-            whisper_diarization_native::run,
-        ),
+        BackendKind::NativeListen => {
+            return Err(FwError::InvalidRequest(
+                "internal error: native listen sessions are not run through the backend pipeline"
+                    .to_owned(),
+            ));
+        }
+        BackendKind::WhisperCpp => (whisper_cpp::run, whisper_cpp_native::run),
+        BackendKind::InsanelyFast => (insanely_fast::run, insanely_fast_native::run),
+        BackendKind::WhisperDiarization => {
+            (whisper_diarization::run, whisper_diarization_native::run)
+        }
+    };
+    run_backend_with_mode_and_runners(
+        kind,
+        request,
+        normalized_wav,
+        work_dir,
+        command_timeout,
+        token,
+        execution_mode,
+        rollout_stage,
+        bridge_native_recovery,
+        bridge_is_available,
+        native_is_available,
+        |request, wav, dir, timeout, token| {
+            observe_backend_attempt(kind, BackendImplementation::Bridge, on_event, |emit| {
+                let result = bridge_runner(request, wav, dir, timeout, token)?;
+                replay_completed_segments(&result, emit, token)?;
+                Ok(result)
+            })
+        },
+        |request, wav, dir, timeout, token| {
+            observe_backend_attempt(kind, BackendImplementation::Native, on_event, |emit| {
+                if let Some(emit) = emit
+                    && kind == BackendKind::WhisperCpp
+                {
+                    whisper_cpp_native::run_streaming(request, wav, dir, timeout, token, emit)
+                } else {
+                    let result = native_runner(request, wav, dir, timeout, token)?;
+                    replay_completed_segments(&result, emit, token)?;
+                    Ok(result)
+                }
+            })
+        },
+    )
+}
+
+type SegmentSink<'a> = &'a (dyn Fn(TranscriptionSegment) + Sync);
+
+/// An attempt owns every segment it publishes. Withdraw the whole prefix on
+/// failure, before the rollout/router starts another producer, so observers
+/// can recover without silently combining incompatible transcripts.
+fn observe_backend_attempt<F>(
+    backend: BackendKind,
+    implementation: BackendImplementation,
+    observer: Option<BackendStreamSink<'_>>,
+    operation: F,
+) -> FwResult<TranscriptionResult>
+where
+    F: FnOnce(Option<SegmentSink<'_>>) -> FwResult<TranscriptionResult>,
+{
+    let Some(observer) = observer else {
+        return operation(None);
+    };
+    // A mutex gives callbacks a single ordered index even if a future engine
+    // completes ranges on multiple workers. It is held through publication.
+    let emitted = Mutex::new(0_usize);
+    let emit = |segment| {
+        let mut count = emitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        observer(BackendStreamEvent::Segment {
+            backend,
+            implementation,
+            segment_index: *count,
+            segment,
+        });
+        *count += 1;
+    };
+    let result = operation(Some(&emit));
+    if let Err(error) = &result {
+        let count = *emitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if count > 0 {
+            observer(BackendStreamEvent::Reset {
+                backend,
+                implementation,
+                discarded_segments: count,
+                reason: error.error_code(),
+            });
+        }
     }
+    result
+}
+
+fn replay_completed_segments(
+    result: &TranscriptionResult,
+    emit: Option<SegmentSink<'_>>,
+    token: Option<&CancellationToken>,
+) -> FwResult<()> {
+    let Some(emit) = emit else {
+        return Ok(());
+    };
+    crate::conformance::validate_segment_invariants(&result.segments)
+        .map_err(|error| FwError::ContractViolation(error.to_string()))?;
+    for segment in &result.segments {
+        if let Some(token) = token {
+            token.checkpoint()?;
+        }
+        emit(segment.clone());
+    }
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2208,6 +2310,9 @@ where
 {
     let started = Instant::now();
     let run_bridge = || -> FwResult<BackendExecution> {
+        if let Some(token) = token {
+            token.checkpoint()?;
+        }
         match bridge_runner(request, normalized_wav, work_dir, command_timeout, token) {
             Ok(result) => Ok(BackendExecution {
                 result,
@@ -2222,6 +2327,9 @@ where
     };
 
     let run_native = || -> FwResult<BackendExecution> {
+        if let Some(token) = token {
+            token.checkpoint()?;
+        }
         match native_runner(request, normalized_wav, work_dir, command_timeout, token) {
             Ok(result) => Ok(BackendExecution {
                 result,
@@ -2251,12 +2359,16 @@ where
                     "bridge backend unavailable in bridge-only mode; recovering with native backend"
                 );
                 let mut native_execution = run_native().map_err(|native_error| {
-                    FwError::BackendUnavailable(format!(
-                        "bridge `{}` failed: {}; native recovery failed: {}",
-                        kind.as_str(),
-                        bridge_error_msg,
+                    if backend_error_is_terminal(&native_error) {
                         native_error
-                    ))
+                    } else {
+                        FwError::BackendUnavailable(format!(
+                            "bridge `{}` failed: {}; native recovery failed: {}",
+                            kind.as_str(),
+                            bridge_error_msg,
+                            native_error
+                        ))
+                    }
                 })?;
                 native_execution.execution_mode = "bridge_only_native_recovery".to_owned();
                 native_execution.native_fallback_error = Some(bridge_error_msg);
@@ -2280,6 +2392,7 @@ where
             } else {
                 match run_native() {
                     Ok(result) => Ok(result),
+                    Err(error) if backend_error_is_terminal(&error) => Err(error),
                     Err(native_error) => {
                         let native_error_msg = native_error.to_string();
                         if !bridge_is_available {
@@ -2296,12 +2409,16 @@ where
                                 "native backend failed; falling back to bridge adapter"
                             );
                             let mut bridge_execution = run_bridge().map_err(|bridge_error| {
-                                FwError::BackendUnavailable(format!(
-                                    "native `{}` failed: {}; bridge fallback failed: {}",
-                                    kind.as_str(),
-                                    native_error_msg,
+                                if backend_error_is_terminal(&bridge_error) {
                                     bridge_error
-                                ))
+                                } else {
+                                    FwError::BackendUnavailable(format!(
+                                        "native `{}` failed: {}; bridge fallback failed: {}",
+                                        kind.as_str(),
+                                        native_error_msg,
+                                        bridge_error
+                                    ))
+                                }
                             })?;
                             bridge_execution.native_fallback_error = Some(native_error_msg);
                             Ok(bridge_execution)
@@ -5744,10 +5861,10 @@ mod tests {
         assert_eq!(engine.name(), "whisper.cpp-native");
         assert_eq!(engine.kind(), BackendKind::WhisperCpp);
         let caps = engine.capabilities();
-        // Constants: this engine never diarizes, and `run_streaming` replays a
-        // completed batch rather than delivering segments incrementally.
+        // Constants: this engine never diarizes, but it delivers accepted
+        // decode windows before the following window starts.
         assert!(!caps.supports_diarization);
-        assert!(!caps.supports_streaming);
+        assert!(caps.supports_streaming);
         // Probed: agree with the probe rather than pinning a machine-dependent
         // constant (a model may or may not be installed on the test host).
         let probe = super::whisper_cpp_native::capability_probe();
@@ -7232,6 +7349,155 @@ mod tests {
     // ── StreamingEngine trait tests ──
 
     use super::StreamingEngine;
+
+    fn backend_stream_result(text: &str) -> TranscriptionResult {
+        TranscriptionResult {
+            backend: BackendKind::WhisperCpp,
+            transcript: text.to_owned(),
+            language: Some("en".to_owned()),
+            segments: vec![TranscriptionSegment {
+                start_sec: Some(2.0),
+                end_sec: Some(3.0),
+                text: text.to_owned(),
+                speaker: None,
+                confidence: Some(0.8),
+            }],
+            acceleration: None,
+            diarization: None,
+            raw_output: serde_json::json!({}),
+            artifact_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn backend_stream_withdraws_failed_attempt_before_replacement_segments() {
+        use super::{BackendImplementation, BackendStreamEvent, observe_backend_attempt};
+        let events = StdMutex::new(Vec::new());
+        let observer = |event| events.lock().unwrap().push(event);
+        let failed = observe_backend_attempt(
+            BackendKind::WhisperCpp,
+            BackendImplementation::Native,
+            Some(&observer),
+            |emit| {
+                emit.unwrap()(backend_stream_result("first attempt").segments.remove(0));
+                assert_eq!(events.lock().unwrap().len(), 1, "preview must be immediate");
+                Err(crate::FwError::BackendUnavailable(
+                    "later window failed".to_owned(),
+                ))
+            },
+        );
+        assert!(failed.is_err());
+        let replacement = observe_backend_attempt(
+            BackendKind::WhisperCpp,
+            BackendImplementation::Bridge,
+            Some(&observer),
+            |emit| {
+                let result = backend_stream_result("replacement");
+                super::replay_completed_segments(&result, emit, None)?;
+                Ok(result)
+            },
+        )
+        .expect("replacement succeeds");
+        assert_eq!(replacement.transcript, "replacement");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            &events[0],
+            BackendStreamEvent::Segment {
+                implementation: BackendImplementation::Native,
+                segment_index: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[1],
+            BackendStreamEvent::Reset {
+                implementation: BackendImplementation::Native,
+                discarded_segments: 1,
+                reason: "FW-BACKEND-UNAVAILABLE",
+                ..
+            }
+        ));
+        assert!(matches!(&events[2], BackendStreamEvent::Segment {
+            implementation: BackendImplementation::Bridge, segment_index: 0, segment, ..
+        } if segment.text == "replacement"));
+    }
+
+    #[test]
+    fn backend_stream_batch_replay_rejects_invalid_result_before_publishing() {
+        let events = StdMutex::new(Vec::new());
+        let observer = |event| events.lock().unwrap().push(event);
+        let result = super::observe_backend_attempt(
+            BackendKind::WhisperCpp,
+            super::BackendImplementation::Bridge,
+            Some(&observer),
+            |emit| {
+                let mut result = backend_stream_result("invalid timeline");
+                result.segments[0].end_sec = Some(1.0);
+                super::replay_completed_segments(&result, emit, None)?;
+                Ok(result)
+            },
+        );
+        assert!(matches!(result, Err(crate::FwError::ContractViolation(_))));
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn backend_stream_unobserved_execution_does_not_allocate_or_replay_previews() {
+        let result = super::observe_backend_attempt(
+            BackendKind::WhisperCpp,
+            super::BackendImplementation::Native,
+            None,
+            |emit| {
+                assert!(emit.is_none());
+                Ok(backend_stream_result("batch transcript"))
+            },
+        )
+        .expect("batch succeeds");
+        assert_eq!(result.transcript, "batch transcript");
+    }
+
+    #[test]
+    fn backend_stream_terminal_errors_never_start_a_fallback() {
+        let _guard = ROUTER_STATE_TEST_MUTEX
+            .lock()
+            .expect("router state test lock");
+        let request = test_request(false);
+        let failures: [fn() -> crate::FwError; 3] = [
+            || crate::FwError::Cancelled("consumer stopped".to_owned()),
+            || crate::FwError::StageTimeout {
+                stage: "backend".to_owned(),
+                budget_ms: 1,
+            },
+            || crate::FwError::ContractViolation("invalid producer timeline".to_owned()),
+        ];
+        for failure in failures {
+            let expected_code = failure().error_code();
+            let bridge_called = std::sync::atomic::AtomicBool::new(false);
+            let result = super::run_backend_with_mode_and_runners(
+                BackendKind::WhisperCpp,
+                &request,
+                Path::new("unused.wav"),
+                Path::new("unused-workdir"),
+                Duration::from_secs(1),
+                None,
+                super::NativeExecutionMode::NativePreferred,
+                NativeEngineRolloutStage::Primary,
+                true,
+                true,
+                true,
+                |_, _, _, _, _| {
+                    bridge_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(crate::FwError::BackendUnavailable(
+                        "fallback must not run".to_owned(),
+                    ))
+                },
+                |_, _, _, _, _| Err(failure()),
+            );
+            assert_eq!(result.unwrap_err().error_code(), expected_code);
+            assert!(!bridge_called.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
 
     /// A mock engine that returns a fixed set of segments, used to test the
     /// `StreamingEngine` default implementation without requiring any
