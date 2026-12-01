@@ -60,8 +60,11 @@ jobs:
             word_commits_survive_a_nonzero_opening_timestamp \
             compiled_vocabulary_ custom_vocabulary_ \
             vocabulary_prefill_uses_sot silent_sot_blocks_vocabulary \
+            native_streaming_ backend_stream_ \
             runtime_context_tests:: \
             storage::tests::runtime_context_storage_executes_sql_without_regranting_caller_caps
+          cargo test --locked --test cli_integration "${features[@]}" -- \
+            robot_backend_previews_persist_in_stream_order_without_changing_the_final_result --exact
 
   host-live-abi:
     name: Stable live C ABI with tiny.en

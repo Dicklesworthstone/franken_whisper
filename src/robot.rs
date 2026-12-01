@@ -2781,6 +2781,27 @@ pub fn robot_schema_value() -> serde_json::Value {
                     ],
                     "replay_rule": "persisted stage event order must match streamed stage event order",
                 },
+                "backend_transcript_stream": {
+                    "enabled_by": "transcribe_with_stream and ordinary robot run; speculative mode retains its separate protocol",
+                    "stage": "backend",
+                    "partial_code": "transcript.partial",
+                    "partial_payload_required": [
+                        "event", "schema_version", "run_id", "seq", "ts", "text",
+                        "start_sec", "end_sec", "confidence", "speaker", "attempt",
+                        "segment_index", "backend", "implementation", "provisional"
+                    ],
+                    "delivery": "native whisper_cpp emits completed decode windows; other adapters replay completed backend output",
+                    "identity": "payload run_id, seq, and ts equal the outer stage envelope",
+                    "attempt": "zero-based; advances after a transcript.reset",
+                    "segment_index": "zero-based and contiguous within each attempt",
+                    "reset_code": "transcript.reset",
+                    "reset_payload_required": [
+                        "event", "schema_version", "run_id", "seq", "ts", "attempt",
+                        "backend", "implementation", "discarded_segments", "reason"
+                    ],
+                    "reset_rule": "discard all previews for the named attempt before accepting any replacement attempt",
+                    "authority": "previews precede postprocessing; run_complete replaces them with the final transcript and segments; run_error never commits previews",
+                },
                 "example": json!({
                     "event": "stage",
                     "schema_version": ROBOT_SCHEMA_VERSION,

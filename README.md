@@ -1095,7 +1095,15 @@ franken_whisper deliberately downloads with the forgiving `bestaudio/best` forma
 
 ## Real-Time Streaming (`fw robot listen`)
 
-`fw robot listen` is **true live streaming**: speak into a microphone (or pipe raw PCM / replay a WAV) and act on transcript events while the speaker is still talking. It is a separate driver from batch `robot run`, not a flag on it: batch robot mode streams sequenced *stage* events, but those events are buffered per stage and only reach stdout when each stage completes — time-to-first-text equals full-file latency. The live driver calls the native engine directly in a bounded rolling-buffer loop (capture → resample → VAD → step decode → emission policy → NDJSON), bypassing the 10-stage pipeline whose path-typed stages and fixed wall-clock budgets are structurally wrong for an unbounded session.
+`fw robot listen` is **true live streaming**: speak into a microphone (or pipe raw PCM / replay a WAV) and act on transcript events while the speaker is still talking. It calls the native engine directly in a bounded rolling-buffer loop (capture → resample → VAD → step decode → emission policy → NDJSON), with utterance boundaries and fast/quality model lanes designed for an unbounded session.
+
+For an existing recording, ordinary `fw robot run` also delivers text during
+native whisper.cpp inference: each completed decode window produces a sequenced
+`stage` event with `code: "transcript.partial"`. It uses the normal file pipeline
+and one model, with no `--speculative` flag required. The final `run_complete`
+contains the authoritative transcript after alignment and speaker processing.
+External backends that only return a completed batch deliver previews after that
+batch finishes. See the robot interface below for the preview and retry contract.
 
 ### Quickstart
 
@@ -1570,7 +1578,7 @@ study evidence.
 Agent-first interface with structured NDJSON output and a stable schema contract.
 
 ```bash
-# streaming transcription with stage events
+# file transcription with stage events and native decoded-window previews
 franken_whisper robot run [TRANSCRIBE_OPTIONS]
 
 # live microphone / pipe streaming (see "Real-Time Streaming" section)
@@ -1626,6 +1634,27 @@ franken_whisper robot routing-history [--run-id <ID>] [--limit 20]
 decode window without emitting a transcript; the same drop is recorded in
 `result.raw_output.dropped_windows` and in the run's `warnings`, so a content
 gap is never stderr-only.
+
+**File transcript previews.** Ordinary `robot run` emits native whisper.cpp
+segments as decode windows finish. Select the existing stage envelope and read
+the payload text:
+
+```bash
+fw robot run --input recording.wav --backend whisper-cpp \
+  | jq -r 'select(.event == "stage" and .stage == "backend" and .code == "transcript.partial") | .payload.text'
+```
+
+Each preview payload includes `text`, `start_sec`, `end_sec`, `confidence`,
+`speaker`, zero-based `attempt` and `segment_index`, `backend`, `implementation`,
+and `provisional: true`. Its `run_id`, `seq`, and `ts` match the outer stage event.
+The timestamp includes any requested input offset. If an emitting backend
+attempt fails, a `transcript.reset` stage event identifies its `attempt`,
+`discarded_segments`, and `reason` (`FW-*` error code) before a fallback attempt
+can emit text. A display should clear that attempt's previews; append-only text
+filters such as the example above are for monitoring, not a final transcript.
+Use `run_complete` for the final postprocessed text and speaker assignments.
+These events do not imply speculative decoding, and the plain `transcribe`
+command keeps its final-result output.
 
 **Health Report.** `robot health` probes every subsystem and returns a structured diagnostic:
 

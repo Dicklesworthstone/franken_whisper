@@ -20,12 +20,48 @@ Every native engine must implement the `Engine` trait (`src/backend/mod.rs`):
 
 ### 1.1 StreamingEngine (optional)
 
-Native engines that support incremental segment delivery should also implement `StreamingEngine`. This is required for whisper.cpp replacement (the bridge adapter already supports streaming). Implementations must:
+Native engines that support incremental segment delivery implement `StreamingEngine`.
+The native whisper.cpp adapter delivers completed decode windows while later
+windows are still being processed. The external whisper.cpp adapter implements
+the same callback interface by replaying its completed batch result; its callback
+interface alone does not establish incremental inference. Implementations must:
 
 - Deliver segments in monotonic timestamp order.
 - Never deliver a segment that later changes (no retraction).
 - Call `on_segment` for each segment before `run_streaming` returns the final result.
 - The final `TranscriptionResult` must contain the union of all streamed segments.
+
+The native callback runs on the decode thread after timestamp and requested word
+projection. Timestamps include `--offset-ms`. A subtitle group that could still
+grow across a window boundary is held until it is complete. A transcript-cache
+hit replays the cached segments exactly once; an uncached run must not replay its
+already delivered segments at completion. Callback cancellation and projection
+errors stop decoding before another window is accepted.
+
+#### Pipeline previews
+
+`FrankenWhisperEngine::transcribe_with_stream` and ordinary `fw robot run`
+forward backend callbacks through the existing sequenced stage-event channel.
+They emit `event: "stage"`, `stage: "backend"`, `code: "transcript.partial"`.
+The payload contains `text`, `start_sec`, `end_sec`, `confidence`, and `speaker`,
+plus zero-based `attempt` and `segment_index`, `backend`, `implementation`, and
+`provisional: true`. Payload `run_id`, `seq`, and `ts` match the outer envelope.
+Native whisper.cpp emits these previews between decode windows; adapters without
+incremental inference emit them after their batch result is available.
+
+A failed attempt that emitted previews publishes `transcript.reset` before a
+fallback can publish another attempt. Its payload identifies the discarded
+`attempt`, `backend`, `implementation`, `discarded_segments`, and the stable
+`FW-*` error code in `reason`. Consumers clear that attempt's preview before
+accepting the next attempt. Successful previews are still provisional: later
+alignment, punctuation, confidence normalization, and diarization stages may
+change the final presentation. `run_complete` is the sole final transcript
+authority, and `run_error` must never be interpreted as successful completion.
+
+The plain `transcribe` API does not request or retain these previews. Successful
+streaming runs persist them with their original event order and final report.
+This uses one model and does not enable the separate `--speculative` fast/quality
+pipeline or the `robot listen` microphone lifecycle.
 
 ### 1.2 Naming Convention
 
