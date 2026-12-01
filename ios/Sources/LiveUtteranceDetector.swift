@@ -55,6 +55,14 @@ struct LiveEndpointQueue {
         return true
     }
 
+    /// After a fast-model failure, keep the identities and exact prefix
+    /// offsets of every closed phrase in their original capture order.
+    mutating func drainAfterFailure(of current: Entry) -> [Entry] {
+        let closed = [current] + phrases
+        self = LiveEndpointQueue()
+        return closed
+    }
+
     mutating func popFirst() -> Entry? {
         guard !phrases.isEmpty else { return nil }
         let entry = phrases.removeFirst()

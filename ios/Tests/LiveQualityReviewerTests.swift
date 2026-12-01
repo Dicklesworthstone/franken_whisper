@@ -33,6 +33,23 @@ final class LiveQualityReviewerTests: XCTestCase {
         XCTAssertTrue(reviewer.reserve(id: 2, sessionID: "next", pcm: [5]))
     }
 
+    func testFastEndpointFailureReturnsOnlyClosedPhrasesInCaptureOrder() throws {
+        var queue = LiveEndpointQueue()
+        XCTAssertTrue(queue.admit([1, 2, 3], committedSamples: 1, utteranceID: 4,
+                                  firstCommittedCharacter: 12))
+        let failed = try XCTUnwrap(queue.popFirst())
+        XCTAssertTrue(queue.admit([4], committedSamples: 0, utteranceID: 5))
+        XCTAssertTrue(queue.admit([5, 6], committedSamples: 0, utteranceID: 6,
+                                  qualitySkipReason: "The quality review queue was full."))
+        let closed = queue.drainAfterFailure(of: failed)
+        XCTAssertEqual(closed.map(\.utteranceID), [4, 5, 6])
+        XCTAssertEqual(closed.map(\.firstCommittedCharacter), [12, nil, nil])
+        XCTAssertEqual(closed[0].pcm, [2, 3])
+        XCTAssertNotNil(closed[2].qualitySkipReason)
+        XCTAssertEqual(queue.sampleCount, 0)
+        XCTAssertTrue(queue.isEmpty)
+    }
+
     func testCancellationDiscardsQueuedJobsAndFencesALateSuccess() async throws {
         let reviewer = LiveQualityReviewer(maxPhrases: 2, maxSamples: 6)
         let started = expectation(description: "native decode entered")

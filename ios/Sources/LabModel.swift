@@ -1080,8 +1080,16 @@ final class LabModel {
         publishLiveSnapshot(state: .failed, message: message)
     }
 
-    private func failLiveDictation(_ message: String) {
-        interruptQualityReviews(reason: "Dictation ended before review finished.")
+    private func failLiveDictation(
+        _ message: String, reviewClosedPhrases: [LiveEndpointQueue.Entry] = []
+    ) {
+        if reviewClosedPhrases.isEmpty {
+            interruptQualityReviews(reason: "Dictation ended before review finished.")
+        } else {
+            // Give already-admitted, closed audio time to finish after the mic stops.
+            beginLiveFinishBackgroundTask()
+            liveTranscriptIncomplete = true
+        }
         keyboardStartPending = false
         liveCaptureTask?.cancel()
         liveCaptureTask = nil
@@ -1103,6 +1111,12 @@ final class LabModel {
         // keyboard that missed the last commit can recover its suffix.
         liveDictationState = .failed(message)
         publishLiveSnapshot(state: .failed, message: message)
+        for entry in reviewClosedPhrases {
+            let start = entry.firstCommittedCharacter ?? liveDictationText.count
+            submitQualityReview(
+                id: entry.utteranceID, start: min(start, liveDictationText.count),
+                skipReason: entry.qualitySkipReason, language: language == "auto" ? nil : language)
+        }
         endLiveFinishBackgroundTask()
     }
 
@@ -1546,7 +1560,14 @@ final class LabModel {
                 self.livePolicyHoldingBack = false
             } catch {
                 guard self.acceptsLiveEndpoint(for: sessionID) else { return }
-                self.failLiveDictation("Local dictation stopped: \(error.localizedDescription). Review the saved text and repeat any missing words.")
+                if (error as? EngineError)?.isCancellation == true || error is CancellationError {
+                    self.failLiveDictation("Local dictation was cancelled. Review the saved text.")
+                } else {
+                    let closed = self.liveQueue.drainAfterFailure(of: entry)
+                    self.failLiveDictation(
+                        "Fast dictation stopped. Check Phrase review for completed phrases and repeat any missing words from the end of the recording.",
+                        reviewClosedPhrases: closed)
+                }
             }
         }
     }

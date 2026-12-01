@@ -116,7 +116,8 @@ fast text can reach the host app while the review is pending. On a cold
 keyboard start, the first closed phrase can load an already verified
 large-v3-turbo model in the background. An unavailable model, a full review
 queue or an interrupted pass leaves the original available and shows the
-review status.
+review status. If the fast decoder fails, capture stops and any already closed
+phrases with retained audio can still be recovered from the quality pass.
 
 You can copy either version. To replace an inserted phrase, select its exact
 original in the host field, tap **Refresh** in the review panel and choose
