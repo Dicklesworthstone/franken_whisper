@@ -1143,6 +1143,11 @@ struct LabView: View {
 
     private func resultView(_ result: Transcription) -> some View {
         VStack(alignment: .leading, spacing: 12) {
+            if !result.segments.isEmpty {
+                TranscriptReaderButton(title: model.exportContext.sourceName) {
+                    TranscriptExport.text(from: result, context: model.exportContext)
+                }
+            }
             if result.segments.isEmpty {
                 StatusLine(
                     kind: .warn,

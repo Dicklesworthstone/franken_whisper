@@ -101,10 +101,11 @@ struct TranscriptHistoryLibrary: View {
     }
 
     private func historyCard(_ entry: TranscriptHistoryEntry) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let text = history.text(for: entry)
+        return VStack(alignment: .leading, spacing: 10) {
             historyHeader(entry)
-            historyPreview(entry)
-            historyActions(entry)
+            historyPreview(text)
+            historyActions(entry, text: text)
             Text(entrySummary(entry))
                 .font(.system(size: Lab.typeSize(9), design: .monospaced))
                 .foregroundStyle(Lab.textSecondary)
@@ -135,9 +136,9 @@ struct TranscriptHistoryLibrary: View {
     }
 
     @ViewBuilder
-    private func historyPreview(_ entry: TranscriptHistoryEntry) -> some View {
-        if let preview = history.text(for: entry) {
-            Text(preview)
+    private func historyPreview(_ text: String?) -> some View {
+        if let text {
+            Text(verbatim: String(text.prefix(600)))
                 .font(.system(size: Lab.typeSize(11), design: .monospaced))
                 .foregroundStyle(Lab.textPrimary)
                 .lineLimit(5)
@@ -148,21 +149,25 @@ struct TranscriptHistoryLibrary: View {
         }
     }
 
-    private func historyActions(_ entry: TranscriptHistoryEntry) -> some View {
+    @ViewBuilder private func historyActions(_ entry: TranscriptHistoryEntry, text: String?) -> some View {
+        if let text {
+            TranscriptReaderButton(title: entry.sourceName) { text }
+        }
         HStack(spacing: 8) {
             if let url = history.fileURL(for: entry) {
                 ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
                     .buttonStyle(GhostButtonStyle())
             }
             Button {
-                UIPasteboard.general.string = history.text(for: entry)
+                guard let text else { return }
+                UIPasteboard.general.string = text
                 copiedID = entry.id
             } label: {
                 Label(copiedID == entry.id ? "Copied" : "Copy",
                       systemImage: copiedID == entry.id ? "checkmark" : "doc.on.doc")
             }
             .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
-            .disabled(history.text(for: entry) == nil)
+            .disabled(text == nil)
             Spacer()
             Button(role: .destructive) { history.delete(entry) } label: {
                 Image(systemName: "trash")
@@ -177,5 +182,57 @@ struct TranscriptHistoryLibrary: View {
          String(format: "%.1fs audio", entry.audioSeconds),
          String(format: "%.1fs processing", entry.processingSeconds)]
             .joined(separator: " · ")
+    }
+}
+
+struct TranscriptReaderButton: View {
+    let title: String
+    let transcript: () -> String
+    @State private var isReading = false
+
+    var body: some View {
+        Button { isReading = true } label: {
+            Label("Read and find", systemImage: "doc.text.magnifyingglass")
+        }
+        .buttonStyle(GhostButtonStyle())
+        .accessibilityLabel("Read and search transcript")
+        .sheet(isPresented: $isReading) {
+            TranscriptReader(title: title, text: transcript())
+        }
+    }
+}
+
+private struct TranscriptReader: UIViewControllerRepresentable {
+    let title: String
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    func makeUIViewController(context: Context) -> UINavigationController {
+        let content = UITextView()
+        content.isEditable = false
+        content.isSelectable = true
+        content.isFindInteractionEnabled = true
+        content.font = .preferredFont(forTextStyle: .body)
+        content.adjustsFontForContentSizeCategory = true
+        content.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        content.text = text
+        content.accessibilityIdentifier = "transcript-reader-text"
+
+        let reader = UIViewController()
+        reader.title = title
+        reader.view = content
+        reader.navigationItem.leftBarButtonItem = UIBarButtonItem(
+            systemItem: .search,
+            primaryAction: UIAction { [weak content] _ in
+                content?.findInteraction?.presentFindNavigator(showingReplace: false)
+            })
+        reader.navigationItem.rightBarButtonItem = UIBarButtonItem(
+            systemItem: .done, primaryAction: UIAction { _ in dismiss() })
+        return UINavigationController(rootViewController: reader)
+    }
+
+    func updateUIViewController(_ controller: UINavigationController, context: Context) {
+        // The sheet reads one completed result. Preserve the selection and
+        // current find match across parent view updates.
     }
 }
