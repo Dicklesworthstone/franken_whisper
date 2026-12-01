@@ -59,7 +59,11 @@ struct DictationQualityReviewList: View {
                 .font(.caption)
                 .disabled(text.isEmpty)
             }
-            Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+            if text.isEmpty {
+                Text("No words from the fast model.").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

@@ -102,10 +102,10 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertFalse(queue.admit([8], committedSamples: 0))
         XCTAssertEqual(queue.count, 8)
         XCTAssertTrue(queue.needsCapturePause)
-        XCTAssertEqual(queue.popFirst(), [0])
+        XCTAssertEqual(queue.popFirst()?.pcm, [0])
         XCTAssertFalse(queue.needsCapturePause)
         XCTAssertTrue(queue.admit([8], committedSamples: 0))
-        for index in 1...8 { XCTAssertEqual(queue.popFirst(), [Float(index)]) }
+        for index in 1...8 { XCTAssertEqual(queue.popFirst()?.pcm, [Float(index)]) }
         XCTAssertNil(queue.popFirst())
         XCTAssertEqual(queue.sampleCount, 0)
     }
@@ -117,7 +117,7 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertFalse(queue.admit([1], committedSamples: 0))
         XCTAssertEqual(queue.count, 3)
         XCTAssertEqual(queue.sampleCount, 60 * 16_000)
-        XCTAssertEqual(queue.popFirst()?.count, block.count)
+        XCTAssertEqual(queue.popFirst()?.pcm.count, block.count)
         XCTAssertTrue(queue.admit([1], committedSamples: 0))
         XCTAssertEqual(queue.sampleCount, 40 * 16_000 + 1)
     }

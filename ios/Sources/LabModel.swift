@@ -356,6 +356,11 @@ final class LabModel {
     var livePolicyHoldingBack = false
     var liveIsPreviewDecoding = false
     var liveQueuedUtterances = 0
+    private let qualityReviewer = LiveQualityReviewer()
+    private(set) var liveQualityHistory: DictationQualityHistory?
+    private(set) var previousQualityHistory: DictationQualityHistory?
+    private var activeLiveFirstCharacter: Int?
+    private var qualityPausedForPressure = false
     private var liveDetector = LiveUtteranceDetector()
     private var liveCaptureTask: Task<Void, Never>?
     private var liveDecodeTask: Task<Void, Never>?
@@ -876,6 +881,8 @@ final class LabModel {
 
     /// Frees ~1.5 GB when the system is under pressure and no run is active.
     func unloadEngineForMemoryPressure() {
+        qualityPausedForPressure = true
+        interruptQualityReviews(reason: "Review stopped to release memory.")
         guard !isBusy, !recorder.isRecording else { return }
         generation += 1
         liveEngineGeneration += 1
@@ -897,6 +904,7 @@ final class LabModel {
     /// automatic now.
     func clearModels() {
         guard !isBusy else { return }
+        interruptQualityReviews(reason: "Review stopped when models were cleared.")
         generation += 1
         liveEngineGeneration += 1
         let gen = generation
@@ -1071,6 +1079,7 @@ final class LabModel {
     }
 
     private func failLiveDictation(_ message: String) {
+        interruptQualityReviews(reason: "Dictation ended before review finished.")
         keyboardStartPending = false
         liveCaptureTask?.cancel()
         liveCaptureTask = nil
@@ -1247,6 +1256,7 @@ final class LabModel {
         case .idle, .listening, .finishing, .failed:
             return
         }
+        qualityPausedForPressure = false
         liveDetector.reset()
         _ = recorder.takeAvailable() // discard standby audio captured before the tap
         liveQueue = LiveEndpointQueue()
@@ -1255,7 +1265,8 @@ final class LabModel {
         // Keep the last nonempty result available for deliberate recovery.
         if let previous = PreviousDictation(
             sessionID: liveSessionID, text: liveDictationText,
-            incompleteTranscript: liveTranscriptIncomplete) {
+            incompleteTranscript: liveTranscriptIncomplete,
+            retainEmpty: liveQualityHistory?.reviews.isEmpty == false) {
             DictationBridge.writePrevious(previous)
             previousLiveDictation = previous
         }
@@ -1270,7 +1281,12 @@ final class LabModel {
         activeLiveCommittedSamples = 0
         activeLiveLastScheduledSamples = 0
         liveQueuedUtterances = 0
+        // A quick new Start can finish reviewing the retained previous text.
+        // Discard work older than that before reserving the new session's PCM.
+        qualityReviewer.cancel(retaining: previousLiveDictation?.sessionID)
         liveSessionID = UUID().uuidString
+        DictationQualityStore.begin(sessionID: liveSessionID, previousSessionID: previousLiveDictation?.sessionID)
+        refreshQualityHistories()
         liveRevision = 0
         liveStopRequested = false
         liveMeterLevel = 0
@@ -1340,8 +1356,11 @@ final class LabModel {
 
     func clearLiveDictationText() {
         guard !isLiveDictationActive else { return }
+        interruptQualityReviews(reason: "Dictation was cleared.")
+        DictationQualityStore.clear()
         DictationBridge.writePrevious(nil)
         previousLiveDictation = nil
+        refreshQualityHistories()
         liveTranscriptIncomplete = false
         liveDictationText = ""
         liveLastPhrase = ""
@@ -1373,6 +1392,7 @@ final class LabModel {
     private func beginLiveUtteranceTracking() {
         liveUtteranceCounter += 1
         activeLiveUtteranceID = liveUtteranceCounter
+        activeLiveFirstCharacter = nil
         activeLiveCommittedSamples = 0
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
@@ -1381,7 +1401,32 @@ final class LabModel {
 
     @discardableResult
     private func enqueueLiveUtterance(_ pcm: [Float]) -> Bool {
-        let admitted = liveQueue.admit(pcm, committedSamples: activeLiveCommittedSamples)
+        // A large capture callback can close multiple phrases before another
+        // preview is scheduled. Give each closed phrase its own identity.
+        if activeLiveUtteranceID == nil { beginLiveUtteranceTracking() }
+        let id = liveUtteranceCounter
+        let first = activeLiveFirstCharacter
+        let skipReason: String?
+        if qualityPausedForPressure || !Self.usesFastLiveModel || engineState != .ready {
+            skipReason = "The separate quality model was unavailable."
+        } else if !qualityReviewer.reserve(id: id, sessionID: liveSessionID, pcm: pcm) {
+            skipReason = "The quality review queue was full."
+        } else {
+            skipReason = nil
+        }
+        let admitted = liveQueue.admit(
+            pcm, committedSamples: activeLiveCommittedSamples, utteranceID: id,
+            firstCommittedCharacter: first, qualitySkipReason: skipReason)
+        if !admitted {
+            qualityReviewer.releaseReservation(id)
+        } else if activeLiveCommittedSamples >= pcm.count {
+            // The preview already emitted the entire phrase. It still needs
+            // one review of the full audio, with no empty endpoint decode.
+            submitQualityReview(
+                id: id, start: first ?? liveDictationText.count, skipReason: skipReason,
+                language: language == "auto" ? nil : language)
+        }
+        activeLiveFirstCharacter = nil
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
         activeLiveLastScheduledSamples = 0
@@ -1462,7 +1507,8 @@ final class LabModel {
     }
 
     private func processNextLiveUtterance() {
-        guard liveDecodeTask == nil, let pcm = liveQueue.popFirst() else { return }
+        guard liveDecodeTask == nil, let entry = liveQueue.popFirst() else { return }
+        let pcm = entry.pcm
         let sessionID = liveSessionID
         liveQueuedUtterances = liveQueue.count + 1
         let language = self.language == "auto" ? nil : self.language
@@ -1484,7 +1530,13 @@ final class LabModel {
                 inferenceEngine.resetCancel()
                 let decision = try await inferenceEngine.liveDecode(pcm: pcm, options: options)
                 guard self.acceptsLiveEndpoint(for: sessionID) else { return }
+                // Earlier queued phrases have now published, so the offset
+                // is authoritative even when this phrase had no live preview.
+                let start = entry.firstCommittedCharacter ?? self.nextLiveWordOffset
                 self.applyLiveDecision(decision, baseSample: 0, sliceSamples: pcm.count)
+                self.submitQualityReview(
+                    id: entry.utteranceID, start: min(start, self.liveDictationText.count),
+                    skipReason: entry.qualitySkipReason, language: decision.language ?? language)
                 self.livePartialText = ""
                 self.livePolicyHoldingBack = false
             } catch {
@@ -1513,6 +1565,9 @@ final class LabModel {
         guard !commit.isEmpty || decision.hasFinalGap else { return }
         if decision.hasFinalGap { liveTranscriptIncomplete = true }
         if !commit.isEmpty {
+            if !decision.endOfUtterance && activeLiveFirstCharacter == nil {
+                activeLiveFirstCharacter = nextLiveWordOffset
+            }
             let separator = liveDictationText.isEmpty ? "" : " "
             liveDictationText += separator + commit
             liveLastPhrase = commit
@@ -1521,6 +1576,79 @@ final class LabModel {
         }
         let state: DictationSnapshot.State = liveStopRequested ? .finishing : .listening
         publishLiveSnapshot(state: state, message: nil)
+    }
+
+    private var nextLiveWordOffset: Int {
+        liveDictationText.count + (liveDictationText.isEmpty ? 0 : 1)
+    }
+
+    private func refreshQualityHistories() {
+        liveQualityHistory = DictationQualityStore.read(sessionID: liveSessionID)
+        previousQualityHistory = previousLiveDictation.flatMap {
+            DictationQualityStore.read(sessionID: $0.sessionID)
+        }
+    }
+
+    @discardableResult
+    private func interruptQualityReviews(reason: String) -> Task<Void, Never>? {
+        let draining = qualityReviewer.cancel()
+        DictationQualityStore.interruptPending(reason: reason)
+        refreshQualityHistories()
+        return draining
+    }
+
+    private func submitQualityReview(id: Int, start: Int, skipReason: String?, language: String?) {
+        let sessionID = liveSessionID
+        let original = String(liveDictationText.dropFirst(start))
+        func unreviewed(_ reason: String) -> DictationQualityReview {
+            .unreviewed(sessionID: sessionID, utteranceID: id, startCharacter: start,
+                        original: original, reason: reason)
+        }
+
+        if let skipReason {
+            DictationQualityStore.record(unreviewed(skipReason))
+            refreshQualityHistories()
+            return
+        }
+
+        guard DictationQualityStore.record(.pending(
+            sessionID: sessionID, utteranceID: id, startCharacter: start, original: original))
+        else {
+            qualityReviewer.releaseReservation(id)
+            refreshQualityHistories()
+            return
+        }
+        let qualityURL = store.url(for: ModelManifest.whisper)
+        let fastURL = store.url(for: ModelManifest.tiny)
+        let queued = qualityReviewer.enqueue(id: id) { [engine, liveEngine] pcm, token in
+            guard !token.isCancelled, qualityURL.standardizedFileURL != fastURL.standardizedFileURL,
+                  await liveEngine.hasLoadedModel(at: fastURL),
+                  await engine.hasLoadedModel(at: qualityURL), !token.isCancelled
+            else { throw EngineError.invalid("The distinct live and quality models were unavailable.") }
+            let options = LiveDecodeOptions(
+                language: language, endOfUtterance: true, nThreads: 1)
+            return try await engine.liveDecode(pcm: pcm, options: options, cancellation: token)
+        } finish: { [weak self] result in
+            let review: DictationQualityReview
+            switch result {
+            case .success(let decision) where decision.endOfUtterance && !decision.hasFinalGap:
+                review = .reviewed(
+                    sessionID: sessionID, utteranceID: id, startCharacter: start, original: original,
+                    candidate: decision.commitText.trimmingCharacters(in: .whitespacesAndNewlines),
+                    confidence: decision.commitConfidence)
+            case .success:
+                review = unreviewed("The quality pass did not transcribe the entire phrase.")
+            case .failure:
+                review = unreviewed("The quality decode could not finish.")
+            }
+            DictationQualityStore.record(review)
+            self?.refreshQualityHistories()
+            if self?.liveDictationState != .finishing { self?.endLiveFinishBackgroundTask() }
+        }
+        if !queued {
+            DictationQualityStore.record(unreviewed("Review audio was released before the endpoint finished."))
+        }
+        refreshQualityHistories()
     }
 
     private func finishLiveDictationIfReady() {
@@ -1601,12 +1729,18 @@ final class LabModel {
         liveFinishBackgroundTask = UIApplication.shared.beginBackgroundTask(
             withName: "Finish local dictation"
         ) { [weak self] in
-            Task { @MainActor in self?.endLiveFinishBackgroundTask() }
+            Task { @MainActor in
+                self?.interruptQualityReviews(reason: "Background processing time expired.")
+                self?.endLiveFinishBackgroundTask(force: true)
+            }
         }
     }
 
-    private func endLiveFinishBackgroundTask() {
-        guard liveFinishBackgroundTask != .invalid else { return }
+    private func endLiveFinishBackgroundTask(force: Bool = false) {
+        // Fast completion can publish immediately while its existing background
+        // grant covers the last review. The OS expiration callback cancels it.
+        guard liveFinishBackgroundTask != .invalid,
+              force || !qualityReviewer.hasPendingWork else { return }
         UIApplication.shared.endBackgroundTask(liveFinishBackgroundTask)
         liveFinishBackgroundTask = .invalid
     }
@@ -1772,6 +1906,7 @@ final class LabModel {
 
     func transcribe() {
         guard engineState == .ready, input != .none, !isBusy else { return }
+        let drainingQuality = interruptQualityReviews(reason: "Review yielded to batch transcription.")
         generation += 1
         let gen = generation
         liveSegments = []
@@ -1787,7 +1922,6 @@ final class LabModel {
         runStarted = Date()
         runState = .staging
         UIApplication.shared.isIdleTimerDisabled = true
-        installHooks(gen: gen, forLoad: false)
 
         let input = self.input
         // Names feed Whisper's decoding prompt (the CLI's --prompt) so names
@@ -1808,7 +1942,11 @@ final class LabModel {
             beamSize: decodeMode.beamSize)
         let denoise = self.denoise && denoiserLoaded
 
+        engine.resetCancel()
         runTask = Task { [engine] in
+            // Hooks are process-wide. Finish the cancelled review before
+            // subscribing to batch progress so its final windows cannot leak.
+            await drainingQuality?.value
             defer {
                 Task { @MainActor in
                     self.runTask = nil
@@ -1816,7 +1954,7 @@ final class LabModel {
                 }
             }
             do {
-                engine.resetCancel()
+                self.installHooks(gen: gen, forLoad: false)
                 let stage: StageInfo
                 switch input {
                 case .recording(let pcm):

@@ -662,6 +662,12 @@ struct LabView: View {
                     .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
                 }
 
+                if let history = model.liveQualityHistory, !history.reviews.isEmpty || history.omittedCount > 0 {
+                    DisclosureGroup("Phrase review") {
+                        DictationQualityReviewList(history: history)
+                    }
+                }
+
                 if let previous = model.previousLiveDictation {
                     DisclosureGroup("Previous dictation") {
                         VStack(alignment: .leading, spacing: 8) {
@@ -670,6 +676,9 @@ struct LabView: View {
                             }
                             Text(previous.text)
                                 .textSelection(.enabled)
+                            if let history = model.previousQualityHistory, !history.reviews.isEmpty || history.omittedCount > 0 {
+                                DictationQualityReviewList(history: history)
+                            }
                             Button {
                                 UIPasteboard.general.setItems(
                                     [[UTType.plainText.identifier: previous.text]], options: [.localOnly: true])
@@ -677,6 +686,7 @@ struct LabView: View {
                                 Label("Copy previous dictation", systemImage: "doc.on.doc")
                             }
                             .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
+                            .disabled(previous.text.isEmpty)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }

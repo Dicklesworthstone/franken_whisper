@@ -526,7 +526,7 @@ final class KeyboardViewController: UIInputViewController {
             })
             actions.append(UIAction(title: "Copy previous dictation") { _ in
                 guard DictationBridge.read().previousSessionID == id,
-                      let previous = DictationBridge.readPrevious(sessionID: id) else { return }
+                      let previous = DictationBridge.readPrevious(sessionID: id), !previous.text.isEmpty else { return }
                 UIPasteboard.general.setItems(
                     [[UTType.plainText.identifier: previous.text]], options: [.localOnly: true])
             })

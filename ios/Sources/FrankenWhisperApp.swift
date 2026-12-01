@@ -37,6 +37,7 @@ struct FrankenWhisperApp: App {
         // prior launch merely because the App Group defaults are persistent.
         DictationBridge.writePrevious(nil)
         DictationBridge.write(.empty)
+        DictationQualityStore.clear()
     }
 
     var body: some Scene {

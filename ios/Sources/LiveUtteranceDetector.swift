@@ -22,7 +22,13 @@ struct LiveCaptureWatchdog {
 struct LiveEndpointQueue {
     private static let maxPhrases = 8
     private static let maxSamples = 60 * 16_000
-    private var phrases: [[Float]] = []
+    struct Entry {
+        let pcm: [Float]
+        let utteranceID: Int
+        let firstCommittedCharacter: Int?
+        let qualitySkipReason: String?
+    }
+    private var phrases: [Entry] = []
     private(set) var sampleCount = 0
     var count: Int { phrases.count }
     var isEmpty: Bool { phrases.isEmpty }
@@ -34,21 +40,26 @@ struct LiveEndpointQueue {
     }
 
     /// A refusal leaves the entire admitted FIFO intact for draining.
-    mutating func admit(_ pcm: [Float], committedSamples: Int) -> Bool {
+    mutating func admit(
+        _ pcm: [Float], committedSamples: Int, utteranceID: Int = 0,
+        firstCommittedCharacter: Int? = nil, qualitySkipReason: String? = nil
+    ) -> Bool {
         let start = min(max(0, committedSamples), pcm.count)
         let remaining = pcm.count - start
         guard remaining > 0 else { return true }
         guard count < Self.maxPhrases, remaining <= Self.maxSamples - sampleCount else { return false }
-        phrases.append(start == 0 ? pcm : Array(pcm[start...]))
+        phrases.append(Entry(
+            pcm: start == 0 ? pcm : Array(pcm[start...]), utteranceID: utteranceID,
+            firstCommittedCharacter: firstCommittedCharacter, qualitySkipReason: qualitySkipReason))
         sampleCount += remaining
         return true
     }
 
-    mutating func popFirst() -> [Float]? {
+    mutating func popFirst() -> Entry? {
         guard !phrases.isEmpty else { return nil }
-        let pcm = phrases.removeFirst()
-        sampleCount -= pcm.count
-        return pcm
+        let entry = phrases.removeFirst()
+        sampleCount -= entry.pcm.count
+        return entry
     }
 }
 

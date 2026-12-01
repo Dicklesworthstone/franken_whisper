@@ -55,8 +55,13 @@ struct PreviousDictation: Codable, Equatable {
 
     let incompleteTranscript: Bool?
 
-    init?(sessionID: String, text: String, incompleteTranscript: Bool? = nil) {
-        guard !sessionID.isEmpty, !text.isEmpty else { return nil }
+    /// A quality review can recover speech that the fast pass missed entirely.
+    /// Retain its session ID without treating the empty fast text as deliverable.
+    init?(
+        sessionID: String, text: String, incompleteTranscript: Bool? = nil,
+        retainEmpty: Bool = false
+    ) {
+        guard !sessionID.isEmpty, !text.isEmpty || retainEmpty else { return nil }
         self.sessionID = sessionID
         self.text = text
         self.incompleteTranscript = incompleteTranscript
