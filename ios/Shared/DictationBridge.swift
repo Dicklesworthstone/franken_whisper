@@ -32,6 +32,10 @@ struct DictationSnapshot: Codable, Equatable {
     /// Only an identifier rides the metering lane. The keyboard reads the
     /// previous transaction's actual text on a deliberate recovery action.
     var previousSessionID: String? = nil
+    /// An unresolved decode gap occurred in a closed phrase. Optional for older snapshots.
+    var incompleteTranscript: Bool? = nil
+
+    static let incompleteMessage = "Some speech could not be transcribed. Check the text and repeat any missing words."
 
     static let empty = DictationSnapshot(
         sessionID: "", state: .idle, text: "", revision: 0,
@@ -44,10 +48,13 @@ struct PreviousDictation: Codable, Equatable {
     let sessionID: String
     let text: String
 
-    init?(sessionID: String, text: String) {
+    let incompleteTranscript: Bool?
+
+    init?(sessionID: String, text: String, incompleteTranscript: Bool? = nil) {
         guard !sessionID.isEmpty, !text.isEmpty else { return nil }
         self.sessionID = sessionID
         self.text = text
+        self.incompleteTranscript = incompleteTranscript
     }
 }
 

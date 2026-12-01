@@ -352,6 +352,9 @@ final class KeyboardViewController: UIInputViewController {
             || (delivery?.confirmedCharacters ?? 0) < snapshot.text.count {
             statusLabel.text = "RECOVER TEXT"
         }
+        if snapshot.incompleteTranscript == true && snapshot.state != .failed {
+            statusLabel.text = "SPEECH MISSED"
+        }
         spectrumView.update(
             bands: snapshot.spectrum ?? [],
             level: snapshot.level ?? 0,

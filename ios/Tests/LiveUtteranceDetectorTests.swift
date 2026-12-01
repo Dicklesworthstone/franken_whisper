@@ -185,6 +185,7 @@ final class LiveUtteranceDetectorTests: XCTestCase {
           "commit_tokens": 2,
           "commit_confidence": 0.91,
           "holdback": true,
+          "dropped_windows": 1,
           "end_of_utterance": false
         }
         """#.utf8)
@@ -199,6 +200,12 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertEqual(result.commitConfidence, 0.91)
         XCTAssertTrue(result.holdback)
         XCTAssertFalse(result.endOfUtterance)
+        XCTAssertFalse(result.hasFinalGap)
+        var endpoint = result
+        endpoint.endOfUtterance = true
+        XCTAssertTrue(endpoint.hasFinalGap)
+        endpoint.droppedWindows = 0
+        XCTAssertFalse(endpoint.hasFinalGap)
     }
 
     func testLinkedLiveDecodeABIFailsClosedForNullEngine() {

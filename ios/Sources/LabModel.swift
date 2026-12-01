@@ -362,6 +362,7 @@ final class LabModel {
     private var liveStartTask: Task<Void, Never>?
     private var liveQueue = LiveEndpointQueue()
     private var liveBacklogMessage: String?
+    private(set) var liveTranscriptIncomplete = false
     private var liveUtteranceCounter = 0
     private var activeLiveUtteranceID: Int?
     private var activeLiveCommittedSamples = 0
@@ -1236,11 +1237,14 @@ final class LabModel {
         liveBacklogMessage = nil
         // A new keyboard Start supersedes the only live insertion transaction.
         // Keep the last nonempty result available for deliberate recovery.
-        if let previous = PreviousDictation(sessionID: liveSessionID, text: liveDictationText) {
+        if let previous = PreviousDictation(
+            sessionID: liveSessionID, text: liveDictationText,
+            incompleteTranscript: liveTranscriptIncomplete) {
             DictationBridge.writePrevious(previous)
             previousLiveDictation = previous
         }
         liveDictationText = ""
+        liveTranscriptIncomplete = false
         liveLastPhrase = ""
         livePartialText = ""
         liveCommittedDeltaCount = 0
@@ -1292,6 +1296,7 @@ final class LabModel {
         guard !isLiveDictationActive else { return }
         DictationBridge.writePrevious(nil)
         previousLiveDictation = nil
+        liveTranscriptIncomplete = false
         liveDictationText = ""
         liveLastPhrase = ""
         livePartialText = ""
@@ -1459,12 +1464,15 @@ final class LabModel {
             let advance = Int((through * 16_000).rounded())
             activeLiveCommittedSamples = min(baseSample + max(0, advance), baseSample + sliceSamples)
         }
-        guard !commit.isEmpty else { return }
-        let separator = liveDictationText.isEmpty ? "" : " "
-        liveDictationText += separator + commit
-        liveLastPhrase = commit
-        liveCommittedDeltaCount += 1
-        liveRevision += 1
+        guard !commit.isEmpty || decision.hasFinalGap else { return }
+        if decision.hasFinalGap { liveTranscriptIncomplete = true }
+        if !commit.isEmpty {
+            let separator = liveDictationText.isEmpty ? "" : " "
+            liveDictationText += separator + commit
+            liveLastPhrase = commit
+            liveCommittedDeltaCount += 1
+            liveRevision += 1
+        }
         let state: DictationSnapshot.State = liveStopRequested ? .finishing : .listening
         publishLiveSnapshot(state: state, message: nil)
     }
@@ -1565,12 +1573,14 @@ final class LabModel {
                 state: state,
                 text: liveDictationText,
                 revision: liveRevision,
-                message: message ?? liveBacklogMessage,
+                message: message ?? liveBacklogMessage
+                    ?? (liveTranscriptIncomplete ? DictationSnapshot.incompleteMessage : nil),
                 level: state == .listening ? liveMeterLevel : 0,
                 spectrum: state == .listening ? liveSpectrum : nil,
                 expiresAt: liveSessionExpiresAt?.timeIntervalSince1970,
                 updatedAt: Date().timeIntervalSince1970,
-                previousSessionID: previousLiveDictation?.sessionID))
+                previousSessionID: previousLiveDictation?.sessionID,
+                incompleteTranscript: liveTranscriptIncomplete))
     }
 
     private func publishLiveActivityState() {

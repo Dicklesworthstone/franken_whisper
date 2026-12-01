@@ -610,6 +610,9 @@ struct LabView: View {
                         .disabled(model.liveEngineState != .ready)
                 }
 
+                if model.liveTranscriptIncomplete {
+                    StatusLine(kind: .err, text: DictationSnapshot.incompleteMessage)
+                }
                 if !model.liveDictationText.isEmpty || !model.livePartialText.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         if !model.liveDictationText.isEmpty {
@@ -652,6 +655,9 @@ struct LabView: View {
                 if let previous = model.previousLiveDictation {
                     DisclosureGroup("Previous dictation") {
                         VStack(alignment: .leading, spacing: 8) {
+                            if previous.incompleteTranscript == true {
+                                StatusLine(kind: .err, text: DictationSnapshot.incompleteMessage)
+                            }
                             Text(previous.text)
                                 .textSelection(.enabled)
                             Button {
@@ -665,7 +671,7 @@ struct LabView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                if !model.liveDictationText.isEmpty || model.previousLiveDictation != nil {
+                if model.liveTranscriptIncomplete || !model.liveDictationText.isEmpty || model.previousLiveDictation != nil {
                     Button("Clear dictation text") { model.clearLiveDictationText() }
                         .buttonStyle(GhostButtonStyle(tint: Lab.danger))
                         .disabled(model.isLiveDictationActive)

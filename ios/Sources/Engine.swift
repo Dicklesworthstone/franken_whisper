@@ -118,6 +118,9 @@ struct LiveDecodeResult: Decodable, Equatable {
     var commitConfidence: Double?
     var holdback: Bool
     var endOfUtterance: Bool
+    var droppedWindows: Int
+
+    var hasFinalGap: Bool { endOfUtterance && droppedWindows > 0 }
 }
 
 // ── The actor ──────────────────────────────────────────────────────────────

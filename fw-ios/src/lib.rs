@@ -1113,6 +1113,7 @@ fn run_live_decode(
         "commit_confidence": decision.commit_confidence,
         "holdback": decision.holdback,
         "end_of_utterance": opts.end_of_utterance,
+        "dropped_windows": out.dropped_windows.len(),
     })
     .to_string())
 }

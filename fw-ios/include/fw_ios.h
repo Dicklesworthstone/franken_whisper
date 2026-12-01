@@ -190,7 +190,10 @@ int32_t fw_run_prepared(FwEngine *engine,
  * reports `commit_through_sec` relative to THIS PCM slice. Endpoint calls use
  * full encoder context and commit the complete remaining transcript. Result:
  *   {language, commit_text, commit_through_sec, partial_tail, commit_tokens,
- *    commit_confidence, holdback, end_of_utterance}
+ *    commit_confidence, holdback, end_of_utterance, dropped_windows}
+ * dropped_windows counts omitted windows in THIS decode. Subsequent previews
+ * can recover them. A nonzero endpoint count means commit_text contains only
+ * the surviving words and can be empty.
  *
  * `alignatt_grain` accepts "segment" (default) or "word". Word mode runs DTW
  * during previews so stable words can commit before their segment ends.

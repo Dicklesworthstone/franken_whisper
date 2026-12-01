@@ -6,7 +6,8 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
         let suite = "frankenwhisper.dictation.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let previous = try XCTUnwrap(PreviousDictation(sessionID: "first", text: "First phrase 👩🏽‍🚀"))
+        let previous = try XCTUnwrap(PreviousDictation(
+            sessionID: "first", text: "First phrase 👩🏽‍🚀", incompleteTranscript: true))
         DictationBridge.writePrevious(previous, in: defaults)
 
         var next = DictationSnapshot.empty
@@ -35,6 +36,7 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
         let data = Data(#"{"sessionID":"old","state":"idle","text":"original","revision":1,"updatedAt":0}"#.utf8)
         let old = try JSONDecoder().decode(DictationSnapshot.self, from: data)
         XCTAssertNil(old.previousSessionID)
+        XCTAssertNil(old.incompleteTranscript)
         XCTAssertEqual(old.text, "original")
     }
 

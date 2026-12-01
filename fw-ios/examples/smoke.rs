@@ -278,6 +278,7 @@ fn main() {
     assert_eq!(code, 0, "live endpoint: {}", last_error());
     let live_endpoint = live_endpoint.expect("live endpoint json");
     assert_eq!(live_endpoint["end_of_utterance"], true);
+    assert_eq!(live_endpoint["dropped_windows"], 0);
     assert!(
         live_endpoint["commit_text"]
             .as_str()
