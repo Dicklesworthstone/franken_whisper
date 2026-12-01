@@ -58,7 +58,7 @@ use crate::native_engine::dtw::WordTiming;
 use crate::native_engine::{self, decode};
 use crate::orchestrator::{self, DiarizeReport};
 
-use super::native_audio::analyze_wav;
+use super::native_audio::analyze_wav_with_token;
 use super::whisper_cpp_native::{
     NativeStreamProjector, project_native_segments, request_needs_dtw,
 };
@@ -298,7 +298,7 @@ fn run_in_compute_pool(
     // pure-silence clip (shared policy with the sibling native engines). The
     // analyzer scans the whole clip, so a windowed request skips it.
     let analysis = if audio_window.is_none() {
-        analyze_wav(normalized_wav, None).ok()
+        analyze_wav_with_token(normalized_wav, None, token)?
     } else {
         None
     };
@@ -328,8 +328,10 @@ fn run_in_compute_pool(
     let checkpoint = checkpoint_for(token);
     let model = model_source.load_with_checkpoint(&checkpoint)?;
 
-    let Some((samples, window_offset_ms)) =
-        super::windowed_samples(read_normalized_wav(normalized_wav)?, audio_window)
+    let Some((samples, window_offset_ms)) = super::windowed_samples(
+        crate::audio::read_native_transcription_wav_with_checkpoint(normalized_wav, &checkpoint)?,
+        audio_window,
+    )
     else {
         let mut result = silence_result(request, &spec, 0);
         super::tag_audio_window(&mut result.raw_output, audio_window, true);
@@ -503,13 +505,6 @@ pub fn run_streaming(
     }
 
     Ok(result)
-}
-
-/// Read a normalized 16 kHz mono PCM16 WAV into f32 mono samples (shares the
-/// engine's RIFF reader so production and gated e2e tests use one decoder).
-fn read_normalized_wav(path: &Path) -> FwResult<Vec<f32>> {
-    let bytes = std::fs::read(path)?;
-    decode::read_wav_16k_mono(&bytes)
 }
 
 /// The honest raw-output metadata JSON for a real-inference diarization run.
@@ -1313,10 +1308,13 @@ mod tests {
             eprintln!("SKIP diarization progress: tiny.en model missing");
             return;
         };
-        let samples = read_normalized_wav(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/native/jfk.wav"
-        )))
+        let samples = crate::audio::read_native_transcription_wav_with_checkpoint(
+            Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/native/jfk.wav"
+            )),
+            &|| Ok(()),
+        )
         .expect("JFK fixture");
         let dir = tempfile::tempdir().expect("tempdir");
         let wav = dir.path().join("source-offset.wav");

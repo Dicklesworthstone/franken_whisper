@@ -4209,7 +4209,7 @@ async fn execute_align(
 
 /// Configuration for the VAD stage.
 ///
-/// The primary detector uses `backend::native_audio::analyze_wav` and then
+/// The primary detector uses checkpointed native audio analysis and then
 /// applies deterministic post-processing. If native waveform parsing fails,
 /// we deterministically fall back to the legacy energy scanner.
 #[derive(Debug, Clone)]
@@ -4323,7 +4323,7 @@ struct VadReport {
 /// Analyze audio energy levels to detect voice activity regions.
 ///
 /// Primary path:
-/// - parse and analyze the normalized WAV via `backend::native_audio::analyze_wav`
+/// - parse and analyze the normalized WAV with cancellation checkpoints
 /// - apply deterministic post-processing (gap bridging, min-duration filter,
 ///   optional max-duration splitting, and optional padding)
 ///
@@ -4355,8 +4355,13 @@ fn vad_energy_detect_with_analysis(
 )> {
     token.checkpoint()?;
 
-    let analysis = match backend::native_audio::analyze_wav(normalized_wav, None) {
+    let analysis = match backend::native_audio::analyze_wav_with_checkpoint(
+        normalized_wav,
+        None,
+        &mut || token.checkpoint(),
+    ) {
         Ok(analysis) => analysis,
+        Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => return Err(error),
         Err(error) => {
             let mut fallback_report = vad_energy_detect_legacy(normalized_wav, config, token)?;
             fallback_report.fallback_triggered = true;
@@ -4794,8 +4799,13 @@ fn source_separate_with_analysis(
     let analysis = if let Some(analysis) = cached_analysis {
         analysis
     } else {
-        recomputed_analysis = match backend::native_audio::analyze_wav(normalized_wav, None) {
+        recomputed_analysis = match backend::native_audio::analyze_wav_with_checkpoint(
+            normalized_wav,
+            None,
+            &mut || token.checkpoint(),
+        ) {
             Ok(analysis) => analysis,
+            Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => return Err(error),
             Err(reason) => {
                 return Ok(SeparateReport {
                     vocal_isolated: false,

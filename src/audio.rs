@@ -194,6 +194,52 @@ pub(crate) fn read_normalized_wav_16k_mono_raw_with_checkpoint(
     crate::native_engine::decode::read_wav_16k_mono_with_checkpoint(&bytes, checkpoint)
 }
 
+/// Read the exact normalized PCM consumed by a native transcription backend.
+///
+/// Unlike the optional model-stage reader, this applies no denoiser and no
+/// Sortformer duration limit. The opened file's initial size bounds the
+/// snapshot; I/O and PCM conversion both honor the caller's checkpoint.
+pub(crate) fn read_native_transcription_wav_with_checkpoint(
+    path: &Path,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Vec<f32>> {
+    let bytes = read_normalized_wav_bytes_with_checkpoint(path, None, checkpoint, |_| {})?;
+    crate::native_engine::decode::read_wav_16k_mono_with_checkpoint(&bytes, checkpoint)
+}
+
+/// Open only a regular WAV input without waiting for a FIFO writer on Unix.
+/// Existing regular-file symlinks remain supported; validation describes the
+/// opened descriptor, so replacing the path cannot turn the read into a pipe.
+pub(crate) fn open_regular_wav(path: &Path) -> FwResult<std::fs::File> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let descriptor = open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|error| FwError::Io(error.into()))?;
+        std::fs::File::from(descriptor)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let file = {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(FwError::InvalidRequest(
+                "normalized WAV must be a regular file".to_owned(),
+            ));
+        }
+        std::fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(FwError::InvalidRequest(
+            "normalized WAV must be a regular file".to_owned(),
+        ));
+    }
+    Ok(file)
+}
+
 /// Read raw diarization input and hash the exact container bytes decoded.
 ///
 /// Acoustic/ECAPA callers have no two-hour model limit; Sortformer's own
@@ -222,7 +268,7 @@ fn read_normalized_wav_bytes_with_checkpoint(
     on_chunk: impl FnMut(&[u8]),
 ) -> FwResult<Vec<u8>> {
     checkpoint()?;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_regular_wav(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(FwError::InvalidRequest(
@@ -346,7 +392,7 @@ pub(crate) fn normalize_to_wav_with_timeout(
             }
             return Ok(output);
         }
-        Err(error) if matches!(error, FwError::Cancelled(_)) => {
+        Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => {
             return Err(error);
         }
         Err(builtin_error) => {
@@ -1528,6 +1574,7 @@ fn duration_from_env(key: &str, fallback: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::microphone_defaults;
+    use crate::error::FwError;
 
     /// Byte-for-byte reference: the original clamp-on-every-load resampler. The
     /// optimized [`super::resample_mono_linear`] must reproduce this bit-for-bit
@@ -3391,6 +3438,139 @@ mod tests {
         assert!(!DEFAULT_STATE_DIR.is_empty());
         assert!(!FFMPEG_TOOLS_DIR.is_empty());
         assert!(DOWNLOAD_TIMEOUT.as_secs() > 0);
+    }
+
+    #[test]
+    fn native_transcription_wav_preserves_every_pcm16_value() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("native.wav");
+        let pcm = (i16::MIN..=i16::MAX).collect::<Vec<_>>();
+        write_test_wav(&path, &pcm, 16_000);
+
+        let actual = super::read_native_transcription_wav_with_checkpoint(&path, &|| Ok(()))
+            .expect("native transcription PCM");
+        let expected = pcm
+            .iter()
+            .map(|&sample| (f32::from(sample) / 32768.0).to_bits())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|sample| sample.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn native_transcription_wav_preserves_cancellation_and_stage_timeout() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let absent = directory.path().join("absent.wav");
+        let cancelled = super::read_native_transcription_wav_with_checkpoint(&absent, &|| {
+            Err(FwError::Cancelled("native input cancelled".to_owned()))
+        })
+        .expect_err("cancellation must precede opening the absent file");
+        assert!(
+            matches!(cancelled, FwError::Cancelled(message) if message == "native input cancelled")
+        );
+
+        let timed_out = super::read_native_transcription_wav_with_checkpoint(&absent, &|| {
+            Err(FwError::StageTimeout {
+                stage: "backend".to_owned(),
+                budget_ms: 17,
+            })
+        })
+        .expect_err("stage timeout must retain its original provenance");
+        assert!(
+            matches!(timed_out, FwError::StageTimeout { stage, budget_ms: 17 } if stage == "backend")
+        );
+    }
+
+    #[test]
+    fn native_transcription_wav_rejects_malformed_and_non_regular_input() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let malformed = directory.path().join("malformed.wav");
+        std::fs::write(&malformed, b"RIFF truncated").expect("malformed WAV");
+        let error = super::read_native_transcription_wav_with_checkpoint(&malformed, &|| Ok(()))
+            .expect_err("malformed WAV must fail closed");
+        assert!(matches!(error, FwError::InvalidRequest(_)));
+        let error =
+            super::read_native_transcription_wav_with_checkpoint(directory.path(), &|| Ok(()))
+                .expect_err("directory is not a WAV input");
+        assert!(error.to_string().contains("regular file"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn native_transcription_wav_rejects_fifo_without_waiting_for_writer() {
+        use rustix::fs::{Mode, mkfifoat};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory_handle = std::fs::File::open(directory.path()).expect("directory handle");
+        mkfifoat(&directory_handle, "input.wav", Mode::RUSR | Mode::WUSR)
+            .expect("FIFO input fixture");
+        let path = directory.path().join("input.wav");
+        let (sender, receiver) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = super::read_native_transcription_wav_with_checkpoint(&path, &|| Ok(()));
+            let _ = sender.send(result);
+        });
+
+        // No writer opens this FIFO. On regression the receive times out;
+        // joining only after receipt keeps a blocking open from hanging the test.
+        let result = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("FIFO input must be rejected without waiting for a writer");
+        reader.join().expect("FIFO reader thread");
+        assert!(matches!(
+            result,
+            Err(FwError::InvalidRequest(message)) if message.contains("regular file")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_transcription_wav_preserves_regular_symlink_input() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("native.wav");
+        let link = directory.path().join("linked.wav");
+        write_test_wav(&path, &[i16::MIN, 0, i16::MAX], 16_000);
+        std::os::unix::fs::symlink(&path, &link).expect("regular WAV symlink");
+        let actual = super::read_native_transcription_wav_with_checkpoint(&link, &|| Ok(()))
+            .expect("regular symlink input remains supported");
+        assert_eq!(actual, vec![-1.0, 0.0, 32767.0 / 32768.0]);
+    }
+
+    #[test]
+    fn native_transcription_wav_keeps_long_recordings_cancellable_without_a_duration_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("long-native-recording.wav");
+        let file = std::fs::File::create(&path).expect("sparse WAV placeholder");
+        let pcm_bytes = u64::try_from(
+            crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES * std::mem::size_of::<i16>(),
+        )
+        .expect("two-hour PCM payload fits u64");
+        file.set_len(pcm_bytes + 1024 * 1024 + 1)
+            .expect("extend sparse WAV placeholder");
+        let checkpoints = AtomicUsize::new(0);
+        let error = super::read_native_transcription_wav_with_checkpoint(&path, &|| {
+            if checkpoints.fetch_add(1, Ordering::SeqCst) >= 2 {
+                Err(FwError::Cancelled(
+                    "cancel after one native WAV chunk".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("cancellation must precede decoding the sparse placeholder");
+        assert!(
+            matches!(error, FwError::Cancelled(message) if message == "cancel after one native WAV chunk")
+        );
+        assert_eq!(checkpoints.load(Ordering::SeqCst), 3);
     }
 
     #[test]

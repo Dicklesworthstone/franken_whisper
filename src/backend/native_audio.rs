@@ -3,7 +3,6 @@
 //! This module provides deterministic, allocation-safe WAV parsing and
 //! energy-based speech-region extraction used by native backend runtimes.
 
-use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -93,11 +92,37 @@ struct WavPcm16Mono {
     samples: Vec<i16>,
 }
 
+#[cfg(test)]
 pub(crate) fn analyze_wav(
     path: &Path,
     duration_override_ms: Option<u64>,
 ) -> Result<NativeAudioAnalysis, String> {
-    let wav = parse_pcm16_mono_wav(path)?;
+    analyze_wav_with_checkpoint(path, duration_override_ms, &mut || Ok(()))
+        .map_err(|error| error.to_string())
+}
+
+/// Best-effort silence analysis for a native backend. Unsupported audio can
+/// bypass this optimization, but an expired stage or cancelled run cannot.
+pub(crate) fn analyze_wav_with_token(
+    path: &Path,
+    duration_override_ms: Option<u64>,
+    token: Option<&CancellationToken>,
+) -> FwResult<Option<NativeAudioAnalysis>> {
+    match analyze_wav_with_checkpoint(path, duration_override_ms, &mut || {
+        token.map_or(Ok(()), CancellationToken::checkpoint)
+    }) {
+        Ok(analysis) => Ok(Some(analysis)),
+        Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn analyze_wav_with_checkpoint(
+    path: &Path,
+    duration_override_ms: Option<u64>,
+    checkpoint: &mut impl FnMut() -> FwResult<()>,
+) -> FwResult<NativeAudioAnalysis> {
+    let wav = parse_pcm16_mono_wav_with_checkpoint(path, checkpoint)?;
 
     if wav.samples.is_empty() {
         return Ok(NativeAudioAnalysis {
@@ -117,41 +142,41 @@ pub(crate) fn analyze_wav(
         .try_into()
         .unwrap_or(1usize);
 
-    let frame_rms = compute_frame_rms(&wav.samples, frame_samples);
+    let frame_rms = compute_frame_rms_with_checkpoint(&wav.samples, frame_samples, checkpoint)?;
     let frame_count = frame_rms.len();
-
-    let avg_rms = if frame_rms.is_empty() {
-        0.0
-    } else {
-        frame_rms.iter().copied().sum::<f32>() / frame_rms.len() as f32
-    };
-    let max_rms = frame_rms
-        .iter()
-        .copied()
-        .fold(0.0_f32, |acc, v| if v > acc { v } else { acc });
+    let (avg_rms, max_rms) =
+        summarize_frame_rms_with_checkpoint(&frame_rms, |_| checkpoint())?;
 
     // Deterministic adaptive threshold: scales with corpus energy while
     // preserving a conservative floor for quiet speech.
     let activity_threshold =
         ((avg_rms * 1.5).max(MIN_THRESHOLD)).min((max_rms * 0.8).max(MIN_THRESHOLD));
 
-    let mut active = frame_rms
-        .iter()
-        .map(|rms| *rms >= activity_threshold)
-        .collect::<Vec<_>>();
+    let mut active = Vec::new();
+    active.try_reserve_exact(frame_count).map_err(|_| {
+        FwError::InvalidRequest("wav activity buffer allocation failed".to_owned())
+    })?;
+    for (index, rms) in frame_rms.iter().enumerate() {
+        if index % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+            checkpoint()?;
+        }
+        active.push(*rms >= activity_threshold);
+    }
 
     let computed_duration_ms = (((wav.samples.len() as f64) / (wav.sample_rate_hz as f64))
         * 1_000.0)
         .round()
         .max(0.0) as u64;
-    bridge_short_gaps(&mut active, GAP_BRIDGE_MAX_FRAMES);
-    let active_regions = active_regions_from_frames(
+    bridge_short_gaps_with_checkpoint(&mut active, GAP_BRIDGE_MAX_FRAMES, checkpoint)?;
+    let active_regions = active_regions_from_frames_with_checkpoint(
         &frame_rms,
         &active,
         FRAME_MS,
         MIN_REGION_FRAMES,
         computed_duration_ms,
-    );
+        checkpoint,
+    )?;
+    checkpoint()?;
 
     Ok(NativeAudioAnalysis {
         duration_ms: duration_override_ms
@@ -183,7 +208,8 @@ pub(crate) fn energy_valleys_from_wav(
         .max(1)
         .try_into()
         .unwrap_or(1usize);
-    let frame_rms = compute_frame_rms_with_checkpoint(&wav.samples, frame_samples, token)?;
+    let frame_rms =
+        compute_frame_rms_with_checkpoint(&wav.samples, frame_samples, &mut || token.checkpoint())?;
     if frame_rms.len() < 3 {
         return Ok(EnergyValleyProfile {
             frame_ms: FRAME_MS,
@@ -270,16 +296,12 @@ where
     Ok(valleys)
 }
 
-fn parse_pcm16_mono_wav(path: &Path) -> Result<WavPcm16Mono, String> {
-    parse_pcm16_mono_wav_with_checkpoint(path, &mut || Ok(())).map_err(|error| error.to_string())
-}
-
 fn parse_pcm16_mono_wav_with_checkpoint(
     path: &Path,
     checkpoint: &mut impl FnMut() -> FwResult<()>,
 ) -> FwResult<WavPcm16Mono> {
     checkpoint()?;
-    let file = fs::File::open(path)?;
+    let file = crate::audio::open_regular_wav(path)?;
     let file_len = file.metadata().map_err(FwError::Io)?.len();
     if file_len < 44 {
         return Err(FwError::InvalidRequest(format!(
@@ -492,53 +514,51 @@ fn parse_pcm16_mono_wav_with_checkpoint(
     })
 }
 
-fn compute_frame_rms(samples: &[i16], frame_samples: usize) -> Vec<f32> {
-    let mut out = Vec::new();
-    for chunk in samples.chunks(frame_samples.max(1)) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let sum_sq = chunk.iter().fold(0.0_f64, |acc, value| {
-            let normalized = (*value as f64) / 32768.0;
-            acc + (normalized * normalized)
-        });
-        let rms = (sum_sq / (chunk.len() as f64)).sqrt() as f32;
-        out.push(rms);
-    }
-    out
-}
-
 fn compute_frame_rms_with_checkpoint(
     samples: &[i16],
     frame_samples: usize,
-    token: &CancellationToken,
+    checkpoint: &mut impl FnMut() -> FwResult<()>,
 ) -> FwResult<Vec<f32>> {
     let mut out = Vec::new();
     for (index, chunk) in samples.chunks(frame_samples.max(1)).enumerate() {
         if index % 64 == 0 {
-            token.checkpoint()?;
+            checkpoint()?;
         }
         if chunk.is_empty() {
             continue;
         }
-        let sum_sq = chunk.iter().fold(0.0_f64, |acc, value| {
-            let normalized = (*value as f64) / 32768.0;
-            acc + (normalized * normalized)
-        });
+        let mut sum_sq = 0.0_f64;
+        for (batch_index, batch) in chunk.chunks(16 * 1024).enumerate() {
+            if batch_index > 0 {
+                checkpoint()?;
+            }
+            sum_sq = batch.iter().fold(sum_sq, |acc, value| {
+                let normalized = (*value as f64) / 32768.0;
+                acc + (normalized * normalized)
+            });
+        }
         let rms = (sum_sq / (chunk.len() as f64)).sqrt() as f32;
         out.push(rms);
     }
-    token.checkpoint()?;
+    checkpoint()?;
     Ok(out)
 }
 
-fn bridge_short_gaps(active: &mut [bool], max_gap_frames: usize) {
+fn bridge_short_gaps_with_checkpoint(
+    active: &mut [bool],
+    max_gap_frames: usize,
+    checkpoint: &mut impl FnMut() -> FwResult<()>,
+) -> FwResult<()> {
+    checkpoint()?;
     if active.is_empty() {
-        return;
+        return Ok(());
     }
 
     let mut idx = 0usize;
     while idx < active.len() {
+        if idx % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+            checkpoint()?;
+        }
         if active[idx] {
             idx += 1;
             continue;
@@ -546,30 +566,41 @@ fn bridge_short_gaps(active: &mut [bool], max_gap_frames: usize) {
 
         let gap_start = idx;
         while idx < active.len() && !active[idx] {
+            if idx % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+                checkpoint()?;
+            }
             idx += 1;
         }
         let gap_end = idx;
         let gap_len = gap_end.saturating_sub(gap_start);
 
         if gap_start > 0 && gap_end < active.len() && gap_len <= max_gap_frames {
-            for frame in &mut active[gap_start..gap_end] {
+            for (index, frame) in active[gap_start..gap_end].iter_mut().enumerate() {
+                if index % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+                    checkpoint()?;
+                }
                 *frame = true;
             }
         }
     }
+    checkpoint()
 }
 
-fn active_regions_from_frames(
+fn active_regions_from_frames_with_checkpoint(
     frame_rms: &[f32],
     active: &[bool],
     frame_ms: u32,
     min_region_frames: usize,
     duration_ms: u64,
-) -> Vec<AudioRegion> {
+    checkpoint: &mut impl FnMut() -> FwResult<()>,
+) -> FwResult<Vec<AudioRegion>> {
     let mut regions = Vec::new();
     let mut idx = 0usize;
 
     while idx < active.len() {
+        if idx % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+            checkpoint()?;
+        }
         if !active[idx] {
             idx += 1;
             continue;
@@ -577,6 +608,9 @@ fn active_regions_from_frames(
 
         let start = idx;
         while idx < active.len() && active[idx] {
+            if idx % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+                checkpoint()?;
+            }
             idx += 1;
         }
         let end = idx;
@@ -586,7 +620,14 @@ fn active_regions_from_frames(
         }
 
         let avg_rms = if end > start {
-            frame_rms[start..end].iter().copied().sum::<f32>() / (end - start) as f32
+            let mut sum = 0.0_f32;
+            for (index, rms) in frame_rms[start..end].iter().copied().enumerate() {
+                if index % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+                    checkpoint()?;
+                }
+                sum += rms;
+            }
+            sum / (end - start) as f32
         } else {
             0.0
         };
@@ -604,7 +645,39 @@ fn active_regions_from_frames(
         });
     }
 
-    regions
+    checkpoint()?;
+    Ok(regions)
+}
+
+#[cfg(test)]
+fn compute_frame_rms(samples: &[i16], frame_samples: usize) -> Vec<f32> {
+    compute_frame_rms_with_checkpoint(samples, frame_samples, &mut || Ok(()))
+        .expect("unbounded frame RMS")
+}
+
+#[cfg(test)]
+fn bridge_short_gaps(active: &mut [bool], max_gap_frames: usize) {
+    bridge_short_gaps_with_checkpoint(active, max_gap_frames, &mut || Ok(()))
+        .expect("unbounded gap bridging");
+}
+
+#[cfg(test)]
+fn active_regions_from_frames(
+    frame_rms: &[f32],
+    active: &[bool],
+    frame_ms: u32,
+    min_region_frames: usize,
+    duration_ms: u64,
+) -> Vec<AudioRegion> {
+    active_regions_from_frames_with_checkpoint(
+        frame_rms,
+        active,
+        frame_ms,
+        min_region_frames,
+        duration_ms,
+        &mut || Ok(()),
+    )
+    .expect("unbounded active regions")
 }
 
 #[cfg(test)]
@@ -646,6 +719,129 @@ mod tests {
         }
 
         std::fs::write(path, bytes).expect("write wav");
+    }
+
+    #[test]
+    fn native_analysis_preserves_scalar_energy_bits_and_regions() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("analysis.wav");
+        let samples = (i16::MIN..=i16::MAX).collect::<Vec<_>>();
+        write_pcm16_mono_wav(&path, 16_000, &samples);
+        let analysis = super::analyze_wav_with_checkpoint(&path, None, &mut || Ok(()))
+            .expect("checkpointed analysis");
+
+        // Independent scalar reference: retain the pre-change accumulation
+        // order so adding cancellation cannot perturb the silence decision.
+        let rms = samples
+            .chunks(320)
+            .map(|frame| {
+                let sum = frame.iter().fold(0.0_f64, |sum, &sample| {
+                    let value = f64::from(sample) / 32768.0;
+                    sum + value * value
+                });
+                (sum / frame.len() as f64).sqrt() as f32
+            })
+            .collect::<Vec<_>>();
+        let mean = rms.iter().copied().sum::<f32>() / rms.len() as f32;
+        let max = rms.iter().copied().fold(0.0_f32, f32::max);
+        let threshold = ((mean * 1.5).max(super::MIN_THRESHOLD))
+            .min((max * 0.8).max(super::MIN_THRESHOLD));
+        assert_eq!(analysis.avg_rms.to_bits(), mean.to_bits());
+        assert_eq!(analysis.max_rms.to_bits(), max.to_bits());
+        assert_eq!(analysis.activity_threshold.to_bits(), threshold.to_bits());
+        assert_eq!(analysis.frame_count, rms.len());
+        assert_eq!(analysis.active_regions.len(), 2);
+        for region in &analysis.active_regions {
+            let start = region.start_ms as usize / super::FRAME_MS as usize;
+            let end = (region.end_ms as usize).div_ceil(super::FRAME_MS as usize);
+            let expected = rms[start..end].iter().copied().sum::<f32>() / (end - start) as f32;
+            assert_eq!(region.avg_rms.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn native_analysis_does_not_swallow_cancellation_as_unavailable_evidence() {
+        let directory = tempdir().expect("temporary directory");
+        let absent = directory.path().join("absent.wav");
+        let token = crate::orchestrator::CancellationToken::already_expired();
+        let error = super::analyze_wav_with_token(&absent, None, Some(&token))
+            .expect_err("cancellation cannot bypass the silence pre-gate");
+        assert!(matches!(error, FwError::Cancelled(_)));
+        assert!(
+            super::analyze_wav_with_token(&absent, None, None)
+                .expect("unavailable optional analysis")
+                .is_none()
+        );
+        let error = super::analyze_wav_with_checkpoint(&absent, None, &mut || {
+            Err(FwError::StageTimeout {
+                stage: "backend".to_owned(),
+                budget_ms: 19,
+            })
+        })
+        .expect_err("the stage deadline must retain its error type");
+        assert!(
+            matches!(error, FwError::StageTimeout { stage, budget_ms: 19 } if stage == "backend")
+        );
+    }
+
+    #[test]
+    fn native_analysis_scans_remain_cancellable_inside_long_runs() {
+        let mut checkpoints = 0;
+        let error = super::compute_frame_rms_with_checkpoint(
+            &[i16::MAX; 32 * 1024],
+            32 * 1024,
+            &mut || {
+                checkpoints += 1;
+                if checkpoints == 2 {
+                    Err(FwError::Cancelled("RMS cancelled".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("even a single large PCM frame must checkpoint between sample batches");
+        assert!(matches!(error, FwError::Cancelled(message) if message == "RMS cancelled"));
+        assert_eq!(checkpoints, 2);
+
+        let mut active = vec![false; 4 * ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE];
+        let mut checkpoints = 0;
+        let error = super::bridge_short_gaps_with_checkpoint(&mut active, 2, &mut || {
+            checkpoints += 1;
+            if checkpoints == 4 {
+                Err(FwError::Cancelled("gap scan cancelled".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("one long silent span must not hide cancellation");
+        assert!(
+            matches!(error, FwError::Cancelled(message) if message == "gap scan cancelled")
+        );
+        assert_eq!(checkpoints, 4);
+
+        active.fill(true);
+        let rms = vec![0.25; active.len()];
+        let mut checkpoints = 0;
+        let error = super::active_regions_from_frames_with_checkpoint(
+            &rms,
+            &active,
+            20,
+            2,
+            30_000,
+            &mut || {
+                checkpoints += 1;
+                if checkpoints == 3 {
+                    Err(FwError::Cancelled("region scan cancelled".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("one long speech span must not hide cancellation");
+        assert!(
+            matches!(error, FwError::Cancelled(message) if message == "region scan cancelled")
+        );
+        assert_eq!(checkpoints, 3);
     }
 
     #[test]

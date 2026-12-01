@@ -23,7 +23,7 @@
 //! ## Silence pre-gate
 //!
 //! Before loading the model (a multi-GB cost for large models), [`run`] runs
-//! the cheap energy analyzer ([`analyze_wav`]). If the clip is pure silence
+//! the cheap energy analyzer ([`analyze_wav_with_token`]). If the clip is pure silence
 //! (zero active regions) it returns an empty-but-valid result tagged
 //! `"silence": true` **without loading any weights**. Otherwise the energy
 //! analysis is ignored for segmentation: the real engine, not waveform energy,
@@ -57,7 +57,7 @@ use crate::model::{
 use crate::native_engine::dtw::WordTiming;
 use crate::native_engine::{self, WhisperHParams, decode};
 
-use super::native_audio::analyze_wav;
+use super::native_audio::analyze_wav_with_token;
 use super::{requested_audio_window, shift_decode_output, tag_audio_window, windowed_samples};
 
 /// Stable schema tag for the honest native raw-output metadata.
@@ -765,7 +765,8 @@ fn run_in_compute_pool(
     // A windowed request skips the whole-file pre-gate: the analyzer scans
     // the full clip, so its verdict would not describe the requested slice.
     if audio_window.is_none() {
-        let analysis = analyze_wav(normalized_wav, request.backend_params.duration_ms).ok();
+        let analysis =
+            analyze_wav_with_token(normalized_wav, request.backend_params.duration_ms, token)?;
         if let Some(analysis) = analysis.as_ref()
             && analysis.active_regions.is_empty()
         {
@@ -796,8 +797,10 @@ fn run_in_compute_pool(
     // Read the normalized WAV to f32 mono samples, then apply the requested
     // window. Timestamps are shifted back into the source timebase after
     // decode so diarization/VAD/alignment stay consistent with the full clip.
-    let Some((samples, window_offset_ms)) =
-        windowed_samples(read_normalized_wav(normalized_wav)?, audio_window)
+    let Some((samples, window_offset_ms)) = windowed_samples(
+        crate::audio::read_native_transcription_wav_with_checkpoint(normalized_wav, &checkpoint)?,
+        audio_window,
+    )
     else {
         // Offset at/past EOF: an empty-but-valid result, honestly tagged with
         // the requested (empty) window, beats a decode error for a region probe.
@@ -1433,16 +1436,6 @@ fn finalize_segments(
         });
     }
     Ok(out)
-}
-
-/// Read a normalized 16 kHz mono PCM16 WAV into f32 mono samples.
-///
-/// Delegates to the engine's RIFF reader so production and the gated e2e tests
-/// share one decoder. The pipeline guarantees this file is already 16 kHz mono
-/// PCM16.
-fn read_normalized_wav(path: &Path) -> FwResult<Vec<f32>> {
-    let bytes = std::fs::read(path)?;
-    decode::read_wav_16k_mono(&bytes)
 }
 
 /// The honest raw-output metadata JSON for a real-inference run.
