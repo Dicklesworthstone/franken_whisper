@@ -28,8 +28,8 @@ use fw_ios::{
     fw_engine_info_json, fw_engine_load_sortformer, fw_engine_open, fw_last_error_message,
     fw_live_cancel_create, fw_live_cancel_free, fw_live_cancel_request, fw_live_cancel_requested,
     fw_live_decode_pcm, fw_live_decode_pcm_with_cancel, fw_request_cancel, fw_reset_cancel,
-    fw_run_prepared,
-    fw_set_progress_callback, fw_stage_audio_file, fw_stage_pcm, fw_string_free, fw_version,
+    fw_run_prepared, fw_set_progress_callback, fw_stage_audio_file, fw_stage_pcm, fw_string_free,
+    fw_version,
 };
 
 static PROGRESS_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -301,7 +301,12 @@ fn main() {
         assert!(fw_live_cancel_requested(cancelled));
         assert!(!fw_live_cancel_requested(independent));
         let code = fw_live_decode_pcm_with_cancel(
-            engine, pcm.as_ptr(), pcm.len(), options.as_ptr(), cancelled, &raw mut out,
+            engine,
+            pcm.as_ptr(),
+            pcm.len(),
+            options.as_ptr(),
+            cancelled,
+            &raw mut out,
         );
         assert_eq!(code, 6);
         assert!(out.is_null());
@@ -310,7 +315,12 @@ fn main() {
     fw_request_cancel();
     let code = unsafe {
         fw_live_decode_pcm_with_cancel(
-            engine, pcm.as_ptr(), pcm.len(), options.as_ptr(), independent, &raw mut out,
+            engine,
+            pcm.as_ptr(),
+            pcm.len(),
+            options.as_ptr(),
+            independent,
+            &raw mut out,
         )
     };
     fw_reset_cancel();
@@ -366,6 +376,30 @@ fn main() {
     assert!(result["diarization_error"].is_null());
     assert!(result["words"].is_null(), "words absent unless requested");
     println!("PASS transcribe: {transcript:?}");
+
+    // No-timestamp decoding advances a full 30-second window even though
+    // this recording ends at 11 seconds. Word alignment must use real audio.
+    stage(engine, &pcm);
+    let (code, aligned) = run(engine, r#"{"timestamps":false,"word_timestamps":true}"#);
+    assert_eq!(code, 0, "word-aligned run: {}", last_error());
+    let aligned = aligned.expect("word-aligned result");
+    let words = aligned["words"]
+        .as_array()
+        .expect("word lists")
+        .iter()
+        .flat_map(|segment| segment.as_array().expect("segment words"))
+        .collect::<Vec<_>>();
+    assert!(words.len() >= 10, "JFK speech must have timed words");
+    let duration = pcm.len() as f64 / 16_000.0;
+    for word in words {
+        let start = word["start_sec"].as_f64().expect("word start");
+        let end = word["end_sec"].as_f64().expect("word end");
+        assert!(
+            0.0 <= start && start <= end && end <= duration,
+            "word extends into padded audio: {word} (duration {duration})"
+        );
+    }
+    println!("PASS word timestamps stay within the actual recording");
 
     // Cancellation: sticky flag aborts the next run with code 6.
     stage(engine, &pcm);

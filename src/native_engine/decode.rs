@@ -4010,8 +4010,10 @@ fn transcribe_samples_uncached(
                 (decoded, plogs, has_ts, seek_delta_cs, result_len)
             };
             work.sampled_tokens += decoded.len();
-            if params.timestamps && result_len > 0
-                && (!has_ts || decoded.get(result_len - 1) == Some(&tk.eot)) {
+            if params.timestamps
+                && result_len > 0
+                && (!has_ts || decoded.get(result_len - 1) == Some(&tk.eot))
+            {
                 work.unclosed_window_rescue_attempts += 1;
             }
 
@@ -4298,6 +4300,7 @@ fn transcribe_samples_uncached(
                             &win_segments,
                             seek_cs,
                             seek_delta_cs,
+                            seek_end_cs,
                             checkpoint,
                         )?
                     };
@@ -4646,6 +4649,13 @@ fn dtw_alignment_prompt(
     (prompt, sot_sequence_len)
 }
 
+/// Limit alignment to recorded audio, including partial final windows whose
+/// decoder seek still spans a full padded chunk.
+fn window_alignment_frames(seek_cs: i64, seek_delta_cs: i64, seek_end_cs: i64) -> usize {
+    let real_window_cs = seek_end_cs.saturating_sub(seek_cs).clamp(0, CHUNK_CS);
+    (seek_delta_cs.clamp(0, real_window_cs) / 2) as usize
+}
+
 /// Compute DTW word timings for one window, returning per-segment word lists
 /// aligned 1:1 with `win_segments` (bd-rjsx).
 ///
@@ -4670,6 +4680,7 @@ fn window_word_timings(
     win_segments: &[TranscriptionSegment],
     seek_cs: i64,
     seek_delta_cs: i64,
+    seek_end_cs: i64,
     checkpoint: &dyn Fn() -> FwResult<()>,
 ) -> FwResult<Vec<Vec<WordTiming>>> {
     let tk = &m.tokenizer;
@@ -4700,7 +4711,7 @@ fn window_word_timings(
     // `n_frames = min(min(3000, seek_delta), seek_end - seek)`, then
     // `n_audio_tokens = n_frames / 2`). `seek_delta_cs` is in centiseconds
     // (1 cs = 1 mel frame = 10 ms); two mel frames per encoder frame.
-    let n_audio_frames = (seek_delta_cs.clamp(0, CHUNK_CS) / 2) as usize;
+    let n_audio_frames = window_alignment_frames(seek_cs, seek_delta_cs, seek_end_cs);
 
     // Per-text-token END times (window-relative seconds) over the DTW rows
     // `[not, text...]`, upstream's END-boundary convention (see
@@ -5483,6 +5494,45 @@ mod tests {
             dtw_alignment_prompt(&multilingual, Some("en"), &text).0[1],
             multilingual.language_token("en").expect("en token")
         );
+    }
+
+    #[test]
+    fn word_alignment_crops_short_recordings_and_final_windows() {
+        // A 30-second decode span must exclude the padding after a short
+        // recording, including when that recording is the last long-form window.
+        assert_eq!(window_alignment_frames(0, 3_000, 1_099), 549);
+        assert_eq!(window_alignment_frames(3_000, 3_000, 4_099), 549);
+        // A timestamp closing before the recording ends still bounds alignment.
+        assert_eq!(window_alignment_frames(3_000, 800, 4_099), 400);
+        assert_eq!(window_alignment_frames(0, 4_000, 6_000), 1_500);
+        assert_eq!(window_alignment_frames(1_099, 3_000, 1_099), 0);
+        assert_eq!(window_alignment_frames(1_100, 3_000, 1_099), 0);
+    }
+
+    #[test]
+    fn word_alignment_cannot_follow_attention_into_padded_audio() {
+        // Strong attention after the real six audio frames makes an uncropped
+        // DTW path follow padding. The production frame bound must exclude it.
+        let mut head = super::super::Mat::zeros(5, 16);
+        for frame in 0..16 {
+            let row = if frame < 8 {
+                1
+            } else if frame < 12 {
+                2
+            } else {
+                3
+            };
+            head.data[row * 16 + frame] = 1.0;
+        }
+        let attention = [head];
+        let padded = dtw::token_timestamps(&attention, 1, &[(0, 0)], 1, 2, 16, 1);
+        assert!(padded.iter().any(|&end| end >= 0.12));
+        for seek in [0, 3_000] {
+            let real_frames = window_alignment_frames(seek, CHUNK_CS, seek + 12);
+            let cropped = dtw::token_timestamps(&attention, 1, &[(0, 0)], 1, 2, real_frames, 1);
+            assert_eq!(cropped.len(), 2);
+            assert!(cropped.iter().all(|&end| end >= 0.0 && end < 0.12));
+        }
     }
 
     fn base_cfg(tk: &Tokenizer) -> FilterConfig<'static> {
