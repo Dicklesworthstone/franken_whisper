@@ -923,6 +923,13 @@ fn run(cli: Cli) -> FwResult<()> {
             };
 
             if let Some(run_id) = &args.id {
+                if args.speaker_review {
+                    let review = store.load_speaker_review(run_id)?.ok_or_else(|| {
+                        FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
+                    })?;
+                    println!("{}", serde_json::to_string_pretty(&review)?);
+                    return Ok(());
+                }
                 match store.load_run_details(run_id)? {
                     Some(details) => match args.format {
                         RunsOutputFormat::Plain => {
@@ -1176,9 +1183,10 @@ fn run(cli: Cli) -> FwResult<()> {
                 })
             };
             checkpoint()?;
-            let speaker_hints = args.load_speaker_hints()?;
+            let loaded_hints = args.load_speaker_hints()?;
+            let speaker_hints = &loaded_hints.known_intervals;
             franken_whisper::sortformer_identity::validate_sortformer_hint_structure(
-                &speaker_hints,
+                speaker_hints,
             )?;
             let (receipt_path, package_path, artifact_source, distribution_policy) = match (
                 args.receipt.as_ref(),
@@ -1219,13 +1227,25 @@ fn run(cli: Cli) -> FwResult<()> {
                 work_dir.path(),
                 &cancellation,
             )?;
-            let samples = franken_whisper::audio::read_normalized_wav_16k_mono_with_checkpoint(
-                &normalized,
-                &checkpoint,
-            )?;
+            let samples = if let Some(review) = &loaded_hints.speaker_review {
+                let (samples, normalized_input_sha256) =
+                    franken_whisper::audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
+                        &normalized,
+                        &checkpoint,
+                    )?;
+                review
+                    .validate_recording_input(&normalized_input_sha256)
+                    .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
+                samples
+            } else {
+                franken_whisper::audio::read_normalized_wav_16k_mono_with_checkpoint(
+                    &normalized,
+                    &checkpoint,
+                )?
+            };
             let audio_duration_ms = sortformer_audio_duration_ms(samples.len())?;
             franken_whisper::sortformer_identity::validate_sortformer_hints(
-                &speaker_hints,
+                speaker_hints,
                 audio_duration_ms,
             )?;
             let session_materialization_started = std::time::Instant::now();
@@ -1254,7 +1274,7 @@ fn run(cli: Cli) -> FwResult<()> {
             let identity_mapping =
                 franken_whisper::sortformer_identity::map_sortformer_lanes_with_checkpoint(
                     &output.turns,
-                    &speaker_hints,
+                    speaker_hints,
                     audio_duration_ms,
                     &checkpoint,
                 )?;

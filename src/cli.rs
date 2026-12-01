@@ -11,7 +11,8 @@ use crate::error::{FwError, FwResult};
 use crate::model::{
     BackendKind, BackendParams, DecodingParams, DiarizationConfig, DiarizationEngine,
     DiarizationFallbackPolicy, DiarizationRequest, InputSource, KnownSpeakerInterval, OutputFormat,
-    SpeakerCountPriorMass, SpeakerCountRequest, TimestampLevel, TranscribeRequest, VadParams,
+    SpeakerCountPriorMass, SpeakerCountRequest, SpeakerReviewDocument, TimestampLevel,
+    TranscribeRequest, VadParams,
 };
 use crate::sync::ConflictPolicy;
 
@@ -32,6 +33,7 @@ pub const LONG_VERSION: &str = concat!(
 enum SpeakerHintsFile {
     Intervals(Vec<KnownSpeakerInterval>),
     Document(SpeakerHintsDocument),
+    Review(SpeakerReviewDocument),
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,6 +41,13 @@ enum SpeakerHintsFile {
 struct SpeakerHintsDocument {
     schema_version: String,
     known_intervals: Vec<KnownSpeakerInterval>,
+}
+
+/// Parsed supervision, including the recording binding of an answered review.
+#[derive(Debug, Default, PartialEq)]
+pub struct LoadedSpeakerHints {
+    pub known_intervals: Vec<KnownSpeakerInterval>,
+    pub speaker_review: Option<SpeakerReviewDocument>,
 }
 
 /// Default state root: `$FRANKEN_WHISPER_STATE_DIR` when set and non-blank
@@ -59,25 +68,37 @@ pub fn default_db_path() -> PathBuf {
     default_state_root().join("storage.sqlite3")
 }
 
-fn parse_speaker_hints(bytes: &[u8]) -> FwResult<Vec<KnownSpeakerInterval>> {
+fn parse_speaker_hints(bytes: &[u8]) -> FwResult<LoadedSpeakerHints> {
     let parsed: SpeakerHintsFile = serde_json::from_slice(bytes).map_err(|_| {
         FwError::InvalidRequest(
-            "speaker hints must be valid speaker-hints-v1 JSON without trailing data".to_owned(),
+            "speaker hints must be valid speaker-hints-v1 or speaker-review-v1 JSON without trailing data".to_owned(),
         )
     })?;
-    match parsed {
-        SpeakerHintsFile::Intervals(intervals) => Ok(intervals),
+    let (known_intervals, speaker_review) = match parsed {
+        SpeakerHintsFile::Intervals(intervals) => (intervals, None),
         SpeakerHintsFile::Document(SpeakerHintsDocument {
             schema_version,
             known_intervals,
-        }) if schema_version == "speaker-hints-v1" => Ok(known_intervals),
-        SpeakerHintsFile::Document(_) => Err(FwError::InvalidRequest(
-            "speaker hints document must use schema_version speaker-hints-v1".to_owned(),
-        )),
-    }
+        }) if schema_version == "speaker-hints-v1" => (known_intervals, None),
+        SpeakerHintsFile::Document(_) => {
+            return Err(FwError::InvalidRequest(
+                "speaker hints document must use schema_version speaker-hints-v1".to_owned(),
+            ));
+        }
+        SpeakerHintsFile::Review(review) => {
+            let intervals = review
+                .compile_intervals()
+                .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
+            (intervals, Some(review))
+        }
+    };
+    Ok(LoadedSpeakerHints {
+        known_intervals,
+        speaker_review,
+    })
 }
 
-fn read_speaker_hints(path: &Path) -> FwResult<Vec<KnownSpeakerInterval>> {
+fn read_speaker_hints(path: &Path) -> FwResult<LoadedSpeakerHints> {
     let path_metadata = std::fs::symlink_metadata(path).map_err(|_| {
         FwError::InvalidRequest("speaker hints file could not be inspected".to_owned())
     })?;
@@ -498,13 +519,13 @@ pub struct SortformerDiarizeArgs {
     #[arg(long, requires = "receipt")]
     pub package: Option<PathBuf>,
 
-    /// Optional speaker-hints-v1 JSON used for lane-to-reference mapping.
+    /// Speaker-hints-v1 or recording-bound speaker-review-v1 JSON for lane mapping.
     #[arg(long)]
     pub speaker_hints: Option<PathBuf>,
 }
 
 impl SortformerDiarizeArgs {
-    pub fn load_speaker_hints(&self) -> FwResult<Vec<KnownSpeakerInterval>> {
+    pub fn load_speaker_hints(&self) -> FwResult<LoadedSpeakerHints> {
         self.speaker_hints
             .as_deref()
             .map(read_speaker_hints)
@@ -1783,7 +1804,7 @@ pub struct TranscribeArgs {
     #[arg(long, value_enum, default_value_t = DiarizationFallbackPolicy::Acoustic)]
     pub diarization_fallback: DiarizationFallbackPolicy,
 
-    /// Speaker-hints-v1 JSON; its source path is not retained.
+    /// Speaker-hints-v1 or answered speaker-review-v1 JSON; its source path is not retained.
     ///
     /// Parsed hint fields become part of the request and may be persisted with
     /// the run unless `--no-persist` is used.
@@ -2106,6 +2127,13 @@ pub struct RunsArgs {
     /// Fetch a specific run by ID (prints full JSON details).
     #[arg(long)]
     pub id: Option<String>,
+
+    /// Export this run's recording-bound speaker review as editable JSON.
+    ///
+    /// Fill answers and pass the document to transcribe --speaker-hints with
+    /// the same audio and preprocessing options. Speaker refs are local labels.
+    #[arg(long, requires = "id")]
+    pub speaker_review: bool,
 
     /// Maximum number of recent runs to list.
     #[arg(long, default_value_t = 20)]
@@ -2619,7 +2647,10 @@ impl TranscribeArgs {
                 None
             };
 
-        let known_intervals = self
+        let LoadedSpeakerHints {
+            known_intervals,
+            speaker_review,
+        } = self
             .speaker_hints
             .take()
             .as_deref()
@@ -2634,6 +2665,7 @@ impl TranscribeArgs {
             fallback: self.diarization_fallback,
             speaker_count,
             known_intervals,
+            speaker_review,
             enrollment_edge_guard_ms: self.enrollment_edge_guard_ms,
             max_prototypes: self.diarization_max_prototypes,
             persist_profiles: self.persist_speaker_profiles,
@@ -3621,7 +3653,84 @@ mod tests {
         )
         .expect("versioned document");
         assert_eq!(bare, document);
-        assert_eq!(bare[0].speaker_ref, "near");
+        assert_eq!(bare.known_intervals[0].speaker_ref, "near");
+        assert!(bare.speaker_review.is_none());
+    }
+
+    #[test]
+    fn speaker_review_file_reaches_transcription_and_standalone_diarization() {
+        use crate::model::{
+            KnownSpeakerPolicy, SpeakerAttributionQuery, SpeakerAttributionQueryReason,
+            SpeakerQueryAnswer, speaker_attribution_query_sha256,
+        };
+
+        let input_hash = "a".repeat(64);
+        let mut query = SpeakerAttributionQuery {
+            query_id_sha256: String::new(),
+            start_ms: 100,
+            end_ms: 900,
+            reason: SpeakerAttributionQueryReason::UnknownAttribution,
+            candidate_speaker_refs: Vec::new(),
+            suggested_policy: KnownSpeakerPolicy::SoftEnrollment,
+        };
+        query.query_id_sha256 = speaker_attribution_query_sha256(&input_hash, &query);
+        let review = SpeakerReviewDocument {
+            schema_version: "speaker-review-v1".to_owned(),
+            normalized_input_sha256: input_hash.clone(),
+            answers: vec![SpeakerQueryAnswer {
+                query_id_sha256: query.query_id_sha256.clone(),
+                speaker_ref: "reviewed-speaker".to_owned(),
+                confidence: 0.9,
+                policy: KnownSpeakerPolicy::SoftEnrollment,
+            }],
+            queries: vec![query],
+            known_intervals: Vec::new(),
+        };
+        let directory = tempfile::tempdir().expect("review directory");
+        let path = directory.path().join("review.json");
+        std::fs::write(&path, serde_json::to_vec(&review).expect("review JSON"))
+            .expect("write review");
+
+        let mut args = minimal_args();
+        args.diarize = true;
+        args.speaker_hints = Some(path.clone());
+        let request = args.into_request().expect("reviewed transcription");
+        let diarization = request.backend_params.acoustic_diarization.unwrap();
+        assert_eq!(diarization.speaker_review.as_ref(), Some(&review));
+        assert_eq!(diarization.known_intervals[0].start_ms, 100);
+        assert_eq!(diarization.known_intervals[0].end_ms, 900);
+        diarization.validate(1_000).expect("valid reviewed request");
+        diarization
+            .validate_recording_input(&input_hash)
+            .expect("same recording");
+        assert!(
+            diarization
+                .validate_recording_input(&"b".repeat(64))
+                .is_err()
+        );
+
+        let direct = SortformerDiarizeArgs {
+            input: PathBuf::from("recording.wav"),
+            receipt: None,
+            package: None,
+            speaker_hints: Some(path),
+        }
+        .load_speaker_hints()
+        .expect("standalone review");
+        assert_eq!(direct.known_intervals, diarization.known_intervals);
+        assert_eq!(direct.speaker_review, Some(review));
+    }
+
+    #[test]
+    fn speaker_review_export_requires_a_stored_run_id() {
+        assert!(Cli::try_parse_from(["fw", "runs", "--speaker-review"]).is_err());
+        let cli = Cli::try_parse_from(["fw", "runs", "--id", "saved-run", "--speaker-review"])
+            .expect("review template command");
+        let Command::Runs(args) = cli.command else {
+            panic!("expected runs command");
+        };
+        assert!(args.speaker_review);
+        assert_eq!(args.id.as_deref(), Some("saved-run"));
     }
 
     #[test]

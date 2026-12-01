@@ -1,4 +1,10 @@
 pub(crate) mod sortformer_queries;
+pub mod speaker_review;
+
+pub use speaker_review::{
+    SPEAKER_REVIEW_SCHEMA_VERSION, SpeakerQueryAnswer, SpeakerReviewDocument,
+    SpeakerReviewValidationCode, SpeakerReviewValidationError,
+};
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -207,6 +213,10 @@ pub struct DiarizationRequest {
     pub speaker_count: SpeakerCountRequest,
     #[serde(default)]
     pub known_intervals: Vec<KnownSpeakerInterval>,
+    /// Recording-bound supervision and the original queries that authorized
+    /// the compiled `known_intervals`. Omitted for ordinary speaker-hints-v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_review: Option<SpeakerReviewDocument>,
     /// Samples removed from each enrollment edge to avoid boundary bleed.
     pub enrollment_edge_guard_ms: u32,
     /// Maximum number of global clustering prototypes, including any
@@ -226,6 +236,7 @@ impl Default for DiarizationRequest {
             fallback: DiarizationFallbackPolicy::Acoustic,
             speaker_count: SpeakerCountRequest::Infer,
             known_intervals: Vec::new(),
+            speaker_review: None,
             enrollment_edge_guard_ms: 100,
             max_prototypes: 512,
             persist_profiles: false,
@@ -255,6 +266,7 @@ pub enum DiarizationValidationCode {
     ContradictoryHardHints,
     InvalidSpeakerCount,
     InvalidPrototypeCap,
+    InvalidSpeakerReview,
 }
 
 impl DiarizationValidationCode {
@@ -271,6 +283,7 @@ impl DiarizationValidationCode {
             Self::ContradictoryHardHints => "diarization.contradictory_hard_hints",
             Self::InvalidSpeakerCount => "diarization.invalid_speaker_count",
             Self::InvalidPrototypeCap => "diarization.invalid_prototype_cap",
+            Self::InvalidSpeakerReview => "diarization.invalid_speaker_review",
         }
     }
 }
@@ -313,6 +326,15 @@ impl DiarizationRequest {
             });
         }
         validate_speaker_count_request(&self.speaker_count)?;
+        if let Some(review) = &self.speaker_review {
+            review
+                .validate_compiled_intervals(&self.known_intervals)
+                .map_err(|error| DiarizationValidationError {
+                    code: DiarizationValidationCode::InvalidSpeakerReview,
+                    message: error.to_string(),
+                    hint_index: None,
+                })?;
+        }
 
         for (index, hint) in self.known_intervals.iter().enumerate() {
             if hint.speaker_ref.trim().is_empty() {
@@ -435,6 +457,18 @@ impl DiarizationRequest {
                 ),
                 hint_index: None,
             });
+        }
+        Ok(())
+    }
+
+    /// Bind a reviewed request to the exact normalized audio consumed by the
+    /// diarizer. Ordinary caller intervals have no recording restriction.
+    pub fn validate_recording_input(
+        &self,
+        normalized_input_sha256: &str,
+    ) -> Result<(), SpeakerReviewValidationError> {
+        if let Some(review) = &self.speaker_review {
+            review.validate_recording_input(normalized_input_sha256)?;
         }
         Ok(())
     }
@@ -1563,6 +1597,9 @@ impl DiarizationReport {
         request
             .validate(audio_duration_ms.unwrap_or(observed_duration_lower_bound))
             .map_err(|error| format!("invalid diarization request: {error}"))?;
+        request
+            .validate_recording_input(&self.normalized_input_sha256)
+            .map_err(|error| error.to_string())?;
 
         if let Some(duration_ms) = audio_duration_ms
             && (self
@@ -7184,6 +7221,33 @@ mod tests {
         };
         report.hint_document_sha256 = Some(speaker_hint_document_sha256(&request));
         request
+    }
+
+    #[test]
+    fn speaker_review_template_retains_report_queries_without_supplying_answers() {
+        let mut report = typed_diarization_report_fixture();
+        let review = SpeakerReviewDocument::from_report(&report).expect("valid review template");
+        assert_eq!(
+            review.normalized_input_sha256,
+            report.normalized_input_sha256
+        );
+        assert_eq!(review.queries, report.speaker_queries);
+        assert!(review.answers.is_empty());
+        assert!(review.known_intervals.is_empty());
+        assert_eq!(
+            review
+                .compile_intervals()
+                .expect_err("requires an answer")
+                .code,
+            SpeakerReviewValidationCode::EmptyAnswers
+        );
+        report.speaker_queries[0].query_id_sha256 = "b".repeat(64);
+        assert_eq!(
+            SpeakerReviewDocument::from_report(&report)
+                .expect_err("invalid source query")
+                .code,
+            SpeakerReviewValidationCode::InvalidReport
+        );
     }
 
     #[test]

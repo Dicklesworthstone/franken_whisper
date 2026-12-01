@@ -5768,6 +5768,9 @@ async fn execute_diarize(
                             &normalized_wav,
                             &|| diarize_token.checkpoint(),
                         )?;
+                    acoustic_request
+                        .validate_recording_input(&normalized_input_sha256)
+                        .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
                     let word_aligned = has_canonical_word_alignment(&result.raw_output);
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
@@ -5862,6 +5865,9 @@ async fn execute_diarize(
                             &normalized_wav,
                             &|| diarize_token.checkpoint(),
                         )?;
+                    acoustic_request
+                        .validate_recording_input(&normalized_input_sha256)
+                        .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
                     let word_aligned = has_canonical_word_alignment(&result.raw_output);
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
@@ -6051,6 +6057,9 @@ async fn execute_diarize(
                             &normalized_wav,
                             &|| diarize_token.checkpoint(),
                         )?;
+                    acoustic_request
+                        .validate_recording_input(&normalized_input_sha256)
+                        .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
                     let word_aligned = has_canonical_word_alignment(&result.raw_output);
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
@@ -6469,7 +6478,7 @@ fn validate_diarization_execution_request(
     request
         .validate(audio_duration_ms.unwrap_or(u64::MAX))
         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
-    if !request.known_intervals.is_empty()
+    if (!request.known_intervals.is_empty() || request.speaker_review.is_some())
         && (matches!(engine, DiarizationEngine::External)
             || request.fallback == DiarizationFallbackPolicy::External)
     {

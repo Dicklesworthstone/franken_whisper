@@ -958,12 +958,54 @@ query. The first 32 intervals appear in time order, with soft enrollment as
 the suggested policy. These reports use `sortformer-diarization-v2`.
 Recordings without a two-speaker query retain `sortformer-diarization-v1`.
 
-To answer for the same recording, pass a `speaker-hints-v1` document to
-`--speaker-hints` with a caller-confirmed `speaker_ref`, the reviewed
-`start_ms` and `end_ms`, your assessed `confidence`, `policy` set to
-`soft_enrollment`, and the question’s `query_id_sha256` in `provenance`.
-The default acoustic fallback processes supervised reruns. Lane names are
-local to the Sortformer result. Enrollment uses the caller’s speaker reference.
+Export the stored run's questions into a recording-bound review document.
+
+```sh
+fw runs --id RUN_ID --speaker-review > review.json
+```
+
+The `speaker-review-v1` document contains the normalized recording's SHA-256,
+the emitted `queries`, any existing caller `known_intervals`, and an initially
+empty `answers` array. The exporter reads the original request and result
+together and verifies their agreement. Add an answer
+for each interval you can identify, copying its `query_id_sha256` from the
+corresponding query. Each answer supplies `speaker_ref`, `confidence`, and an
+explicit `policy` such as `soft_enrollment`. The interval comes from the query.
+Unanswered queries may remain in the document. An empty answer set is rejected
+when used as supervision.
+
+```json
+{
+  "query_id_sha256": "COPY_THE_QUERY_ID_FROM_THIS_DOCUMENT",
+  "speaker_ref": "interviewer",
+  "confidence": 0.9,
+  "policy": "soft_enrollment"
+}
+```
+
+Submit the completed document through the existing transcription entry point.
+Use the original audio and the same normalization and separation options.
+
+```sh
+fw transcribe --input recording.wav --speaker-hints review.json
+```
+
+The native diarizer verifies the actual normalized recording hash before
+applying the answers. Altered query fields, unknown query IDs, duplicate
+answers, invalid confidence, and contradictory hard assignments fail with
+stable `speaker_review.*` reason codes. The request retains the complete
+review and its deterministically ordered derived intervals, allowing stored
+results and JSONL imports to verify the recording and supervision together.
+The standalone `sortformer-diarize --speaker-hints` command accepts the same
+document and checks its recording binding before inference.
+
+The default acoustic fallback processes supervised transcription reruns.
+Soft answers retain acoustic acceptance and rejection behavior. Lane names
+and caller references remain local to the recording. The exported
+`known_intervals` retain supervision from the original run. Plain `speaker-hints-v1`
+documents and interval arrays remain accepted. Review submission executes
+the ordinary transcription pipeline and produces a new run when persistence
+is enabled.
 
 ## 7. Determinism and resource limits
 

@@ -13668,6 +13668,10 @@ pub(crate) fn prepare_ecapa_diarization_evaluation(
         .request
         .validate(audio_duration_ms)
         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
+    input
+        .request
+        .validate_recording_input(input.normalized_input_sha256)
+        .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
 
     let cancellation = CheckpointCancellationAdapter::new(checkpoint);
     let prepared = (|| {
@@ -15179,6 +15183,9 @@ where
     let audio_duration_ms = samples_to_ms(samples.len());
     request
         .validate(audio_duration_ms)
+        .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
+    request
+        .validate_recording_input(normalized_input_sha256)
         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
     let supervised_boundaries_ms = supervised_enrollment_boundaries_ms(request);
     let mut segmenter = AcousticSegmenter::new_with_supervised_boundaries(
@@ -26886,6 +26893,87 @@ mod tests {
         assert!((low_pitch - 120.0).abs() < 8.0, "{low_pitch}");
         assert!((high_pitch - 260.0).abs() < 20.0, "{high_pitch}");
         assert!(high_pitch > low_pitch * 1.7);
+    }
+
+    #[test]
+    fn reviewed_acoustic_input_and_report_require_the_original_recording() {
+        let input_hash = "a".repeat(64);
+        let mut query = crate::model::SpeakerAttributionQuery {
+            query_id_sha256: String::new(),
+            start_ms: 0,
+            end_ms: 500,
+            reason: crate::model::SpeakerAttributionQueryReason::UnknownAttribution,
+            candidate_speaker_refs: Vec::new(),
+            suggested_policy: KnownSpeakerPolicy::SoftEnrollment,
+        };
+        query.query_id_sha256 = crate::model::speaker_attribution_query_sha256(&input_hash, &query);
+        let review = crate::model::SpeakerReviewDocument {
+            schema_version: crate::model::SPEAKER_REVIEW_SCHEMA_VERSION.to_owned(),
+            normalized_input_sha256: input_hash.clone(),
+            answers: vec![crate::model::SpeakerQueryAnswer {
+                query_id_sha256: query.query_id_sha256.clone(),
+                speaker_ref: "caller-reference".to_owned(),
+                confidence: 0.85,
+                policy: KnownSpeakerPolicy::SoftEnrollment,
+            }],
+            queries: vec![query],
+            known_intervals: Vec::new(),
+        };
+        let request = DiarizationRequest {
+            engine: DiarizationEngine::Acoustic,
+            known_intervals: review.compile_intervals().expect("valid review"),
+            speaker_review: Some(review),
+            ..DiarizationRequest::default()
+        };
+        let samples = sine_wave(120.0, 0.5, 0.35);
+        let boundaries = AcousticBoundaryHints::default();
+        let other_hash = "b".repeat(64);
+        let error = diarize_acoustic_pcm(
+            AcousticDiarizationInput {
+                samples: &samples,
+                normalized_input_sha256: &other_hash,
+                segments: &[],
+                word_aligned: false,
+                request: &request,
+                boundary_hints: &boundaries,
+            },
+            || panic!("recording binding must be checked before feature extraction"),
+        )
+        .expect_err("answers cannot be applied to another recording");
+        assert!(
+            error
+                .to_string()
+                .contains("speaker_review.recording_mismatch")
+        );
+        let (mut report, _) = diarize_acoustic_pcm(
+            AcousticDiarizationInput {
+                samples: &samples,
+                normalized_input_sha256: &input_hash,
+                segments: &[],
+                word_aligned: false,
+                request: &request,
+                boundary_hints: &boundaries,
+            },
+            || false,
+        )
+        .expect("review of the original recording");
+        report
+            .validate_against_request(&request, Some(500))
+            .expect("bound report");
+        report.normalized_input_sha256 = other_hash;
+        for query in &mut report.speaker_queries {
+            query.query_id_sha256 = crate::model::speaker_attribution_query_sha256(
+                &report.normalized_input_sha256,
+                query,
+            );
+        }
+        report.validate().expect("independently valid report");
+        assert!(
+            report
+                .validate_against_request(&request, Some(500))
+                .expect_err("stored request must still bind the original recording")
+                .contains("speaker_review.recording_mismatch")
+        );
     }
 
     #[test]

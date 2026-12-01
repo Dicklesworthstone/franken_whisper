@@ -547,6 +547,46 @@ impl RunStore {
         self.load_run_details_cancellable(run_id, None)
     }
 
+    /// Export questions and prior caller supervision from one stored row.
+    /// Reading request and result together prevents a concurrent import from
+    /// mixing the questions of one revision with another revision's hints.
+    pub fn load_speaker_review(
+        &self,
+        run_id: &str,
+    ) -> FwResult<Option<crate::model::SpeakerReviewDocument>> {
+        let rows = self
+            .connection
+            .query_with_params(
+                "SELECT request_json, result_json FROM runs WHERE id = ?1 LIMIT 1",
+                &[SqliteValue::Text(run_id.to_owned().into())],
+            )
+            .map_err(|error| FwError::Storage(error.to_string()))?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let request: crate::model::TranscribeRequest =
+            serde_json::from_str(&value_to_string(row.get(0))).map_err(|_| {
+                FwError::Storage("speaker_review.invalid_source_request".to_owned())
+            })?;
+        let result: TranscriptionResult = serde_json::from_str(&value_to_string(row.get(1)))
+            .map_err(|_| FwError::Storage("speaker_review.invalid_source_result".to_owned()))?;
+        let report = result.diarization.as_ref().ok_or_else(|| {
+            FwError::InvalidRequest(
+                "speaker_review.missing_report: the stored run has no diarization report"
+                    .to_owned(),
+            )
+        })?;
+        let diarization_request = effective_diarization_request(&request)
+            .ok_or_else(|| FwError::Storage("speaker_review.source_request_mismatch".to_owned()))?;
+        report
+            .validate_against_request(&diarization_request, None)
+            .map_err(|_| FwError::Storage("speaker_review.source_request_mismatch".to_owned()))?;
+        let mut review = crate::model::SpeakerReviewDocument::from_report(report)
+            .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
+        review.known_intervals = diarization_request.known_intervals;
+        Ok(Some(review))
+    }
+
     #[cfg(test)]
     fn load_run_details_with_after_run_row(
         &self,
@@ -4137,6 +4177,70 @@ mod tests {
         value_to_string(rows[0].get(0))
             .parse()
             .expect("row count should be an integer")
+    }
+
+    #[test]
+    fn speaker_review_export_preserves_supervision_and_rejects_mismatched_source() {
+        let directory = tempdir().expect("temporary review history");
+        let db_path = directory.path().join("speaker-review.sqlite3");
+        let store = RunStore::open(&db_path).expect("review history");
+        assert!(
+            store
+                .load_speaker_review("absent")
+                .expect("missing run")
+                .is_none()
+        );
+
+        let mut report = minimal_report("review-source", &db_path);
+        attach_synthetic_diarization(&mut report, false);
+        store.persist_report(&report).expect("persist source run");
+        let review = store
+            .load_speaker_review(&report.run_id)
+            .expect("export review")
+            .expect("stored review source");
+        let original = report
+            .request
+            .backend_params
+            .acoustic_diarization
+            .as_ref()
+            .unwrap();
+        assert_eq!(review.known_intervals, original.known_intervals);
+        assert!(review.answers.is_empty());
+        assert_eq!(
+            review.normalized_input_sha256,
+            report
+                .result
+                .diarization
+                .as_ref()
+                .unwrap()
+                .normalized_input_sha256
+        );
+
+        report
+            .request
+            .backend_params
+            .acoustic_diarization
+            .as_mut()
+            .unwrap()
+            .known_intervals[0]
+            .speaker_ref = "another-speaker".to_owned();
+        store
+            .connection
+            .execute_with_params(
+                "UPDATE runs SET request_json = ?1 WHERE id = ?2",
+                &[
+                    SqliteValue::Text(serde_json::to_string(&report.request).unwrap().into()),
+                    SqliteValue::Text(report.run_id.clone().into()),
+                ],
+            )
+            .expect("replace request independently");
+        assert!(
+            store
+                .load_speaker_review(&report.run_id)
+                .expect_err("reject mismatched source")
+                .to_string()
+                .contains("speaker_review.source_request_mismatch")
+        );
     }
 
     #[test]

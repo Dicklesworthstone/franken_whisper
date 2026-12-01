@@ -200,7 +200,7 @@ pub(crate) fn read_normalized_wav_16k_mono_raw_with_checkpoint(
 /// admission still enforces its duration ceiling before model execution.
 /// The initial file size bounds this read, so a growing input cannot keep
 /// extending an in-flight stage. No optional denoiser changes the waveform.
-pub(crate) fn read_normalized_wav_16k_mono_with_hash_and_checkpoint(
+pub fn read_normalized_wav_16k_mono_with_hash_and_checkpoint(
     path: &Path,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<(Vec<f32>, String)> {
