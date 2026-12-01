@@ -363,8 +363,11 @@ cd franken_whisper
 # Existing mismatched sibling directories are never modified.
 scripts/prepare_release_siblings.sh
 
-# default CLI and library
-cargo build --locked --release --bins
+# Stable SIMD, using the pinned sibling checkouts
+cargo +1.95.0 build --locked --release --bin fw
+
+# Optional std::simd implementation, using the repository's pinned nightly
+cargo build --locked --release --bin fw --features nightly-simd
 
 # with TUI support
 cargo build --release --features tui
@@ -372,15 +375,16 @@ cargo build --release --features tui
 
 The native engine always uses FrankenTorch CPU kernels. On macOS, large eligible
 matrix operations automatically use the target-gated Metal kernel when a Metal
-device is available; `FRANKEN_WHISPER_GPU=0` forces CPU execution. The only
-production Cargo feature is `tui`; `fj-oracle` enables a test-only FrankenJAX
-differential oracle and is not a runtime acceleration backend. The release
+device is available; `FRANKEN_WHISPER_GPU=0` forces CPU execution. Audio preprocessing, the mel FFT and projection, and
+layer normalization use eight-lane `wide` vectors by default. The optional
+`nightly-simd` feature selects `std::simd` for those kernels. The `tui` feature
+enables the terminal UI and `fj-oracle` enables the FrankenJAX test oracle. The release
 profile uses `opt-level = 3`, full LTO, one codegen unit, `panic = "unwind"`, and
 stripped symbols.
 
 ### Prerequisites
 
-- **Rust nightly for source builds** (2024 edition; pinned via `rust-toolchain.toml`).
+- **Rust 1.95.0 or later** for the default source build. Use an explicit toolchain such as `cargo +1.95.0` to override the dated nightly in `rust-toolchain.toml`. The nightly pin also serves the project’s benchmark probes and release qualification.
 - **ALSA on Linux.** Version 0.10.0 adds native microphone capture through CPAL. Both Linux executables require the ALSA runtime library `libasound.so.2` at startup, including for file transcription. Install your distribution's ALSA runtime package before using a prebuilt release; source builds also require the ALSA development headers and `pkg-config`. The installer validates both executable names before replacing an existing installation and reports this prerequisite if executable validation fails.
 - **ffmpeg** (optional): needed for video files, exotic codecs `symphonia` cannot decode, batch `transcribe --mic`, and as the fallback live-capture backend when cpal cannot open the device. On Linux x86_64 it is auto-provisioned on first use unless `FRANKEN_WHISPER_AUTO_PROVISION_FFMPEG=0`.
 - **The two native default model packages.** The installer provisions them, or run `fw pull all`. Native Whisper uses the pinned `whisper-large-v3-turbo-f16-v1` GGML f16 release; native diarization uses the pinned four-lane `sortformer-v2.1-f32-v1` package. Both are hash-checked against compiled trust roots. No external backend binary is required for the default pipeline. For an operator-selected `--model` path or short name, native discovery and loading also accept GGML f32, f16, Q4_0, Q4_1, Q8_0, Q5_0, Q5_1, and Q2_K–Q6_K `.bin` files, including versioned quantization headers such as `2007` for Q8_0. On desktop, quantized weights can expand to f32 for inference; file-format support is not a speed, memory, or transcript-quality guarantee. The authenticated default stays f16 (see [`docs/native_engine_contract.md`](docs/native_engine_contract.md#13-model-file-formats) for the format contract and [`docs/PERF_LEDGER.md`](docs/PERF_LEDGER.md) for measured performance).
@@ -403,11 +407,11 @@ checkout.
 
 | Crate | Source | Purpose |
 |-------|--------|---------|
-| `asupersync` | crates.io `=0.5.0` | Cancel-correct orchestration primitives |
-| `franken-kernel` | crates.io `=0.5.0` | Budget, TraceId, time utilities |
-| `franken-evidence` | crates.io `=0.5.0` | Evidence ledger primitives |
-| `franken-decision` | crates.io `=0.5.0` | Decision contract framework |
-| `fsqlite` / `fsqlite-types` | crates.io `^0.4.0`; source path `../frankensqlite` | Pure-Rust SQLite persistence and value types |
+| `asupersync` | crates.io `=0.7.0` | Cancel-correct orchestration primitives |
+| `franken-kernel` | crates.io `=0.7.0` | Budget, TraceId, time utilities |
+| `franken-evidence` | crates.io `=0.7.0` | Evidence ledger primitives |
+| `franken-decision` | crates.io `=0.7.0` | Decision contract framework |
+| `fsqlite` / `fsqlite-types` | crates.io `^0.5.1`; source path `../frankensqlite` | Pure-Rust SQLite persistence and value types |
 | `ft-core` / `ft-kernel-cpu` | crates.io `0.1.0`; source path `../frankentorch` | Required tensor types and native Whisper CPU kernels |
 | `ft-kernel-metal` *(macOS)* | crates.io `0.1.0`; source path `../frankentorch` | Automatic Metal compute for eligible large operations |
 | `ftts-kernels` | crates.io `0.1`; source path `../frankentts` | Required FastEnhancer-S denoising kernels |
@@ -2816,13 +2820,13 @@ enum Finalizer {
 ```
 franken_whisper
   |
-  +-- asupersync          (crates.io =0.5.0)  Cancel-correct orchestration
-  +-- franken-kernel      (crates.io =0.5.0)  Budget, TraceId, time utilities
-  +-- franken-evidence    (crates.io =0.5.0)  Evidence ledger primitives
-  +-- franken-decision    (crates.io =0.5.0)  Decision contract framework
+  +-- asupersync          (crates.io =0.7.0)  Cancel-correct orchestration
+  +-- franken-kernel      (crates.io =0.7.0)  Budget, TraceId, time utilities
+  +-- franken-evidence    (crates.io =0.7.0)  Evidence ledger primitives
+  +-- franken-decision    (crates.io =0.7.0)  Decision contract framework
   |
-  +-- fsqlite             (crates.io ^0.4.0)  Pure-Rust SQLite implementation
-  +-- fsqlite-types       (crates.io ^0.4.0)  Core SQLite value types
+  +-- fsqlite             (crates.io ^0.5.1)  Pure-Rust SQLite implementation
+  +-- fsqlite-types       (crates.io ^0.5.1)  Core SQLite value types
   |
   +-- ft-core             (crates.io 0.1.0)   Tensor types
   +-- ft-kernel-cpu       (crates.io 0.1.0)   Native Whisper CPU kernels

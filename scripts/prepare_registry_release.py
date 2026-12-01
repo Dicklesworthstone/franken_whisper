@@ -36,9 +36,8 @@ KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
 # A changed build baseline needs a deliberate review, not silent sanitization.
 BUILD_CONFIG = {
     "target": {'cfg(target_arch = "x86_64")': {
-        "rustflags": ["-Z", "threads=4", "-C", "target-cpu=x86-64-v3"]}},
+        "rustflags": ["-C", "target-cpu=x86-64-v3"]}},
     "env": {"RUST_MIN_STACK": "67108864"},
-    "build": {"rustflags": ["-Z", "threads=4"]},
 }
 
 

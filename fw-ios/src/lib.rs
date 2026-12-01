@@ -1,7 +1,4 @@
-// Same nightly feature set as the parent crate: nn.rs uses std::simd, which
-// is portable by design (NEON on aarch64-apple-ios, AVX natively) — the same
-// SIMD source compiles for the phone.
-#![feature(portable_simd)]
+#![cfg_attr(feature = "nightly-simd", feature(portable_simd))]
 
 //! fw-ios — the C ABI the FrankenWhisper iPhone app links against (bd-n6wl).
 //!
@@ -40,6 +37,9 @@ pub mod error;
 pub mod model;
 #[path = "../../fw-wasm/src/model_distribution.rs"]
 pub mod model_distribution;
+
+#[path = "../../src/simd.rs"]
+mod simd;
 
 // The engine itself: the exact sources the native binary ships.
 #[path = "../../src/native_engine/mod.rs"]

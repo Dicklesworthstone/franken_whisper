@@ -46,11 +46,9 @@ lto = true
 ROOT = dict(name="franken_whisper", version="0.10.0")
 CONFIG = '''# Reviewed release build settings.
 [target.'cfg(target_arch = "x86_64")']
-rustflags = ["-Z", "threads=4", "-C", "target-cpu=x86-64-v3"]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
 [env]
 RUST_MIN_STACK = "67108864"
-[build]
-rustflags = ["-Z", "threads=4"]
 '''
 
 

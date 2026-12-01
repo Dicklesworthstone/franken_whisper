@@ -36,6 +36,7 @@ include = [
 ]
 
 [features]
+nightly-simd = []
 default = []
 tui = ["dep:ftui"]
 fj-oracle = ["dep:fj-lax", "dep:fj-core"]
@@ -63,6 +64,7 @@ name = "sortformer-f16-downcast"
 path = "src/bin/sortformer_f16_downcast.rs"
 
 [dependencies]
+wide = "1.7.1"
 ctrlc = "3.4"
 base64 = "0.22.1"
 chrono = { version = "0.4.40", features = ["serde"] }
@@ -95,12 +97,12 @@ rayon = "1.10"
 cpal = "0.15"
 ringbuf = "0.5"
 
-asupersync = { version = "=0.5.0", default-features = false, features = ["tls-webpki-roots"] }
-franken-kernel = "=0.5.0"
-franken-evidence = "=0.5.0"
-franken-decision = "=0.5.0"
-fsqlite = { version = "0.4.0", path = "../frankensqlite/crates/fsqlite" }
-fsqlite-types = { version = "0.4.0", path = "../frankensqlite/crates/fsqlite-types" }
+asupersync = { version = "=0.7.0", default-features = false, features = ["tls-webpki-roots"] }
+franken-kernel = { version = "=0.7.0", default-features = false }
+franken-evidence = { version = "=0.7.0", default-features = false }
+franken-decision = { version = "=0.7.0", default-features = false }
+fsqlite = { version = "0.5.1", path = "../frankensqlite/crates/fsqlite" }
+fsqlite-types = { version = "0.5.1", path = "../frankensqlite/crates/fsqlite-types" }
 # Gives each storage statement's poll a guaranteed native stack whatever
 # thread runs it (`storage::block_on`, bd-c376). Already in the tree via
 # fsqlite-core, which uses it for the same purpose; rust-lang maintained, and
@@ -179,6 +181,23 @@ libc = "0.2"
 # loud music at every usable threshold); kept only for the ignored
 # re-evaluation battery in src/listen.rs.
 earshot = "1.2.2"
+
+# These probes measure std::simd itself and require the nightly toolchain.
+[[example]]
+name = "gelu_probe"
+required-features = ["nightly-simd"]
+
+[[example]]
+name = "ln_membound_probe"
+required-features = ["nightly-simd"]
+
+[[example]]
+name = "sdpa_softmax_attrib_probe"
+required-features = ["nightly-simd"]
+
+[[example]]
+name = "softmax_probe"
+required-features = ["nightly-simd"]
 
 [[bench]]
 name = "storage_bench"

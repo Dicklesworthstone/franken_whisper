@@ -33,9 +33,11 @@
 //! reference in the tests.
 
 use std::f64::consts::PI;
-use std::simd::Simd;
+#[cfg(feature = "nightly-simd")]
+use std::simd::num::SimdFloat;
 
 use crate::error::{FwError, FwResult};
+use crate::simd::{F32x8 as FrameLanes, F64x8};
 
 use super::{Mel, MelFilterbank};
 
@@ -687,7 +689,6 @@ fn fft_twoforone(input: &[f32], out: &mut [f32], levels: &[LevelTwiddle], base: 
 /// with AVX2 — and the FFT is the dominant mel cost once the projection is
 /// sparse (L3).
 const FFT_LANES: usize = 8;
-type FrameLanes = Simd<f32, FFT_LANES>;
 
 /// Frame-batched naive DFT base case (8 frames, one per lane). Twiddles are
 /// scalar (shared across frames) and splatted across lanes — bit-exact stand-in
@@ -857,7 +858,7 @@ fn alloc_fft_scratch(n: usize) -> (Vec<FrameLanes>, Vec<FrameLanes>) {
     // every bin, and the n==1 leaf writes `[0],[1]` — OR it is `cfft_simd8`'s
     // `even`/`odd` buffer, whose deinterleave loop writes all `2*half` slots
     // (`[2i],[2i+1]` for i in 0..half) before the recursive call reads it. No path
-    // reads a buffer before writing it. `FrameLanes` (`Simd<f32,8>`) is `Copy`
+    // reads a buffer before writing it. `FrameLanes` is `Copy`
     // with no `Drop`, so `set_len` over uninitialised capacity neither drops nor
     // observes an uninitialised value. (Empirically: the full mel suite passes
     // bit-identically with and without this path — see the ledger.)
@@ -1272,15 +1273,25 @@ fn log10_floor_approx(x: f64) -> f32 {
     ((exp as f64 * std::f64::consts::LN_2 + ln_m) * (1.0 / std::f64::consts::LN_10)) as f32
 }
 
-fn log10_floor_approx_simd8(x: Simd<f64, FFT_LANES>) -> Simd<f32, FFT_LANES> {
-    use std::simd::num::{SimdFloat, SimdInt, SimdUint};
+fn log10_floor_approx_simd8(x: F64x8) -> FrameLanes {
+    use F64x8 as Vf;
+    #[cfg(feature = "nightly-simd")]
+    use std::simd::num::{SimdInt, SimdUint};
+    #[cfg(feature = "nightly-simd")]
+    type Vu = std::simd::Simd<u64, FFT_LANES>;
+    #[cfg(not(feature = "nightly-simd"))]
+    use wide::u64x8 as Vu;
 
-    type Vf = Simd<f64, FFT_LANES>;
-    type Vu = Simd<u64, FFT_LANES>;
-
+    #[cfg(feature = "nightly-simd")]
     let x = x.simd_max(Vf::splat(1e-10));
+    #[cfg(not(feature = "nightly-simd"))]
+    let x = x.max(Vf::splat(1e-10));
     let bits: Vu = x.to_bits();
-    let exp = ((bits >> 52) & Vu::splat(0x7ff)).cast::<i64>() - Simd::splat(1023);
+    let biased = (bits >> 52_u64) & Vu::splat(0x7ff);
+    #[cfg(feature = "nightly-simd")]
+    let exp = (biased.cast::<i64>() - std::simd::Simd::splat(1023)).cast::<f64>();
+    #[cfg(not(feature = "nightly-simd"))]
+    let exp = (biased.cast_signed() - wide::i64x8::splat(1023)).round_float();
     let mantissa =
         Vf::from_bits((bits & Vu::splat(0x000f_ffff_ffff_ffff)) | Vu::splat(0x3ff0_0000_0000_0000));
     let t = (mantissa - Vf::splat(1.0)) / (mantissa + Vf::splat(1.0));
@@ -1290,9 +1301,9 @@ fn log10_floor_approx_simd8(x: Simd<f64, FFT_LANES>) -> Simd<f32, FFT_LANES> {
             + t2 * (Vf::splat(1.0 / 5.0)
                 + t2 * (Vf::splat(1.0 / 7.0) + t2 * Vf::splat(1.0 / 9.0))));
     let ln_m = Vf::splat(2.0) * t * series;
-    ((exp.cast::<f64>() * Vf::splat(std::f64::consts::LN_2) + ln_m)
-        * Vf::splat(1.0 / std::f64::consts::LN_10))
-    .cast::<f32>()
+    let log =
+        (exp * Vf::splat(std::f64::consts::LN_2) + ln_m) * Vf::splat(1.0 / std::f64::consts::LN_10);
+    FrameLanes::from(log.to_array().map(|v| v as f32))
 }
 
 /// SIMD-batch equivalent of [`power_and_project`]. Each lane is still
@@ -1309,7 +1320,6 @@ fn proj_scalar() -> bool {
 }
 
 fn power_and_project_simd8(fft_out: &[FrameLanes], filters: &SparseMelFilters, out8: &mut [f32]) {
-    use std::simd::num::SimdFloat;
     let n_fft_bins = filters.fb.n_fft_bins;
     let n_mel = filters.fb.n_mel;
     let scalar = proj_scalar();
@@ -1337,11 +1347,11 @@ fn power_and_project_simd8(fft_out: &[FrameLanes], filters: &SparseMelFilters, o
                     sums[lane] += f64::from(lanes[lane]) * weight;
                 }
             }
-            Simd::<f64, FFT_LANES>::from_array(sums)
+            F64x8::from(sums)
         } else {
-            let mut acc = Simd::<f64, FFT_LANES>::splat(0.0);
+            let mut acc = F64x8::splat(0.0);
             for (&pk, &rk) in power[start..end].iter().zip(row[start..end].iter()) {
-                acc += pk.cast::<f64>() * Simd::<f64, FFT_LANES>::splat(f64::from(rk));
+                acc += F64x8::from(pk.to_array().map(f64::from)) * F64x8::splat(f64::from(rk));
             }
             acc
         };
@@ -1440,7 +1450,7 @@ fn compute_8_columns(
             let offset = (frame_base + lane) * HOP;
             *l = hann[j] * padded[offset + j];
         }
-        *slot = FrameLanes::from_array(lanes);
+        *slot = FrameLanes::from(lanes);
     }
 
     // `fft_out` is reused (zeroed once at construction); disjoint field borrows
@@ -1690,47 +1700,50 @@ pub fn log_mel_with_checkpoint(
     })
 }
 
+#[inline]
+fn max_lanes(a: FrameLanes, b: FrameLanes) -> FrameLanes {
+    #[cfg(feature = "nightly-simd")]
+    {
+        a.simd_max(b)
+    }
+    #[cfg(not(feature = "nightly-simd"))]
+    {
+        a.max(b)
+    }
+}
+
 fn normalize_mel(data: &mut [f32], checkpoint: &(dyn Fn() -> FwResult<()> + Sync)) -> FwResult<()> {
     // Global clamp + normalize: log_spec = max(log_spec, max - 8); (x + 4) / 4.
     // SIMD over ~240k finite mel values: max-reduction is order-independent, and
     // `simd_max` matches the scalar clamp for finite data, so this is bit-exact.
     {
-        use std::simd::num::SimdFloat;
-        type V = std::simd::Simd<f32, 8>;
-        let n = data.len();
-        let n8 = n - n % 8;
-
-        let mut acc = V::splat(f32::NEG_INFINITY);
-        let mut i = 0;
-        while i < n8 {
+        let (groups, tail) = data.as_chunks_mut::<FFT_LANES>();
+        const GROUPS_PER_CHECK: usize = MEL_CHECKPOINT_VALUES / FFT_LANES;
+        let mut acc = FrameLanes::splat(f32::NEG_INFINITY);
+        for block in groups.chunks(GROUPS_PER_CHECK) {
             checkpoint()?;
-            let end = i.saturating_add(MEL_CHECKPOINT_VALUES).min(n8);
-            while i < end {
-                acc = acc.simd_max(V::from_slice(&data[i..i + 8]));
-                i += 8;
+            for &values in block {
+                acc = max_lanes(acc, FrameLanes::from(values));
             }
         }
-        let mut mmax = acc.reduce_max();
-        for &v in &data[n8..] {
+        let mut mmax = acc.to_array().into_iter().fold(f32::NEG_INFINITY, f32::max);
+        for &v in tail.iter() {
             if v > mmax {
                 mmax = v;
             }
         }
 
         let floor = mmax - 8.0;
-        let floor_v = V::splat(floor);
-        let four = V::splat(4.0);
-        let mut i = 0;
-        while i < n8 {
+        let floor_v = FrameLanes::splat(floor);
+        let four = FrameLanes::splat(4.0);
+        for block in groups.chunks_mut(GROUPS_PER_CHECK) {
             checkpoint()?;
-            let end = i.saturating_add(MEL_CHECKPOINT_VALUES).min(n8);
-            while i < end {
-                let v = V::from_slice(&data[i..i + 8]);
-                ((v.simd_max(floor_v) + four) / four).copy_to_slice(&mut data[i..i + 8]);
-                i += 8;
+            for values in block {
+                let v = FrameLanes::from(*values);
+                *values = ((max_lanes(v, floor_v) + four) / four).to_array();
             }
         }
-        for v in &mut data[n8..] {
+        for v in tail {
             if *v < floor {
                 *v = floor;
             }
@@ -2145,6 +2158,26 @@ mod tests {
     }
 
     #[test]
+    fn log10_floor_simd8_matches_scalar_at_exponent_and_floor_boundaries() {
+        let floor = 1e-10_f64;
+        let values = [
+            0.0,
+            floor.next_down(),
+            floor,
+            floor.next_up(),
+            1.0_f64.next_down(),
+            1.0,
+            2.0_f64.next_up(),
+            f64::MAX,
+        ];
+        let actual = log10_floor_approx_simd8(F64x8::from(values)).to_array();
+        assert_eq!(
+            actual.map(f32::to_bits),
+            values.map(|value| log10_floor_approx(value).to_bits())
+        );
+    }
+
+    #[test]
     fn fft_simd8_twoforone_matches_scalar() {
         // The SIMD two-for-one (one-sided) must be byte-identical PER LANE to the
         // scalar `fft_twoforone` over the bins mel reads (`0..=N_FFT/2`). This is
@@ -2169,7 +2202,7 @@ mod tests {
                 for (lane, al) in a.iter_mut().enumerate() {
                     *al = frames[lane][j];
                 }
-                *slot = FrameLanes::from_array(a);
+                *slot = FrameLanes::from(a);
             }
             let mut vout = vec![FrameLanes::splat(0.0); 2 * N_FFT];
             let mut scratch = MelFftScratch::new();
@@ -2219,7 +2252,7 @@ mod tests {
                 for (lane, al) in a.iter_mut().enumerate() {
                     *al = frames[lane][j];
                 }
-                *slot = FrameLanes::from_array(a);
+                *slot = FrameLanes::from(a);
             }
             let mut vout = vec![FrameLanes::splat(0.0); 2 * N_FFT];
             fft_simd8(&vin, &mut vout, &tw.levels, &tw.base);
@@ -2254,7 +2287,7 @@ mod tests {
                 for al in &mut a {
                     *al = lcg.next_f32();
                 }
-                *slot = FrameLanes::from_array(a);
+                *slot = FrameLanes::from(a);
             }
             let mut full = vec![FrameLanes::splat(0.0); 2 * N_FFT];
             let mut one = vec![FrameLanes::splat(0.0); 2 * N_FFT];

@@ -1286,16 +1286,13 @@ build_from_source() {
     # Pre-x86-64-v3 CPU escape hatch (issue #5): the committed .cargo/config.toml
     # pins `-C target-cpu=x86-64-v3`, so an unmodified source build would emit
     # the same SIGILL-ing AVX2/BMI2 code the prebuilt crashed with. A RUSTFLAGS
-    # environment variable does NOT merge with config rustflags — it replaces
-    # them outright — so the override must re-state the config's non-CPU flag
-    # (`-Z threads=4`, the nightly parallel front-end the pinned toolchain
-    # supports) and swap only the CPU pin. `target-cpu=native` keeps every
-    # feature this CPU actually has (e.g. Ivy Bridge retains AVX/F16C).
+    # override replaces the configured CPU baseline. Build for the host so an
+    # older CPU can retain its supported vector instructions.
     local rustflags_override=""
     if [ -n "${RUSTFLAGS:-}" ]; then
         log_warn "Honoring caller-provided RUSTFLAGS (replaces .cargo/config.toml rustflags): ${RUSTFLAGS}"
     elif ! cpu_supports_x86_64_v3; then
-        rustflags_override="-Z threads=4 -C target-cpu=native"
+        rustflags_override="-C target-cpu=native"
         log_warn "CPU lacks the x86-64-v3 baseline (missing: ${CPU_MISSING_FLAGS:-unknown})."
         log_warn "Overriding the pinned target-cpu for this build: RUSTFLAGS=\"${rustflags_override}\""
     fi

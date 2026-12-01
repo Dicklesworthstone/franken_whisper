@@ -16,6 +16,7 @@ use tempfile::Builder;
 use crate::error::{FwError, FwResult};
 use crate::model::InputSource;
 use crate::process::{run_command_cancellable, run_command_with_timeout};
+use crate::simd::{F32x8, F64x8};
 
 const FFMPEG_BIN_ENV: &str = "FRANKEN_WHISPER_FFMPEG_BIN";
 const FFPROBE_BIN_ENV: &str = "FRANKEN_WHISPER_FFPROBE_BIN";
@@ -999,24 +1000,9 @@ fn append_finite_downmix_to_mono(
     frames: usize,
 ) {
     if channel_count == 2 {
-        use std::simd::Simd;
-        const L: usize = 8;
         let start = destination.len();
         destination.resize(start + frames, 0.0);
-        let out = &mut destination[start..];
-        let simd_frames = (frames / L) * L;
-        let half = Simd::<f32, L>::splat(0.5);
-        let mut f = 0;
-        while f < simd_frames {
-            let a = Simd::<f32, L>::from_slice(&interleaved[2 * f..2 * f + L]);
-            let b = Simd::<f32, L>::from_slice(&interleaved[2 * f + L..2 * f + 2 * L]);
-            let (lefts, rights) = a.deinterleave(b);
-            ((lefts + rights) * half).copy_to_slice(&mut out[f..f + L]);
-            f += L;
-        }
-        for (i, slot) in out.iter_mut().enumerate().skip(simd_frames) {
-            *slot = (interleaved[2 * i] + interleaved[2 * i + 1]) * 0.5;
-        }
+        downmix_stereo_into(interleaved, &mut destination[start..]);
         return;
     }
 
@@ -1027,9 +1013,31 @@ fn append_finite_downmix_to_mono(
     }
 }
 
+fn downmix_stereo_into(interleaved: &[f32], out: &mut [f32]) {
+    let (blocks, tail) = out.as_chunks_mut::<8>();
+    let (input_blocks, input_tail) = interleaved.as_chunks::<16>();
+    for (output, input) in blocks.iter_mut().zip(input_blocks) {
+        #[cfg(feature = "nightly-simd")]
+        let (left, right) = {
+            let a = F32x8::from_slice(&input[..8]);
+            let b = F32x8::from_slice(&input[8..]);
+            a.deinterleave(b)
+        };
+        #[cfg(not(feature = "nightly-simd"))]
+        let (left, right) = (
+            F32x8::from(std::array::from_fn(|i| input[2 * i])),
+            F32x8::from(std::array::from_fn(|i| input[2 * i + 1])),
+        );
+        *output = ((left + right) * F32x8::splat(0.5)).to_array();
+    }
+    for (sample, frame) in tail.iter_mut().zip(input_tail.chunks_exact(2)) {
+        *sample = (frame[0] + frame[1]) * 0.5;
+    }
+}
+
 /// Average `channels` interleaved samples per frame down to mono. Bit-exact with
 /// the scalar `frame.sum() / channels` reference (`0.0+L+R == L+R`, and `/2.0`
-/// is exact); the stereo fast path uses a SAFE `std::simd` deinterleave. Exposed
+/// is exact); the stereo fast path averages eight frames at a time. Exposed
 /// for the benchmark harness; not part of the stable API.
 pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
     if channels <= 1 {
@@ -1039,22 +1047,7 @@ pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; frames];
 
     if channels == 2 {
-        use std::simd::Simd;
-        const L: usize = 8;
-        let simd_frames = (frames / L) * L;
-        let half = Simd::<f32, L>::splat(0.5);
-        let mut f = 0;
-        while f < simd_frames {
-            // [L0 R0 L1 R1 ...] across two 8-lane loads -> (L0..L7, R0..R7).
-            let a = Simd::<f32, L>::from_slice(&interleaved[2 * f..2 * f + L]);
-            let b = Simd::<f32, L>::from_slice(&interleaved[2 * f + L..2 * f + 2 * L]);
-            let (lefts, rights) = a.deinterleave(b);
-            ((lefts + rights) * half).copy_to_slice(&mut out[f..f + L]);
-            f += L;
-        }
-        for (i, slot) in out.iter_mut().enumerate().skip(simd_frames) {
-            *slot = (interleaved[2 * i] + interleaved[2 * i + 1]) * 0.5;
-        }
+        downmix_stereo_into(interleaved, &mut out);
         return out;
     }
 
@@ -1089,12 +1082,6 @@ pub fn resample_mono_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<
     let last = input.len() - 1;
     let mut output = vec![0.0f32; total];
 
-    // PROBE: SIMD the interior (8 outputs/iter) with a SAFE `std::simd` gather —
-    // same `idx*ratio` f64 position, `floor`, f32 `frac`, and non-fused f32
-    // interp as the scalar form, so bit-exact (guarded by
-    // `resample_mono_linear_is_bit_exact_vs_reference`). Boundary/tail stays
-    // scalar (perf ledger L16: clamps hoisted out of the hot span).
-    use std::simd::{Simd, StdFloat};
     const L: usize = 8;
     // Interior = outputs whose `left_idx + 1 <= last` for all 8 lanes. With
     // `left_idx = floor(idx*ratio)` monotonic, every idx < interior_end is safe.
@@ -1104,22 +1091,10 @@ pub fn resample_mono_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<
         0
     };
     let simd_end = (interior_end / L) * L;
-    let ratio_v = Simd::<f64, L>::splat(ratio);
-    let lane_base = Simd::<f64, L>::from_array([0., 1., 2., 3., 4., 5., 6., 7.]);
-    let one = Simd::<usize, L>::splat(1);
-    let mut g = 0;
-    while g < simd_end {
-        let src_pos = (lane_base + Simd::splat(g as f64)) * ratio_v;
-        let left_f = src_pos.floor();
-        let lf = left_f.to_array();
-        let left_idx = Simd::<usize, L>::from_array(std::array::from_fn(|k| lf[k] as usize));
-        let fr = (src_pos - left_f).to_array();
-        let frac = Simd::<f32, L>::from_array(std::array::from_fn(|k| fr[k] as f32));
-        let left = Simd::<f32, L>::gather_or_default(input, left_idx);
-        let right = Simd::<f32, L>::gather_or_default(input, left_idx + one);
-        let out = left + (right - left) * frac;
-        output[g..g + L].copy_from_slice(&out.to_array());
-        g += L;
+    let (blocks, _) = output[..simd_end].as_chunks_mut::<L>();
+    for (block, samples) in blocks.iter_mut().enumerate() {
+        let (left, right, frac) = resample_taps(input, block * L, ratio);
+        *samples = (left + (right - left) * frac).to_array();
     }
     // Scalar boundary + tail (handles the last one/two taps' clamp).
     for (idx, slot) in output.iter_mut().enumerate().skip(simd_end) {
@@ -1137,6 +1112,35 @@ pub fn resample_mono_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<
     }
 
     output
+}
+
+// Gather neighboring samples and their f32 interpolation weights. Both backends
+// compute positions in f64 so fractional rates agree with the scalar tail.
+#[inline]
+fn resample_taps(input: &[f32], start: usize, ratio: f64) -> (F32x8, F32x8, F32x8) {
+    #[cfg(feature = "nightly-simd")]
+    use std::simd::StdFloat;
+
+    let lanes = F64x8::from([0., 1., 2., 3., 4., 5., 6., 7.]);
+    let positions = (lanes + F64x8::splat(start as f64)) * F64x8::splat(ratio);
+    let floors = positions.floor();
+    let indices = floors.to_array().map(|v| v as usize);
+    let frac = F32x8::from((positions - floors).to_array().map(|v| v as f32));
+
+    #[cfg(feature = "nightly-simd")]
+    let (left, right) = {
+        let indices = std::simd::Simd::from_array(indices);
+        (
+            F32x8::gather_or_default(input, indices),
+            F32x8::gather_or_default(input, indices + std::simd::Simd::splat(1)),
+        )
+    };
+    #[cfg(not(feature = "nightly-simd"))]
+    let (left, right) = (
+        F32x8::from(indices.map(|i| input[i])),
+        F32x8::from(indices.map(|i| input[i + 1])),
+    );
+    (left, right, frac)
 }
 
 /// Persist an in-process 16 kHz mono transform with bounded cancellation
@@ -1674,6 +1678,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stereo_downmix_appends_complete_finite_frames() {
+        // One vector, one tail frame, and a trailing unpaired sample. Use a
+        // non-empty destination as in packet-by-packet decoder ingestion.
+        let mut input: Vec<f32> = (0..19).map(|i| i as f32).collect();
+        input[0] = -0.0;
+        input[1] = -0.0;
+        let mut out = vec![17.0];
+        super::append_sanitized_downmix_to_mono(&mut out, &input, 2);
+        let expected = [17.0f32, -0.0, 2.5, 4.5, 6.5, 8.5, 10.5, 12.5, 14.5, 16.5];
+        assert_eq!(
+            out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            expected.map(f32::to_bits)
+        );
     }
 
     #[test]

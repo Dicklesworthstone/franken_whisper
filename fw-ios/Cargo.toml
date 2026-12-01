@@ -20,6 +20,7 @@ description = "franken_whisper iOS bindings: the native Whisper engine as a C-AB
 publish = false
 
 [features]
+nightly-simd = []
 # Keeps the production ABI unchanged while letting the integration test drive
 # callback delivery without compiling the parent engine's unrelated unit tests.
 ffi-registry-test-hooks = []
@@ -28,6 +29,7 @@ ffi-registry-test-hooks = []
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+wide = "1.7.1"
 ft-kernel-cpu = { version = "0.1.0", path = "../../frankentorch/crates/ft-kernel-cpu", package = "frankentorch-kernel-cpu" }
 ft-core = { version = "0.1.0", path = "../../frankentorch/crates/ft-core", package = "frankentorch-core" }
 ftts-kernels = { version = "0.1", path = "../../frankentts/crates/ftts-kernels", default-features = false, features = ["accelerate-sgemm"] }

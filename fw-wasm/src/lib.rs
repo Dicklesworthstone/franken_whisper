@@ -1,7 +1,4 @@
-// Same nightly feature set as the parent crate: nn.rs uses std::simd, which
-// is portable by design (simd128 on wasm32, NEON/AVX natively) — the same
-// SIMD source compiles for the browser.
-#![feature(portable_simd)]
+#![cfg_attr(feature = "nightly-simd", feature(portable_simd))]
 
 //! franken_whisper browser bindings (bd-m2jm).
 //!
@@ -21,6 +18,9 @@ pub mod error;
 // are NOT wasm-portable in their canonical form (clap/uuid/fs machinery).
 pub mod model;
 pub mod model_distribution;
+
+#[path = "../../src/simd.rs"]
+mod simd;
 
 // The engine itself: the exact sources the native binary ships.
 #[path = "../../src/native_engine/mod.rs"]

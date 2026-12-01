@@ -46,7 +46,8 @@
 
 #![allow(clippy::module_name_repetitions)]
 
-use std::simd::{Simd, StdFloat};
+#[cfg(feature = "nightly-simd")]
+use std::simd::StdFloat;
 
 use ft_core::{DType, Device, Float16, TensorMeta};
 use half::slice::HalfFloatSliceExt;
@@ -54,6 +55,7 @@ use rayon::prelude::*;
 
 use super::Mat;
 use crate::error::{FwError, FwResult};
+use crate::simd::F64x8;
 
 /// Build a contiguous 2-D f32 CPU `TensorMeta` for a `[rows, cols]` tensor.
 ///
@@ -2923,6 +2925,34 @@ fn dot_i8(w: &[i8], x: &[i8]) -> i32 {
     dot_i8_scalar(w, x)
 }
 
+/// One SDOT instruction. The corresponding `vdotq_s32` intrinsic needs Rust 1.98.
+///
+/// # Safety
+///
+/// The CPU must support FEAT_DotProd.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn sdot_accumulate(
+    mut acc: core::arch::aarch64::int32x4_t,
+    w: core::arch::aarch64::int8x16_t,
+    x: core::arch::aarch64::int8x16_t,
+) -> core::arch::aarch64::int32x4_t {
+    // SAFETY: dispatch checks dotprod before entering this kernel. SDOT adds four
+    // signed byte products to each i32 accumulator lane using only vector registers.
+    unsafe {
+        core::arch::asm!(
+            "sdot {acc:v}.4s, {w:v}.16b, {x:v}.16b",
+            acc = inout(vreg) acc,
+            w = in(vreg) w,
+            x = in(vreg) x,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    acc
+}
+
 /// Exact AArch64 SDOT island: four independent accumulators over each 64-byte block.
 ///
 /// # Safety
@@ -2932,7 +2962,7 @@ fn dot_i8(w: &[i8], x: &[i8]) -> i32 {
 #[target_feature(enable = "neon,dotprod")]
 #[allow(unsafe_code)]
 unsafe fn dot_i8_sdot(w: &[i8], x: &[i8]) -> i32 {
-    use core::arch::aarch64::{vaddq_s32, vaddvq_s32, vdotq_s32, vdupq_n_s32, vld1q_s8};
+    use core::arch::aarch64::{vaddq_s32, vaddvq_s32, vdupq_n_s32, vld1q_s8};
 
     debug_assert_eq!(w.len(), x.len(), "dot_i8 length mismatch");
     let len = w.len();
@@ -2946,17 +2976,17 @@ unsafe fn dot_i8_sdot(w: &[i8], x: &[i8]) -> i32 {
         // SAFETY: `i + 64 <= len` bounds all four unaligned 16-byte loads in both equal-length
         // slices. `vld1q_s8` requires only byte alignment.
         unsafe {
-            a0 = vdotq_s32(a0, vld1q_s8(wp.add(i)), vld1q_s8(xp.add(i)));
-            a1 = vdotq_s32(a1, vld1q_s8(wp.add(i + 16)), vld1q_s8(xp.add(i + 16)));
-            a2 = vdotq_s32(a2, vld1q_s8(wp.add(i + 32)), vld1q_s8(xp.add(i + 32)));
-            a3 = vdotq_s32(a3, vld1q_s8(wp.add(i + 48)), vld1q_s8(xp.add(i + 48)));
+            a0 = sdot_accumulate(a0, vld1q_s8(wp.add(i)), vld1q_s8(xp.add(i)));
+            a1 = sdot_accumulate(a1, vld1q_s8(wp.add(i + 16)), vld1q_s8(xp.add(i + 16)));
+            a2 = sdot_accumulate(a2, vld1q_s8(wp.add(i + 32)), vld1q_s8(xp.add(i + 32)));
+            a3 = sdot_accumulate(a3, vld1q_s8(wp.add(i + 48)), vld1q_s8(xp.add(i + 48)));
         }
         i += 64;
     }
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len` bounds both unaligned vector loads.
         unsafe {
-            a0 = vdotq_s32(a0, vld1q_s8(wp.add(i)), vld1q_s8(xp.add(i)));
+            a0 = sdot_accumulate(a0, vld1q_s8(wp.add(i)), vld1q_s8(xp.add(i)));
         }
         i += 16;
     }
@@ -4385,7 +4415,7 @@ pub fn layer_norm(x: &mut Mat, w: &[f32], b: &[f32], eps: f32) {
 /// `< 8`-row tail runs scalar. Mean/var in f64 mirrors whisper.cpp.
 fn norm_rows(block: &mut [f32], cols: usize, w: &[f32], b: &[f32], eps: f64) {
     const L: usize = 8;
-    type V = Simd<f64, L>;
+    type V = F64x8;
     let n = cols as f64;
     let nrows = block.len() / cols;
     let nfull = nrows - nrows % L;
@@ -4399,7 +4429,7 @@ fn norm_rows(block: &mut [f32], cols: usize, w: &[f32], b: &[f32], eps: f64) {
             for (lane, al) in a.iter_mut().enumerate() {
                 *al = f64::from(block[(g + lane) * cols + j]);
             }
-            *s = V::from_array(a);
+            *s = V::from(a);
         }
         let mut sum = V::splat(0.0);
         for s in &soa {
@@ -4484,7 +4514,7 @@ pub fn layer_norm_into(src: &Mat, dst: &mut [f32], w: &[f32], b: &[f32], eps: f3
 /// `dst` (both `[nrows, cols]`) instead of mutating in place.
 fn norm_rows_into(src: &[f32], dst: &mut [f32], cols: usize, w: &[f32], b: &[f32], eps: f64) {
     const L: usize = 8;
-    type V = Simd<f64, L>;
+    type V = F64x8;
     let n = cols as f64;
     let nrows = src.len() / cols;
     let nfull = nrows - nrows % L;
@@ -4497,7 +4527,7 @@ fn norm_rows_into(src: &[f32], dst: &mut [f32], cols: usize, w: &[f32], b: &[f32
             for (lane, al) in a.iter_mut().enumerate() {
                 *al = f64::from(src[(g + lane) * cols + j]);
             }
-            *s = V::from_array(a);
+            *s = V::from(a);
         }
         let mut sum = V::splat(0.0);
         for s in &soa {
@@ -8147,6 +8177,8 @@ mod tests {
             let data: Vec<f32> = (0..rows * cols).map(|_| lcg.next_f32()).collect();
 
             let mut m = Mat::from_vec(rows, cols, data.clone());
+            let mut out = vec![f32::NAN; data.len()];
+            layer_norm_into(&m, &mut out, &w, &b, eps_f32);
             layer_norm(&mut m, &w, &b, eps_f32);
 
             // Independent scalar per-row f64 reference.
@@ -8172,6 +8204,7 @@ mod tests {
             }
             for (i, (got, exp)) in m.data.iter().zip(want.iter()).enumerate() {
                 assert_eq!(got.to_bits(), exp.to_bits(), "rows={rows} idx={i}");
+                assert_eq!(out[i].to_bits(), exp.to_bits(), "into: rows={rows} idx={i}");
             }
         }
     }

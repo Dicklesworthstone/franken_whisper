@@ -1,4 +1,4 @@
-#![feature(portable_simd)]
+#![cfg_attr(feature = "nightly-simd", feature(portable_simd))]
 // `deny` (not `forbid`) so explicitly scoped native-engine kernels can use
 // runtime-gated SIMD and fully-overwritten preallocated output buffers. Each
 // exception carries a local safety argument; unannotated unsafe code is still
@@ -39,6 +39,7 @@ pub mod sortformer_f16_contract;
 pub mod sortformer_f16_downcast;
 pub mod sortformer_identity;
 pub mod sortformer_inference;
+mod simd;
 pub mod speculation;
 pub mod storage;
 pub mod streaming;

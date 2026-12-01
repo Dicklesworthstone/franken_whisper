@@ -5,13 +5,13 @@
 set -euo pipefail
 
 # Sibling pins matching Cargo.toml / Cargo.lock:
-# - frankensqlite v0.4.12 (release tag)
-# - frankentorch 2c13bcd1 (publication_revision: core 0.1.1, kernel-cpu 0.1.2, ft-kernel-metal 0.1.1)
+# - frankensqlite 2fd94f0f (0.5.1, stable Rust and asupersync 0.7)
+# - frankentorch f1acdad7 (stable CPU kernels, including the aarch64 dot-product fix)
 # - frankentui 5df1d6d7 (ftui-core 0.9.0 with FrameArena/bumpalo edge)
 # - frankentts v0.1.11 (release tag)
 # - frankenjax 1816ae56 (publication_revision: frankenjax-core/frankenjax-lax 0.1.0)
-FRANKENSQLITE_REVISION="26aa19afcbd5afdb01658a10bb33417ad0b513be"
-FRANKENTORCH_REVISION="2c13bcd18a31f1e917a19d478adc182ef8c0ba99"
+FRANKENSQLITE_REVISION="2fd94f0f7a7525f4676f46830df2226406b5f74c"
+FRANKENTORCH_REVISION="f1acdad7fb6593e947143a9c2b794babfb2c616c"
 FRANKENTUI_REVISION="5df1d6d794cc4e8ece4c74420f7b0ba2cd81fb40"
 FRANKENTTS_REVISION="47b2dd1ca79101653fd58b29e0f1b3d137a14454"
 FRANKENJAX_REVISION="1816ae56b4ff251c8644e9250176a30585650196"
