@@ -222,7 +222,8 @@ Storage reconstruction recognizes these current report contracts:
 | --- | --- |
 | `acoustic-diarization-v3` | Native acoustic and the compatible common report paths |
 | `neural-diarization-common-v2` | Common neural diarization report paths |
-| `sortformer-diarization-v1` | Native Sortformer activity reports, including the default auto path |
+| `sortformer-diarization-v1` | Native Sortformer activity reports without supervision queries |
+| `sortformer-diarization-v2` | Native Sortformer activity reports with content-bound overlap queries |
 
 Recognition is only the first check. `RunStore` decodes the typed
 `DiarizationReport` and uses the same `validate_against_request` boundary during

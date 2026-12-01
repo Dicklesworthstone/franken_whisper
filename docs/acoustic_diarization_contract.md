@@ -951,6 +951,20 @@ Queries contain no audio, transcript text, feature values, or path. When an
 agent supplies a known interval in response, its provenance changes the
 canonical hint hash but never its acoustic weight.
 
+Native Sortformer asks for optional confirmation where exactly two labeled
+lanes are active together. Each query spans the continuous intersection of
+those lanes. A third active lane, silence, or a different pair ends that
+query. The first 32 intervals appear in time order, with soft enrollment as
+the suggested policy. These reports use `sortformer-diarization-v2`.
+Recordings without a two-speaker query retain `sortformer-diarization-v1`.
+
+To answer for the same recording, pass a `speaker-hints-v1` document to
+`--speaker-hints` with a caller-confirmed `speaker_ref`, the reviewed
+`start_ms` and `end_ms`, your assessed `confidence`, `policy` set to
+`soft_enrollment`, and the question’s `query_id_sha256` in `provenance`.
+The default acoustic fallback processes supervised reruns. Lane names are
+local to the Sortformer result. Enrollment uses the caller’s speaker reference.
+
 ## 7. Determinism and resource limits
 
 - Frame cadence is 16 kHz, 400 samples, 160-sample hop for feature schemas v1

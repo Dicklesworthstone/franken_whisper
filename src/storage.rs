@@ -1644,17 +1644,19 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                         Some(crate::diarization::ACOUSTIC_DIARIZATION_CONTRACT_VERSION)
                             | Some(crate::diarization::NEURAL_DIARIZATION_CONTRACT_VERSION)
                             | Some(crate::diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION)
+                            | Some(crate::model::SORTFORMER_QUERY_CONTRACT_VERSION)
                     );
                     if !contract_supported || value.get("speaker_count").is_none() {
                         return Err(FwError::Storage(format!(
                             "cannot rebuild diarization report for run {run_id}: contract {:?} \
-                             is unsupported; expected exactly {}, {} or {}; export or recover \
+                             is unsupported; expected exactly {}, {}, {} or {}; export or recover \
                              the canonical run JSON with a matching franken_whisper version \
                              before migrating",
                             contract_version,
                             crate::diarization::ACOUSTIC_DIARIZATION_CONTRACT_VERSION,
                             crate::diarization::NEURAL_DIARIZATION_CONTRACT_VERSION,
                             crate::diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION,
+                            crate::model::SORTFORMER_QUERY_CONTRACT_VERSION,
                         )));
                     }
                     serde_json::from_value::<crate::model::DiarizationReport>(value.clone())
@@ -4235,6 +4237,68 @@ mod tests {
             loaded.diarization.expect("report").contract_version,
             crate::diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION
         );
+
+        // A second simultaneous active lane produces the query-bearing
+        // contract. Both versions must survive the same index reconstruction.
+        report.run_id = "run-sortformer-overlap".to_owned();
+        let diarization = report
+            .result
+            .diarization
+            .as_mut()
+            .expect("Sortformer report");
+        let second = "SPEAKER_01".to_owned();
+        diarization.turns[0].overlap_suspected = true;
+        diarization.turns.push(DiarizationTurn {
+            speaker_ref: Some(second.clone()),
+            ..diarization.turns[0].clone()
+        });
+        diarization.profiles.push(SpeakerProfileSummary {
+            speaker_ref: second.clone(),
+            ..diarization.profiles[0].clone()
+        });
+        let outcome = &mut diarization.speaker_count;
+        outcome.active_speaker_refs.push(second.clone());
+        outcome.supported_speaker_count = 2;
+        outcome.speaker_evidence.push(SpeakerEvidenceSummary {
+            speaker_ref: second,
+            ..outcome.speaker_evidence[0].clone()
+        });
+        let queries = crate::model::sortformer_queries::overlap_queries(
+            &diarization.turns,
+            &diarization.normalized_input_sha256,
+            || Ok::<(), ()>(()),
+        )
+        .expect("generate overlap query");
+        assert_eq!(queries.len(), 1);
+        assert_eq!(
+            queries[0].query_id_sha256,
+            "37015b8c075d9b0816021b3ffde5074191b9bb5533eba41a7d268d27c1ee4da4"
+        );
+        diarization.speaker_queries = queries.clone();
+        assert!(diarization.validate().is_err(), "v1 must reject v2 queries");
+        diarization.contract_version = crate::model::SORTFORMER_QUERY_CONTRACT_VERSION.to_owned();
+        let mut shortened = diarization.clone();
+        shortened.speaker_queries[0].end_ms -= 1;
+        shortened.speaker_queries[0].query_id_sha256 =
+            crate::model::speaker_attribution_query_sha256(
+                &shortened.normalized_input_sha256,
+                &shortened.speaker_queries[0],
+            );
+        assert!(
+            shortened.validate().is_err(),
+            "even a rehashed query must match the exact overlap"
+        );
+        store
+            .persist_report(&report)
+            .expect("persist overlap query");
+        store
+            .rebuild_diarization_index()
+            .expect("rebuild v1 and v2");
+        let loaded = store
+            .load_run_details(&report.run_id)
+            .expect("load")
+            .expect("run");
+        assert_eq!(loaded.diarization.expect("report").speaker_queries, queries);
     }
 
     #[test]

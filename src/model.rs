@@ -1,3 +1,5 @@
+pub(crate) mod sortformer_queries;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -236,6 +238,8 @@ pub const MAX_KNOWN_SPEAKER_INTERVALS: usize = 1_024;
 pub const MAX_SPEAKER_REF_BYTES: usize = 256;
 pub const MAX_HINT_PROVENANCE_BYTES: usize = 4_096;
 pub const MAX_SPEAKER_COUNT: u32 = 64;
+const MAX_SPEAKER_QUERIES: usize = 32;
+pub const SORTFORMER_QUERY_CONTRACT_VERSION: &str = "sortformer-diarization-v2";
 
 /// Stable validation code for malformed diarization requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1629,7 +1633,11 @@ fn classify_diarization_report(
         ),
         "native-sortformer-v1" => (
             DiarizationReportKind::NativeSortformer,
-            SORTFORMER_CONTRACT,
+            if report.contract_version == SORTFORMER_QUERY_CONTRACT_VERSION {
+                SORTFORMER_QUERY_CONTRACT_VERSION
+            } else {
+                SORTFORMER_CONTRACT
+            },
             "sortformer-activity-80ms-v1",
             DiarizationSpeakerEvidenceMode::SortformerActivity,
         ),
@@ -2379,7 +2387,8 @@ fn validate_report_kind_invariants(
             if report.speaker_count.estimate.is_some()
                 || report.operational_partition.is_some()
                 || report.neural_representation.is_some()
-                || !report.speaker_queries.is_empty()
+                || (report.contract_version != SORTFORMER_QUERY_CONTRACT_VERSION
+                    && !report.speaker_queries.is_empty())
                 || !report.hint_evidence.is_empty()
                 || report.hint_document_sha256.is_some()
             {
@@ -2942,7 +2951,6 @@ fn validate_speaker_queries(
     normalized_input_sha256: &str,
     queries: &[SpeakerAttributionQuery],
 ) -> Result<(), String> {
-    const MAX_SPEAKER_QUERIES: usize = 32;
     if queries.len() > MAX_SPEAKER_QUERIES {
         return Err(format!(
             "speaker attribution queries exceed the limit of {MAX_SPEAKER_QUERIES}"
@@ -3589,6 +3597,80 @@ fn validate_diarization_references(
     }) {
         return Err("active speaker reference has no emitted diarization turn".to_owned());
     }
+    validate_speaker_query_grounding(report, &active_refs)?;
+    let native_kind = matches!(
+        kind,
+        DiarizationReportKind::NativeAcoustic
+            | DiarizationReportKind::NativeSortformer
+            | DiarizationReportKind::NativeEcapaOnly
+            | DiarizationReportKind::NativeEcapaFused
+            | DiarizationReportKind::NativeEcapaUnavailable
+    );
+    if native_kind
+        && report
+            .turns
+            .iter()
+            .any(|turn| turn.speaker_ref.is_some() && turn.speaker_confidence.is_none())
+    {
+        return Err("native labeled diarization turn omits speaker confidence".to_owned());
+    }
+    if matches!(
+        kind,
+        DiarizationReportKind::NativeAcoustic
+            | DiarizationReportKind::NativeSortformer
+            | DiarizationReportKind::NativeEcapaOnly
+            | DiarizationReportKind::NativeEcapaFused
+            | DiarizationReportKind::External
+    ) {
+        let profile_refs = report
+            .profiles
+            .iter()
+            .map(|profile| profile.speaker_ref.as_str())
+            .collect::<BTreeSet<_>>();
+        if profile_refs != active_refs {
+            return Err(
+                "speaker profile references do not match active supported speakers".to_owned(),
+            );
+        }
+        for profile in &report.profiles {
+            let evidence = report
+                .speaker_count
+                .speaker_evidence
+                .iter()
+                .find(|evidence| evidence.speaker_ref == profile.speaker_ref)
+                .ok_or_else(|| {
+                    "speaker profile has no matching supported speaker evidence".to_owned()
+                })?;
+            if profile.anchored != evidence.hard_anchored {
+                return Err(
+                    "speaker profile anchor flag disagrees with speaker evidence".to_owned(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_speaker_query_grounding(
+    report: &DiarizationReport,
+    active_refs: &BTreeSet<&str>,
+) -> Result<(), String> {
+    if report.contract_version == SORTFORMER_QUERY_CONTRACT_VERSION {
+        if active_refs.len() > 4 {
+            return Err("native Sortformer report exceeds its four-lane capacity".to_owned());
+        }
+        let expected = sortformer_queries::overlap_queries(
+            &report.turns,
+            &report.normalized_input_sha256,
+            || Ok::<(), String>(()),
+        )?;
+        if expected.is_empty() || expected != report.speaker_queries {
+            return Err(
+                "Sortformer queries disagree with its two-speaker overlap intervals".to_owned(),
+            );
+        }
+        return Ok(());
+    }
     for query in &report.speaker_queries {
         if query
             .candidate_speaker_refs
@@ -3642,56 +3724,6 @@ fn validate_diarization_references(
                 "speaker attribution query is not grounded in overlapping diarization turns"
                     .to_owned(),
             );
-        }
-    }
-    let native_kind = matches!(
-        kind,
-        DiarizationReportKind::NativeAcoustic
-            | DiarizationReportKind::NativeSortformer
-            | DiarizationReportKind::NativeEcapaOnly
-            | DiarizationReportKind::NativeEcapaFused
-            | DiarizationReportKind::NativeEcapaUnavailable
-    );
-    if native_kind
-        && report
-            .turns
-            .iter()
-            .any(|turn| turn.speaker_ref.is_some() && turn.speaker_confidence.is_none())
-    {
-        return Err("native labeled diarization turn omits speaker confidence".to_owned());
-    }
-    if matches!(
-        kind,
-        DiarizationReportKind::NativeAcoustic
-            | DiarizationReportKind::NativeSortformer
-            | DiarizationReportKind::NativeEcapaOnly
-            | DiarizationReportKind::NativeEcapaFused
-            | DiarizationReportKind::External
-    ) {
-        let profile_refs = report
-            .profiles
-            .iter()
-            .map(|profile| profile.speaker_ref.as_str())
-            .collect::<BTreeSet<_>>();
-        if profile_refs != active_refs {
-            return Err(
-                "speaker profile references do not match active supported speakers".to_owned(),
-            );
-        }
-        for profile in &report.profiles {
-            let evidence = report
-                .speaker_count
-                .speaker_evidence
-                .iter()
-                .find(|evidence| evidence.speaker_ref == profile.speaker_ref)
-                .ok_or_else(|| {
-                    "speaker profile has no matching supported speaker evidence".to_owned()
-                })?;
-            if profile.anchored != evidence.hard_anchored {
-                return Err(
-                    "speaker profile anchor flag disagrees with speaker evidence".to_owned(),
-                );
-            }
         }
     }
     Ok(())

@@ -6720,9 +6720,19 @@ fn run_native_sortformer_diarization(
     )?;
     let (dominant_speaker_share, unknown_voiced_share) =
         sortformer_activity_shares(&turns, timed_speech_ms)?;
+    let speaker_queries = crate::model::sortformer_queries::overlap_queries(
+        &turns,
+        normalized_input_sha256,
+        checkpoint,
+    )?;
+    let contract_version = if speaker_queries.is_empty() {
+        diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION
+    } else {
+        crate::model::SORTFORMER_QUERY_CONTRACT_VERSION
+    };
     let report = DiarizationReport {
         implementation: "native-sortformer-v1".to_owned(),
-        contract_version: diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION.to_owned(),
+        contract_version: contract_version.to_owned(),
         feature_schema: "sortformer-activity-80ms-v1".to_owned(),
         speaker_evidence_mode: DiarizationSpeakerEvidenceMode::SortformerActivity,
         normalized_input_sha256: normalized_input_sha256.to_owned(),
@@ -6730,7 +6740,7 @@ fn run_native_sortformer_diarization(
         turns,
         profiles,
         hint_evidence: Vec::new(),
-        speaker_queries: Vec::new(),
+        speaker_queries,
         speaker_count: SpeakerCountOutcome {
             request: request.speaker_count.clone(),
             estimate: None,
