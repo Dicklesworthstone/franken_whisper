@@ -171,13 +171,13 @@ impl LoadedModel {
             // sequential pair, not a join that may hop one side to a Worker.
             if cfg!(target_arch = "wasm32") {
                 (
-                    EncoderWeights::from_ggml(&model),
-                    DecoderWeights::from_ggml(&model),
+                    EncoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
+                    DecoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
                 )
             } else {
                 rayon::join(
-                    || EncoderWeights::from_ggml(&model),
-                    || DecoderWeights::from_ggml(&model),
+                    || EncoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
+                    || DecoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
                 )
             }
         };
@@ -7911,12 +7911,14 @@ mod tests {
         a.encoder = EncoderWeights::from_ggml_with_quality_safe_int8(
             &GgmlModel::load(&path).expect("parse tiny.en"),
             false,
+            &|| Ok(()),
         )
         .expect("A encoder");
         let mut b = load().expect("load B");
         b.encoder = EncoderWeights::from_ggml_with_quality_safe_int8(
             &GgmlModel::load(&path).expect("parse tiny.en"),
             true,
+            &|| Ok(()),
         )
         .expect("B encoder");
         if a.encoder.cpu_precision() == b.encoder.cpu_precision() {

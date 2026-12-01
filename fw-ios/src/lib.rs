@@ -283,8 +283,20 @@ pub extern "C" fn fw_reset_cancel() {
     CANCEL.store(false, Ordering::Relaxed);
 }
 
-/// A cancellation token dedicated to one live decode.
+/// A cancellation token dedicated to one live decode or its cold model load.
 pub struct FwLiveCancellation(AtomicBool);
+
+impl FwLiveCancellation {
+    fn check(&self) -> FwResult<()> {
+        if self.0.load(Ordering::Relaxed) {
+            Err(FwError::Cancelled(
+                "live operation cancelled by host".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
@@ -676,6 +688,21 @@ fn model_info_json(model: &LoadedModel) -> String {
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn fw_engine_open(model_path: *const c_char) -> *mut FwEngine {
+    // SAFETY: same path contract; a null token preserves the original loader.
+    unsafe { fw_engine_open_with_cancel(model_path, std::ptr::null()) }
+}
+
+/// Load a model with an optional operation-local cancellation token.
+///
+/// # Safety
+/// Same path and ownership requirements as `fw_engine_open`. A non-NULL
+/// token must remain allocated through the return of this synchronous call.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn fw_engine_open_with_cancel(
+    model_path: *const c_char,
+    token: *const FwLiveCancellation,
+) -> *mut FwEngine {
     guarded(std::ptr::null_mut(), || {
         clear_error();
         // SAFETY: documented as NULL or a valid NUL-terminated string.
@@ -683,8 +710,11 @@ pub unsafe extern "C" fn fw_engine_open(model_path: *const c_char) -> *mut FwEng
             set_error("fw_engine_open: model_path was NULL or not valid UTF-8");
             return std::ptr::null_mut();
         };
+        // SAFETY: the caller retains the token through all joined load workers.
+        let token = unsafe { token.as_ref() };
+        let check = || token.map_or(Ok(()), FwLiveCancellation::check);
         emit_stage("whisper:scan", 0.0);
-        let ggml = match GgmlModel::load(Path::new(path)) {
+        let ggml = match GgmlModel::load_with_checkpoint(Path::new(path), &check) {
             Ok(ggml) => ggml,
             Err(err) => {
                 fail("fw_engine_open(parse)", &err);
@@ -692,16 +722,25 @@ pub unsafe extern "C" fn fw_engine_open(model_path: *const c_char) -> *mut FwEng
             }
         };
         emit_stage("whisper:weights", 0.0);
-        let model = match LoadedModel::from_ggml(ggml) {
+        let model = match LoadedModel::from_ggml_with_checkpoint(ggml, &check) {
             Ok(model) => model,
             Err(err) => {
                 fail("fw_engine_open(weights)", &err);
                 return std::ptr::null_mut();
             }
         };
-        emit_stage("whisper:ready", 0.0);
         let info = model_info_json(&model);
         let info = CString::new(info).unwrap_or_else(|_| c"{}".to_owned());
+        // A progress callback may itself cancel, so check again before
+        // transferring the completed handle to the caller.
+        let ready = check().and_then(|()| {
+            emit_stage("whisper:ready", 0.0);
+            check()
+        });
+        if let Err(err) = ready {
+            fail("fw_engine_open(publish)", &err);
+            return std::ptr::null_mut();
+        }
         Box::into_raw(Box::new(FwEngine {
             model,
             diarizer: None,
@@ -1231,10 +1270,7 @@ pub unsafe extern "C" fn fw_live_decode_pcm_with_cancel(
         let token = unsafe { token.as_ref() };
         let check = || match token {
             None => checkpoint(),
-            Some(token) if token.0.load(Ordering::Relaxed) => {
-                Err(FwError::Cancelled("live decode cancelled by host".into()))
-            }
-            Some(_) => Ok(()),
+            Some(token) => token.check(),
         };
         match run_live_decode(engine, samples, &options, &check) {
             Ok(json) => deliver_json("fw_live_decode_pcm", json, out_json),

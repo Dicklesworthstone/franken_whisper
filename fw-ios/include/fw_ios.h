@@ -60,6 +60,7 @@ extern "C" {
  * optional FastEnhancer denoiser + the staged PCM between fw_stage_* and
  * fw_run_prepared. */
 typedef struct FwEngine FwEngine;
+typedef struct FwLiveCancellation FwLiveCancellation;
 
 /* ── Diagnostics ────────────────────────────────────────────────────────── */
 
@@ -79,6 +80,12 @@ const char *fw_version(void);
  * instead of holding the file as one resident blob during load.
  * Returns NULL on failure. */
 FwEngine *fw_engine_open(const char *model_path);
+
+/* Same handle ownership. An operation-local token can cancel the scan or
+ * weight hydration. Retain it until return. On cancellation no handle is
+ * returned; NULL token preserves fw_engine_open's uncancellable behavior. */
+FwEngine *fw_engine_open_with_cancel(const char *model_path,
+                                     const FwLiveCancellation *token);
 
 /* Release an engine and everything it holds (model, diarizer, denoiser,
  * staged PCM). NULL is a no-op; closing twice is undefined. */
@@ -221,7 +228,6 @@ int32_t fw_live_decode_pcm(FwEngine *engine,
  * is sticky once requested and may be signalled from any thread. Keep it
  * alive until the decode and all uses return, then free it once.
  * NULL selects the same process-wide flag as fw_live_decode_pcm. */
-typedef struct FwLiveCancellation FwLiveCancellation;
 FwLiveCancellation *fw_live_cancel_create(void);
 void fw_live_cancel_request(const FwLiveCancellation *token);
 bool fw_live_cancel_requested(const FwLiveCancellation *token);

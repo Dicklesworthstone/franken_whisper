@@ -750,6 +750,14 @@ impl DecoderWeights {
     /// unexpected shape; propagates [`ggml::GgmlModel::tensor_f32`] decode
     /// errors.
     pub fn from_ggml(model: &crate::native_engine::ggml::GgmlModel) -> FwResult<Self> {
+        Self::from_ggml_with_checkpoint(model, &|| Ok(()))
+    }
+
+    pub(super) fn from_ggml_with_checkpoint(
+        model: &crate::native_engine::ggml::GgmlModel,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
+        checkpoint()?;
         let hp: WhisperHParams = model.hparams;
         let n_state = usize::try_from(hp.n_text_state)
             .map_err(|_| FwError::InvalidRequest("negative n_text_state".into()))?;
@@ -773,6 +781,7 @@ impl DecoderWeights {
         // DRAM-bandwidth-bound tensor). Built once at load; int8_logits_enabled is
         // DEFAULT-ON (measured ~6% e2e faster than f16, transcript-identical on
         // large-v3-turbo). `FRANKEN_WHISPER_INT8_LOGITS=0` forces the exact f16 path.
+        checkpoint()?;
         let token_embedding_i8 = match (&token_embedding, super::int8_logits_enabled()) {
             (WeightMat::F16 { data, out, inp }, true) => {
                 Some(nn::quantize_f16_to_i8(data, *out, *inp))
@@ -791,6 +800,7 @@ impl DecoderWeights {
         // achieves. Spreading few layers across rayon (see the gate below) recovers
         // it (measured 1.27× on large-v3-turbo). Each layer is independent.
         let build_layer = |i: usize| -> FwResult<DecoderLayer> {
+            checkpoint()?;
             let p = format!("decoder.blocks.{i}");
             let mut layer = DecoderLayer {
                 attn_ln: load_layer_norm(model, &format!("{p}.attn_ln"), n_state)?,

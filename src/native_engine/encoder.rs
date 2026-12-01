@@ -762,7 +762,18 @@ impl EncoderWeights {
     ///   is missing or mis-shaped.
     /// - Propagates [`super::ggml::GgmlModel::tensor_f32`] decode errors.
     pub fn from_ggml(model: &GgmlModel) -> FwResult<Self> {
-        Self::from_ggml_with_quality_safe_int8(model, super::enc_attn_out_i8i32_for(&model.hparams))
+        Self::from_ggml_with_checkpoint(model, &|| Ok(()))
+    }
+
+    pub(super) fn from_ggml_with_checkpoint(
+        model: &GgmlModel,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
+        Self::from_ggml_with_quality_safe_int8(
+            model,
+            super::enc_attn_out_i8i32_for(&model.hparams),
+            checkpoint,
+        )
     }
 
     /// [`Self::from_ggml`] with the quality-safe int8 decision supplied by the
@@ -772,7 +783,9 @@ impl EncoderWeights {
     pub(crate) fn from_ggml_with_quality_safe_int8(
         model: &GgmlModel,
         quality_safe_int8: bool,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
+        checkpoint()?;
         let hp: &WhisperHParams = &model.hparams;
         let n_mels = positive(hp.n_mels, "n_mels")?;
         let n_state = positive(hp.n_audio_state, "n_audio_state")?;
@@ -859,6 +872,7 @@ impl EncoderWeights {
         let layer_indices = (0..n_layer).into_par_iter();
         let mut layers = layer_indices
             .map(|i| -> FwResult<EncoderLayer> {
+                checkpoint()?;
                 let p = |suffix: &str| format!("encoder.blocks.{i}.{suffix}");
                 let (attn_q_w, attn_q_i7) = load_linear_maybe_i7(
                     model,
@@ -983,6 +997,7 @@ impl EncoderWeights {
         // size along the contraction dim (e.g. `32` = the proposed block-wise scheme). Lets a
         // track01 A/B answer "does block-wise recover the int8 encoder's proper-noun errors?"
         // WITHOUT the block-wise maddubs kernel. Run with FRANKEN_WHISPER_ENC_INT8 unset.
+        checkpoint()?;
         if let Some(mode) = super::enc_weight_roundtrip() {
             let block = mode; // None => per-column, Some(n) => n-block
             // Native-harness path: the F16 arm never exists off-wasm, and the
@@ -3600,7 +3615,7 @@ mod tests {
             "{model_name} must have an encoder-int8 calibration row"
         );
 
-        let weights = EncoderWeights::from_ggml_with_quality_safe_int8(&model, true)
+        let weights = EncoderWeights::from_ggml_with_quality_safe_int8(&model, true, &|| Ok(()))
             .expect("encoder weights");
         assert_eq!(
             weights.layers.len(),

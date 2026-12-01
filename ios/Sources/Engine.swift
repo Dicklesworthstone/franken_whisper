@@ -162,7 +162,10 @@ actor Engine {
 
     /// Hydrates the whisper model from its ggml file. Multi-second on a
     /// phone; the caller watches EngineHooks for "whisper:*" stage markers.
-    func load(modelPath: URL, lifecycleToken: UInt64) throws {
+    func load(
+        modelPath: URL, lifecycleToken: UInt64, cancellation: LiveDecodeCancellation? = nil
+    ) throws {
+        guard cancellation?.isCancelled != true else { throw CancellationError() }
         guard lifecycleFence.accept(lifecycleToken) else {
             throw EngineError.invalid("engine lifecycle operation was superseded")
         }
@@ -174,9 +177,14 @@ actor Engine {
         handle = nil
         loadedModel = nil
         _ = EngineHooks.install
-        guard let opened = fw_engine_open(modelPath.path) else {
-            throw EngineError.lastFromNative(code: 3)
+        let opened = withExtendedLifetime(cancellation) {
+            fw_engine_open_with_cancel(modelPath.path, cancellation?.token)
         }
+        if cancellation?.isCancelled == true {
+            if let opened { fw_engine_close(opened) }
+            throw CancellationError()
+        }
+        guard let opened else { throw EngineError.lastFromNative(code: 3) }
         handle = opened
         loadedModel = requestedModel
     }
@@ -265,17 +273,24 @@ actor Engine {
         lifecycleToken: UInt64, sessionID: String, cancellation: LiveDecodeCancellation
     ) throws -> LiveDecodeResult {
         guard !cancellation.isCancelled else { throw CancellationError() }
-        if !hasLoadedModel(at: modelURL) {
+        let cold = !hasLoadedModel(at: modelURL)
+        if cold {
             // An explicit profiling/foreground model has priority over review.
             guard handle == nil, allowLoad, failedQualityLoadSession != sessionID else {
                 throw EngineError.invalid("The quality model is unavailable for this dictation.")
             }
             do {
-                try load(modelPath: modelURL, lifecycleToken: lifecycleToken)
+                try load(modelPath: modelURL, lifecycleToken: lifecycleToken, cancellation: cancellation)
             } catch {
                 if !cancellation.isCancelled { failedQualityLoadSession = sessionID }
                 throw error
             }
+        }
+        // This actor method does not suspend. A cancelled cold review can
+        // release the handle it just created without evicting a prewarmed
+        // foreground model or a handle since claimed by another operation.
+        defer {
+            if cold && cancellation.isCancelled { unload(lifecycleToken: lifecycleToken) }
         }
         guard !cancellation.isCancelled else { throw CancellationError() }
         return try liveDecode(pcm: pcm, options: options, cancellation: cancellation)
