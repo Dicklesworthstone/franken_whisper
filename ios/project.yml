@@ -183,6 +183,7 @@ targets:
     sources:
       - Keyboard
       - Shared/DictationBridge.swift
+      - Shared/DictationQualityReview.swift
     entitlements:
       path: FrankenWhisperKeyboard.entitlements
       properties:
@@ -203,6 +204,7 @@ targets:
       - Sources/LiveSpectrum.swift
       - Sources/ModelStore.swift
       - Shared/DictationBridge.swift
+      - Shared/DictationQualityReview.swift
       - Shared/FrankenWhisperSystemState.swift
       - Sources/SubtitleTimeline.swift
       - Sources/SubtitleVideoExporter.swift
