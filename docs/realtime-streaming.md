@@ -351,6 +351,25 @@ When a requested device name does not exist, the error lists what DOES exist.
 
 ## 6. Latency evidence (what we can honestly claim)
 
+To compare segment and word commits on the same fast model, run the following
+from the repository checkout on a quiet host. Both arms use `tiny.en` and the
+tracked JFK audio. Disabling the background quality model keeps its work out
+of the timing measurements.
+
+```sh
+cargo +stable build --release --bin franken_whisper --example listen_latency_ab
+target/release/franken_whisper pull tiny-en
+target/release/examples/listen_latency_ab --fw target/release/franken_whisper \
+  --arms alignatt,alignatt-word --quality-model none --rounds 2 \
+  --fixtures short,pauses,long,noisy,negative --out word-vs-segment.json
+```
+
+The `long` fixture supplies the repeated same-arm (A/A) measurements.
+Use the reported TTFT and commit-lag medians for a comparison only when
+`comparative_verdicts_allowed` is true. The gate requires valid, correctly paced
+sessions and a per-arm A/A ratio from 0.98 through 1.02. Inspect WER on speech
+and the number of emitted words on the tone fixture alongside the timing results.
+
 First campaign (`examples/listen_latency_ab.rs`, release build, real binary
 over `--source stdin-pcm`, paced 20 ms PCM injection; PERF_LEDGER
 2026-08-23, `bd-rt-latency-harness-3dkh`, artifact

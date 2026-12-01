@@ -30,7 +30,7 @@
 //!
 //! ## Fixtures
 //! Derived deterministically in-memory from the pinned public-domain
-//! `tests/fixtures/native/jfk.wav` (16 kHz mono, 11 s) — no new binary
+//! JFK sample (16 kHz mono, 11 s), the first copy in the tracked tiled WAV — no new binary
 //! fixtures to license or commit:
 //! - `short`:    first 6.9 s (single utterance).
 //! - `pauses`:   the full clip (3 utterances, natural pauses).
@@ -44,6 +44,9 @@
 //! Usage:
 //!   listen_latency_ab --fw <path-to-binary> [--rounds 2] [--out report.json]
 //!     [--fixtures short,pauses,long,noisy,negative] [--arms alignatt,endpoint-commit]
+//!     [--quality-model none]
+//! Compare segment and word commits with `--arms alignatt,alignatt-word`.
+//! Include `long` to collect the A/A nulls required for a comparative verdict.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -51,10 +54,14 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use franken_whisper::conformance::word_error_rate;
+use franken_whisper::robot::{NdjsonStreamValidator, StreamOutcome};
 
 const SAMPLE_RATE: usize = 16_000;
 const FRAME: usize = 320; // 20 ms @ 16 kHz
-const JFK: &str = "tests/fixtures/native/jfk.wav";
+const JFK_TILED: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/native/jfk2_tiled.bin"
+);
 const JFK_REF: &str = "And so my fellow Americans ask not what your country can do for you ask what you can do for your country";
 const JFK_SHORT_REF: &str = "And so my fellow Americans ask not what your country can do";
 
@@ -65,15 +72,17 @@ struct Fixture {
 }
 
 fn load_jfk() -> Vec<f32> {
-    let mut reader = hound::WavReader::open(JFK).expect("open jfk.wav");
+    let mut reader = hound::WavReader::open(JFK_TILED).expect("open tracked JFK WAV");
     let spec = reader.spec();
     assert_eq!(
         spec.sample_rate as usize, SAMPLE_RATE,
         "jfk.wav must be 16 kHz"
     );
     assert_eq!(spec.channels, 1, "jfk.wav must be mono");
+    assert_eq!(reader.duration(), (2 * 11 * SAMPLE_RATE) as u32);
     reader
         .samples::<i16>()
+        .take(11 * SAMPLE_RATE)
         .map(|s| f32::from(s.expect("pcm read")) / 32768.0)
         .collect()
 }
@@ -146,28 +155,41 @@ struct SessionRaw {
     feed_wall_sec: f64,
     audio_sec: f64,
     exit_ok: bool,
+    stream_error: Option<String>,
 }
 
-fn run_session(fw: &str, policy: &str, samples: &[f32]) -> SessionRaw {
-    let mut child: Child = Command::new(fw)
-        .args([
-            "robot",
-            "listen",
-            "--source",
-            "stdin-pcm",
-            "--stdin-rate",
-            "16000",
-            "--stdin-channels",
-            "1",
-            "--stdin-format",
-            "s16le",
-            "--language",
-            "en",
-            "--policy",
-            policy,
-            "--stats-interval-sec",
-            "5",
-        ])
+fn run_session(fw: &str, arm: &str, quality_model: Option<&str>, samples: &[f32]) -> SessionRaw {
+    let mut command = Command::new(fw);
+    let policy = if arm == "alignatt-word" {
+        "alignatt"
+    } else {
+        arm
+    };
+    command.args([
+        "robot",
+        "listen",
+        "--source",
+        "stdin-pcm",
+        "--stdin-rate",
+        "16000",
+        "--stdin-channels",
+        "1",
+        "--stdin-format",
+        "s16le",
+        "--language",
+        "en",
+        "--policy",
+        policy,
+        "--stats-interval-sec",
+        "5",
+    ]);
+    if arm == "alignatt-word" {
+        command.args(["--alignatt-grain", "word"]);
+    }
+    if let Some(model) = quality_model {
+        command.args(["--quality-model", model]);
+    }
+    let mut child: Child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -178,15 +200,14 @@ fn run_session(fw: &str, policy: &str, samples: &[f32]) -> SessionRaw {
 
     let epoch = Instant::now();
     let reader = std::thread::spawn(move || {
-        let mut lines = Vec::new();
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            let arrival = epoch.elapsed().as_secs_f64();
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-                lines.push((arrival, value));
-            }
-        }
-        lines
+        BufReader::new(stdout)
+            .lines()
+            .map(|line| {
+                let arrival = epoch.elapsed().as_secs_f64();
+                let value = serde_json::from_str::<serde_json::Value>(&line?)?;
+                Ok((arrival, value))
+            })
+            .collect::<std::io::Result<Vec<_>>>()
     });
 
     // Paced feed on an absolute schedule (drift-free): frame i targets
@@ -214,13 +235,29 @@ fn run_session(fw: &str, policy: &str, samples: &[f32]) -> SessionRaw {
     let feed_wall_sec = feed_start.elapsed().as_secs_f64();
     drop(stdin); // EOF -> session-end flush
     let status = child.wait().expect("child wait");
-    let lines = reader.join().expect("reader join");
+    let (lines, stream_error) = match reader.join().expect("reader join") {
+        Ok(lines) => {
+            let events: Vec<_> = lines.iter().map(|(_, event)| event.clone()).collect();
+            let validation = NdjsonStreamValidator::new(StreamOutcome::Success)
+                .validate(&events)
+                .and_then(|()| {
+                    if events.first().and_then(|e| e["policy"].as_str()) == Some(arm) {
+                        Ok(())
+                    } else {
+                        Err(format!("session header did not select {arm}"))
+                    }
+                });
+            (lines, validation.err())
+        }
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
     SessionRaw {
         injection,
         lines,
         feed_wall_sec,
         audio_sec: samples.len() as f64 / SAMPLE_RATE as f64,
         exit_ok: status.success(),
+        stream_error,
     }
 }
 
@@ -257,6 +294,7 @@ struct SessionMetrics {
     pace_error_pct: f64,
     pace_violation: bool,
     exit_ok: bool,
+    stream_error: Option<String>,
     joined_text: String,
 }
 
@@ -350,6 +388,7 @@ fn extract(raw: &SessionRaw, reference: &str) -> SessionMetrics {
         pace_error_pct,
         pace_violation: pace_error_pct.abs() > 1.0,
         exit_ok: raw.exit_ok,
+        stream_error: raw.stream_error.clone(),
         joined_text,
     }
 }
@@ -380,6 +419,7 @@ fn session_row(m: &SessionMetrics) -> serde_json::Value {
         "pace_error_pct": m.pace_error_pct,
         "pace_violation": m.pace_violation,
         "exit_ok": m.exit_ok,
+        "stream_error": m.stream_error,
         "text": m.joined_text,
     })
 }
@@ -394,6 +434,8 @@ fn main() {
             .unwrap_or_else(|| default.to_owned())
     };
     let fw = get("--fw", "target/release/franken_whisper");
+    let quality_model_arg = get("--quality-model", "");
+    let quality_model = (!quality_model_arg.is_empty()).then_some(quality_model_arg.as_str());
     let rounds: usize = get("--rounds", "2").parse().expect("--rounds");
     let out_path = get("--out", "");
     let arm_names: Vec<String> = get("--arms", "alignatt,endpoint-commit")
@@ -409,10 +451,12 @@ fn main() {
         "fw binary not found at {fw} (pass --fw)"
     );
 
+    assert!(rounds > 0, "at least one round is required");
     let fixtures = build_fixtures(&fixture_names);
     let mut report_fixtures = serde_json::Map::new();
     let mut null_ratios = serde_json::Map::new();
 
+    let mut sessions_valid = true;
     for fixture in &fixtures {
         eprintln!(
             "== fixture {} ({:.1}s) ==",
@@ -428,12 +472,13 @@ fn main() {
             }
             for arm in order {
                 eprintln!("   round {round} arm {arm}");
-                let raw = run_session(&fw, arm, &fixture.samples);
+                let raw = run_session(&fw, arm, quality_model, &fixture.samples);
                 let m = extract(&raw, &fixture.reference);
                 eprintln!(
                     "     ttft={:?}ms deltas={} utts={} wer={:?} pace_err={:.2}% exit_ok={}",
                     m.ttft_ms, m.deltas, m.utterances, m.wer, m.pace_error_pct, m.exit_ok
                 );
+                sessions_valid &= m.exit_ok && !m.pace_violation && m.stream_error.is_none();
                 per_arm.entry(arm.clone()).or_default().push(m);
             }
         }
@@ -447,14 +492,13 @@ fn main() {
                 let mut side_a: Vec<f64> = Vec::new();
                 let mut side_b: Vec<f64> = Vec::new();
                 for _ in 0..2 {
-                    side_a.extend(
-                        extract(&run_session(&fw, arm, &fixture.samples), &fixture.reference)
-                            .commit_lag_ms,
-                    );
-                    side_b.extend(
-                        extract(&run_session(&fw, arm, &fixture.samples), &fixture.reference)
-                            .commit_lag_ms,
-                    );
+                    for side in [&mut side_a, &mut side_b] {
+                        let raw = run_session(&fw, arm, quality_model, &fixture.samples);
+                        let m = extract(&raw, &fixture.reference);
+                        sessions_valid &=
+                            m.exit_ok && !m.pace_violation && m.stream_error.is_none();
+                        side.extend(m.commit_lag_ms);
+                    }
                 }
                 let ratio = match (median(&mut side_a), median(&mut side_b)) {
                     (Some(x), Some(y)) if y > 0.0 => Some(x / y),
@@ -489,9 +533,10 @@ fn main() {
         report_fixtures.insert(fixture.name.to_owned(), serde_json::Value::Object(arm_rows));
     }
 
-    let nulls_ok = null_ratios
-        .values()
-        .all(|v| v.as_f64().is_some_and(|r| (0.98..=1.02).contains(&r)));
+    let nulls_ok = !null_ratios.is_empty()
+        && null_ratios
+            .values()
+            .all(|v| v.as_f64().is_some_and(|r| (0.98..=1.02).contains(&r)));
     let report = serde_json::json!({
         "harness": "listen_latency_ab",
         "bead": "bd-rt-latency-harness-3dkh",
@@ -501,7 +546,9 @@ fn main() {
         "arms": arm_names,
         "aa_null_commit_lag_ratio": null_ratios,
         "aa_nulls_within_band": nulls_ok,
-        "comparative_verdicts_allowed": nulls_ok,
+        "comparative_verdicts_allowed": sessions_valid && nulls_ok,
+        "all_sessions_valid": sessions_valid,
+        "quality_model_override": quality_model,
         "fixtures": report_fixtures,
     });
     // Ledger-row summary fields must exist (bead acceptance).
