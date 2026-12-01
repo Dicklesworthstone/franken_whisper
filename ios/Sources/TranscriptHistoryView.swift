@@ -49,7 +49,7 @@ struct TranscriptHistoryLibrary: View {
                     ContentUnavailableView(
                         "No recent transcripts",
                         systemImage: "quote.bubble",
-                        description: Text("Finished batch transcriptions appear here automatically.")
+                        description: Text("Batch transcripts, including recovered partial results, appear here automatically.")
                     )
                     .foregroundStyle(Lab.textSecondary)
                     .frame(maxWidth: .infinity)

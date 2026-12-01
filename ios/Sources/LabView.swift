@@ -325,7 +325,7 @@ struct LabView: View {
             }
         }
         .onChange(of: model.runState) { _, state in
-            if case .done = state {
+            if state == .done || model.result?.isPartial == true {
                 withAnimation(.snappy) { destination = .result }
             }
         }
@@ -1153,6 +1153,9 @@ struct LabView: View {
 
     private func resultView(_ result: Transcription) -> some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let reason = result.interruptionReason {
+                StatusLine(kind: .warn, text: "Partial transcript — \(reason)")
+            }
             if !result.segments.isEmpty {
                 TranscriptReaderButton(title: model.exportContext.sourceName) {
                     TranscriptExport.text(from: result, context: model.exportContext)
@@ -1243,7 +1246,7 @@ struct LabView: View {
             item: TranscriptFile(
                 content: TranscriptExport.content(
                     exportFormat, from: result, context: model.exportContext),
-                baseName: "frankenwhisper-transcript",
+                baseName: result.isPartial ? "frankenwhisper-partial-transcript" : "frankenwhisper-transcript",
                 format: exportFormat),
             preview: SharePreview("Transcript (\(exportFormat.rawValue))")
         ) {
@@ -1258,7 +1261,7 @@ struct LabView: View {
                     item: TranscriptFile(
                         content: TranscriptExport.content(
                             format, from: result, context: model.exportContext),
-                        baseName: "frankenwhisper-transcript",
+                        baseName: result.isPartial ? "frankenwhisper-partial-transcript" : "frankenwhisper-transcript",
                         format: format),
                     preview: SharePreview("Transcript (\(format.rawValue))")
                 ) {
@@ -1345,12 +1348,15 @@ struct LabView: View {
         let languageSummary = model.resultWasTranslated
             ? "translated to English · source \(result.language ?? "?")"
             : "language \(result.language ?? "?")"
+        let summary = result.isPartial
+            ? String(format: "Partial transcript · %.1f s of source audio · %.1f s on device · %@",
+                     result.audioSec, model.wallSeconds, languageSummary)
+            : String(format: "%.1f s of audio · %.1f s on device · RTF %.2f · %@",
+                     result.audioSec, model.wallSeconds, rtf, languageSummary)
         return VStack(alignment: .leading, spacing: 4) {
             StatusLine(
                 kind: .neutral,
-                text: String(
-                    format: "%.1f s of audio · %.1f s on device · RTF %.2f · %@",
-                    result.audioSec, model.wallSeconds, rtf, languageSummary))
+                text: summary)
             if !result.turns.isEmpty {
                 // Turns' speaker_ref can be absent (anonymous lanes); the
                 // projected speaker runs always carry the display labels.

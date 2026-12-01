@@ -40,6 +40,11 @@ struct Transcription: Codable {
     /// Set when diarization was requested but failed after a successful
     /// decode. The transcript survives without speakers and this explains why.
     var diarizationError: String?
+    /// Completed decode windows recovered after a cancelled or failed batch.
+    /// Absent from successful native results and older saved JSON.
+    var interruptionReason: String? = nil
+
+    var isPartial: Bool { interruptionReason != nil }
 
     struct Turn: Codable, Hashable {
         var startMs: UInt64
@@ -51,6 +56,45 @@ struct Transcription: Codable {
         segments.map { $0.text.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
+    }
+}
+
+/// Capture completed windows synchronously on the native callback thread.
+/// A run can end before its last UI task executes, so recovery uses this
+/// buffer independently of the main actor's progress presentation.
+final class BatchTranscriptRecovery: @unchecked Sendable {
+    private let lock = NSLock()
+    private var segments: [TranscriptSegment] = []
+
+    func append(_ completed: [TranscriptSegment]) {
+        lock.lock()
+        segments.append(contentsOf: completed)
+        lock.unlock()
+    }
+
+    func recover(
+        language: String?, audioSeconds: Double, skippedLeadingSeconds: Double,
+        reason: String
+    ) -> Transcription? {
+        lock.lock()
+        let completed = segments.filter {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        lock.unlock()
+        guard !completed.isEmpty,
+              audioSeconds.isFinite, audioSeconds >= 0,
+              skippedLeadingSeconds.isFinite, skippedLeadingSeconds >= 0 else { return nil }
+
+        let restored = completed.map { segment in
+            var segment = segment
+            segment.startSec = segment.startSec.map { $0 + skippedLeadingSeconds }
+            segment.endSec = segment.endSec.map { $0 + skippedLeadingSeconds }
+            return segment
+        }
+        return Transcription(
+            language: language, segments: restored, turns: [], speakerSegments: [],
+            words: nil, droppedWindows: 0, audioSec: audioSeconds,
+            skippedLeadingSec: skippedLeadingSeconds, interruptionReason: reason)
     }
 }
 

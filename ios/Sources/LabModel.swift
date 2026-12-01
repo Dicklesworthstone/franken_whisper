@@ -1992,6 +1992,7 @@ final class LabModel {
             wordTimestamps: wordTimestamps || input.isVideo,
             beamSize: decodeMode.beamSize)
         let denoise = self.denoise && denoiserLoaded
+        let recovery = BatchTranscriptRecovery()
 
         engine.resetCancel()
         runTask = Task { [engine] in
@@ -1999,13 +2000,14 @@ final class LabModel {
             // subscribing to batch progress so its final windows cannot leak.
             await drainingQuality?.value
             defer {
+                EngineHooks.shared.set(span: nil, segments: nil)
                 Task { @MainActor in
                     self.runTask = nil
                     UIApplication.shared.isIdleTimerDisabled = false
                 }
             }
             do {
-                self.installHooks(gen: gen, forLoad: false)
+                self.installHooks(gen: gen, forLoad: false, recovery: recovery)
                 let stage: StageInfo
                 switch input {
                 case .recording(let pcm):
@@ -2046,7 +2048,22 @@ final class LabModel {
                 self.runState = .done
             } catch {
                 guard self.generation == gen else { return }
-                if let engineError = error as? EngineError, engineError.isCancellation {
+                let cancelled = (error as? EngineError)?.isCancellation == true || error is CancellationError
+                let reason = cancelled
+                    ? "Transcription was stopped. This partial transcript contains the completed windows."
+                    : "Transcription stopped before completion. \(error.localizedDescription)"
+                if let partial = recovery.recover(
+                    language: options.language, audioSeconds: self.runAudioSeconds,
+                    skippedLeadingSeconds: self.liveOffsetSec, reason: reason
+                ) {
+                    self.result = partial
+                    self.resultWasTranslated = translateToEnglish
+                    self.speakerNameMap = [:]
+                    self.wallSeconds = self.elapsed(at: Date())
+                    self.estimatedFinishElapsed = nil
+                    self.saveCurrentResultToHistory(partial)
+                }
+                if cancelled {
                     self.runState = .idle
                 } else {
                     self.runState = .failed(error.localizedDescription)
@@ -2135,26 +2152,30 @@ final class LabModel {
     private func saveCurrentResultToHistory(_ result: Transcription) {
         guard !result.segments.isEmpty else { return }
         let context = exportContext
-        _ = try? history.record(
-            TranscriptHistoryResult(
-                markdown: TranscriptExport.markdown(from: result, context: context),
-                sourceName: context.sourceName,
-                language: result.language ?? (context.translatedToEnglish ? "en" : "unknown"),
-                audioSeconds: result.audioSec,
-                processingSeconds: context.wallSeconds,
-                translatedToEnglish: context.translatedToEnglish
+        do {
+            try history.record(
+                TranscriptHistoryResult(
+                    markdown: TranscriptExport.markdown(from: result, context: context),
+                    sourceName: result.isPartial ? "\(context.sourceName) (partial)" : context.sourceName,
+                    language: result.language ?? (context.translatedToEnglish ? "en" : "unknown"),
+                    audioSeconds: result.audioSec,
+                    processingSeconds: context.wallSeconds,
+                    translatedToEnglish: context.translatedToEnglish
+                )
             )
-        )
+        } catch {
+            lastError = "The transcript is available here, but could not be saved to local history. Copy or share it before closing the app."
+        }
     }
 
     // ── Hook plumbing ──────────────────────────────────────────────────────
 
     /// Route the engine's heartbeat into observable state. Handlers run on
     /// the decode thread; they hop to the main actor and drop stale updates.
-    private func installHooks(gen: Int, forLoad: Bool) {
+    private func installHooks(gen: Int, forLoad: Bool, recovery: BatchTranscriptRecovery? = nil) {
         EngineHooks.shared.set(
             span: { [weak self] span, value in
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
                     guard let self, self.generation == gen else { return }
                     if forLoad {
                         if span.hasPrefix("whisper:") || span.hasPrefix("sortformer:") {
@@ -2188,7 +2209,8 @@ final class LabModel {
                 guard let data = json.data(using: .utf8),
                     let batch = try? Engine.decoder().decode([TranscriptSegment].self, from: data)
                 else { return }
-                Task { @MainActor in
+                recovery?.append(batch)
+                Task { @MainActor [weak self] in
                     // The native callback is process-wide. A quality review
                     // can finish a window while the batch model is loading
                     // or after the visible batch has already completed.

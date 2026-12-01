@@ -89,13 +89,17 @@ enum TranscriptExport {
     // ── Plain text ─────────────────────────────────────────────────────────
 
     static func text(from result: Transcription, context: ExportContext) -> String {
+        let body: String
         if !result.speakerSegments.isEmpty {
-            return result.speakerSegments.map { run in
+            body = result.speakerSegments.map { run in
                 "[\(context.display(run.speaker))] \(run.text)"
             }
             .joined(separator: "\n\n")
+        } else {
+            body = result.transcript
         }
-        return result.transcript
+        guard let reason = result.interruptionReason else { return body }
+        return "Partial transcript — \(reason)\n\n\(body)"
     }
 
     // ── GitHub-flavored Markdown (mirrors site/app.js exportMd) ────────────
@@ -112,6 +116,9 @@ enum TranscriptExport {
                 result.speakerSegments.isEmpty ? "" : " + diarized",
                 context.wallSeconds),
         ]
+        if let reason = result.interruptionReason {
+            lines.append("- **Partial transcript** — \(reason)")
+        }
         if !context.names.isEmpty {
             let assigned = context.names.sorted { $0.key < $1.key }
                 .map { "\($0.key) = \($0.value)" }
@@ -172,6 +179,9 @@ enum TranscriptExport {
             result.droppedWindows > 0
             ? "<div class=\"warn\">⚠ \(result.droppedWindows) window(s) dropped without output — a real content gap</div>"
             : ""
+        let partialWarning = result.interruptionReason.map {
+            "<div class=\"warn\">Partial transcript — \(escape($0))</div>"
+        } ?? ""
         let meta = String(
             format: "franken_whisper on-device (large-v3-turbo q8_0 + Sortformer) · %.1f s of audio · %@ locally in %.1f s",
             result.audioSec, context.taskDescription, context.wallSeconds)
@@ -191,6 +201,7 @@ enum TranscriptExport {
             </style></head><body><main>
               <h1>Transcript — \(escape(context.sourceName))</h1>
               <div class="meta">\(meta)</div>
+              \(partialWarning)
               \(warning)
             \(rows)
             </main></body></html>
