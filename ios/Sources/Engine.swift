@@ -142,6 +142,7 @@ final class LiveDecodeCancellation: @unchecked Sendable {
 actor Engine {
     private var handle: OpaquePointer?
     private var loadedModel: URL?
+    private var failedQualityLoadSession: String?
     private var lifecycleFence = EngineLifecycleFence()
 
     static func decoder() -> JSONDecoder {
@@ -254,6 +255,30 @@ actor Engine {
             }
         }
         return try Self.takeJSON(LiveDecodeResult.self, code: code, out: out)
+    }
+
+    /// A keyboard-launched app can hold only the tiny model when speech starts.
+    /// Use the large actor's existing handle or hydrate its verified Whisper
+    /// file on first demand. No auxiliary models or staged input are needed.
+    func reviewClosedPhrase(
+        pcm: [Float], options: LiveDecodeOptions, modelURL: URL, allowLoad: Bool,
+        lifecycleToken: UInt64, sessionID: String, cancellation: LiveDecodeCancellation
+    ) throws -> LiveDecodeResult {
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        if !hasLoadedModel(at: modelURL) {
+            // An explicit profiling/foreground model has priority over review.
+            guard handle == nil, allowLoad, failedQualityLoadSession != sessionID else {
+                throw EngineError.invalid("The quality model is unavailable for this dictation.")
+            }
+            do {
+                try load(modelPath: modelURL, lifecycleToken: lifecycleToken)
+            } catch {
+                if !cancellation.isCancelled { failedQualityLoadSession = sessionID }
+                throw error
+            }
+        }
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        return try liveDecode(pcm: pcm, options: options, cancellation: cancellation)
     }
 
     /// Cooperative cancel of the in-flight run: process-wide flag, checked at

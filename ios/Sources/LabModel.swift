@@ -883,17 +883,19 @@ final class LabModel {
     func unloadEngineForMemoryPressure() {
         qualityPausedForPressure = true
         interruptQualityReviews(reason: "Review stopped to release memory.")
-        guard !isBusy, !recorder.isRecording else { return }
+        let keepFastModel = Self.usesFastLiveModel && runTask == nil && !isImporting
+            && (isLiveDictationActive || hasArmedDictationSession)
+        guard keepFastModel || (!isBusy && !recorder.isRecording) else { return }
         generation += 1
-        liveEngineGeneration += 1
         let batchLifecycleToken = UInt64(generation)
-        let liveLifecycleToken = UInt64(liveEngineGeneration)
-        Task { [engine, liveEngine] in
-            await engine.unload(lifecycleToken: batchLifecycleToken)
-            await liveEngine.unload(lifecycleToken: liveLifecycleToken)
+        Task { [engine] in await engine.unload(lifecycleToken: batchLifecycleToken) }
+        if !keepFastModel {
+            liveEngineGeneration += 1
+            let liveLifecycleToken = UInt64(liveEngineGeneration)
+            Task { [liveEngine] in await liveEngine.unload(lifecycleToken: liveLifecycleToken) }
+            liveEngineState = .notLoaded
         }
         engineState = .notLoaded
-        liveEngineState = .notLoaded
         diarizerLoaded = false
         denoiserLoaded = false
         enginePausedForMemoryPressure = true
@@ -1266,7 +1268,9 @@ final class LabModel {
         if let previous = PreviousDictation(
             sessionID: liveSessionID, text: liveDictationText,
             incompleteTranscript: liveTranscriptIncomplete,
-            retainEmpty: liveQualityHistory?.reviews.isEmpty == false) {
+            retainEmpty: liveQualityHistory?.reviews.contains {
+                $0.outcome == .pending || $0.candidate?.isEmpty == false
+            } == true) {
             DictationBridge.writePrevious(previous)
             previousLiveDictation = previous
         }
@@ -1407,7 +1411,8 @@ final class LabModel {
         let id = liveUtteranceCounter
         let first = activeLiveFirstCharacter
         let skipReason: String?
-        if qualityPausedForPressure || !Self.usesFastLiveModel || engineState != .ready {
+        if qualityPausedForPressure || !Self.usesFastLiveModel
+            || (engineState != .ready && !canLoadQualityModelForLive) {
             skipReason = "The separate quality model was unavailable."
         } else if !qualityReviewer.reserve(id: id, sessionID: liveSessionID, pcm: pcm) {
             skipReason = "The quality review queue was full."
@@ -1594,7 +1599,12 @@ final class LabModel {
         let draining = qualityReviewer.cancel()
         DictationQualityStore.interruptPending(reason: reason)
         refreshQualityHistories()
+        if liveDictationState != .finishing { endLiveFinishBackgroundTask() }
         return draining
+    }
+
+    private var canLoadQualityModelForLive: Bool {
+        engineState == .notLoaded && !enginePausedForMemoryPressure && store.qualityModelVerified
     }
 
     private func submitQualityReview(id: Int, start: Int, skipReason: String?, language: String?) {
@@ -1620,14 +1630,17 @@ final class LabModel {
         }
         let qualityURL = store.url(for: ModelManifest.whisper)
         let fastURL = store.url(for: ModelManifest.tiny)
+        let allowLoad = canLoadQualityModelForLive
+        let lifecycleToken = UInt64(generation)
         let queued = qualityReviewer.enqueue(id: id) { [engine, liveEngine] pcm, token in
             guard !token.isCancelled, qualityURL.standardizedFileURL != fastURL.standardizedFileURL,
-                  await liveEngine.hasLoadedModel(at: fastURL),
-                  await engine.hasLoadedModel(at: qualityURL), !token.isCancelled
+                  await liveEngine.hasLoadedModel(at: fastURL)
             else { throw EngineError.invalid("The distinct live and quality models were unavailable.") }
             let options = LiveDecodeOptions(
                 language: language, endOfUtterance: true, nThreads: 1)
-            return try await engine.liveDecode(pcm: pcm, options: options, cancellation: token)
+            return try await engine.reviewClosedPhrase(
+                pcm: pcm, options: options, modelURL: qualityURL, allowLoad: allowLoad,
+                lifecycleToken: lifecycleToken, sessionID: sessionID, cancellation: token)
         } finish: { [weak self] result in
             let review: DictationQualityReview
             switch result {
@@ -1721,7 +1734,7 @@ final class LabModel {
         liveDictationState = .idle
         publishLiveSnapshot(state: .idle, message: nil)
         endLiveFinishBackgroundTask()
-        if engineState == .notLoaded { assembleEngine() }
+        if engineState == .notLoaded && !enginePausedForMemoryPressure { assembleEngine() }
     }
 
     private func beginLiveFinishBackgroundTask() {

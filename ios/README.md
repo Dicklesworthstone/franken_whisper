@@ -87,8 +87,8 @@ The containing app now has a low-latency dictation lane backed by the pinned
 74 MB multilingual Whisper tiny package. It keeps an explicitly activated,
 visible microphone session alive for at most one hour, splits speech at
 natural pauses, and decodes each bounded phrase through the same local Rust
-engine. A bundled custom keyboard reads only append-only committed text from an
-App Group and inserts it into the current text field. While listening, the app
+engine. The custom keyboard inserts the fast model's committed text into the
+current field and can display phrase reviews from the shared App Group. While listening, the app
 also publishes a normalized level plus 14 real frequency bands so the keyboard
 can render the captured signal without exposing raw microphone samples.
 
@@ -109,6 +109,22 @@ received if you see it in the document, or copy the full current dictation.
 The keyboard remembers its position across restarts. Its private receipt
 stores the session, document identifier and character offsets. The transcript
 remains in the app's existing handoff until you clear it or start a new one.
+
+Open **Phrase review** in Live Dictation or **Review phrases** in the keyboard
+menu to compare each original phrase with the local large model's result. The
+fast text can reach the host app while the review is pending. On a cold
+keyboard start, the first closed phrase can load an already verified
+large-v3-turbo model in the background. An unavailable model, a full review
+queue or an interrupted pass leaves the original available and shows the
+review status.
+
+You can copy either version. To replace an inserted phrase, select its exact
+original in the host field, tap **Refresh** in the review panel and choose
+**Replace selected original**. Undo works by selecting the replacement. These
+actions require the keyboard to verify the document, delivery receipt and
+surrounding dictation. When a host supplies insufficient context, use Copy.
+The current and previous dictations retain bounded review history during the
+app session. Starting the app again clears the shared text and reviews.
 
 ## How it hangs together
 

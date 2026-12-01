@@ -128,6 +128,7 @@ final class ModelStore {
     var phase: DownloadPhase = .idle
     var cachedBytes: Int64 = 0
     private(set) var realtimeModelVerified = false
+    private(set) var qualityModelVerified = false
 
     private var task: Task<Void, Never>?
     private(set) var selection = ModelDownload.all
@@ -183,6 +184,7 @@ final class ModelStore {
     func refreshCachedBytes() {
         cachedBytes = ModelManifest.files.reduce(Int64(0)) { $0 + sizeOnDisk(of: $1) }
         realtimeModelVerified = hasValidVerificationReceipt(for: ModelManifest.tiny)
+        qualityModelVerified = hasValidVerificationReceipt(for: ModelManifest.whisper)
     }
 
     func startDownload(_ selection: ModelDownload = .all) {

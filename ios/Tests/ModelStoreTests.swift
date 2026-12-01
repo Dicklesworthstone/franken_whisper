@@ -35,6 +35,30 @@ final class ModelStoreTests: XCTestCase {
         XCTAssertFalse(relaunched.realtimeModelVerified)
     }
 
+    @MainActor
+    func testVerifiedQualityModelCanBeUsedBeforeAuxiliaryModelsAreInstalled() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ModelStore(modelDirectory: directory)
+        let model = ModelManifest.whisper
+        let file = store.url(for: model)
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: UInt64(model.bytes))
+        try handle.close()
+        store.refreshCachedBytes()
+        XCTAssertFalse(store.qualityModelVerified)
+        try Data("\(model.sha256)\n".utf8).write(to: file.appendingPathExtension("verified"))
+        let cold = ModelStore(modelDirectory: directory)
+        XCTAssertTrue(cold.qualityModelVerified)
+        XCTAssertFalse(cold.isComplete)
+        XCTAssertFalse(cold.realtimeModelVerified)
+        await cold.clear()
+        XCTAssertFalse(cold.qualityModelVerified)
+    }
+
     func testEngineLifecycleFenceRejectsDelayedOlderUnload() {
         var fence = EngineLifecycleFence()
 

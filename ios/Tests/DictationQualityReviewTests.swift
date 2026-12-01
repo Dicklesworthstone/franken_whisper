@@ -66,6 +66,9 @@ final class DictationQualityReviewTests: XCTestCase {
     }
 
     func testPreviousSessionMayCompleteReservedPhrasesUntilClearedOrSuperseded() throws {
+        XCTAssertNil(PreviousDictation(sessionID: "a", text: ""))
+        XCTAssertEqual(PreviousDictation(sessionID: "a", text: "", retainEmpty: true)?.sessionID, "a")
+        XCTAssertNil(PreviousDictation(sessionID: "", text: "", retainEmpty: true))
         try withDefaults { defaults in
             let first = DictationQualityReview.pending(
                 sessionID: "first", utteranceID: 1, startCharacter: 0, original: "sea")
