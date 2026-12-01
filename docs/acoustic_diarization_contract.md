@@ -792,6 +792,9 @@ that land mid-clause are re-anchored to the nearest sentence-final
 punctuation boundary within ±4 words, using the transcript's own punctuation
 as the boundary oracle (quantized diarizer boundaries — e.g. Sortformer's
 80 ms lanes — otherwise misattribute the first/last word of each turn).
+Words overlapping a hard hint bound the punctuation search. An asserted
+speaker's label stays on its interval, and punctuation elsewhere in the
+transcript can still refine unconstrained boundaries.
 Fusion rewrites only the projected per-segment speaker labels: turn
 timelines, text bytes, timing, and ASR confidence are untouched, untimed
 segments stay `UNKNOWN`, and the report additionally carries the merged

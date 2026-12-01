@@ -586,6 +586,7 @@ pub fn project_diarization_onto_segments(
     let mut projected = Vec::with_capacity(segments.len());
     let mut mixed = Vec::new();
     let mut overlaps = Vec::new();
+    let mut hard_hint_words = Vec::new();
     for (index, segment) in canonical_segments.iter().enumerate() {
         let mut output = segment.clone();
         output.speaker = None;
@@ -602,6 +603,12 @@ pub fn project_diarization_onto_segments(
         }
         if word_aligned {
             output.speaker = choose_word_speaker(&overlapping);
+            if overlapping
+                .iter()
+                .any(|(_, turn)| turn.hard_hint_attributed)
+            {
+                hard_hint_words.push(index);
+            }
         } else {
             let (speaker, is_mixed) =
                 choose_dominant_segment_speaker(start_sec, end_sec, &overlapping);
@@ -632,7 +639,15 @@ pub fn project_diarization_onto_segments(
     // punctuation as the oracle. Measured on real 2-person audio this beats
     // every global time-shift candidate.
     if word_aligned {
-        snap_speaker_changes_to_punctuation(&mut projected);
+        // Punctuation can refine acoustic boundaries only within an
+        // unanchored span. Snapping across a hard hint would either overwrite
+        // an asserted identity or carry it beyond the caller's interval.
+        let mut span_start = 0;
+        for anchored in hard_hint_words {
+            snap_speaker_changes_to_punctuation(&mut projected[span_start..anchored]);
+            span_start = anchored + 1;
+        }
+        snap_speaker_changes_to_punctuation(&mut projected[span_start..]);
     }
 
     Ok(DiarizationProjection {
@@ -1272,6 +1287,49 @@ pub fn finite_seconds_interval_to_ms(start_sec: f64, end_sec: f64) -> Option<(u6
 #[cfg(test)]
 mod tests {
     use crate::model::{DiarizationTurn, TranscriptionSegment};
+
+    #[test]
+    fn punctuation_cannot_shrink_or_extend_a_hard_speaker_interval() {
+        let words: Vec<_> = ["one.", "two", "three", "four"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, word)| TranscriptionSegment {
+                start_sec: Some(i as f64),
+                end_sec: Some((i + 1) as f64),
+                text: word.to_owned(),
+                confidence: None,
+                speaker: None,
+            })
+            .collect();
+        let turn = |start_ms, end_ms, name: &str, hard_hint_attributed| DiarizationTurn {
+            start_ms,
+            end_ms,
+            speaker_ref: Some(name.to_owned()),
+            speaker_confidence: Some(1.0),
+            change_confidence: None,
+            overlap_suspected: false,
+            hard_hint_attributed,
+        };
+        for (left_hard, right_hard, second_word) in
+            [(false, false, "b"), (true, false, "a"), (false, true, "a")]
+        {
+            let turns = [
+                turn(0, 2000, "a", left_hard),
+                turn(2000, 4000, "b", right_hard),
+            ];
+            let projected = super::project_diarization_onto_segments(&words, &turns, true)
+                .expect("valid intervals");
+            let speakers: Vec<_> = projected
+                .segments
+                .iter()
+                .map(|s| s.speaker.as_deref())
+                .collect();
+            assert_eq!(
+                speakers,
+                [Some("a"), Some(second_word), Some("b"), Some("b")]
+            );
+        }
+    }
 
     /// bd-6xsk regression: whisper.cpp `--split-on-word --max-segment-length`
     /// runs can emit a zero-duration middle segment (`start_ms == end_ms`).
