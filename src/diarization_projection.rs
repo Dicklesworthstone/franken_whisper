@@ -624,6 +624,12 @@ pub fn project_diarization_onto_segments(
                 mixed.push(index);
             }
         }
+        // A hard interval identifies the speaker locally, including during
+        // overlapping speech. The acoustic ranking alone breaks equal
+        // durations by start time or label and can pick the other speaker.
+        if let Some(speaker) = covering_hard_speaker(start_sec, end_sec, &overlapping) {
+            output.speaker = Some(speaker.to_owned());
+        }
         projected.push(output);
     }
 
@@ -1066,6 +1072,35 @@ fn overlapping_turns(
         .collect()
 }
 
+/// Honor one unambiguous hard speaker only when its turns cover the entire
+/// transcript unit. Touching subdivisions are equivalent to a single hint.
+fn covering_hard_speaker<'a>(
+    start_sec: f64,
+    end_sec: f64,
+    overlapping: &[(f64, &'a DiarizationTurn)],
+) -> Option<&'a str> {
+    let mut speaker = None;
+    let mut covered_until = start_sec;
+    for (_, turn) in overlapping
+        .iter()
+        .filter(|(_, turn)| turn.hard_hint_attributed)
+    {
+        let label = turn.speaker_ref.as_deref()?;
+        if speaker.is_some_and(|current| current != label)
+            || turn.start_ms as f64 / 1_000.0 > covered_until
+        {
+            return None;
+        }
+        speaker = Some(label);
+        covered_until = covered_until.max(turn.end_ms as f64 / 1_000.0);
+    }
+    if covered_until >= end_sec {
+        speaker
+    } else {
+        None
+    }
+}
+
 fn choose_word_speaker(overlapping: &[(f64, &DiarizationTurn)]) -> Option<String> {
     const MIN_SPEAKER_CONFIDENCE: f64 = 0.30;
     let mut ranked = overlapping
@@ -1361,6 +1396,56 @@ mod tests {
                     .map(|t| t.start_ms)
                     .collect();
                 assert_eq!(observed, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn covering_hard_speaker_wins_overlap_without_bridging_gaps_or_competing_hints() {
+        let turn = |start_ms, end_ms, speaker: &str, hard_hint_attributed| DiarizationTurn {
+            start_ms,
+            end_ms,
+            speaker_ref: Some(speaker.to_owned()),
+            speaker_confidence: Some(1.0),
+            change_confidence: None,
+            overlap_suspected: true,
+            hard_hint_attributed,
+        };
+        let unit = TranscriptionSegment {
+            start_sec: Some(1.0),
+            end_sec: Some(2.0),
+            text: "unit".to_owned(),
+            speaker: None,
+            confidence: Some(0.6),
+        };
+        for word_aligned in [true, false] {
+            for (hints, expected) in [
+                (vec![turn(1_000, 2_000, "z", true)], "z"),
+                (
+                    vec![turn(1_000, 1_500, "z", true), turn(1_500, 2_000, "z", true)],
+                    "z",
+                ),
+                (
+                    vec![turn(1_000, 1_500, "z", true), turn(1_501, 2_000, "z", true)],
+                    "a",
+                ),
+                (vec![turn(1_100, 2_000, "z", true)], "a"),
+                (
+                    vec![turn(1_000, 2_000, "y", true), turn(1_000, 2_000, "z", true)],
+                    "a",
+                ),
+            ] {
+                let mut turns = vec![turn(0, 3_000, "a", false)];
+                turns.extend(hints);
+                let projection = super::project_diarization_onto_segments(
+                    std::slice::from_ref(&unit),
+                    &turns,
+                    word_aligned,
+                )
+                .expect("valid overlapping turns");
+                assert_eq!(projection.segments[0].speaker.as_deref(), Some(expected));
+                assert_eq!(projection.overlap_suspected_segment_indices, [0]);
+                assert_eq!(projection.segments[0].confidence, unit.confidence);
             }
         }
     }
