@@ -6329,29 +6329,55 @@ fn robot_backend_previews_persist_in_stream_order_without_changing_the_final_res
 #[cfg(unix)]
 #[test]
 fn native_robot_file_previews_cover_multiple_windows_at_source_timestamps() {
+    assert_native_file_previews_match_batch(BackendKind::WhisperCpp);
+}
+
+/// Multiple native ranges must preserve source-time ordering and subtitle
+/// grouping even when a later range finishes first. The coordinator's unit
+/// tests force that schedule; this test covers the real CLI and DTW projection.
+#[cfg(unix)]
+#[test]
+fn native_insanely_fast_robot_previews_cover_parallel_ranges_at_source_timestamps() {
+    assert_native_file_previews_match_batch(BackendKind::InsanelyFast);
+}
+
+#[cfg(unix)]
+fn assert_native_file_previews_match_batch(backend: BackendKind) {
+    let parallel = backend == BackendKind::InsanelyFast;
+    let backend_arg = match backend {
+        BackendKind::WhisperCpp => "whisper-cpp",
+        BackendKind::InsanelyFast => "insanely-fast",
+        _ => panic!("unsupported backend in native preview fixture"),
+    };
     let explicitly_enabled = std::env::var_os("FRANKEN_WHISPER_TEST_MODEL_DIR").is_some()
         || std::env::var("FRANKEN_WHISPER_ULTRA_STRESS").is_ok_and(|value| value == "1");
     if !explicitly_enabled {
         eprintln!(
-            "SKIP native_robot_file_previews: set FRANKEN_WHISPER_TEST_MODEL_DIR with tiny.en"
+            "SKIP {backend_arg} file previews: set FRANKEN_WHISPER_TEST_MODEL_DIR with tiny.en"
         );
         return;
     }
     let Some(model) = franken_whisper::native_engine::find_model_file("tiny.en") else {
-        eprintln!("SKIP native_robot_file_previews: tiny.en model missing");
+        eprintln!("SKIP {backend_arg} file previews: tiny.en model missing");
         return;
     };
+    if parallel && franken_whisper::native_engine::usable_cpus() < 2 {
+        eprintln!("SKIP parallel native file previews: at least two usable CPUs required");
+        return;
+    }
     let dir = tempdir().expect("tempdir");
     let input = dir.path().join("long.wav");
     std::fs::write(&input, include_bytes!("fixtures/native/jfk3_tiled.bin"))
         .expect("materialize the public multi-window WAV fixture");
-    let arguments = [
+    let duration_ms = if parallel { "32000" } else { "31000" };
+    let source_end_sec = if parallel { 33.0 } else { 32.0 };
+    let mut arguments = vec![
         "--input",
         input.to_str().unwrap(),
         "--model",
         model.to_str().unwrap(),
         "--backend",
-        "whisper-cpp",
+        backend_arg,
         "--language",
         "en",
         "--threads",
@@ -6359,13 +6385,18 @@ fn native_robot_file_previews_cover_multiple_windows_at_source_timestamps() {
         "--offset-ms",
         "1000",
         "--duration-ms",
-        "31000",
+        duration_ms,
         "--beam-size",
         "1",
         "--no-fallback",
         "--no-diarize",
         "--no-persist",
     ];
+    if parallel {
+        // Fixed worker partition in both invocations; grouped DTW output
+        // exercises the subtitle tail that may span the range seam.
+        arguments.extend(["--batch-size", "2", "--max-segment-length", "24"]);
+    }
     let run = |robot: bool| {
         let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
         if robot {
@@ -6373,8 +6404,8 @@ fn native_robot_file_previews_cover_multiple_windows_at_source_timestamps() {
         } else {
             command.args(["transcribe", "--json"]);
         }
-        let output = command
-            .args(arguments)
+        command
+            .args(&arguments)
             .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
             .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "1")
             .env("FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE", "sole")
@@ -6383,9 +6414,17 @@ fn native_robot_file_previews_cover_multiple_windows_at_source_timestamps() {
                 dir.path().join("absent-bridge"),
             )
             .env("FRANKEN_WHISPER_WAV_PASSTHROUGH", "1")
-            .env("FW_DENOISE", "0")
-            .output()
-            .expect("run native file transcription");
+            .env("FW_DENOISE", "0");
+        if parallel {
+            // Functional path coverage on a two-CPU host, not a performance
+            // measurement. The existing knob lowers the worker headroom floor
+            // while --threads still bounds the complete compute pool to two.
+            command.env("FRANKEN_WHISPER_IF_MIN_THREADS", "1").env(
+                "FRANKEN_WHISPER_INSANELY_FAST_BIN",
+                dir.path().join("absent-bridge"),
+            );
+        }
+        let output = command.output().expect("run native file transcription");
         assert!(
             output.status.success(),
             "{}",
@@ -6403,20 +6442,20 @@ fn native_robot_file_previews_cover_multiple_windows_at_source_timestamps() {
     let mut previous_end = 1.0;
     for preview in previews {
         let payload = &preview["payload"];
-        assert_eq!(payload["backend"], "whisper_cpp");
+        assert_eq!(payload["backend"], backend.as_str());
         assert_eq!(payload["implementation"], "native");
         let start = payload["start_sec"].as_f64().expect("source timestamp");
         let end = payload["end_sec"].as_f64().expect("source timestamp");
         assert!(start >= previous_end - 1e-6 && end >= start, "{payload}");
         assert!(
-            end <= 32.0 + 1e-6,
+            end <= source_end_sec + 1e-6,
             "segment extends beyond the requested source slice"
         );
         previous_end = end;
     }
     assert!(
-        previous_end > 30.0,
-        "previews must reach the second decode window"
+        previous_end > if parallel { 31.0 } else { 30.0 },
+        "previews must reach the second decode window/range"
     );
     let plain = run(false);
     let report: serde_json::Value =
@@ -6429,6 +6468,17 @@ fn native_robot_file_previews_cover_multiple_windows_at_source_timestamps() {
             >= 2,
         "the native fixture must actually execute more than one decode window"
     );
+    if parallel {
+        let raw = &report["result"]["raw_output"];
+        assert_eq!(raw["workers"], 2, "fixture must exercise parallel workers");
+        assert_eq!(raw["ranges"].as_array().unwrap().len(), 2);
+        assert_eq!(raw["ranges"][0]["start_window"], 0);
+        assert_eq!(raw["ranges"][1]["start_window"], 1);
+        assert_eq!(
+            raw["word_timestamps"], "dtw",
+            "fixture must use real DTW output"
+        );
+    }
     assert_eq!(
         comparable_result(events.last().unwrap()),
         comparable_result(&report["result"])
@@ -6541,10 +6591,10 @@ fn speculative_native_lanes_resolve_by_lane_model_and_merge_in_absolute_time() {
 #[cfg(unix)]
 #[test]
 fn speculative_cli_without_flag_uses_single_backend_dispatch() {
-    // Sanity counterpart: without `--speculative`, the same input should NOT
-    // emit any transcript.partial / speculation_stats events. This guards
-    // against future regressions in the dispatch branch that would otherwise
-    // silently route every transcription through the speculative path.
+    // Without `--speculative`, ordinary backend previews still reach the
+    // consumer, while speculation events and lane statistics remain absent.
+    // This guards against silently routing every transcription through the
+    // speculative path just because both routes emit transcript.partial.
 
     if !ffmpeg_available() {
         return;
@@ -6605,13 +6655,22 @@ fn speculative_cli_without_flag_uses_single_backend_dispatch() {
         "non-speculative request must NOT take the speculative dispatch branch"
     );
 
-    let partial_count = events
+    let backend_previews = successful_backend_previews(&events);
+    assert_eq!(
+        backend_previews.len(),
+        1,
+        "the single backend emits its one segment"
+    );
+    assert_eq!(backend_previews[0]["payload"]["implementation"], "bridge");
+    assert_eq!(backend_previews[0]["payload"]["text"], "stub transcript");
+
+    let speculative_partial_count = events
         .iter()
-        .filter(|event| event["code"] == "transcript.partial")
+        .filter(|event| event["stage"] == "speculation" && event["code"] == "transcript.partial")
         .count();
     assert_eq!(
-        partial_count, 0,
-        "non-speculative request should emit zero transcript.partial events"
+        speculative_partial_count, 0,
+        "non-speculative request must not emit speculation partials"
     );
     let stats_count = events
         .iter()

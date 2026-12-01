@@ -2790,7 +2790,7 @@ pub fn robot_schema_value() -> serde_json::Value {
                         "start_sec", "end_sec", "confidence", "speaker", "attempt",
                         "segment_index", "backend", "implementation", "provisional"
                     ],
-                    "delivery": "native whisper_cpp emits completed decode windows; other adapters replay completed backend output",
+                    "delivery": "native whisper_cpp and insanely_fast emit completed decode windows in source order; other adapters replay completed backend output",
                     "identity": "payload run_id, seq, and ts equal the outer stage envelope",
                     "attempt": "zero-based; advances after a transcript.reset",
                     "segment_index": "zero-based and contiguous within each attempt",

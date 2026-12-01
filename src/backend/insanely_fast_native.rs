@@ -70,9 +70,10 @@
 //! and word-level timestamps reuse that module's real attention-DTW projection
 //! with an explicit interpolation fallback when alignment is unavailable.
 
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -85,8 +86,8 @@ use crate::native_engine::{self, NativeWhisperModel, decode};
 
 use super::native_audio::analyze_wav;
 use super::whisper_cpp_native::{
-    WordTimestampMode, encoder_provenance_fields, project_native_segments, request_needs_dtw,
-    request_word_timestamp_mode,
+    NativeStreamProjector, WordTimestampMode, encoder_provenance_fields, project_native_segments,
+    request_needs_dtw, request_word_timestamp_mode,
 };
 
 /// Stable schema tag for the honest native raw-output metadata (shared with the
@@ -344,6 +345,160 @@ struct RangeResult {
     output: decode::DecodeOutput,
 }
 
+/// A completed decoder window retained only while an earlier range is running.
+/// Timestamps already include the range offset; the shared projector applies
+/// the request's source offset afterward, just like the final merge.
+struct RangeWindow {
+    segments: Vec<TranscriptionSegment>,
+    timings: Option<Vec<Vec<WordTiming>>>,
+}
+
+struct RangeStreamState {
+    start_window: usize,
+    windows: VecDeque<RangeWindow>,
+    finished: bool,
+}
+
+/// Serialize a source-ordered prefix without ever waiting for another worker.
+/// The shared compute pool may execute later ranges first, including on a
+/// single thread. Those workers enqueue their windows and continue decoding;
+/// completion of the missing prefix drains any now-contiguous queued output.
+/// A single projector retains subtitle groups and DTW fallback across seams.
+struct OrderedRangeStream<'a> {
+    ranges: Vec<RangeStreamState>,
+    next_range: usize,
+    projector: NativeStreamProjector<'a>,
+    stop: Arc<AtomicBool>,
+    failed: bool,
+}
+
+impl<'a> OrderedRangeStream<'a> {
+    fn new(ranges: &[(usize, usize)], projector: NativeStreamProjector<'a>) -> Self {
+        Self {
+            ranges: ranges
+                .iter()
+                .map(|&(start_window, _)| RangeStreamState {
+                    start_window,
+                    windows: VecDeque::new(),
+                    finished: false,
+                })
+                .collect(),
+            next_range: 0,
+            projector,
+            stop: Arc::new(AtomicBool::new(false)),
+            failed: false,
+        }
+    }
+
+    fn ensure_active(&self) -> FwResult<()> {
+        if self.failed || self.stop.load(Ordering::Relaxed) {
+            Err(FwError::Cancelled(
+                "insanely-fast streaming attempt already failed".to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn push_window(
+        &mut self,
+        range_index: usize,
+        segments: &[TranscriptionSegment],
+        timings: Option<&[Vec<WordTiming>]>,
+    ) -> FwResult<()> {
+        self.ensure_active()?;
+        let result = (|| {
+            if timings.is_some_and(|values| values.len() > segments.len()) {
+                return Err(FwError::ContractViolation(
+                    "insanely-fast streaming received extra DTW timing vectors".to_owned(),
+                ));
+            }
+            let range = self.ranges.get_mut(range_index).ok_or_else(|| {
+                FwError::ContractViolation(
+                    "insanely-fast streaming received an unknown range".to_owned(),
+                )
+            })?;
+            if range.finished {
+                return Err(FwError::ContractViolation(
+                    "insanely-fast streaming received a window after range completion".to_owned(),
+                ));
+            }
+            let offset = range.start_window as f64 * WINDOW_SECONDS;
+            let mut window = RangeWindow {
+                segments: segments.to_vec(),
+                timings: timings.map(|values| values.to_vec()),
+            };
+            for segment in &mut window.segments {
+                segment.start_sec = segment.start_sec.map(|start| start + offset);
+                segment.end_sec = segment.end_sec.map(|end| end + offset);
+            }
+            if let Some(timings) = &mut window.timings {
+                for word in timings.iter_mut().flatten() {
+                    word.start_sec += offset;
+                    word.end_sec += offset;
+                }
+            }
+            if !window.segments.is_empty() {
+                range.windows.push_back(window);
+            }
+            self.drain_ready()
+        })();
+        // Latch while the caller holds the coordinator mutex: a sibling must
+        // never release queued text after this projection failed.
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn finish_range(&mut self, range_index: usize) -> FwResult<()> {
+        self.ensure_active()?;
+        let result = (|| {
+            let range = self.ranges.get_mut(range_index).ok_or_else(|| {
+                FwError::ContractViolation(
+                    "insanely-fast streaming completed an unknown range".to_owned(),
+                )
+            })?;
+            if range.finished {
+                return Err(FwError::ContractViolation(
+                    "insanely-fast streaming completed a range twice".to_owned(),
+                ));
+            }
+            range.finished = true;
+            self.drain_ready()
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn drain_ready(&mut self) -> FwResult<()> {
+        while let Some(range) = self.ranges.get_mut(self.next_range) {
+            while let Some(window) = range.windows.pop_front() {
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err(FwError::Cancelled(
+                        "insanely-fast streaming worker stopped".to_owned(),
+                    ));
+                }
+                self.projector
+                    .push_window(&window.segments, window.timings.as_deref())?;
+            }
+            if !range.finished {
+                break;
+            }
+            self.next_range += 1;
+        }
+        self.ensure_active()
+    }
+
+    fn finish(self) -> FwResult<usize> {
+        self.ensure_active()?;
+        if self.next_range != self.ranges.len() {
+            return Err(FwError::ContractViolation(
+                "insanely-fast streaming ended before every range completed".to_owned(),
+            ));
+        }
+        self.projector.finish()
+    }
+}
+
 /// Run real native insanely-fast (parallel contiguous-range) inference over
 /// `normalized_wav` (guaranteed 16 kHz mono PCM16 by the pipeline) and return a
 /// [`TranscriptionResult`].
@@ -369,8 +524,45 @@ pub fn run(
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<TranscriptionResult> {
     native_engine::with_compute_threads(total_threads_for(request), || {
-        run_in_compute_pool(request, normalized_wav, work_dir, timeout, token)
+        run_in_compute_pool(request, normalized_wav, work_dir, timeout, token, None)
     })?
+}
+
+/// Stream the completed source-ordered prefix while parallel ranges decode.
+/// Later ranges never wait for an earlier worker: their completed windows are
+/// buffered until the prefix reaches them. The callback runs serially on the
+/// compute pool, with the same word projection and grouping as [`run`].
+/// Already delivered segments remain provisional if any worker later fails.
+///
+/// # Errors
+/// Propagates the same errors as [`run`], including cancellation during delivery.
+pub fn run_streaming(
+    request: &TranscribeRequest,
+    normalized_wav: &Path,
+    work_dir: &Path,
+    timeout: Duration,
+    token: Option<&crate::orchestrator::CancellationToken>,
+    on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
+) -> FwResult<TranscriptionResult> {
+    let mut result = native_engine::with_compute_threads(total_threads_for(request), || {
+        run_in_compute_pool(
+            request,
+            normalized_wav,
+            work_dir,
+            timeout,
+            token,
+            Some(on_segment),
+        )
+    })??;
+    // Silence and language-only paths do not construct a range coordinator.
+    if result
+        .raw_output
+        .get("streaming_emitted_segments")
+        .is_none()
+    {
+        result.raw_output["streaming_emitted_segments"] = json!(0);
+    }
+    Ok(result)
 }
 
 fn run_in_compute_pool(
@@ -379,6 +571,7 @@ fn run_in_compute_pool(
     _work_dir: &Path,
     _timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
+    on_segment: Option<&(dyn Fn(TranscriptionSegment) + Sync)>,
 ) -> FwResult<TranscriptionResult> {
     // NOTE (bd-0522): the native path never contacts HuggingFace. Diarization is added
     // downstream by the orchestrator's local heuristic `Diarize` stage, so this function
@@ -465,12 +658,25 @@ fn run_in_compute_pool(
 
     let params = decode_params(request, threads_per_worker);
     let first_params = first_range_params(&params, request);
+    let stream = on_segment.map(|callback| {
+        Mutex::new(OrderedRangeStream::new(
+            &ranges,
+            NativeStreamProjector::new(request, token, callback, window_offset_ms as f64 / 1000.0),
+        ))
+    });
 
     // Decode each contiguous range with the real sequential decode (parallel
     // across workers); merge in range order, offsetting timestamps by each
     // range's base start time.
-    let range_results =
-        decode_ranges_parallel(&model, &samples, &ranges, &params, &first_params, token)?;
+    let range_results = decode_ranges_parallel(
+        &model,
+        &samples,
+        &ranges,
+        &params,
+        &first_params,
+        token,
+        stream.as_ref(),
+    )?;
 
     let mut merged = merge_ranges(&range_results)?;
     if window_offset_ms > 0 {
@@ -517,6 +723,19 @@ fn run_in_compute_pool(
     }
     projected.annotate_raw_output(&mut raw_output);
     super::tag_audio_window(&mut raw_output, audio_window, false);
+    if let Some(stream) = stream {
+        let emitted = stream
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish()?;
+        if emitted != projected.segments.len() {
+            return Err(FwError::ContractViolation(format!(
+                "insanely-fast streaming emitted {emitted} segments but finalized {}",
+                projected.segments.len()
+            )));
+        }
+        raw_output["streaming_emitted_segments"] = json!(emitted);
+    }
 
     Ok(TranscriptionResult {
         backend: BackendKind::InsanelyFast,
@@ -559,18 +778,38 @@ fn decode_ranges_parallel(
     params: &decode::DecodeParams,
     first_params: &decode::DecodeParams,
     token: Option<&crate::orchestrator::CancellationToken>,
+    stream: Option<&Mutex<OrderedRangeStream<'_>>>,
 ) -> FwResult<Vec<RangeResult>> {
-    let stop = AtomicBool::new(false);
+    let local_stop = AtomicBool::new(false);
+    let streaming_stop = stream.map(|stream| {
+        Arc::clone(
+            &stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stop,
+        )
+    });
+    let stop = streaming_stop.as_deref().unwrap_or(&local_stop);
     let first_error: Mutex<Option<FwError>> = Mutex::new(None);
     let results: Mutex<Vec<RangeResult>> = Mutex::new(Vec::with_capacity(ranges.len()));
 
     native_engine::plat::scope(|scope| {
-        for &(start_window, end_window) in ranges {
-            let stop = &stop;
+        for (range_index, &(start_window, end_window)) in ranges.iter().enumerate() {
             let first_error = &first_error;
             let results = &results;
             let span = range_samples(samples, (start_window, end_window));
             if span.is_empty() {
+                if let Some(stream) = stream {
+                    let mut coordinator = stream
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !stop.load(Ordering::Relaxed) {
+                        let result = coordinator.finish_range(range_index);
+                        if let Err(error) = result {
+                            record_range_failure(error, first_error, stop);
+                        }
+                    }
+                }
                 continue;
             }
             let params = if start_window == 0 {
@@ -597,7 +836,34 @@ fn decode_ranges_parallel(
                 // worker finish-time SKEW (range imbalance: even duration split,
                 // uneven speech density) is observable. No behavior change.
                 let worker_t0 = std::time::Instant::now();
-                match model.transcribe(span, params, &checkpoint) {
+                let window_hook =
+                    |segments: &[TranscriptionSegment], timings: Option<&[Vec<WordTiming>]>| {
+                        let mut coordinator = stream
+                            .expect("window hook requires a stream")
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let result = checkpoint()
+                            .and_then(|()| coordinator.push_window(range_index, segments, timings));
+                        preserve_stream_failure(result, first_error, stop)
+                    };
+                let output = decode::transcribe_samples_with_window_hook(
+                    model.loaded(),
+                    span,
+                    params,
+                    &checkpoint,
+                    stream.map(|_| &window_hook as decode::WindowHook<'_>),
+                )
+                .and_then(|output| {
+                    if let Some(stream) = stream {
+                        let mut coordinator = stream
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let result = checkpoint().and_then(|()| coordinator.finish_range(range_index));
+                        preserve_stream_failure(result, first_error, stop)?;
+                    }
+                    Ok(output)
+                });
+                match output {
                     Ok(output) => {
                         crate::native_engine::perf_span(
                             "if_worker",
@@ -616,12 +882,7 @@ fn decode_ranges_parallel(
                             });
                     }
                     Err(err) => {
-                        // First error wins; signal every worker to stop.
-                        let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(err);
-                        }
-                        stop.store(true, Ordering::Relaxed);
+                        record_range_failure(err, first_error, stop);
                     }
                 }
             });
@@ -635,6 +896,33 @@ fn decode_ranges_parallel(
     let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
     results.sort_by_key(|r| r.start_window);
     Ok(results)
+}
+
+fn record_range_failure(error: FwError, first_error: &Mutex<Option<FwError>>, stop: &AtomicBool) {
+    let mut slot = first_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = Some(error);
+    }
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// Called while the coordinator mutex is held. Preserve the actual projection
+/// error before a sibling can observe the stop flag and report cancellation;
+/// the internal cancellation only unwinds the current decoder to its worker.
+fn preserve_stream_failure(
+    result: FwResult<()>,
+    first_error: &Mutex<Option<FwError>>,
+    stop: &AtomicBool,
+) -> FwResult<()> {
+    if let Err(error) = result {
+        record_range_failure(error, first_error, stop);
+        return Err(FwError::Cancelled(
+            "insanely-fast streaming worker stopped".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The deterministic merge of per-range outputs into a whole-clip result.
@@ -1197,6 +1485,344 @@ mod tests {
         }
     }
 
+    fn projected_range_segments(
+        request: &TranscribeRequest,
+        ranges: &[RangeResult],
+        source_offset: f64,
+    ) -> Vec<TranscriptionSegment> {
+        let mut merged = merge_ranges(ranges).expect("merge range outputs");
+        shift_merged_output(&mut merged, source_offset);
+        project_native_segments(
+            request,
+            &merged.segments,
+            merged.word_timings.as_deref(),
+            None,
+        )
+        .expect("project merged output")
+        .segments
+    }
+
+    #[test]
+    fn native_streaming_parallel_releases_windows_before_range_completion() {
+        let request = request();
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = OrderedRangeStream::new(
+            &[(0, 2), (2, 3)],
+            NativeStreamProjector::new(&request, None, &callback, 0.123),
+        );
+        let mut first = out_with_segment(0.25, 1.75, "first", 0.0);
+        first
+            .segments
+            .extend(out_with_segment(30.1, 31.25, "second", 30.0).segments);
+        let later = out_with_segment(0.2, 1.8, "third", 0.0);
+
+        stream.push_window(1, &later.segments, None).unwrap();
+        stream.finish_range(1).unwrap();
+        assert!(emitted.lock().unwrap().is_empty());
+        stream.push_window(0, &first.segments[..1], None).unwrap();
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+        stream.push_window(0, &first.segments[1..], None).unwrap();
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+        stream.finish_range(0).unwrap();
+        assert_eq!(emitted.lock().unwrap().len(), 3);
+        assert_eq!(stream.finish().unwrap(), 3);
+
+        let expected = projected_range_segments(
+            &request,
+            &[
+                RangeResult {
+                    start_window: 0,
+                    output: first,
+                },
+                RangeResult {
+                    start_window: 2,
+                    output: later,
+                },
+            ],
+            0.123,
+        );
+        assert_eq!(
+            serde_json::to_value(&*emitted.lock().unwrap()).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn native_streaming_parallel_dtw_subtitles_span_range_boundaries() {
+        for no_timestamps in [false, true] {
+            let mut request = request();
+            request.backend_params.word_timestamps = Some(crate::model::WordTimestampParams {
+                max_len: Some(13),
+                ..Default::default()
+            });
+            request.backend_params.no_timestamps = no_timestamps;
+            let mut first = out_with_segment(28.0, 30.0, "one two", 0.0);
+            first.word_timings = Some(vec![vec![
+                WordTiming {
+                    text: "one".to_owned(),
+                    start_sec: 28.25,
+                    end_sec: 29.0,
+                },
+                WordTiming {
+                    text: "two".to_owned(),
+                    start_sec: 29.0,
+                    end_sec: 29.8,
+                },
+            ]]);
+            let mut later = out_with_segment(0.0, 2.0, "three four", 0.0);
+            later.word_timings = Some(vec![vec![
+                WordTiming {
+                    text: "three".to_owned(),
+                    start_sec: 0.1,
+                    end_sec: 0.8,
+                },
+                WordTiming {
+                    text: "four".to_owned(),
+                    start_sec: 0.8,
+                    end_sec: 1.75,
+                },
+            ]]);
+            let emitted = Mutex::new(Vec::new());
+            let callback = |segment| emitted.lock().unwrap().push(segment);
+            let mut stream = OrderedRangeStream::new(
+                &[(0, 1), (1, 2)],
+                NativeStreamProjector::new(&request, None, &callback, 0.123),
+            );
+            stream
+                .push_window(1, &later.segments, later.word_timings.as_deref())
+                .unwrap();
+            stream.finish_range(1).unwrap();
+            stream
+                .push_window(0, &first.segments, first.word_timings.as_deref())
+                .unwrap();
+            assert!(emitted.lock().unwrap().is_empty(), "subtitle remains open");
+            stream.finish_range(0).unwrap();
+            assert_eq!(emitted.lock().unwrap().len(), 1);
+            assert_eq!(emitted.lock().unwrap()[0].text, "one two three");
+            assert_eq!(stream.finish().unwrap(), 2);
+            let expected = projected_range_segments(
+                &request,
+                &[
+                    RangeResult {
+                        start_window: 0,
+                        output: first,
+                    },
+                    RangeResult {
+                        start_window: 1,
+                        output: later,
+                    },
+                ],
+                0.123,
+            );
+            assert_eq!(
+                serde_json::to_value(&*emitted.lock().unwrap()).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn native_streaming_parallel_late_dtw_preserves_missing_range_slots() {
+        let mut request = request();
+        request.diarize = true;
+        let first = out_with_segment(1.0, 3.0, "alpha beta", 0.0);
+        let mut middle = out_with_segment(0.2, 2.0, "gamma delta", 0.0);
+        middle.word_timings = Some(vec![vec![
+            WordTiming {
+                text: "gamma".to_owned(),
+                start_sec: 0.25,
+                end_sec: 0.9,
+            },
+            WordTiming {
+                text: "delta".to_owned(),
+                start_sec: 0.9,
+                end_sec: 1.9,
+            },
+        ]]);
+        let last = out_with_segment(0.1, 1.0, "epsilon", 0.0);
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = OrderedRangeStream::new(
+            &[(0, 1), (1, 2), (2, 3)],
+            NativeStreamProjector::new(&request, None, &callback, 1.001),
+        );
+        stream.push_window(2, &last.segments, None).unwrap();
+        stream.finish_range(2).unwrap();
+        stream.push_window(0, &first.segments, None).unwrap();
+        stream.finish_range(0).unwrap();
+        assert!(emitted.lock().unwrap().is_empty(), "DTW mode is not known");
+        stream
+            .push_window(1, &middle.segments, middle.word_timings.as_deref())
+            .unwrap();
+        assert_eq!(emitted.lock().unwrap().len(), 4);
+        stream.finish_range(1).unwrap();
+        assert_eq!(stream.finish().unwrap(), 5);
+        let expected = projected_range_segments(
+            &request,
+            &[
+                RangeResult {
+                    start_window: 0,
+                    output: first,
+                },
+                RangeResult {
+                    start_window: 1,
+                    output: middle,
+                },
+                RangeResult {
+                    start_window: 2,
+                    output: last,
+                },
+            ],
+            1.001,
+        );
+        assert_eq!(
+            serde_json::to_value(&*emitted.lock().unwrap()).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn native_streaming_parallel_whole_range_batches_and_empty_ranges_emit_once() {
+        let request = request();
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = OrderedRangeStream::new(
+            &[(0, 1), (1, 3), (3, 4)],
+            NativeStreamProjector::new(&request, None, &callback, 0.001),
+        );
+        let mut cached = out_with_segment(0.2, 1.0, "first", 0.0);
+        cached
+            .segments
+            .extend(out_with_segment(30.1, 31.0, "second", 30.0).segments);
+        // Cache hits deliver every window of this range in one synchronous hook.
+        stream.push_window(1, &cached.segments, None).unwrap();
+        stream.finish_range(2).unwrap();
+        stream.finish_range(1).unwrap();
+        assert!(emitted.lock().unwrap().is_empty());
+        stream.finish_range(0).unwrap();
+        assert_eq!(stream.finish().unwrap(), 2);
+        let expected = projected_range_segments(
+            &request,
+            &[RangeResult {
+                start_window: 1,
+                output: cached,
+            }],
+            0.001,
+        );
+        assert_eq!(
+            serde_json::to_value(&*emitted.lock().unwrap()).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        let empty = OrderedRangeStream::new(
+            &[],
+            NativeStreamProjector::new(&request, None, &callback, 0.0),
+        );
+        assert_eq!(empty.finish().unwrap(), 0);
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn native_streaming_parallel_failure_latches_and_keeps_original_error() {
+        let request = request();
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = OrderedRangeStream::new(
+            &[(0, 1), (1, 2), (2, 3)],
+            NativeStreamProjector::new(&request, None, &callback, 0.0),
+        );
+        stream
+            .push_window(
+                0,
+                &out_with_segment(0.0, 1.0, "accepted", 0.0).segments,
+                None,
+            )
+            .unwrap();
+        stream
+            .push_window(
+                1,
+                &out_with_segment(2.0, 1.0, "invalid", 0.0).segments,
+                None,
+            )
+            .unwrap();
+        stream.finish_range(1).unwrap();
+        stream
+            .push_window(2, &out_with_segment(0.0, 1.0, "queued", 0.0).segments, None)
+            .unwrap();
+        let first_error = Mutex::new(None);
+        let stop = Arc::clone(&stream.stop);
+        let failure = stream.finish_range(0);
+        assert!(matches!(failure, Err(FwError::ContractViolation(_))));
+        assert!(preserve_stream_failure(failure, &first_error, &stop).is_err());
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(matches!(stream.finish_range(2), Err(FwError::Cancelled(_))));
+        assert!(matches!(stream.finish(), Err(FwError::Cancelled(_))));
+        record_range_failure(
+            FwError::Cancelled("sibling observed stop".to_owned()),
+            &first_error,
+            &stop,
+        );
+        assert!(matches!(
+            first_error.into_inner().unwrap(),
+            Some(FwError::ContractViolation(_))
+        ));
+        assert_eq!(
+            emitted.lock().unwrap().len(),
+            1,
+            "queued text must not escape"
+        );
+    }
+
+    #[test]
+    fn native_streaming_parallel_sibling_failure_interrupts_queued_drain() {
+        let request = request();
+        let emitted = Mutex::new(Vec::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let callback = |segment| {
+            emitted.lock().unwrap().push(segment);
+            // Deterministically model another worker failing during delivery.
+            stop.store(true, Ordering::Relaxed);
+        };
+        let mut stream = OrderedRangeStream::new(
+            &[(0, 1), (1, 3)],
+            NativeStreamProjector::new(&request, None, &callback, 0.0),
+        );
+        stream.stop = Arc::clone(&stop);
+        stream
+            .push_window(1, &out_with_segment(0.0, 1.0, "first", 0.0).segments, None)
+            .unwrap();
+        stream
+            .push_window(
+                1,
+                &out_with_segment(30.0, 31.0, "queued", 30.0).segments,
+                None,
+            )
+            .unwrap();
+        stream.finish_range(1).unwrap();
+        assert!(matches!(stream.finish_range(0), Err(FwError::Cancelled(_))));
+        assert!(matches!(stream.finish(), Err(FwError::Cancelled(_))));
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn native_streaming_parallel_cancellation_prevents_buffered_delivery() {
+        let request = request();
+        let token = CancellationToken::already_expired();
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = OrderedRangeStream::new(
+            &[(0, 1), (1, 2)],
+            NativeStreamProjector::new(&request, Some(&token), &callback, 0.0),
+        );
+        stream
+            .push_window(1, &out_with_segment(0.0, 1.0, "queued", 0.0).segments, None)
+            .unwrap();
+        stream.finish_range(1).unwrap();
+        assert!(matches!(stream.finish_range(0), Err(FwError::Cancelled(_))));
+        assert!(matches!(stream.finish(), Err(FwError::Cancelled(_))));
+        assert!(emitted.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn merge_ranges_offsets_by_start_window_times_30s() {
         // Two contiguous ranges: range 0 starts at window 0 (offset 0 s); range 1
@@ -1651,7 +2277,7 @@ mod tests {
         let (n_workers, tpw) = plan_workers(win_count, batch_size, total_threads);
         let ranges = plan_ranges(win_count, n_workers);
         let params = det_params(tpw);
-        let results = decode_ranges_parallel(model, samples, &ranges, &params, &params, None)
+        let results = decode_ranges_parallel(model, samples, &ranges, &params, &params, None, None)
             .expect("decode");
         let merged = merge_ranges(&results).expect("merge ranges");
         let text: String = merged

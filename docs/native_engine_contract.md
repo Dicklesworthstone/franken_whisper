@@ -21,8 +21,9 @@ Every native engine must implement the `Engine` trait (`src/backend/mod.rs`):
 ### 1.1 StreamingEngine (optional)
 
 Native engines that support incremental segment delivery implement `StreamingEngine`.
-The native whisper.cpp adapter delivers completed decode windows while later
-windows are still being processed. The external whisper.cpp adapter implements
+The native whisper.cpp and insanely-fast adapters deliver completed decode
+windows while later windows are still being processed. The external whisper.cpp
+adapter implements
 the same callback interface by replaying its completed batch result; its callback
 interface alone does not establish incremental inference. Implementations must:
 
@@ -38,6 +39,15 @@ hit replays the cached segments exactly once; an uncached run must not replay it
 already delivered segments at completion. Callback cancellation and projection
 errors stop decoding before another window is accepted.
 
+Native insanely-fast retains its existing contiguous-range partition and worker
+budget. Workers may finish out of order, but callbacks publish only the completed
+source-ordered prefix. Later ranges buffer their windows without waiting for an
+earlier worker; the shared compute pool must remain free to schedule that worker.
+One projection state spans every range, so word timings, interpolation fallback,
+and unfinished subtitle groups match the final merged result. A range's local
+timestamps receive its range offset before the requested source offset. A failed
+worker stops the attempt; previously delivered segments remain provisional.
+
 #### Pipeline previews
 
 `FrankenWhisperEngine::transcribe_with_stream` and ordinary `fw robot run`
@@ -46,8 +56,9 @@ They emit `event: "stage"`, `stage: "backend"`, `code: "transcript.partial"`.
 The payload contains `text`, `start_sec`, `end_sec`, `confidence`, and `speaker`,
 plus zero-based `attempt` and `segment_index`, `backend`, `implementation`, and
 `provisional: true`. Payload `run_id`, `seq`, and `ts` match the outer envelope.
-Native whisper.cpp emits these previews between decode windows; adapters without
-incremental inference emit them after their batch result is available.
+Native whisper.cpp and insanely-fast emit these previews between decode windows;
+adapters without incremental inference emit them after their batch result is
+available.
 
 A failed attempt that emitted previews publishes `transcript.reset` before a
 fallback can publish another attempt. Its payload identifies the discarded
@@ -360,7 +371,7 @@ request that passes none of them decodes byte-identically to the default
 | `--no-fallback` | disables the quality-gated ladder while preserving the requested first-pass temperature and candidate count |
 | `--no-speech-threshold X` | moves the silent-window gate only |
 | `--audio-ctx N` (N > 0) | fixed encoder context (`AudioCtxPolicy::fixed`); 0 = full window |
-| `--max-segment-length N` | whisper.cpp `-ml N` when no explicit word-timestamp params are given: 1 = one word per segment, N > 1 = segments of at most N characters regrouped at word boundaries (like `-ml N -sow`); whisper.cpp-native uses attention-DTW word times, insanely-fast-native interpolated ones; the diarization backend keeps engine segments and warns |
+| `--max-segment-length N` | whisper.cpp `-ml N` when no explicit word-timestamp params are given: 1 = one word per segment, N > 1 = segments of at most N characters regrouped at word boundaries (like `-ml N -sow`). Native engines share attention-DTW projection, with explicitly tagged interpolation when no DTW observations are available. Streaming keeps unfinished groups across window and worker boundaries. |
 | `--detect-language-only` | every native backend returns the detected language and its top-10 posterior with no transcript; downstream speaker stages skip |
 | `--prompt TEXT` | seeds the first window's carried context (insanely-fast-native: the range starting at window 0) |
 | `--carry-initial-prompt` | `DecodeParams::carry_initial_prompt`: the prompt's last `max(1, ctx - 1)` tokens prefix every window's carried prompt and the rolling decoded context fills the rest (whisper.cpp `prompt_past0`); the short-tail clear drops both, and tiny.en's segment-timestamp policy drops only the rolling part |

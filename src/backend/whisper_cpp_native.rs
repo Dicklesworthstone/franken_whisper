@@ -969,12 +969,15 @@ pub fn run_streaming(
     Ok(result)
 }
 
-/// Incremental counterpart of `project_native_segments`. Only the unfinished
-/// subtitle group and the previous parent boundary survive a normal window.
+/// Incremental counterpart of `project_native_segments`, shared by sequential
+/// and parallel native decoders. Callers must supply windows in source order;
+/// one projector spans the whole request, including parallel range boundaries.
+/// Only the unfinished subtitle group and the previous parent boundary survive
+/// a normal window.
 /// Before the first usable DTW observation we retain the input: the final
 /// projection deliberately chooses its interpolation fallback only when the
 /// entire decode has no DTW observations.
-struct NativeStreamProjector<'a> {
+pub(super) struct NativeStreamProjector<'a> {
     request: &'a TranscribeRequest,
     token: Option<&'a crate::orchestrator::CancellationToken>,
     on_segment: &'a (dyn Fn(TranscriptionSegment) + Sync),
@@ -989,7 +992,7 @@ struct NativeStreamProjector<'a> {
 }
 
 impl<'a> NativeStreamProjector<'a> {
-    fn new(
+    pub(super) fn new(
         request: &'a TranscribeRequest,
         token: Option<&'a crate::orchestrator::CancellationToken>,
         on_segment: &'a (dyn Fn(TranscriptionSegment) + Sync),
@@ -1019,7 +1022,7 @@ impl<'a> NativeStreamProjector<'a> {
             .map_or(Ok(()), crate::orchestrator::CancellationToken::checkpoint)
     }
 
-    fn push_window(
+    pub(super) fn push_window(
         &mut self,
         segments: &[TranscriptionSegment],
         timings: Option<&[Vec<WordTiming>]>,
@@ -1155,7 +1158,7 @@ impl<'a> NativeStreamProjector<'a> {
         self.checkpoint()
     }
 
-    fn finish(mut self) -> FwResult<usize> {
+    pub(super) fn finish(mut self) -> FwResult<usize> {
         self.checkpoint()?;
         self.project_fallback()?;
         if let Some(segment) = self.grouper.as_mut().and_then(WordSegmentGrouper::finish) {

@@ -1062,6 +1062,8 @@ impl StreamingEngine for InsanelyFastEngine {}
 /// Per `docs/native_engine_contract.md` §1.2, the native engine uses a
 /// distinct name (`"insanely-fast-native"`) but returns the same `BackendKind`
 /// as the bridge adapter it will eventually replace.
+/// Accepted windows stream in source order even when parallel workers finish
+/// out of order; subtitle grouping is continuous across worker boundaries.
 pub struct InsanelyFastNativeEngine;
 
 impl Engine for InsanelyFastNativeEngine {
@@ -1076,7 +1078,8 @@ impl Engine for InsanelyFastNativeEngine {
     /// its own: it emits segments with no speaker labels, and speakers are
     /// assigned downstream by the pipeline's `Diarize` stage. Reporting
     /// `supports_diarization: true` here claimed a capability the engine does
-    /// not have.
+    /// not have. Streaming delivers the completed source-ordered prefix while
+    /// the remaining ranges continue decoding.
     fn capabilities(&self) -> EngineCapabilities {
         let probe = whisper_cpp_native::capability_probe();
         EngineCapabilities {
@@ -1084,7 +1087,7 @@ impl Engine for InsanelyFastNativeEngine {
             supports_translation: probe.multilingual,
             supports_word_timestamps: probe.word_timestamps,
             supports_gpu: probe.gpu,
-            supports_streaming: false,
+            supports_streaming: true,
         }
     }
     fn is_available(&self) -> bool {
@@ -1102,7 +1105,31 @@ impl Engine for InsanelyFastNativeEngine {
     }
 }
 
-impl StreamingEngine for InsanelyFastNativeEngine {}
+impl StreamingEngine for InsanelyFastNativeEngine {
+    fn run_streaming(
+        &self,
+        request: &TranscribeRequest,
+        normalized_wav: &Path,
+        work_dir: &Path,
+        timeout: Duration,
+        token: Option<&crate::orchestrator::CancellationToken>,
+        on_segment: Box<dyn Fn(TranscriptionSegment) + Send>,
+    ) -> FwResult<TranscriptionResult> {
+        let on_segment = Mutex::new(on_segment);
+        insanely_fast_native::run_streaming(
+            request,
+            normalized_wav,
+            work_dir,
+            timeout,
+            token,
+            &|segment| {
+                on_segment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)(segment);
+            },
+        )
+    }
+}
 
 /// Unit struct for the whisper-diarization engine.
 ///
@@ -2190,17 +2217,24 @@ fn run_backend(
             })
         },
         |request, wav, dir, timeout, token| {
-            observe_backend_attempt(kind, BackendImplementation::Native, on_event, |emit| {
-                if let Some(emit) = emit
-                    && kind == BackendKind::WhisperCpp
-                {
-                    whisper_cpp_native::run_streaming(request, wav, dir, timeout, token, emit)
-                } else {
-                    let result = native_runner(request, wav, dir, timeout, token)?;
-                    replay_completed_segments(&result, emit, token)?;
-                    Ok(result)
-                }
-            })
+            observe_backend_attempt(
+                kind,
+                BackendImplementation::Native,
+                on_event,
+                |emit| match (kind, emit) {
+                    (BackendKind::WhisperCpp, Some(emit)) => {
+                        whisper_cpp_native::run_streaming(request, wav, dir, timeout, token, emit)
+                    }
+                    (BackendKind::InsanelyFast, Some(emit)) => {
+                        insanely_fast_native::run_streaming(request, wav, dir, timeout, token, emit)
+                    }
+                    _ => {
+                        let result = native_runner(request, wav, dir, timeout, token)?;
+                        replay_completed_segments(&result, emit, token)?;
+                        Ok(result)
+                    }
+                },
+            )
         },
     )
 }
@@ -5883,7 +5917,7 @@ mod tests {
         // pyannote diarizer has no native counterpart); speakers come from the
         // pipeline's Diarize stage.
         assert!(!caps.supports_diarization);
-        assert!(!caps.supports_streaming);
+        assert!(caps.supports_streaming);
         let probe = super::whisper_cpp_native::capability_probe();
         assert_eq!(caps.supports_translation, probe.multilingual);
         assert_eq!(caps.supports_word_timestamps, probe.word_timestamps);
