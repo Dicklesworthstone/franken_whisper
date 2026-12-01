@@ -26,6 +26,7 @@ use super::WhisperHParams;
 use crate::error::{FwError, FwResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 /// Language list ported verbatim from whisper.cpp's `g_lang` map
 /// (`whisper.cpp` lines 280-381). Each entry is `(code, id, english_name)`.
@@ -427,6 +428,20 @@ fn vocabulary_prefix_boundary(tokenizer: &Tokenizer, tokens: &[i32], start: usiz
     })
 }
 
+/// One successful compilation for this tokenizer's token table. The request
+/// and token paths are private, including in debug output.
+struct CachedVocabulary {
+    request: CustomVocabulary,
+    eot: i32,
+    compiled: Arc<CompiledVocabulary>,
+}
+
+impl std::fmt::Debug for CachedVocabulary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CachedVocabulary")
+    }
+}
+
 /// Whisper tokenizer: raw-byte vocabulary plus the derived special-token map.
 ///
 /// Construct with [`Tokenizer::from_vocab`]. All special-id fields are derived
@@ -472,6 +487,8 @@ pub struct Tokenizer {
     /// first-id semantics. Only the base vocab is indexed — special tokens are
     /// never produced by text encoding.
     token_to_id: HashMap<Vec<u8>, i32>,
+    // Clones have the same private token table, but their public EOT can differ.
+    vocabulary_cache: Arc<Mutex<Option<CachedVocabulary>>>,
 }
 
 /// Split raw text into GPT-2 pre-tokenization "words", a faithful port of the
@@ -554,6 +571,41 @@ fn gpt2_split_words(text: &str) -> Vec<&[u8]> {
 }
 
 impl Tokenizer {
+    /// Reuse the model-specific trie across streaming previews of new audio.
+    pub(super) fn compiled_vocabulary(
+        &self,
+        request: &CustomVocabulary,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Arc<CompiledVocabulary>> {
+        checkpoint()?;
+        {
+            let cache = self
+                .vocabulary_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(hit) = cache.as_ref()
+                && hit.eot == self.eot
+                && &hit.request == request
+            {
+                return Ok(Arc::clone(&hit.compiled));
+            }
+        }
+
+        // Encoding can be expensive and calls user checkpoints. Hold no cache
+        // lock while compiling, and publish only a fully successful result.
+        let compiled = Arc::new(request.compile(self, checkpoint)?);
+        let entry = CachedVocabulary {
+            request: request.clone(),
+            eot: self.eot,
+            compiled: Arc::clone(&compiled),
+        };
+        *self
+            .vocabulary_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(entry);
+        Ok(compiled)
+    }
+
     /// Build a tokenizer from the model hyper-parameters and the raw per-id
     /// token byte strings (as read from the ggml vocab section).
     ///
@@ -642,6 +694,7 @@ impl Tokenizer {
             timestamp_begin,
             non_speech: Vec::new(),
             token_to_id: HashMap::new(),
+            vocabulary_cache: Arc::default(),
         };
         tk.non_speech = tk.build_non_speech();
         // Reverse index for encode(); first id wins on duplicates.
@@ -1172,6 +1225,74 @@ mod tests {
         });
         assert!(matches!(result, Err(FwError::Cancelled(_))));
         assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn compiled_vocabulary_reuses_one_entry_and_keys_on_phrases_and_bias() {
+        let tk = vocabulary_tokenizer();
+        let first = vocabulary(&["ZB45KCE"], 2.0);
+        let get = |request: &CustomVocabulary| tk.compiled_vocabulary(request, &|| Ok(())).unwrap();
+        let compiled = get(&first);
+        let canonical = vocabulary(&[" ZB45KCE ", "ZB45KCE"], 2.0);
+        let from_clone = tk
+            .clone()
+            .compiled_vocabulary(&canonical, &|| Ok(()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&compiled, &from_clone));
+
+        let changed_bias = get(&vocabulary(&["ZB45KCE"], 3.0));
+        assert!(!Arc::ptr_eq(&compiled, &changed_bias));
+        let changed_phrases = get(&vocabulary(&["MTR-4482"], 3.0));
+        assert!(!Arc::ptr_eq(&changed_bias, &changed_phrases));
+        assert!(!Arc::ptr_eq(&compiled, &get(&first)));
+    }
+
+    #[test]
+    fn compiled_vocabulary_honors_model_eot_and_cancellation_on_hits() {
+        let tk = vocabulary_tokenizer();
+        let request = vocabulary(&["ZB45KCE"], 2.0);
+        let ok = || Ok(());
+        let first = tk.compiled_vocabulary(&request, &ok).unwrap();
+        let cancel = || Err(FwError::Cancelled("stop preview".into()));
+        assert!(matches!(
+            tk.compiled_vocabulary(&request, &cancel),
+            Err(FwError::Cancelled(_))
+        ));
+
+        // Cancelling a different request mid-compile preserves the successful entry.
+        let different = vocabulary(&["MTR-4482"], 2.0);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_during_compile = || {
+            if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                cancel()
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            tk.compiled_vocabulary(&different, &cancel_during_compile),
+            Err(FwError::Cancelled(_))
+        ));
+
+        // Same EOT, different token bytes. The phrase cannot be encoded.
+        let other_model = Tokenizer::from_vocab(&hp(51864, 4), vec![b"!".to_vec()]);
+        assert_eq!(other_model.eot, tk.eot);
+        assert!(matches!(
+            other_model.compiled_vocabulary(&request, &ok),
+            Err(FwError::InvalidRequest(_))
+        ));
+
+        // Same token table, different EOT. A required text token is now special.
+        let mut changed = tk.clone();
+        changed.eot = 2;
+        assert!(matches!(
+            changed.compiled_vocabulary(&request, &ok),
+            Err(FwError::InvalidRequest(_))
+        ));
+        assert!(Arc::ptr_eq(
+            &first,
+            &tk.compiled_vocabulary(&request, &ok).unwrap()
+        ));
     }
 
     #[test]

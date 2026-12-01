@@ -3281,9 +3281,9 @@ fn transcribe_samples_uncached(
     let vocabulary = params
         .custom_vocab
         .as_ref()
-        .map(|request| request.compile(tk, checkpoint))
+        .map(|request| tk.compiled_vocabulary(request, checkpoint))
         .transpose()?
-        .filter(CompiledVocabulary::can_bias);
+        .filter(|compiled| compiled.can_bias());
 
     // Full-audio log-mel spectrogram (whisper computes once, then windows it).
     // mel is compute-bound FFT-per-frame (bit-identical for ANY thread count), and
@@ -3477,7 +3477,7 @@ fn transcribe_samples_uncached(
             &full_mel,
             params,
             &cfg,
-            vocabulary.as_ref(),
+            vocabulary.as_deref(),
             language,
             seek_end_cs,
             n_max_tokens,
@@ -3777,7 +3777,7 @@ fn transcribe_samples_uncached(
             // Only a zero-temperature pass can use beam search. Each positive
             // temperature draws independent candidates with the seeded sampler.
             let active_vocabulary =
-                vocabulary_for_window(vocabulary.as_ref(), no_speech_evidence, gates.no_speech);
+                vocabulary_for_window(vocabulary.as_deref(), no_speech_evidence, gates.no_speech);
             let t_loop = crate::native_engine::plat::Instant::now();
             // Candidate selection uses the vocabulary-adjusted temperature-1
             // distribution, while QC and output retain original model scores.

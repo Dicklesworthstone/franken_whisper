@@ -57,6 +57,8 @@ jobs:
             native_engine::mel::tests::compute_8_columns_matches_scalar_columns_bit_exact \
             native_engine::nn::tests::layer_norm \
             live_policy::tests:: listen::tests::closed_utterances_skip_live_attention_and_dtw_work \
+            word_commits_survive_a_nonzero_opening_timestamp \
+            compiled_vocabulary_ custom_vocabulary_ \
             vocabulary_prefill_uses_sot silent_sot_blocks_vocabulary \
             runtime_context_tests:: \
             storage::tests::runtime_context_storage_executes_sql_without_regranting_caller_caps
