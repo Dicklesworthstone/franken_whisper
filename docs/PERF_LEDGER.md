@@ -5864,3 +5864,31 @@ Addendum (same campaign): partial cadence added to the harness report
 (bd-kdg7 ask) — spot session (`pauses`, alignatt, release, load ≈30):
 16 partials, inter-partial p50 489 ms against `--step-ms 300` (cadence =
 step interval + decode time, as expected; the gap is the decode).
+
+## Stable SIMD backend for issue #21
+
+**Result class: NON-CAMPAIGN / INFORMATIONAL.** Paired release measurements on
+one Xeon Platinum 8573C with the x86-64-v3 baseline. Times are milliseconds per
+kernel call. Both backends produced identical output bits on the fixtures.
+
+| Kernel | Portable SIMD | Stable-compatible `wide` |
+| --- | ---: | ---: |
+| Stereo to mono, 30 s at 44.1 kHz | 0.799 | 0.837 |
+| Mono resampling, 30 s at 44.1 kHz to 16 kHz | 3.042 | 2.208 |
+| 80-band mel, 12 s of synthetic PCM, one worker | 3.138 | 2.982 |
+
+The audio pairs used the previous implementation at `e2b2eff` and the new
+backend in the same binary, built with nightly-2026-11-26 and release LTO.
+Each median covers 41 alternating paired samples of five calls per arm. The
+mel pair used nightly-2026-08-31 for both backends and 40 calls per build
+after warm-up. The same mel fixture took 2.996 ms with `wide` on Rust 1.95.0.
+Transcription latency and model accuracy were outside these measurements.
+
+For a comparison on another machine, use the model-free Criterion groups in
+`native_engine_bench`. Run both commands from the prepared source checkout
+to fix the compiler and switch only the backend.
+
+```sh
+cargo bench --locked --bench native_engine_bench --features nightly-simd -- 'native_engine/(downmix|resample|mel|layer_norm)' --save-baseline portable
+cargo bench --locked --bench native_engine_bench -- 'native_engine/(downmix|resample|mel|layer_norm)' --baseline portable
+```

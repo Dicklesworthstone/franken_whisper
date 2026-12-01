@@ -1,0 +1,59 @@
+name: SIMD source build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source-build:
+    name: ${{ matrix.backend }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [stable, nightly-simd]
+    env:
+      SIMD_BACKEND: ${{ matrix.backend }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain and Linux audio prerequisites
+        run: |
+          toolchain=1.95.0
+          if [[ "$SIMD_BACKEND" == nightly-simd ]]; then
+            toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          fi
+          rustup toolchain install "$toolchain" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - name: Prepare pinned sibling checkouts
+        run: bash scripts/prepare_release_siblings.sh
+      - name: Build fw and run kernel and runtime tests
+        run: |
+          features=()
+          if [[ "$SIMD_BACKEND" == nightly-simd ]]; then
+            features+=(--features nightly-simd)
+          fi
+          rustc --version
+          cargo build --locked --bin fw "${features[@]}"
+          ./target/debug/fw --version
+          cargo test --locked --lib "${features[@]}" -- \
+            downmix resample_mono_linear \
+            native_engine::mel::tests::fft_simd8 \
+            native_engine::mel::tests::log10_floor_simd8 \
+            native_engine::mel::tests::compute_8_columns_matches_scalar_columns_bit_exact \
+            native_engine::nn::tests::layer_norm \
+            runtime_context_tests:: \
+            storage::tests::runtime_context_storage_executes_sql_without_regranting_caller_caps
