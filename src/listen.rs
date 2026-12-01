@@ -752,6 +752,29 @@ pub enum CaptureBackend {
     Ffmpeg,
 }
 
+impl ListenSource {
+    fn is_unpaced_replay(&self) -> bool {
+        matches!(
+            self,
+            Self::FileReplay {
+                realtime_pace: false,
+                ..
+            }
+        )
+    }
+
+    /// The fixture reader can deliver a whole recording before one real-time
+    /// step has elapsed. Its decode deadlines follow the resampled audio
+    /// consumed. Real-time captures keep their completion-based wall clock.
+    fn step_elapsed(&self, wall: std::time::Duration, audio_sec: f64) -> std::time::Duration {
+        if self.is_unpaced_replay() {
+            std::time::Duration::from_secs_f64(audio_sec)
+        } else {
+            wall
+        }
+    }
+}
+
 /// Full session configuration (CLI flags marshal into this).
 #[derive(Debug, Clone)]
 pub struct ListenConfig {
@@ -2343,12 +2366,10 @@ impl ConfirmBackpressure {
     /// evaluation mode. Every real-time source (mic, stdin PCM, paced replay)
     /// keeps the never-block live contract.
     pub(crate) fn for_source(source: &ListenSource) -> Self {
-        match source {
-            ListenSource::FileReplay {
-                realtime_pace: false,
-                ..
-            } => Self::Block,
-            _ => Self::DropOldest,
+        if source.is_unpaced_replay() {
+            Self::Block
+        } else {
+            Self::DropOldest
         }
     }
 }
@@ -3610,7 +3631,7 @@ pub fn run_listen_session(
     let mut confirm_lag_ms: Vec<f64> = Vec::new();
     let mut step_latencies_ms: Vec<f64> = Vec::new();
     let mut last_stats_emit = std::time::Instant::now();
-    let mut next_step = std::time::Instant::now();
+    let mut next_step = std::time::Duration::ZERO;
     let mut raw = vec![0f32; 48_000];
     let mut resampled: Vec<f32> = Vec::new();
     let mut source_ended = false;
@@ -3620,6 +3641,11 @@ pub fn run_listen_session(
     // turbo fast-lane fallback) cannot consume the whole budget and end the
     // session before a single frame is read.
     let capture_started = std::time::Instant::now();
+    let step_time = |buffer: &SessionBuffer| {
+        config
+            .source
+            .step_elapsed(capture_started.elapsed(), buffer.session_duration_sec())
+    };
 
     let checkpoint = || -> FwResult<()> {
         if is_cancelled() {
@@ -3837,7 +3863,7 @@ pub fn run_listen_session(
         }
 
         // -- pull audio up to the next step deadline ----------------------
-        let wait = next_step.saturating_duration_since(std::time::Instant::now());
+        let wait = next_step.saturating_sub(step_time(&buffer));
         let read = capture.read(&mut raw, wait.min(std::time::Duration::from_millis(100)))?;
         if read.ended {
             source_ended = true;
@@ -4094,7 +4120,7 @@ pub fn run_listen_session(
         }
 
         // -- step decode (mid-utterance partials) ---------------------------
-        if in_speech && std::time::Instant::now() >= next_step {
+        if in_speech && step_time(&buffer) >= next_step {
             let step_started = std::time::Instant::now();
             if let Some(controller) = step_ctrl.as_mut() {
                 controller.begin_step();
@@ -4200,11 +4226,9 @@ pub fn run_listen_session(
             let effective_step_ms = step_ctrl
                 .as_ref()
                 .map_or(config.step_ms, |c| c.current_step_ms());
-            next_step =
-                std::time::Instant::now() + std::time::Duration::from_millis(effective_step_ms);
+            next_step = step_time(&buffer) + std::time::Duration::from_millis(effective_step_ms);
         } else if !in_speech {
-            next_step =
-                std::time::Instant::now() + std::time::Duration::from_millis(config.step_ms);
+            next_step = step_time(&buffer) + std::time::Duration::from_millis(config.step_ms);
         }
 
         // -- periodic stats heartbeat ---------------------------------------
@@ -5965,6 +5989,66 @@ mod tests {
             }),
             ConfirmBackpressure::DropOldest
         );
+    }
+
+    #[test]
+    fn unpaced_replay_steps_follow_delivered_fixture_audio_regardless_of_host_speed() {
+        use crate::capture::{CaptureSource, FixtureCaptureSource};
+
+        let source = ListenSource::FileReplay {
+            path: "fixture.wav".into(),
+            realtime_pace: false,
+        };
+        let step = Duration::from_millis(300);
+        let run = |wall_per_read: Duration| {
+            let mut input =
+                FixtureCaptureSource::new_unpaced(vec![0.25; 16_000], 16_000, 1, 1_600).unwrap();
+            let mut pcm = [0.0; 1_600];
+            let mut wall = Duration::ZERO;
+            let mut frames = 0;
+            let mut deadline = Duration::ZERO;
+            let mut step_frames = Vec::new();
+            loop {
+                let read = input.read(&mut pcm, Duration::ZERO).unwrap();
+                frames += read.frames;
+                wall += wall_per_read;
+                let elapsed = source.step_elapsed(wall, frames as f64 / 16_000.0);
+                if elapsed >= deadline {
+                    step_frames.push(frames);
+                    deadline = elapsed + step;
+                }
+                if read.ended {
+                    break;
+                }
+            }
+            step_frames
+        };
+        let expected = vec![1_600, 6_400, 11_200, 16_000];
+        assert_eq!(run(Duration::ZERO), expected);
+        assert_eq!(run(Duration::from_secs(3)), expected);
+    }
+
+    #[test]
+    fn real_time_sources_keep_wall_clock_step_throttling() {
+        for source in [
+            ListenSource::Mic {
+                device: None,
+                backend: CaptureBackend::Auto,
+            },
+            ListenSource::StdinPcm {
+                format: crate::capture::PcmFormat::S16le,
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            ListenSource::FileReplay {
+                path: "fixture.wav".into(),
+                realtime_pace: true,
+            },
+        ] {
+            let wall = Duration::from_millis(100);
+            assert_eq!(source.step_elapsed(wall, 5.0), wall);
+            assert_eq!(source.step_elapsed(wall, 0.0), wall);
+        }
     }
 
     #[test]

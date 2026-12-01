@@ -417,6 +417,48 @@ fn local_agreement_e2e_stream_is_contract_valid_and_labeled() {
     }
 }
 
+#[test]
+fn unpaced_replay_publishes_partials_on_the_audio_step_clock() {
+    if !require_fast_model() {
+        return;
+    }
+    let (events, code, stderr) = run_listen(&[
+        "--fast-model",
+        "tiny.en",
+        "--language",
+        "en",
+        "--quality-model",
+        "none",
+        "--no-vad",
+        "--no-persist",
+        "--policy",
+        "endpoint-commit",
+        "--step-ms",
+        "2000",
+    ]);
+    assert_eq!(code, 0, "unpaced replay failed: {stderr}");
+    NdjsonStreamValidator::new(StreamOutcome::Success)
+        .validate(&events)
+        .expect("unpaced replay must satisfy the listen contract");
+    let partial_ends: Vec<f64> = events
+        .iter()
+        .filter(|event| event["event"] == "transcript.partial")
+        .map(|event| event["end_sec"].as_f64().expect("partial end time"))
+        .collect();
+    // At 16 kHz mono the fixture reader delivers exactly two seconds of
+    // source audio per full read. A fast host previously produced at most
+    // its initial preview while the remaining audio raced past the deadline.
+    assert!(
+        partial_ends.len() >= 2,
+        "expected multiple spoken previews: {partial_ends:?}"
+    );
+    assert!(
+        partial_ends
+            .iter()
+            .all(|end| *end > 0.0 && end % 2.0 == 0.0)
+    );
+}
+
 /// Word error rate of `hypothesis` against `reference` after lowercasing and
 /// stripping punctuation (word-level Levenshtein / reference length).
 fn normalized_wer(reference: &str, hypothesis: &str) -> f64 {
