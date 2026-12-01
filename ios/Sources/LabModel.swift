@@ -1425,9 +1425,14 @@ final class LabModel {
         let id = liveUtteranceCounter
         let first = activeLiveFirstCharacter
         let skipReason: String?
-        if qualityPausedForPressure || !Self.usesFastLiveModel
-            || (engineState != .ready && !canLoadQualityModelForLive) {
-            skipReason = "The separate quality model was unavailable."
+        if qualityPausedForPressure || enginePausedForMemoryPressure {
+            skipReason = "Review paused after a memory warning."
+        } else if !Self.usesFastLiveModel {
+            skipReason = "Live dictation is already using the full-quality model."
+        } else if engineState != .ready && !canLoadQualityModelForLive {
+            skipReason = store.qualityModelVerified
+                ? "The quality model could not be loaded."
+                : "Download the full-quality speech model in Models to review phrases."
         } else if !qualityReviewer.reserve(id: id, sessionID: liveSessionID, pcm: pcm) {
             skipReason = "The quality review queue was full."
         } else {
@@ -1625,7 +1630,14 @@ final class LabModel {
     }
 
     private var canLoadQualityModelForLive: Bool {
-        engineState == .notLoaded && !enginePausedForMemoryPressure && store.qualityModelVerified
+        guard !enginePausedForMemoryPressure, store.qualityModelVerified else { return false }
+        switch engineState {
+        case .notLoaded, .loading:
+            // The actor serializes a review with any model hydration already in flight.
+            return true
+        case .ready, .failed:
+            return false
+        }
     }
 
     private func submitQualityReview(id: Int, start: Int, skipReason: String?, language: String?) {

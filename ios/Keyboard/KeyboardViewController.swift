@@ -96,6 +96,31 @@ private final class LiveSpectrumView: UIView {
 /// keeps a time-bounded local session armed in the background; subsequent
 /// Start/Finish taps stay in this keyboard and cross only the App Group.
 final class KeyboardViewController: UIInputViewController {
+    private final class ReviewHistory: ObservableObject {
+        @Published var value: DictationQualityHistory?
+    }
+
+    private struct ReviewContents: View {
+        @ObservedObject var history: ReviewHistory
+        let currentSession: Bool
+        let selectionAction: (DictationQualityReview) -> (String, () -> Void)?
+
+        var body: some View {
+            if let history = history.value, !history.reviews.isEmpty || history.omittedCount > 0 {
+                if currentSession, history.reviews.contains(where: { $0.outcome == .corrected }) {
+                    Text("To replace or undo, select the exact phrase in the document, then tap Refresh.")
+                        .font(.footnote)
+                }
+                DictationQualityReviewList(history: history, selectionAction: selectionAction)
+            } else {
+                Text("No phrase reviews available. Your original dictation is available in Dictation options.")
+                    .font(.footnote)
+            }
+        }
+    }
+
+    private let reviewHistory = ReviewHistory()
+    private var nextReviewRead: TimeInterval = 0
     private let statusLabel = UILabel()
     private let recoveryButton = UIButton(type: .system)
     private let spectrumView = LiveSpectrumView()
@@ -298,8 +323,14 @@ final class KeyboardViewController: UIInputViewController {
         let previous = latest
         latest = snapshot
         let document = textDocumentProxy.documentIdentifier
-        if let session = reviewingSession, session != snapshot.sessionID && session != snapshot.previousSessionID {
-            closePhraseReview()
+        if let session = reviewingSession {
+            if session != snapshot.sessionID && session != snapshot.previousSessionID {
+                closePhraseReview()
+            } else if previous.sessionID != snapshot.sessionID {
+                showPhraseReview(session: session)
+            } else if ProcessInfo.processInfo.systemUptime >= nextReviewRead {
+                refreshReviewHistory(session: session)
+            }
         }
         let expired = (snapshot.expiresAt ?? .infinity) <= Date().timeIntervalSince1970
         let active = snapshot.state == .listening || snapshot.state == .finishing
@@ -534,13 +565,23 @@ final class KeyboardViewController: UIInputViewController {
         recoveryButton.menu = UIMenu(title: snapshot.message ?? "", children: actions)
     }
 
+    private func refreshReviewHistory(session: String) {
+        // Verdicts can arrive without a new transcript revision (including
+        // when tiny emitted no words). Only an open panel polls the ledger.
+        nextReviewRead = ProcessInfo.processInfo.systemUptime + 2
+        let updated = DictationQualityStore.read(sessionID: session)
+        if updated != reviewHistory.value {
+            reviewHistory.value = updated
+        }
+    }
+
     private func showPhraseReview(session: String) {
         let snapshot = DictationBridge.read()
         guard snapshot.sessionID == session || snapshot.previousSessionID == session else {
             closePhraseReview()
             return
         }
-        let history = DictationQualityStore.read(sessionID: session)
+        refreshReviewHistory(session: session)
         let content = AnyView(VStack(spacing: 4) {
             HStack {
                 Text("Phrase review").font(.headline)
@@ -549,17 +590,8 @@ final class KeyboardViewController: UIInputViewController {
                 Button("Done") { [weak self] in self?.closePhraseReview() }
             }
             ScrollView {
-                if let history, !history.reviews.isEmpty || history.omittedCount > 0 {
-                    if snapshot.sessionID == session, history.reviews.contains(where: { $0.outcome == .corrected }) {
-                        Text("To replace or undo, select the exact phrase in the document, then tap Refresh.")
-                            .font(.footnote)
-                    }
-                    DictationQualityReviewList(history: history, selectionAction: { [weak self] review in
-                        self?.selectionAction(review, snapshot: snapshot)
-                    })
-                } else {
-                    Text("No phrase reviews available. Your original dictation is available in Dictation options.")
-                        .font(.footnote)
+                ReviewContents(history: reviewHistory, currentSession: snapshot.sessionID == session) { [weak self] review in
+                    self?.selectionAction(review, snapshot: snapshot)
                 }
             }
         }
@@ -591,6 +623,7 @@ final class KeyboardViewController: UIInputViewController {
         host.removeFromParent()
         reviewHost = nil
         reviewingSession = nil
+        reviewHistory.value = nil
         retryDelivery = true
     }
 
