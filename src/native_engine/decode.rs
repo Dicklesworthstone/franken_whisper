@@ -1543,18 +1543,16 @@ fn top_k_logprob_indices(logprobs: &[f32], k: usize) -> Vec<usize> {
         return Vec::new();
     }
     // select_nth then sort the head: O(n) partition + O(k log k) on the head.
-    idx.select_nth_unstable_by(k - 1, |&a, &b| {
-        logprobs[b]
-            .partial_cmp(&logprobs[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    idx.truncate(k);
-    idx.sort_unstable_by(|&a, &b| {
+    let best_first = |&a: &usize, &b: &usize| {
         logprobs[b]
             .partial_cmp(&logprobs[a])
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.cmp(&b))
-    });
+    };
+    // The tie rule must apply at the cutoff, before tied ids are discarded.
+    idx.select_nth_unstable_by(k - 1, best_first);
+    idx.truncate(k);
+    idx.sort_unstable_by(best_first);
     idx
 }
 
@@ -1562,12 +1560,25 @@ fn top_k_logprob_indices(logprobs: &[f32], k: usize) -> Vec<usize> {
 /// transcript keeps original model logprobs for confidence and quality gates.
 type BeamResult = (WindowDecode, Option<Vec<f32>>);
 
-fn select_beam_result(pool: Vec<BeamResult>) -> WindowDecode {
-    pool.into_iter()
+fn select_beam_result(
+    mut finished: Vec<BeamResult>,
+    active: impl Iterator<Item = BeamResult>,
+) -> WindowDecode {
+    // A terminated branch with zero accepted tokens is a failed decode.
+    // If every terminated branch failed, admit timestamp-closed prefixes
+    // from surviving beams at the token cap or a fully masked next step.
+    if finished.is_empty() {
+        finished.extend(active);
+    } else if finished.iter().all(|(result, _)| result.4 == 0) {
+        finished.extend(active.filter(|(result, _)| result.4 > 0));
+    }
+    finished.into_iter()
         .max_by(|a, b| {
-            selection_sequence_score(&a.0.1, a.1.as_deref(), a.0.4)
-                .partial_cmp(&selection_sequence_score(&b.0.1, b.1.as_deref(), b.0.4))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            (a.0.4 > 0).cmp(&(b.0.4 > 0)).then_with(|| {
+                selection_sequence_score(&a.0.1, a.1.as_deref(), a.0.4)
+                    .partial_cmp(&selection_sequence_score(&b.0.1, b.1.as_deref(), b.0.4))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
         })
         .expect("beam pool is non-empty (seed hypothesis always present)")
         .0
@@ -1835,22 +1846,13 @@ fn beam_decode_window(
         active = next_active;
     }
 
-    // Winner: best length-normalized sequence score among completed hypotheses;
-    // if none completed (ran to the token cap), the best still-active hypothesis.
-    let pool: Vec<BeamResult> = if finished.is_empty() {
-        active
-            .into_iter()
-            .map(|h| {
-                (
-                    (h.tokens, h.plogs, h.has_ts, h.seek_delta_cs, h.result_len),
-                    h.selection_plogs,
-                )
-            })
-            .collect()
-    } else {
-        finished
-    };
-    Ok(select_beam_result(pool))
+    let active = active.into_iter().map(|h| {
+        (
+            (h.tokens, h.plogs, h.has_ts, h.seek_delta_cs, h.result_len),
+            h.selection_plogs,
+        )
+    });
+    Ok(select_beam_result(finished, active))
 }
 
 /// `Σ exp(l − max)` over `logits`, masked lanes (`l == -inf`) contributing exactly 0
@@ -2679,6 +2681,22 @@ fn single_timestamp_ending(
         && !budget_forced
         && decoded[decoded.len() - 2] < timestamp_begin
         && decoded[decoded.len() - 1] > timestamp_begin
+}
+
+/// A closing timestamp can skip trailing padding only if the decoder stopped
+/// there. If token-limit or backward-time termination left unaccepted text,
+/// resume at the accepted timestamp and decode the remaining audio.
+fn accepted_result_ends_window(
+    decoded: &[i32],
+    result_len: usize,
+    timestamp_begin: i32,
+    eot: i32,
+    timestamps: bool,
+    user_budget: Option<usize>,
+) -> bool {
+    let (accepted, suffix) = decoded.split_at(result_len.min(decoded.len()));
+    suffix.iter().all(|&token| token == eot)
+        && single_timestamp_ending(accepted, timestamp_begin, timestamps, user_budget)
 }
 
 /// Whether a timestamp-mode decode with no closed timestamp may retain its text.
@@ -4156,20 +4174,13 @@ fn transcribe_samples_uncached(
             );
             // and compute a separate `seek_advance_cs` for the window step.
             //
-            // whisper.cpp resizes the sequence to `result_len` (dropping the
-            // loop-terminating EOT and anything past the last closed timestamp)
-            // BEFORE this test (whisper.cpp 7534, `sequence.tokens.resize(result_len)`).
-            // Testing the full `decoded` — which still holds the EOT the loop pushed
-            // at line ~1270 before breaking — makes an EOT-closed window that ends
-            // "…text <|ts|> <eot>" read as "(ts, eot)" instead of "(text, ts)", so the
-            // skip-rest-of-chunk NEVER fires on EOT-terminated windows. That spawns a
-            // spurious extra window over the post-speech zero-padding (jfk: a
-            // hallucinated "a." second window that whisper.cpp does not emit). Match
-            // upstream exactly: run the test on the `result_len`-truncated slice.
-            let result_decoded: &[i32] = &decoded[..result_len.min(decoded.len())];
-            let single_ts_ending = single_timestamp_ending(
-                result_decoded,
+            // A terminal EOT follows the accepted prefix. Other unaccepted
+            // suffix tokens mean decoding continued beyond the last close.
+            let single_ts_ending = accepted_result_ends_window(
+                &decoded,
+                result_len,
                 tk.timestamp_begin,
+                tk.eot,
                 params.timestamps,
                 user_max_tokens,
             );
@@ -5763,12 +5774,15 @@ mod tests {
     fn custom_vocabulary_beam_winner_keeps_selection_scores_and_model_confidence_separate() {
         let first: WindowDecode = (vec![2], vec![-0.1, -99.0], false, CHUNK_CS, 1);
         let second: WindowDecode = (vec![3], vec![-3.0, -99.0], false, CHUNK_CS, 1);
-        let baseline = select_beam_result(vec![(first.clone(), None), (second.clone(), None)]);
+        let baseline = select_beam_result(
+            vec![(first.clone(), None), (second.clone(), None)],
+            std::iter::empty(),
+        );
         assert_eq!(baseline.0, vec![2]);
-        let selected = select_beam_result(vec![
-            (first, Some(vec![-4.0, 0.0])),
-            (second.clone(), Some(vec![-0.2, -999.0])),
-        ]);
+        let selected = select_beam_result(
+            vec![(first, Some(vec![-4.0, 0.0])), (second.clone(), Some(vec![-0.2, -999.0]))],
+            std::iter::empty(),
+        );
         assert_eq!(
             selected, second,
             "the final winner must not undo adjusted beam pruning"
@@ -6032,6 +6046,39 @@ mod tests {
             sequence_score(&[f32::NEG_INFINITY, -1.0], 2),
             EMPTY_WINDOW_AVG_LOGPROB
         );
+    }
+
+    #[test]
+    fn failed_finished_beam_keeps_an_active_closed_prefix_and_its_audio_remainder() {
+        let begin = 1000;
+        let eot = 900;
+        let failed = (vec![begin, eot], vec![-0.1; 2], false, CHUNK_CS, 0);
+        // The first second closed. The trailing text has no accepted end.
+        let partial = (vec![begin, 2, begin + 50, 3], vec![-0.5; 4], true, 100, 3);
+        let winner = select_beam_result(
+            vec![(failed.clone(), None)],
+            [(partial.clone(), None)].into_iter(),
+        );
+        assert_eq!(winner, partial);
+        assert!(!accepted_result_ends_window(&winner.0, winner.4, begin, eot, true, None));
+        assert_eq!(winner.3, 100);
+        // An actual completed result still has priority over a live branch
+        // even when the live branch had better model scores.
+        let complete = (vec![begin, 4, begin + 75, eot], vec![-1.0; 4], true, 150, 3);
+        assert!(accepted_result_ends_window(&complete.0, complete.4, begin, eot, true, None));
+        assert_eq!(
+            select_beam_result(vec![(complete.clone(), None)], [(partial, None)].into_iter()),
+            complete,
+        );
+        assert_eq!(select_beam_result(vec![(failed.clone(), None)], std::iter::empty()), failed);
+    }
+
+    #[test]
+    fn beam_top_k_resolves_cutoff_ties_before_pruning() {
+        let mut scores = vec![-0.5; 512];
+        scores[103] = 0.0;
+        scores[1] = f32::NEG_INFINITY;
+        assert_eq!(top_k_logprob_indices(&scores, 5), [103, 0, 2, 3, 4]);
     }
 
     #[test]
