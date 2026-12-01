@@ -1030,6 +1030,8 @@ pub enum ListenPolicy {
     /// Fallback (bd-rt-local-agreement-l5x8): commit only what two
     /// consecutive decodes agree on. Model-agnostic; never the default.
     LocalAgreement,
+    /// LocalAgreement using DTW word boundaries for intra-segment commits.
+    LocalAgreementWord,
 }
 
 // ── bd-rt-adaptive-contract-yw68: adaptive controllers ──────────────────────
@@ -1449,7 +1451,7 @@ impl ListenDecodePhase {
         // every policy finalizes the decoded text without a tap or DTW pass.
         params.record_token_attn = self == Self::Step && record_token_attn;
         params.word_timestamps = self == Self::Step && word_timestamps;
-        params.record_token_attn_text = params.word_timestamps;
+        params.record_token_attn_text = params.word_timestamps && params.record_token_attn;
     }
 }
 
@@ -1762,9 +1764,11 @@ impl AlignAttPolicy {
             grain,
         }
     }
+}
 
-    fn shared(decision: crate::live_policy::LivePolicyDecision) -> PolicyDecision {
-        PolicyDecision {
+impl From<crate::live_policy::LivePolicyDecision> for PolicyDecision {
+    fn from(decision: crate::live_policy::LivePolicyDecision) -> Self {
+        Self {
             commit_text: decision.commit_text,
             commit_through_sec: decision.commit_through_sec,
             partial_tail: decision.partial_tail,
@@ -1788,7 +1792,7 @@ impl EmissionPolicy for AlignAttPolicy {
         // music-only negative fixture; endpoint-commit did not, because it
         // only ever emits VAD-closed utterance text). The tail still flows
         // as a mutable partial; finalize/utterance close is unaffected.
-        let decision = Self::shared(self.grain.step(out, slice_sec, self.holdback_frames));
+        let decision = PolicyDecision::from(self.grain.step(out, slice_sec, self.holdback_frames));
         tracing::debug!(
             slice_sec,
             segments = out.segments.len(),
@@ -1805,7 +1809,7 @@ impl EmissionPolicy for AlignAttPolicy {
         out: &crate::native_engine::decode::DecodeOutput,
         _slice_sec: f64,
     ) -> PolicyDecision {
-        Self::shared(crate::live_policy::finalize(out))
+        crate::live_policy::finalize(out).into()
     }
 
     fn reset(&mut self) {}
@@ -1848,6 +1852,7 @@ impl EmissionPolicy for AlignAttPolicy {
 pub struct LocalAgreementPolicy {
     /// Segment texts of the previous step decode over the current origin.
     prev_segments: Option<Vec<String>>,
+    word_grain: bool,
 }
 
 impl LocalAgreementPolicy {
@@ -1855,6 +1860,15 @@ impl LocalAgreementPolicy {
     pub fn new() -> Self {
         Self {
             prev_segments: None,
+            word_grain: false,
+        }
+    }
+
+    #[must_use]
+    pub fn word_grain() -> Self {
+        Self {
+            word_grain: true,
+            ..Self::new()
         }
     }
 
@@ -1941,12 +1955,7 @@ impl EmissionPolicy for LocalAgreementPolicy {
         if no_speech > 0.6 || avg_logprob < -1.0 {
             let mut decision = Self::decision(out, 0);
             decision.holdback = true;
-            self.prev_segments = Some(
-                out.segments
-                    .iter()
-                    .map(|s| s.text.trim().to_owned())
-                    .collect(),
-            );
+            self.prev_segments = None;
             tracing::debug!(
                 slice_sec,
                 no_speech,
@@ -1982,15 +1991,35 @@ impl EmissionPolicy for LocalAgreementPolicy {
             reset_cause,
             "localagreement step"
         );
-        // Store BEFORE building the decision flag: committing advances the
-        // origin next slice, so a committing step poisons its own history.
-        self.prev_segments = Some(cur);
-        let decision = Self::decision(out, agreed);
-        if agreed > 0 && decision.commit_through_sec.is_some() {
-            // Origin will advance past committed audio: the stored previous
-            // output no longer describes the next decode's window.
-            self.prev_segments = None;
-        }
+        let word_decision = self
+            .prev_segments
+            .as_ref()
+            .filter(|_| self.word_grain)
+            .and_then(|previous| {
+                crate::live_policy::local_agreement_word_step(previous, out, slice_sec)
+            });
+        let decision = word_decision.map_or_else(
+            || {
+                // Only a complete, timed segment may move the audio origin.
+                let max_segments = if self.word_grain {
+                    out.segments.len().saturating_sub(1)
+                } else {
+                    out.segments.len()
+                };
+                let safe = out.segments[..agreed.min(max_segments)]
+                    .iter()
+                    .take_while(|segment| {
+                        segment
+                            .end_sec
+                            .is_some_and(|end| end > 0.0 && end <= slice_sec)
+                    })
+                    .count();
+                Self::decision(out, safe)
+            },
+            PolicyDecision::from,
+        );
+        // A commit moves the slice origin and invalidates this hypothesis.
+        self.prev_segments = decision.commit_text.is_empty().then_some(cur);
         decision
     }
 
@@ -2008,11 +2037,19 @@ impl EmissionPolicy for LocalAgreementPolicy {
     }
 
     fn name(&self) -> &'static str {
-        "local-agreement"
+        if self.word_grain {
+            "local-agreement-word"
+        } else {
+            "local-agreement"
+        }
     }
 
     fn needs_token_attn(&self) -> bool {
         false
+    }
+
+    fn needs_word_timestamps(&self) -> bool {
+        self.word_grain
     }
 }
 
@@ -3335,6 +3372,7 @@ pub fn run_listen_session(
         )),
         ListenPolicy::EndpointCommit => Box::new(EndpointCommitPolicy),
         ListenPolicy::LocalAgreement => Box::new(LocalAgreementPolicy::new()),
+        ListenPolicy::LocalAgreementWord => Box::new(LocalAgreementPolicy::word_grain()),
     };
     let record_token_attn = policy.needs_token_attn();
     let word_timestamps = policy.needs_word_timestamps();
@@ -3444,6 +3482,7 @@ pub fn run_listen_session(
             ListenPolicy::AlignAtt => "alignatt",
             ListenPolicy::EndpointCommit => "endpoint-commit",
             ListenPolicy::LocalAgreement => "local-agreement",
+            ListenPolicy::LocalAgreementWord => "local-agreement-word",
         },
         "alignatt_grain": match config.alignatt_grain {
             AlignAttGrain::Segment => "segment",
@@ -5203,7 +5242,7 @@ mod tests {
     fn closed_utterances_skip_live_attention_and_dtw_work() {
         use crate::native_engine::decode::DecodeParams;
 
-        for (attention, words) in [(false, false), (true, false), (true, true)] {
+        for (attention, words) in [(false, false), (true, false), (true, true), (false, true)] {
             let mut params = DecodeParams::default();
             for phase in [
                 ListenDecodePhase::Step,
@@ -5214,7 +5253,7 @@ mod tests {
                 phase.configure_alignment(&mut params, attention, words);
                 let live = phase == ListenDecodePhase::Step;
                 assert_eq!(params.record_token_attn, live && attention);
-                assert_eq!(params.record_token_attn_text, live && words);
+                assert_eq!(params.record_token_attn_text, live && words && attention);
                 assert_eq!(params.word_timestamps, live && words);
             }
         }
@@ -7227,6 +7266,51 @@ mod localagreement_tests {
     }
 
     #[test]
+    fn word_agreement_commits_at_a_current_dtw_cut_across_segment_rewrites() {
+        let mut policy = LocalAgreementPolicy::word_grain();
+        assert!(policy.needs_word_timestamps());
+        assert!(!policy.needs_token_attn());
+        let previous = out(&[(0.0, 0.4, "Au"), (0.4, 1.2, "café bleu")]);
+        assert!(policy.step(&previous, 1.2).commit_text.is_empty());
+        let mut current = out(&[(0.0, 1.5, "Au café blanc")]);
+        current.word_timings = Some(vec![
+            [(0.0, 0.3, "Au"), (0.3, 0.8, "café"), (0.8, 1.5, "blanc")]
+                .into_iter()
+                .map(
+                    |(start_sec, end_sec, text)| crate::native_engine::dtw::WordTiming {
+                        text: text.to_owned(),
+                        start_sec,
+                        end_sec,
+                    },
+                )
+                .collect(),
+        ]);
+        let delta = policy.step(&current, 1.5);
+        assert_eq!(delta.commit_text, "Au café");
+        assert_eq!(delta.commit_through_sec, Some(0.8));
+        assert_eq!(delta.commit_tokens, 2);
+        assert_eq!(delta.partial_tail.as_deref(), Some("blanc"));
+        assert!(policy.step(&current, 1.5).commit_text.is_empty());
+        assert_eq!(policy.step(&current, 1.5).commit_text, "Au café");
+    }
+
+    #[test]
+    fn absent_word_boundaries_fall_back_to_closed_agreed_segments() {
+        let mut policy = LocalAgreementPolicy::word_grain();
+        let mut current = out(&[(0.0, 0.5, "one two"), (0.5, 1.0, "three")]);
+        policy.step(&current, 1.0);
+        let cut = policy.step(&current, 1.0);
+        assert_eq!(cut.commit_text, "one two");
+        assert_eq!(cut.commit_through_sec, Some(0.5));
+        assert_eq!(cut.partial_tail.as_deref(), Some("three"));
+        for end in [None, Some(0.0), Some(2.0)] {
+            current.segments[0].end_sec = end;
+            policy.step(&current, 1.0);
+            assert!(policy.step(&current, 1.0).commit_text.is_empty());
+        }
+    }
+
+    #[test]
     fn zero_agreement_commits_nothing_but_keeps_partial() {
         let mut policy = LocalAgreementPolicy::new();
         let _ = EmissionPolicy::step(&mut policy, &out(&[(0.0, 1.0, "alpha")]), 1.0);
@@ -7269,6 +7353,9 @@ mod localagreement_tests {
         let d = EmissionPolicy::step(&mut policy, &gated, 1.5);
         assert!(d.commit_text.is_empty());
         assert!(d.holdback);
+        let clean = out(&[(0.0, 1.0, "alpha")]);
+        assert!(policy.step(&clean, 2.0).commit_text.is_empty());
+        assert_eq!(policy.step(&clean, 2.5).commit_text, "alpha");
     }
 
     #[test]

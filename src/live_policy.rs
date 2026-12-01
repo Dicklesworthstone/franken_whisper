@@ -41,7 +41,8 @@ pub struct LivePolicyDecision {
     pub commit_through_sec: Option<f64>,
     pub partial_tail: Option<String>,
     /// Policy work counter: BPE text taps for word-grain step commits;
-    /// segment count for segment grain, its fallback, and finalization.
+    /// word count for word-grain LocalAgreement, or segment count for
+    /// segment grain, its fallback, and finalization.
     pub commit_tokens: u64,
     pub commit_confidence: Option<f64>,
     pub holdback: bool,
@@ -327,25 +328,54 @@ pub fn alignatt_word_step(
         consumed_bytes = safe_text.len() - suffix.len();
         remaining = suffix;
     }
-    let Some(last) = count.checked_sub(1).and_then(|index| words.get(index)) else {
+    let token_count = token_starts
+        .iter()
+        .take_while(|&&start| start < consumed_bytes)
+        .count();
+    word_prefix_decision(out, &text, &words[..count], token_count)
+}
+
+/// Compare successive hypotheses across segment boundaries. The current
+/// hypothesis owns the audio cut. Without valid DTW word boundaries the
+/// caller can still agree at the original segment grain.
+pub fn local_agreement_word_step(
+    previous: &[String],
+    out: &DecodeOutput,
+    slice_sec: f64,
+) -> Option<LivePolicyDecision> {
+    let (text, words) = aligned_words(out)?;
+    let agreed = words
+        .iter()
+        .take(words.len().saturating_sub(1))
+        .zip(
+            previous
+                .iter()
+                .flat_map(|segment| segment.split_whitespace()),
+        )
+        .take_while(|(word, prior)| word.text == *prior && word.end_sec < slice_sec)
+        .count();
+    Some(word_prefix_decision(out, &text, &words[..agreed], agreed))
+}
+
+fn word_prefix_decision(
+    out: &DecodeOutput,
+    text: &str,
+    agreed: &[AlignedWord<'_>],
+    units: usize,
+) -> LivePolicyDecision {
+    let Some(last) = agreed.last() else {
         return decision(out, 0);
     };
     if last.end_sec <= 0.0 {
         return decision(out, 0); // A commit must advance the next audio origin.
     }
-    let confidences: Vec<f64> = words[..count]
-        .iter()
-        .filter_map(|word| word.confidence)
-        .collect();
+    let confidences: Vec<f64> = agreed.iter().filter_map(|word| word.confidence).collect();
     let tail = text[last.text_end..].trim_start();
     LivePolicyDecision {
         commit_text: text[..last.text_end].to_owned(),
         commit_through_sec: Some(last.end_sec),
         partial_tail: (!tail.is_empty()).then(|| tail.to_owned()),
-        commit_tokens: token_starts
-            .iter()
-            .take_while(|&&start| start < consumed_bytes)
-            .count() as u64,
+        commit_tokens: units as u64,
         commit_confidence: (!confidences.is_empty())
             .then(|| confidences.iter().sum::<f64>() / confidences.len() as f64),
         holdback: false,

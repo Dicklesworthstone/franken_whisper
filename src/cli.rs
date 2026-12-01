@@ -1195,6 +1195,9 @@ pub enum ListenPolicyArg {
     /// consecutive decodes agree on. Model-agnostic insurance baseline;
     /// never the default.
     LocalAgreement,
+    /// Commit matching whole words across two consecutive decodes using
+    /// DTW word ends. Keep the trailing word mutable until more audio arrives.
+    LocalAgreementWord,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1588,6 +1591,7 @@ impl ListenArgs {
             ListenPolicyArg::Alignatt => ListenPolicy::AlignAtt,
             ListenPolicyArg::EndpointCommit => ListenPolicy::EndpointCommit,
             ListenPolicyArg::LocalAgreement => ListenPolicy::LocalAgreement,
+            ListenPolicyArg::LocalAgreementWord => ListenPolicy::LocalAgreementWord,
         };
         let mut buffer = SessionBufferConfig {
             max_buffer_sec: self.max_buffer_sec,

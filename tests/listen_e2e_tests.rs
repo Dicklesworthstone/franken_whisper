@@ -398,28 +398,23 @@ fn local_agreement_e2e_stream_is_contract_valid_and_labeled() {
     if !require_fast_model() {
         return;
     }
-    let (events, code, stderr) = run_listen(&[
-        "--fast-model",
-        "tiny.en",
-        "--language",
-        "en",
-        "--quality-model",
-        "none",
-        "--policy",
-        "local-agreement",
-    ]);
-    assert_eq!(code, 0, "listen session must exit 0; stderr:\n{stderr}");
-    NdjsonStreamValidator::new(StreamOutcome::Success)
-        .validate(&events)
-        .expect("local-agreement stream must satisfy the listen contract");
-    let start = events
-        .iter()
-        .find(|e| e.get("event").and_then(|v| v.as_str()) == Some("listen.session_start"))
-        .expect("session_start present");
-    assert_eq!(
-        start.get("policy").and_then(|v| v.as_str()),
-        Some("local-agreement")
-    );
+    for policy in ["local-agreement", "local-agreement-word"] {
+        let (events, code, stderr) = run_listen(&[
+            "--fast-model",
+            "tiny.en",
+            "--language",
+            "en",
+            "--quality-model",
+            "none",
+            "--policy",
+            policy,
+        ]);
+        assert_eq!(code, 0, "{policy} listen session failed: {stderr}");
+        NdjsonStreamValidator::new(StreamOutcome::Success)
+            .validate(&events)
+            .expect("local-agreement stream must satisfy the listen contract");
+        assert_eq!(events[0]["policy"], policy);
+    }
 }
 
 /// Word error rate of `hypothesis` against `reference` after lowercasing and
