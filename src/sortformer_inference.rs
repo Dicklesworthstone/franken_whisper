@@ -5,10 +5,12 @@
 //! comparison gate is satisfied; this module alone does not authorize Auto
 //! routing or a broad accuracy claim.
 //!
-//! Audio ingestion is currently whole-file and the frontend materializes the
-//! complete `[128, T]` feature matrix. Online microphone streaming and its
-//! incremental preemphasis/STFT continuity remain separate, uncertified seams.
+//! Whole-file ingestion retains its complete `[128, T]` feature matrix. The
+//! opt-in [`SortformerStreamingSession`] instead preserves frontend continuity
+//! and the same fixed-profile recurrent state in bounded buffers. This API is
+//! not a new accuracy certification or a promotion of the live route.
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use sha2::{Digest, Sha256};
@@ -103,6 +105,23 @@ const SORTFORMER_STRONG_BOOST_RATE: f32 = 0.75;
 const SORTFORMER_WEAK_BOOST_RATE: f32 = 1.5;
 const SORTFORMER_MIN_POSITIVE_SCORE_RATE: f32 = 0.5;
 const SORTFORMER_LATEST_SCORE_BOOST: f32 = 0.05;
+
+/// Frontend/chunking implementation identity, not an accuracy calibration.
+pub const SORTFORMER_STREAM_FRONTEND_VERSION: &str = "sortformer-pcm-stream-v1";
+/// One call accepts at most 30 seconds of normalized PCM. Larger caller blocks
+/// must be split; this also bounds the number of returned updates to two.
+pub const SORTFORMER_STREAM_MAX_PUSH_SAMPLES: usize = SORTFORMER_SAMPLE_RATE_HZ * 30;
+const STREAM_CENTRAL_FEATURE_FRAMES: usize =
+    SORTFORMER_CHUNK_FRAMES * SORTFORMER_SUBSAMPLING_FACTOR;
+const STREAM_LEFT_FEATURE_FRAMES: usize =
+    SORTFORMER_LEFT_CONTEXT_FRAMES * SORTFORMER_SUBSAMPLING_FACTOR;
+const STREAM_RIGHT_FEATURE_FRAMES: usize =
+    SORTFORMER_RIGHT_CONTEXT_FRAMES * SORTFORMER_SUBSAMPLING_FACTOR;
+const STREAM_MAX_FEATURE_FRAMES: usize =
+    STREAM_LEFT_FEATURE_FRAMES + STREAM_CENTRAL_FEATURE_FRAMES + STREAM_RIGHT_FEATURE_FRAMES;
+const STREAM_MODEL_FRAME_SAMPLES: u64 =
+    (SORTFORMER_HOP_SAMPLES * SORTFORMER_SUBSAMPLING_FACTOR) as u64;
+const STREAM_MAX_UPDATES_PER_CALL: usize = 2;
 
 #[derive(Clone, Copy)]
 struct TensorContract<'a> {
@@ -312,61 +331,23 @@ impl SortformerFrontend {
             .ok_or_else(|| frontend_error("output_size", "frontend output size overflows"))?;
 
         let mut data = zeroed_output_buffer(value_count, checkpoint)?;
-        let mut fft_input = [0.0_f32; REAL_FFT_512_LEN];
-        let mut spectrum = [(0.0_f32, 0.0_f32); REAL_FFT_512_BINS];
-        let mut power = [0.0_f32; REAL_FFT_512_BINS];
-
         for frame in 0..physical_frames {
             frontend_checkpoint(checkpoint)?;
-            fft_input.fill(0.0);
             let frame_hop = frame
                 .checked_mul(SORTFORMER_HOP_SAMPLES)
                 .ok_or_else(|| frontend_error("frame_offset", "STFT frame offset overflows"))?;
-            for (window_index, (&sample_window, fft_slot)) in self
-                .window
-                .iter()
-                .zip(
-                    fft_input[WINDOW_FFT_LEFT_PAD..WINDOW_FFT_LEFT_PAD + SORTFORMER_WINDOW_SAMPLES]
-                        .iter_mut(),
-                )
-                .enumerate()
-            {
+            let mut emphasized = [0.0_f32; SORTFORMER_WINDOW_SAMPLES];
+            for (window_index, sample) in emphasized.iter_mut().enumerate() {
                 let centered = frame_hop.checked_add(window_index).ok_or_else(|| {
                     frontend_error("frame_offset", "STFT sample offset overflows")
                 })?;
-                let sample = centered
+                *sample = centered
                     .checked_sub(WINDOW_CENTER)
                     .and_then(|source| preemphasized_sample(samples, source))
                     .unwrap_or(0.0);
-                *fft_slot = sample * sample_window;
             }
-
-            real_fft_512(&fft_input, &mut spectrum)?;
-            for (destination, &(real, imaginary)) in power.iter_mut().zip(spectrum.iter()) {
-                // Preserve the pinned NeMo graph literally: abs(complex).pow(2),
-                // not a substituted direct re^2 + im^2 expression.
-                let magnitude = (real.powi(2) + imaginary.powi(2)).sqrt();
-                *destination = magnitude.powi(2);
-            }
-            if power.iter().any(|value| !value.is_finite()) {
-                return Err(frontend_error(
-                    "output_nonfinite",
-                    "frontend produced a non-finite power spectrum",
-                ));
-            }
-
-            for mel in 0..SORTFORMER_MEL_BINS {
-                let filter_start = mel * REAL_FFT_512_BINS;
-                let filter = &self.mel_filterbank[filter_start..filter_start + REAL_FFT_512_BINS];
-                let energy =
-                    sparse_mel_energy(power.as_slice(), filter, self.mel_nonzero_ranges[mel]);
-                let log_mel = (energy + LOG_GUARD).ln();
-                if !log_mel.is_finite() {
-                    return Err(frontend_error(
-                        "output_nonfinite",
-                        "frontend produced a non-finite log-mel value",
-                    ));
-                }
+            let features = self.compute_emphasized_frame(&emphasized)?;
+            for (mel, log_mel) in features.into_iter().enumerate() {
                 if frame < valid_frames {
                     data[mel * valid_frames + frame] = log_mel;
                 }
@@ -379,6 +360,48 @@ impl SortformerFrontend {
             valid_frames,
             data,
         })
+    }
+
+    /// Shared arithmetic for the finite and incremental frontends. The caller
+    /// supplies the same centered, zero-padded preemphasized sample window.
+    fn compute_emphasized_frame(
+        &self,
+        emphasized: &[f32; SORTFORMER_WINDOW_SAMPLES],
+    ) -> FwResult<[f32; SORTFORMER_MEL_BINS]> {
+        let mut fft_input = [0.0_f32; REAL_FFT_512_LEN];
+        let mut spectrum = [(0.0_f32, 0.0_f32); REAL_FFT_512_BINS];
+        let mut power = [0.0_f32; REAL_FFT_512_BINS];
+        for ((sample, window), slot) in emphasized.iter().zip(&self.window).zip(
+            &mut fft_input[WINDOW_FFT_LEFT_PAD..WINDOW_FFT_LEFT_PAD + SORTFORMER_WINDOW_SAMPLES],
+        ) {
+            *slot = sample * window;
+        }
+        real_fft_512(&fft_input, &mut spectrum)?;
+        for (destination, &(real, imaginary)) in power.iter_mut().zip(spectrum.iter()) {
+            // Preserve abs(complex).pow(2), including its rounding order.
+            let magnitude = (real.powi(2) + imaginary.powi(2)).sqrt();
+            *destination = magnitude.powi(2);
+        }
+        if power.iter().any(|value| !value.is_finite()) {
+            return Err(frontend_error(
+                "output_nonfinite",
+                "frontend produced a non-finite power spectrum",
+            ));
+        }
+        let mut features = [0.0_f32; SORTFORMER_MEL_BINS];
+        for (mel, value) in features.iter_mut().enumerate() {
+            let filter_start = mel * REAL_FFT_512_BINS;
+            let filter = &self.mel_filterbank[filter_start..filter_start + REAL_FFT_512_BINS];
+            let energy = sparse_mel_energy(&power, filter, self.mel_nonzero_ranges[mel]);
+            *value = (energy + LOG_GUARD).ln();
+            if !value.is_finite() {
+                return Err(frontend_error(
+                    "output_nonfinite",
+                    "frontend produced a non-finite log-mel value",
+                ));
+            }
+        }
+        Ok(features)
     }
 }
 
@@ -490,6 +513,606 @@ impl fmt::Debug for SortformerSession {
             .field("graph", &self.graph)
             .finish()
     }
+}
+
+/// An anonymous native speaker's activity within one finalized coverage batch.
+/// Coordinates are absolute samples in the session's continuous 16 kHz PCM.
+/// A continuing turn is clipped at a batch boundary and resumes with the same
+/// lane in the next batch; no utterance-local identity mapping is introduced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortformerStreamingTurn {
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub speaker: usize,
+}
+
+/// Immutable coverage produced by the fixed native streaming profile. Turns
+/// may overlap across lanes. Absence of a turn is unattributed audio, not a new
+/// speaker or a guarantee of silence. The final batch covers the exact input
+/// extent, including any sub-hop tail for which no speaker activity is emitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortformerStreamingUpdate {
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub turns: Vec<SortformerStreamingTurn>,
+}
+
+/// Opt-in continuous PCM inference using one authenticated model and one
+/// persistent four-lane state for the entire session, including silence.
+///
+/// The unchanged profile consumes 27.2-second central chunks with 3.2 seconds
+/// of right context and 80 ms of left context. Centered STFT frames additionally
+/// wait for their real right-hand samples. Only `finish_with_checkpoint` pads
+/// the physical end of the recording. Open-turn hysteresis survives chunk and
+/// caller-buffer boundaries; utterance boundaries have no special meaning.
+///
+/// Retained audio is at most 400 preemphasized samples plus one prior sample.
+/// Retained features are at most 3,048 rows of 128 values. The existing model
+/// state remains bounded to 188 cache rows and 40 FIFO rows. Neither complete
+/// PCM, past probabilities, nor turn history accumulates with session length.
+/// Each push/finish is transactional: a failure returns no updates and leaves
+/// the prior session state intact, so the same input may be retried.
+pub struct SortformerStreamingSession {
+    session: SortformerSession,
+    stream: SortformerOnlineState,
+}
+
+impl fmt::Debug for SortformerStreamingSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SortformerStreamingSession")
+            .field("session", &self.session)
+            .field("samples_received", &self.stream.frontend.samples_seen)
+            .field("retained_samples", &self.stream.frontend.history.len())
+            .field(
+                "retained_feature_frames",
+                &(self.stream.features.len() / SORTFORMER_MEL_BINS),
+            )
+            .field("finished", &self.stream.finished)
+            .field("audio_derived_values", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SortformerStreamingSession {
+    /// Load the same authenticated frontend and graph used by finite-file
+    /// inference. This does not download weights or certify the live route.
+    pub fn from_verified_package_with_checkpoint(
+        package: &VerifiedSortformerPackage,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
+        let session =
+            SortformerSession::from_verified_package_with_checkpoint(package, checkpoint)?;
+        let stream = SortformerOnlineState::new()?;
+        frontend_checkpoint(checkpoint)?;
+        Ok(Self { session, stream })
+    }
+
+    /// Consume contiguous normalized PCM, returning at most two finalized
+    /// coverage batches. Each call accepts at most
+    /// [`SORTFORMER_STREAM_MAX_PUSH_SAMPLES`]; split larger caller blocks.
+    /// Samples must be finite, within [-1, 1], mono, and exactly 16 kHz.
+    /// Empty pushes are harmless. A finished session rejects further input.
+    ///
+    /// # Errors
+    /// Invalid PCM, allocation/inference errors, and checkpoint cancellation
+    /// leave the complete prior session state unchanged.
+    pub fn push_pcm_with_checkpoint(
+        &mut self,
+        pcm: SortformerPcm<'_>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Vec<SortformerStreamingUpdate>> {
+        transition_sortformer_stream(
+            &mut self.stream,
+            &self.session.frontend,
+            Some(pcm),
+            checkpoint,
+            &mut |state, features, frames, left, right, checkpoint| {
+                self.session.graph.forward_streaming_chunk_with_checkpoint(
+                    state, features, frames, left, right, checkpoint,
+                )
+            },
+        )
+    }
+
+    /// Finalize the physical recording tail once, returning at most two
+    /// coverage batches. A nonempty clip shorter than one 10 ms frontend hop
+    /// produces empty-turn coverage without invoking the neural graph.
+    /// Final L8 active-turn endpoints retain the finite-file 10 ms tail rule
+    /// and millisecond duration clamp. A failed finish may be retried.
+    ///
+    /// # Errors
+    /// Repeated finalization, allocation/inference errors, or cancellation.
+    pub fn finish_with_checkpoint(
+        &mut self,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Vec<SortformerStreamingUpdate>> {
+        transition_sortformer_stream(
+            &mut self.stream,
+            &self.session.frontend,
+            None,
+            checkpoint,
+            &mut |state, features, frames, left, right, checkpoint| {
+                self.session.graph.forward_streaming_chunk_with_checkpoint(
+                    state, features, frames, left, right, checkpoint,
+                )
+            },
+        )
+    }
+}
+
+#[derive(PartialEq)]
+struct SortformerFrontendStream {
+    history: VecDeque<f32>,
+    history_start: u64,
+    samples_seen: u64,
+    next_frame: u64,
+    previous_sample: Option<f32>,
+}
+
+impl SortformerFrontendStream {
+    fn new() -> FwResult<Self> {
+        let mut history = VecDeque::new();
+        history
+            .try_reserve_exact(SORTFORMER_WINDOW_SAMPLES)
+            .map_err(|_| {
+                frontend_error("stream_allocation", "preemphasis history allocation failed")
+            })?;
+        Ok(Self {
+            history,
+            history_start: 0,
+            samples_seen: 0,
+            next_frame: 0,
+            previous_sample: None,
+        })
+    }
+
+    fn try_clone(&self) -> FwResult<Self> {
+        let mut cloned = Self::new()?;
+        cloned.history.extend(self.history.iter().copied());
+        cloned.history_start = self.history_start;
+        cloned.samples_seen = self.samples_seen;
+        cloned.next_frame = self.next_frame;
+        cloned.previous_sample = self.previous_sample;
+        Ok(cloned)
+    }
+
+    fn push_sample(&mut self, sample: f32) -> FwResult<()> {
+        if self.history.len() >= SORTFORMER_WINDOW_SAMPLES {
+            return Err(frontend_error(
+                "stream_state",
+                "preemphasis history exceeded its bound",
+            ));
+        }
+        let next_seen = self
+            .samples_seen
+            .checked_add(1)
+            .ok_or_else(|| frontend_error("stream_duration", "session sample count overflows"))?;
+        let emphasized = self
+            .previous_sample
+            .map_or(sample, |previous| sample - PREEMPHASIS * previous);
+        self.history.push_back(emphasized);
+        self.previous_sample = Some(sample);
+        self.samples_seen = next_seen;
+        Ok(())
+    }
+
+    fn frame_ready(&self, finishing: bool) -> FwResult<bool> {
+        if finishing {
+            return Ok(self.next_frame < self.samples_seen / SORTFORMER_HOP_SAMPLES as u64);
+        }
+        let required_samples = self
+            .next_frame
+            .checked_mul(SORTFORMER_HOP_SAMPLES as u64)
+            .and_then(|center| center.checked_add(WINDOW_CENTER as u64))
+            .ok_or_else(|| frontend_error("stream_duration", "STFT lookahead overflows"))?;
+        Ok(required_samples <= self.samples_seen)
+    }
+
+    fn next_features(
+        &mut self,
+        frontend: &SortformerFrontend,
+    ) -> FwResult<[f32; SORTFORMER_MEL_BINS]> {
+        let center = self
+            .next_frame
+            .checked_mul(SORTFORMER_HOP_SAMPLES as u64)
+            .ok_or_else(|| frontend_error("stream_duration", "STFT center overflows"))?;
+        let mut emphasized = [0.0_f32; SORTFORMER_WINDOW_SAMPLES];
+        for (index, slot) in emphasized.iter_mut().enumerate() {
+            let centered = center.checked_add(index as u64).ok_or_else(|| {
+                frontend_error("stream_duration", "STFT sample coordinate overflows")
+            })?;
+            if let Some(source) = centered.checked_sub(WINDOW_CENTER as u64)
+                && source < self.samples_seen
+            {
+                let relative = source.checked_sub(self.history_start).ok_or_else(|| {
+                    frontend_error("stream_state", "a required STFT sample was discarded")
+                })?;
+                let relative = usize::try_from(relative).map_err(|_| {
+                    frontend_error("stream_state", "STFT history index exceeds this platform")
+                })?;
+                *slot = *self.history.get(relative).ok_or_else(|| {
+                    frontend_error("stream_state", "a required STFT sample is absent")
+                })?;
+            }
+        }
+        let features = frontend.compute_emphasized_frame(&emphasized)?;
+        self.next_frame = self
+            .next_frame
+            .checked_add(1)
+            .ok_or_else(|| frontend_error("stream_duration", "frontend frame count overflows"))?;
+        let retain_from = self
+            .next_frame
+            .checked_mul(SORTFORMER_HOP_SAMPLES as u64)
+            .ok_or_else(|| frontend_error("stream_duration", "STFT history extent overflows"))?
+            .saturating_sub(WINDOW_CENTER as u64);
+        while self.history_start < retain_from {
+            self.history.pop_front().ok_or_else(|| {
+                frontend_error(
+                    "stream_state",
+                    "STFT history removal exceeded retained audio",
+                )
+            })?;
+            self.history_start += 1;
+        }
+        Ok(features)
+    }
+}
+
+#[derive(PartialEq)]
+struct SortformerOnlineState {
+    frontend: SortformerFrontendStream,
+    features: Vec<f32>,
+    feature_base: u64,
+    next_central: u64,
+    model: SortformerStreamingState,
+    active_speakers: [bool; SORTFORMER_SPEAKER_LANES],
+    covered_samples: u64,
+    finished: bool,
+}
+
+type StreamingChunkInference<'a> = dyn FnMut(
+        &mut SortformerStreamingState,
+        &[f32],
+        usize,
+        usize,
+        usize,
+        &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Vec<f32>>
+    + 'a;
+
+impl SortformerOnlineState {
+    fn new() -> FwResult<Self> {
+        let mut features = Vec::new();
+        features
+            .try_reserve_exact(STREAM_MAX_FEATURE_FRAMES * SORTFORMER_MEL_BINS)
+            .map_err(|_| frontend_error("stream_allocation", "feature buffer allocation failed"))?;
+        Ok(Self {
+            frontend: SortformerFrontendStream::new()?,
+            features,
+            feature_base: 0,
+            next_central: 0,
+            model: SortformerStreamingState::new(),
+            active_speakers: [false; SORTFORMER_SPEAKER_LANES],
+            covered_samples: 0,
+            finished: false,
+        })
+    }
+
+    fn try_clone(&self) -> FwResult<Self> {
+        let mut cloned = Self::new()?;
+        cloned.frontend = self.frontend.try_clone()?;
+        cloned.features.extend_from_slice(&self.features);
+        cloned.feature_base = self.feature_base;
+        cloned.next_central = self.next_central;
+        cloned.model = try_clone_streaming_state(&self.model)?;
+        cloned.active_speakers = self.active_speakers;
+        cloned.covered_samples = self.covered_samples;
+        cloned.finished = self.finished;
+        Ok(cloned)
+    }
+
+    fn available_central_frames(&self) -> FwResult<usize> {
+        let end = self
+            .feature_base
+            .checked_add((self.features.len() / SORTFORMER_MEL_BINS) as u64)
+            .ok_or_else(|| frontend_error("stream_duration", "feature extent overflows"))?;
+        let remaining = end.checked_sub(self.next_central).ok_or_else(|| {
+            frontend_error(
+                "stream_state",
+                "central feature cursor passed buffered input",
+            )
+        })?;
+        usize::try_from(remaining).map_err(|_| {
+            frontend_error(
+                "stream_state",
+                "buffered feature extent exceeds this platform",
+            )
+        })
+    }
+
+    fn push_features(
+        &mut self,
+        features: &[f32; SORTFORMER_MEL_BINS],
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        infer: &mut StreamingChunkInference<'_>,
+        updates: &mut Vec<SortformerStreamingUpdate>,
+    ) -> FwResult<()> {
+        if self.features.len() >= STREAM_MAX_FEATURE_FRAMES * SORTFORMER_MEL_BINS {
+            return Err(frontend_error(
+                "stream_state",
+                "feature buffer exceeded its fixed bound",
+            ));
+        }
+        self.features.extend_from_slice(features);
+        if self.available_central_frames()?
+            >= STREAM_CENTRAL_FEATURE_FRAMES + STREAM_RIGHT_FEATURE_FRAMES
+        {
+            self.infer_chunk(
+                STREAM_CENTRAL_FEATURE_FRAMES,
+                STREAM_RIGHT_FEATURE_FRAMES,
+                false,
+                checkpoint,
+                infer,
+                updates,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn infer_chunk(
+        &mut self,
+        central: usize,
+        right: usize,
+        final_chunk: bool,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        infer: &mut StreamingChunkInference<'_>,
+        updates: &mut Vec<SortformerStreamingUpdate>,
+    ) -> FwResult<()> {
+        frontend_checkpoint(checkpoint)?;
+        if updates.len() >= STREAM_MAX_UPDATES_PER_CALL {
+            return Err(frontend_error(
+                "stream_state",
+                "a call exceeded its bounded update count",
+            ));
+        }
+        let left = if self.next_central == 0 {
+            0
+        } else {
+            STREAM_LEFT_FEATURE_FRAMES
+        };
+        let frames = left + central + right;
+        validate_sortformer_feature_chunk_geometry(frames, left, right)?;
+        if self.next_central.checked_sub(left as u64) != Some(self.feature_base)
+            || frames * SORTFORMER_MEL_BINS > self.features.len()
+        {
+            return Err(frontend_error(
+                "stream_state",
+                "stream feature context is not contiguous",
+            ));
+        }
+        let probabilities = infer(
+            &mut self.model,
+            &self.features[..frames * SORTFORMER_MEL_BINS],
+            frames,
+            left,
+            right,
+            checkpoint,
+        )?;
+        frontend_checkpoint(checkpoint)?;
+        let rows = central.div_ceil(SORTFORMER_SUBSAMPLING_FACTOR);
+        let update = self.activity_update(&probabilities, rows, final_chunk)?;
+        self.covered_samples = update.end_sample;
+        updates.push(update);
+        self.next_central = self
+            .next_central
+            .checked_add(central as u64)
+            .ok_or_else(|| frontend_error("stream_duration", "central feature count overflows"))?;
+        let retain_from = self
+            .next_central
+            .saturating_sub(STREAM_LEFT_FEATURE_FRAMES as u64);
+        let remove = usize::try_from(retain_from - self.feature_base)
+            .map_err(|_| frontend_error("stream_state", "feature removal exceeds this platform"))?;
+        self.features.drain(..remove * SORTFORMER_MEL_BINS);
+        self.feature_base = retain_from;
+        Ok(())
+    }
+
+    fn activity_update(
+        &mut self,
+        probabilities: &[f32],
+        rows: usize,
+        final_chunk: bool,
+    ) -> FwResult<SortformerStreamingUpdate> {
+        if rows == 0
+            || probabilities.len() != rows * SORTFORMER_SPEAKER_LANES
+            || probabilities
+                .iter()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+        {
+            return Err(reference_error(
+                "stream_probabilities",
+                "invalid streaming probability rows",
+            ));
+        }
+        let first_frame = self.next_central / SORTFORMER_SUBSAMPLING_FACTOR as u64;
+        let start_sample = first_frame
+            .checked_mul(STREAM_MODEL_FRAME_SAMPLES)
+            .ok_or_else(|| frontend_error("stream_duration", "activity start sample overflows"))?;
+        let grid_end = first_frame
+            .checked_add(rows as u64)
+            .and_then(|frame| frame.checked_mul(STREAM_MODEL_FRAME_SAMPLES))
+            .ok_or_else(|| frontend_error("stream_duration", "activity end sample overflows"))?;
+        let end_sample = if final_chunk {
+            self.frontend.samples_seen
+        } else {
+            grid_end
+        };
+        if start_sample != self.covered_samples
+            || end_sample <= start_sample
+            || end_sample > self.frontend.samples_seen
+        {
+            return Err(frontend_error(
+                "stream_state",
+                "activity coverage is not a valid input prefix",
+            ));
+        }
+        // Finite L8 closes an active last turn at (frames * 8 - 1) * 10 ms,
+        // then clamps to the recording's floor-truncated millisecond extent.
+        let active_end = if final_chunk {
+            grid_end
+                .saturating_sub(SORTFORMER_HOP_SAMPLES as u64)
+                .min(self.frontend.samples_seen / 16 * 16)
+        } else {
+            end_sample
+        };
+        let mut turns = Vec::new();
+        turns
+            .try_reserve_exact(rows * SORTFORMER_SPEAKER_LANES)
+            .map_err(|_| frontend_error("stream_allocation", "streaming turn allocation failed"))?;
+        for speaker in 0..SORTFORMER_SPEAKER_LANES {
+            let mut active_start = self.active_speakers[speaker].then_some(start_sample);
+            for (row, values) in probabilities
+                .chunks_exact(SORTFORMER_SPEAKER_LANES)
+                .enumerate()
+            {
+                let sample = start_sample + row as u64 * STREAM_MODEL_FRAME_SAMPLES;
+                if active_start.is_some() && values[speaker] < 0.5 {
+                    let start = active_start.take().expect("active start was checked");
+                    if start < sample.min(end_sample) {
+                        turns.push(SortformerStreamingTurn {
+                            start_sample: start,
+                            end_sample: sample.min(end_sample),
+                            speaker,
+                        });
+                    }
+                } else if active_start.is_none() && values[speaker] > 0.5 {
+                    active_start = Some(sample);
+                }
+            }
+            self.active_speakers[speaker] = active_start.is_some();
+            if let Some(start) = active_start
+                && start < active_end
+            {
+                turns.push(SortformerStreamingTurn {
+                    start_sample: start,
+                    end_sample: active_end,
+                    speaker,
+                });
+            }
+        }
+        turns.sort_by_key(|turn| (turn.start_sample, turn.end_sample, turn.speaker));
+        Ok(SortformerStreamingUpdate {
+            start_sample,
+            end_sample,
+            turns,
+        })
+    }
+}
+
+fn transition_sortformer_stream(
+    state: &mut SortformerOnlineState,
+    frontend: &SortformerFrontend,
+    pcm: Option<SortformerPcm<'_>>,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    infer: &mut StreamingChunkInference<'_>,
+) -> FwResult<Vec<SortformerStreamingUpdate>> {
+    frontend_checkpoint(checkpoint)?;
+    if state.finished {
+        return Err(frontend_error(
+            "stream_finished",
+            "streaming session is already finalized",
+        ));
+    }
+    if let Some(pcm) = pcm {
+        if pcm.sample_rate_hz != SORTFORMER_SAMPLE_RATE_HZ || pcm.channels != SORTFORMER_CHANNELS {
+            return Err(frontend_error(
+                "stream_pcm",
+                "streaming PCM must be mono 16 kHz",
+            ));
+        }
+        if pcm.samples.len() > SORTFORMER_STREAM_MAX_PUSH_SAMPLES {
+            return Err(frontend_error(
+                "stream_push_limit",
+                "split PCM pushes larger than 30 seconds",
+            ));
+        }
+        for samples in pcm.samples.chunks(4096) {
+            frontend_checkpoint(checkpoint)?;
+            if samples
+                .iter()
+                .any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
+            {
+                return Err(frontend_error(
+                    "pcm_value",
+                    "frontend PCM must be finite and within [-1, 1]",
+                ));
+            }
+        }
+        if pcm.samples.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+    let mut candidate = state.try_clone()?;
+    let mut updates = Vec::new();
+    updates
+        .try_reserve_exact(STREAM_MAX_UPDATES_PER_CALL)
+        .map_err(|_| frontend_error("stream_allocation", "streaming update allocation failed"))?;
+    if let Some(pcm) = pcm {
+        for samples in pcm.samples.chunks(4096) {
+            frontend_checkpoint(checkpoint)?;
+            for &sample in samples {
+                candidate.frontend.push_sample(sample)?;
+                if candidate.frontend.frame_ready(false)? {
+                    frontend_checkpoint(checkpoint)?;
+                    let features = candidate.frontend.next_features(frontend)?;
+                    candidate.push_features(&features, checkpoint, infer, &mut updates)?;
+                }
+            }
+        }
+    } else {
+        while candidate.frontend.frame_ready(true)? {
+            frontend_checkpoint(checkpoint)?;
+            let features = candidate.frontend.next_features(frontend)?;
+            candidate.push_features(&features, checkpoint, infer, &mut updates)?;
+        }
+        loop {
+            let remaining = candidate.available_central_frames()?;
+            if remaining == 0 {
+                break;
+            }
+            let central = remaining.min(STREAM_CENTRAL_FEATURE_FRAMES);
+            let right = (remaining - central).min(STREAM_RIGHT_FEATURE_FRAMES);
+            candidate.infer_chunk(
+                central,
+                right,
+                central == remaining,
+                checkpoint,
+                infer,
+                &mut updates,
+            )?;
+        }
+        if candidate.covered_samples < candidate.frontend.samples_seen {
+            // A sub-hop-only recording has no graph rows. Its coverage is
+            // finalized without inventing speaker observations.
+            if updates.len() >= STREAM_MAX_UPDATES_PER_CALL {
+                return Err(frontend_error(
+                    "stream_state",
+                    "tail exceeded bounded update count",
+                ));
+            }
+            updates.push(SortformerStreamingUpdate {
+                start_sample: candidate.covered_samples,
+                end_sample: candidate.frontend.samples_seen,
+                turns: Vec::new(),
+            });
+            candidate.covered_samples = candidate.frontend.samples_seen;
+        }
+        candidate.finished = true;
+    }
+    frontend_checkpoint(checkpoint)?;
+    *state = candidate;
+    Ok(updates)
 }
 
 /// Apply the frozen inclusive 0.5 L7 activity threshold.
