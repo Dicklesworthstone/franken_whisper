@@ -735,7 +735,7 @@ pub fn run(
     // `--threads` bounds the model load and the decode alike
     // (bd-threads-flag-unbounded-f4pq).
     native_engine::with_compute_threads(super::request_compute_threads(request), || {
-        run_in_compute_pool(request, normalized_wav, work_dir, timeout, token)
+        run_in_compute_pool(request, normalized_wav, work_dir, timeout, token, None)
     })?
 }
 
@@ -745,6 +745,7 @@ fn run_in_compute_pool(
     _work_dir: &Path,
     _timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
+    on_segment: Option<&(dyn Fn(TranscriptionSegment) + Sync)>,
 ) -> FwResult<TranscriptionResult> {
     let t_backend = std::time::Instant::now();
     if let Some(tok) = token {
@@ -829,7 +830,31 @@ fn run_in_compute_pool(
     let want_dtw = request_needs_dtw(request);
 
     let params = decode_params(request, want_dtw, &spec);
-    let mut output = model.transcribe(&samples, &params, &checkpoint)?;
+    let stream = on_segment.map(|callback| {
+        Mutex::new(NativeStreamProjector::new(
+            request,
+            token,
+            callback,
+            window_offset_ms as f64 / 1000.0,
+        ))
+    });
+    let window_hook = |segments: &[TranscriptionSegment], timings: Option<&[Vec<WordTiming>]>| {
+        stream
+            .as_ref()
+            .expect("window hook requires a stream")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_window(segments, timings)
+    };
+    let mut output = decode::transcribe_samples_with_window_hook(
+        model.loaded(),
+        &samples,
+        &params,
+        &checkpoint,
+        stream
+            .as_ref()
+            .map(|_| &window_hook as decode::WindowHook<'_>),
+    )?;
 
     // Shift every emitted timestamp back into the source-file timebase so a
     // windowed run stays aligned with diarization, VAD, and alignment stages
@@ -865,6 +890,19 @@ fn run_in_compute_pool(
     );
     tag_audio_window(&mut raw_output, audio_window, false);
     projected.annotate_raw_output(&mut raw_output);
+    if let Some(stream) = stream {
+        let emitted = stream
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish()?;
+        if emitted != projected.segments.len() {
+            return Err(FwError::ContractViolation(format!(
+                "native streaming emitted {emitted} segments but finalized {}",
+                projected.segments.len()
+            )));
+        }
+        raw_output["streaming_emitted_segments"] = json!(emitted);
+    }
 
     Ok(TranscriptionResult {
         backend: BackendKind::WhisperCpp,
@@ -889,44 +927,242 @@ fn native_acoustic_diarization_requested(request: &TranscribeRequest) -> bool {
 
 /// Streaming entry point.
 ///
-/// The native decoder ([`decode::transcribe_samples`]) is batch-only, so this
-/// runs the full [`run`] pathway and then replays the resulting segments
-/// through `on_segment` in order. True window-level streaming (emitting each
-/// 30 s window as it completes) lands with a follow-up; the previous mock was
-/// not truly streaming either. The cancellation token is honored between
-/// emitted segments.
+/// Emit each completed decoder window while inference is still running,
+/// using the same DTW projection and subtitle grouping as [`run`]. A subtitle
+/// group that can grow across a window boundary is retained until it closes.
+/// Cache hits deliver their finalized output once through the same path.
+/// The callback runs on the native compute thread, and cancellation is
+/// checked before and after each delivery.
 ///
 /// # Errors
 ///
 /// Same as [`run`]; additionally aborts (before emitting all segments) if the
-/// cancellation token expires mid-replay.
+/// cancellation token expires during delivery. Segments already delivered
+/// remain provisional if the request subsequently fails.
 pub fn run_streaming(
     request: &TranscribeRequest,
     normalized_wav: &Path,
     work_dir: &Path,
     timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
-    on_segment: &dyn Fn(TranscriptionSegment),
+    on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
-    let mut result = run(request, normalized_wav, work_dir, timeout, token)?;
-
-    for segment in &result.segments {
-        if let Some(tok) = token {
-            tok.checkpoint()?;
-        }
-        on_segment(segment.clone());
+    let mut result =
+        native_engine::with_compute_threads(super::request_compute_threads(request), || {
+            run_in_compute_pool(
+                request,
+                normalized_wav,
+                work_dir,
+                timeout,
+                token,
+                Some(on_segment),
+            )
+        })??;
+    // Silence and language-only results return before constructing a decoder.
+    if result
+        .raw_output
+        .get("streaming_emitted_segments")
+        .is_none()
+    {
+        result.raw_output["streaming_emitted_segments"] = json!(0);
     }
-
-    // Record the emitted-segment count for parity with the prior schema, while
-    // keeping the honest "real-inference" framing.
-    if let Value::Object(map) = &mut result.raw_output {
-        map.insert(
-            "streaming_emitted_segments".to_owned(),
-            json!(result.segments.len()),
-        );
-    }
-
     Ok(result)
+}
+
+/// Incremental counterpart of `project_native_segments`. Only the unfinished
+/// subtitle group and the previous parent boundary survive a normal window.
+/// Before the first usable DTW observation we retain the input: the final
+/// projection deliberately chooses its interpolation fallback only when the
+/// entire decode has no DTW observations.
+struct NativeStreamProjector<'a> {
+    request: &'a TranscribeRequest,
+    token: Option<&'a crate::orchestrator::CancellationToken>,
+    on_segment: &'a (dyn Fn(TranscriptionSegment) + Sync),
+    offset_sec: f64,
+    pending_segments: Vec<TranscriptionSegment>,
+    pending_timings: Vec<Vec<WordTiming>>,
+    previous_parent: Option<TranscriptionSegment>,
+    has_dtw: bool,
+    grouper: Option<WordSegmentGrouper>,
+    previous_timed_end: Option<f64>,
+    emitted: usize,
+}
+
+impl<'a> NativeStreamProjector<'a> {
+    fn new(
+        request: &'a TranscribeRequest,
+        token: Option<&'a crate::orchestrator::CancellationToken>,
+        on_segment: &'a (dyn Fn(TranscriptionSegment) + Sync),
+        offset_sec: f64,
+    ) -> Self {
+        let grouper = match request_word_timestamp_mode(request) {
+            WordTimestampMode::MaxLen(limit) if limit > 1 => Some(WordSegmentGrouper::new(limit)),
+            _ => None,
+        };
+        Self {
+            request,
+            token,
+            on_segment,
+            offset_sec,
+            pending_segments: Vec::new(),
+            pending_timings: Vec::new(),
+            previous_parent: None,
+            has_dtw: false,
+            grouper,
+            previous_timed_end: None,
+            emitted: 0,
+        }
+    }
+
+    fn checkpoint(&self) -> FwResult<()> {
+        self.token
+            .map_or(Ok(()), crate::orchestrator::CancellationToken::checkpoint)
+    }
+
+    fn push_window(
+        &mut self,
+        segments: &[TranscriptionSegment],
+        timings: Option<&[Vec<WordTiming>]>,
+    ) -> FwResult<()> {
+        self.checkpoint()?;
+        if timings.is_some_and(|values| values.len() > segments.len()) {
+            return Err(FwError::ContractViolation(
+                "native streaming received extra DTW timing vectors".to_owned(),
+            ));
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            self.checkpoint()?;
+            let mut segment = segment.clone();
+            if self.offset_sec > 0.0 {
+                if let Some(start) = segment.start_sec.as_mut() {
+                    *start += self.offset_sec;
+                }
+                if let Some(end) = segment.end_sec.as_mut() {
+                    *end += self.offset_sec;
+                }
+            }
+            let mut words = timings
+                .and_then(|values| values.get(index))
+                .cloned()
+                .unwrap_or_default();
+            if self.offset_sec > 0.0 {
+                for word in &mut words {
+                    word.start_sec += self.offset_sec;
+                    word.end_sec += self.offset_sec;
+                }
+            }
+            self.has_dtw |= !words.is_empty();
+            self.pending_segments.push(segment);
+            self.pending_timings.push(words);
+        }
+
+        if self.has_dtw {
+            self.project_dtw_window()?;
+        } else if !request_needs_dtw(self.request) {
+            self.project_fallback()?;
+        }
+        Ok(())
+    }
+
+    fn project_dtw_window(&mut self) -> FwResult<()> {
+        if self.pending_segments.is_empty() {
+            return Ok(());
+        }
+        // Reuse the canonical normalizer for the cross-window adjacency check.
+        // The previous parent is context only and is never delivered again.
+        let skip_parent = usize::from(self.previous_parent.is_some());
+        let mut parents = Vec::with_capacity(self.pending_segments.len() + skip_parent);
+        let mut timings = Vec::with_capacity(self.pending_timings.len() + skip_parent);
+        if let Some(previous) = self.previous_parent.take() {
+            parents.push(previous);
+            timings.push(Vec::new());
+        }
+        parents.append(&mut self.pending_segments);
+        timings.append(&mut self.pending_timings);
+        let normalized = normalize_dtw_projection_units(&parents, &timings, || self.checkpoint())?;
+        self.previous_parent = parents.last().cloned();
+        for (mut word, source) in normalized
+            .segments
+            .into_iter()
+            .zip(normalized.unit_source_segments)
+        {
+            if source < skip_parent {
+                continue;
+            }
+            word.speaker.clone_from(&parents[source].speaker);
+            self.push_projected(word)?;
+        }
+        Ok(())
+    }
+
+    fn project_fallback(&mut self) -> FwResult<()> {
+        let parents = std::mem::take(&mut self.pending_segments);
+        self.pending_timings.clear();
+        let segments = if request_word_timestamp_mode(self.request) == WordTimestampMode::None
+            && !self.request.backend_params.split_on_word
+        {
+            parents
+        } else {
+            explode_segments_to_words(&parents, self.token)?
+        };
+        for segment in segments {
+            self.push_projected(segment)?;
+        }
+        Ok(())
+    }
+
+    fn push_projected(&mut self, segment: TranscriptionSegment) -> FwResult<()> {
+        self.checkpoint()?;
+        let ready = match self.grouper.as_mut() {
+            Some(grouper) => grouper.push(&segment),
+            None => Some(segment),
+        };
+        if let Some(segment) = ready {
+            self.emit(segment)?;
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, segment: TranscriptionSegment) -> FwResult<()> {
+        let finalized = finalize_segments(
+            std::slice::from_ref(&segment),
+            self.request.backend_params.no_timestamps,
+            self.token,
+        )?;
+        // Use the same conformance policy as final pipeline acceptance. The
+        // zero-duration boundary carries the last known end through untimed
+        // segments without retaining the whole delivered transcript.
+        let validation = [
+            TranscriptionSegment {
+                start_sec: self.previous_timed_end,
+                end_sec: self.previous_timed_end,
+                text: String::new(),
+                speaker: None,
+                confidence: None,
+            },
+            finalized.into_iter().next().expect("one input segment"),
+        ];
+        crate::conformance::validate_segment_invariants(&validation)
+            .map_err(|error| FwError::ContractViolation(error.to_string()))?;
+        let [_, segment] = validation;
+        let end = segment.end_sec;
+        self.checkpoint()?;
+        (self.on_segment)(segment);
+        if end.is_some() {
+            self.previous_timed_end = end;
+        }
+        self.emitted += 1;
+        self.checkpoint()
+    }
+
+    fn finish(mut self) -> FwResult<usize> {
+        self.checkpoint()?;
+        self.project_fallback()?;
+        if let Some(segment) = self.grouper.as_mut().and_then(WordSegmentGrouper::finish) {
+            self.emit(segment)?;
+        }
+        Ok(self.emitted)
+    }
 }
 
 /// Build the final [`TranscriptionSegment`] list from the engine's real
@@ -1067,101 +1303,104 @@ fn group_word_segments_by_len(
     max_len: u32,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<Vec<TranscriptionSegment>> {
-    let limit = max_len as usize;
     let mut grouped = Vec::new();
-    let mut current_text = String::new();
-    let mut current_start: Option<f64> = None;
-    let mut current_end: Option<f64> = None;
-    let mut current_speaker: Option<String> = None;
-    let mut confidence_sum = 0.0;
-    let mut confidence_count = 0u64;
-
-    let flush = |grouped: &mut Vec<TranscriptionSegment>,
-                 text: &mut String,
-                 start: &mut Option<f64>,
-                 end: &mut Option<f64>,
-                 speaker: &mut Option<String>,
-                 conf_sum: &mut f64,
-                 conf_count: &mut u64| {
-        if text.is_empty() {
-            return;
-        }
-        let confidence = if *conf_count > 0 {
-            Some(*conf_sum / *conf_count as f64)
-        } else {
-            None
-        };
-        grouped.push(TranscriptionSegment {
-            start_sec: *start,
-            end_sec: *end,
-            text: std::mem::take(text),
-            speaker: speaker.take(),
-            confidence,
-        });
-        *start = None;
-        *end = None;
-        *conf_sum = 0.0;
-        *conf_count = 0;
-    };
-
+    let mut grouper = WordSegmentGrouper::new(max_len);
     for segment in segments {
         if let Some(tok) = token {
             tok.checkpoint()?;
         }
+        if let Some(group) = grouper.push(segment) {
+            grouped.push(group);
+        }
+    }
+    if let Some(group) = grouper.finish() {
+        grouped.push(group);
+    }
+    Ok(grouped)
+}
+
+/// The same accumulation order serves batch projection and incremental
+/// delivery, so subtitle boundaries and confidence bits cannot drift between
+/// the two routes. Only the group still able to accept another word is held.
+struct WordSegmentGrouper {
+    limit: usize,
+    text: String,
+    start: Option<f64>,
+    end: Option<f64>,
+    speaker: Option<String>,
+    confidence_sum: f64,
+    confidence_count: u64,
+}
+
+impl WordSegmentGrouper {
+    fn new(max_len: u32) -> Self {
+        Self {
+            limit: max_len as usize,
+            text: String::new(),
+            start: None,
+            end: None,
+            speaker: None,
+            confidence_sum: 0.0,
+            confidence_count: 0,
+        }
+    }
+
+    fn push(&mut self, segment: &TranscriptionSegment) -> Option<TranscriptionSegment> {
         let word = segment.text.trim();
         if word.is_empty() {
-            continue;
+            return None;
         }
-
         let word_len = word.chars().count();
-        let extra_len = if current_text.is_empty() {
+        let extra_len = if self.text.is_empty() {
             word_len
         } else {
             1 + word_len
         };
-
-        if !current_text.is_empty()
-            && (current_text.chars().count() + extra_len > limit
-                || current_speaker != segment.speaker)
+        let ready = if !self.text.is_empty()
+            && (self.text.chars().count() + extra_len > self.limit
+                || self.speaker != segment.speaker)
         {
-            flush(
-                &mut grouped,
-                &mut current_text,
-                &mut current_start,
-                &mut current_end,
-                &mut current_speaker,
-                &mut confidence_sum,
-                &mut confidence_count,
-            );
-        }
-
-        if current_text.is_empty() {
-            current_start = segment.start_sec;
-            current_speaker.clone_from(&segment.speaker);
+            self.finish()
         } else {
-            current_text.push(' ');
+            None
+        };
+        if self.text.is_empty() {
+            self.start = segment.start_sec;
+            self.speaker.clone_from(&segment.speaker);
+        } else {
+            self.text.push(' ');
         }
-        current_text.push_str(word);
-        current_end = segment.end_sec;
+        self.text.push_str(word);
+        self.end = segment.end_sec;
         if let Some(conf) = segment.confidence
             && conf.is_finite()
         {
-            confidence_sum += conf;
-            confidence_count += 1;
+            self.confidence_sum += conf;
+            self.confidence_count += 1;
         }
+        ready
     }
 
-    flush(
-        &mut grouped,
-        &mut current_text,
-        &mut current_start,
-        &mut current_end,
-        &mut current_speaker,
-        &mut confidence_sum,
-        &mut confidence_count,
-    );
-
-    Ok(grouped)
+    fn finish(&mut self) -> Option<TranscriptionSegment> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let confidence = if self.confidence_count > 0 {
+            Some(self.confidence_sum / self.confidence_count as f64)
+        } else {
+            None
+        };
+        let segment = TranscriptionSegment {
+            start_sec: self.start.take(),
+            end_sec: self.end.take(),
+            text: std::mem::take(&mut self.text),
+            speaker: self.speaker.take(),
+            confidence,
+        };
+        self.confidence_sum = 0.0;
+        self.confidence_count = 0;
+        Some(segment)
+    }
 }
 
 /// Apply the final segment-shaping policy: trim text, clear timestamps under
@@ -1680,6 +1919,278 @@ mod tests {
             speaker: None,
             confidence: Some(0.9),
         }
+    }
+
+    #[test]
+    fn native_streaming_plain_windows_deliver_before_finish_with_source_offsets() {
+        let request = native_request();
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = NativeStreamProjector::new(&request, None, &callback, 12.5);
+        stream
+            .push_window(&[seg(0.0, 1.0, " first ")], None)
+            .unwrap();
+        assert_eq!(emitted.lock().unwrap().len(), 1, "first window is live");
+        stream
+            .push_window(&[seg(1.0, 2.0, "second")], None)
+            .unwrap();
+        assert_eq!(emitted.lock().unwrap().len(), 2, "no completion replay");
+        assert_eq!(stream.finish().unwrap(), 2);
+        let emitted = emitted.lock().unwrap();
+        assert_eq!(emitted[0].text, "first");
+        assert_eq!(emitted[0].start_sec, Some(12.5));
+        assert_eq!(emitted[1].end_sec, Some(14.5));
+    }
+
+    #[test]
+    fn native_streaming_dtw_subtitles_keep_cross_window_tail() {
+        let mut request = native_request();
+        request.backend_params.word_timestamps = Some(WordTimestampParams {
+            max_len: Some(8),
+            ..WordTimestampParams::default()
+        });
+        let parents = vec![seg(0.0, 2.0, "alpha beta"), seg(2.0, 4.0, "g ccc")];
+        let timings = vec![
+            vec![
+                WordTiming {
+                    text: "alpha".into(),
+                    start_sec: 0.2,
+                    end_sec: 0.7,
+                },
+                WordTiming {
+                    text: "beta".into(),
+                    start_sec: 0.7,
+                    end_sec: 1.9,
+                },
+            ],
+            vec![
+                WordTiming {
+                    text: "g".into(),
+                    start_sec: 2.1,
+                    end_sec: 2.2,
+                },
+                WordTiming {
+                    text: "ccc".into(),
+                    start_sec: 2.3,
+                    end_sec: 3.8,
+                },
+            ],
+        ];
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = NativeStreamProjector::new(&request, None, &callback, 10.0);
+        stream
+            .push_window(&parents[..1], Some(&timings[..1]))
+            .unwrap();
+        assert_eq!(emitted.lock().unwrap()[0].text, "alpha");
+        assert_eq!(emitted.lock().unwrap().len(), 1, "beta may still grow");
+        stream
+            .push_window(&parents[1..], Some(&timings[1..]))
+            .unwrap();
+        assert_eq!(emitted.lock().unwrap()[1].text, "beta g");
+        assert_eq!(stream.finish().unwrap(), 3);
+
+        let mut source = decode::DecodeOutput {
+            segments: parents,
+            language: None,
+            windows: Vec::new(),
+            dropped_windows: Vec::new(),
+            work: decode::DecodeWorkStats::default(),
+            word_timings: Some(timings),
+        };
+        shift_decode_output(&mut source, 10.0);
+        let batch = project_native_segments(
+            &request,
+            &source.segments,
+            source.word_timings.as_deref(),
+            None,
+        )
+        .unwrap();
+        let emitted = emitted.lock().unwrap();
+        assert_eq!(
+            serde_json::to_value(&*emitted).unwrap(),
+            serde_json::to_value(batch.segments).unwrap()
+        );
+        assert_eq!(
+            emitted[0].start_sec,
+            Some(10.2),
+            "use DTW, not interpolation"
+        );
+        assert_eq!(emitted[1].end_sec, Some(12.2));
+    }
+
+    #[test]
+    fn native_streaming_delayed_dtw_matches_whole_result_projection() {
+        let mut request = native_request();
+        request.diarize = true;
+        let parents = vec![seg(0.0, 2.0, "one two"), seg(2.0, 4.0, "three")];
+        for second_timings in [
+            Vec::new(),
+            vec![WordTiming {
+                text: "three".into(),
+                start_sec: 2.25,
+                end_sec: 3.5,
+            }],
+        ] {
+            let timings = vec![Vec::new(), second_timings];
+            let emitted = Mutex::new(Vec::new());
+            let callback = |segment| emitted.lock().unwrap().push(segment);
+            let mut stream = NativeStreamProjector::new(&request, None, &callback, 0.0);
+            stream
+                .push_window(&parents[..1], Some(&timings[..1]))
+                .unwrap();
+            assert!(
+                emitted.lock().unwrap().is_empty(),
+                "DTW mode is not known yet"
+            );
+            stream
+                .push_window(&parents[1..], Some(&timings[1..]))
+                .unwrap();
+            if !timings[1].is_empty() {
+                assert_eq!(
+                    emitted.lock().unwrap().len(),
+                    3,
+                    "release buffered words as soon as DTW exists"
+                );
+            }
+            stream.finish().unwrap();
+            let batch = project_native_segments(&request, &parents, Some(&timings), None).unwrap();
+            assert_eq!(
+                serde_json::to_value(&*emitted.lock().unwrap()).unwrap(),
+                serde_json::to_value(batch.segments).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn native_streaming_untimed_unicode_subtitles_match_batch() {
+        let mut request = native_request();
+        request.backend_params.no_timestamps = true;
+        request.backend_params.word_timestamps = Some(WordTimestampParams {
+            max_len: Some(6),
+            ..WordTimestampParams::default()
+        });
+        let mut parents = vec![seg(0.0, 2.0, "été ü"), seg(2.0, 4.0, "猫 fin")];
+        parents[0].confidence = Some(0.1);
+        parents[1].confidence = Some(0.3);
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = NativeStreamProjector::new(&request, None, &callback, 2.0);
+        for parent in &parents {
+            stream
+                .push_window(std::slice::from_ref(parent), None)
+                .unwrap();
+        }
+        assert!(
+            !emitted.lock().unwrap().is_empty(),
+            "closed group is streamed"
+        );
+        stream.finish().unwrap();
+        let batch = project_native_segments(&request, &parents, None, None).unwrap();
+        let emitted = emitted.lock().unwrap();
+        assert_eq!(
+            serde_json::to_value(&*emitted).unwrap(),
+            serde_json::to_value(batch.segments).unwrap()
+        );
+        assert!(
+            emitted
+                .iter()
+                .all(|s| s.start_sec.is_none() && s.end_sec.is_none())
+        );
+        assert_eq!(
+            emitted.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["été ü", "猫 fin"]
+        );
+    }
+
+    #[test]
+    fn native_streaming_rejects_overlap_across_window_boundaries() {
+        let mut request = native_request();
+        request.backend_params.word_timestamps = Some(WordTimestampParams {
+            enabled: true,
+            ..WordTimestampParams::default()
+        });
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = NativeStreamProjector::new(&request, None, &callback, 0.0);
+        stream
+            .push_window(
+                &[seg(0.0, 2.0, "first")],
+                Some(&[vec![WordTiming {
+                    text: "first".into(),
+                    start_sec: 0.1,
+                    end_sec: 1.9,
+                }]]),
+            )
+            .unwrap();
+        let error = stream
+            .push_window(
+                &[seg(1.5, 3.0, "overlap")],
+                Some(&[vec![WordTiming {
+                    text: "overlap".into(),
+                    start_sec: 1.5,
+                    end_sec: 2.8,
+                }]]),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("overlap"));
+        assert_eq!(
+            emitted.lock().unwrap().len(),
+            1,
+            "invalid window must never leak"
+        );
+    }
+
+    #[test]
+    fn native_streaming_plain_overlap_is_rejected_after_untimed_preview() {
+        let request = native_request();
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = NativeStreamProjector::new(&request, None, &callback, 0.0);
+        stream.push_window(&[seg(0.0, 2.0, "first")], None).unwrap();
+        let mut untimed = seg(0.0, 1.0, "untimed");
+        untimed.start_sec = None;
+        untimed.end_sec = None;
+        stream.push_window(&[untimed], None).unwrap();
+        let error = stream
+            .push_window(&[seg(1.5, 3.0, "overlap")], None)
+            .unwrap_err();
+        assert!(matches!(error, FwError::ContractViolation(_)));
+        let emitted = emitted.lock().unwrap();
+        assert_eq!(emitted.len(), 2, "invalid preview must never escape");
+        assert_eq!(emitted[1].text, "untimed");
+    }
+
+    #[test]
+    fn native_streaming_plain_malformed_timestamps_fail_before_delivery() {
+        let request = native_request();
+        for invalid in [
+            seg(2.0, 1.0, "reversed"),
+            seg(-1.0, 1.0, "negative"),
+            seg(f64::NAN, 1.0, "nonfinite start"),
+            seg(0.0, f64::INFINITY, "nonfinite end"),
+        ] {
+            let emitted = Mutex::new(Vec::new());
+            let callback = |segment| emitted.lock().unwrap().push(segment);
+            let mut stream = NativeStreamProjector::new(&request, None, &callback, 0.0);
+            let error = stream.push_window(&[invalid], None).unwrap_err();
+            assert!(matches!(error, FwError::ContractViolation(_)));
+            assert!(emitted.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn native_streaming_cancellation_precedes_delivery() {
+        let request = native_request();
+        let token = CancellationToken::already_expired();
+        let emitted = Mutex::new(Vec::new());
+        let callback = |segment| emitted.lock().unwrap().push(segment);
+        let mut stream = NativeStreamProjector::new(&request, Some(&token), &callback, 0.0);
+        assert!(matches!(
+            stream.push_window(&[seg(0.0, 1.0, "late")], None),
+            Err(FwError::Cancelled(_))
+        ));
+        assert!(emitted.lock().unwrap().is_empty());
     }
 
     fn write_pcm16_mono_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
@@ -3439,7 +3950,7 @@ mod tests {
     }
 
     #[test]
-    fn gated_e2e_streaming_replays_all_segments() {
+    fn gated_e2e_streaming_delivers_all_segments_once() {
         if !tiny_en_available() {
             eprintln!("SKIP gated_e2e_streaming: tiny.en model missing");
             return;
@@ -3462,6 +3973,10 @@ mod tests {
 
         let emitted = emitted.lock().expect("lock");
         assert_eq!(emitted.len(), result.segments.len());
+        assert_eq!(
+            serde_json::to_value(&*emitted).unwrap(),
+            serde_json::to_value(&result.segments).unwrap()
+        );
         assert_eq!(
             result.raw_output["streaming_emitted_segments"].as_u64(),
             Some(result.segments.len() as u64)
