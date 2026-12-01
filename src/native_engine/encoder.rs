@@ -2800,7 +2800,7 @@ fn enc_resid_par_enabled() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::native_engine::{find_model_file, mel};
 
@@ -2968,7 +2968,7 @@ mod tests {
     /// positional embedding sized for `pe_ctx` rows. Weights are small-scale
     /// random so the forward pass stays numerically tame (no overflow) yet
     /// genuinely depends on every input.
-    fn synthetic_weights(pe_ctx: usize) -> EncoderWeights {
+    pub(in crate::native_engine) fn synthetic_weights(pe_ctx: usize) -> EncoderWeights {
         let mut rng = Lcg::new(0xE0C0_DE01);
         let n_mels = 4;
         let n_state = 8;

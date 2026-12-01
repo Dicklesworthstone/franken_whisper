@@ -341,6 +341,20 @@ request error. Control and timestamp tokens keep their structural roles.
 `--word-threshold` is reported as an unsupported native option. The CLI rejects non-finite thresholds, a negative
 `--temperature`, a `--temperature-increment` outside [0, 1], and `--best-of 0`.
 
+### 6.5 Cancellation of parallel inference
+
+Beam-search survivors and speculative next-window encodes share the caller's
+cancellation checkpoint. CPU transformer layer boundaries remain cancellable
+in these paths, including when work runs on the compute pool. A failed
+prefetch delivers its typed error and stops before accepting another window;
+the decode loop propagates that error instead of retrying it inline. Scoped
+workers finish before the transcription call returns.
+
+Individual compute kernels and already-submitted GPU work still complete
+before their next checkpoint. Model-free tests exercise cancellation inside
+the real synthetic encoder and decoder layer stacks, and compare successful
+prefetched output bit-for-bit with the inline encoder.
+
 ## 7. Implementation Guidance
 
 ### 7.1 File Organization

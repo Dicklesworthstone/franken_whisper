@@ -2419,7 +2419,7 @@ fn add_into(dst: &mut Mat, src: &Mat) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::native_engine::find_model_file;
     use crate::native_engine::ggml::GgmlModel;
@@ -2457,7 +2457,7 @@ mod tests {
     const N_CTX: usize = 32;
 
     /// Build a small but structurally complete [`DecoderWeights`] in memory.
-    fn synthetic_weights(seed: u64) -> DecoderWeights {
+    pub(in crate::native_engine) fn synthetic_weights(seed: u64) -> DecoderWeights {
         let mut rng = Lcg::new(seed);
         let lin = |rng: &mut Lcg, out: usize, inp: usize, bias: bool| {
             // Store pre-transposed [in, out] directly (the f32 arm).

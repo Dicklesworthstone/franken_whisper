@@ -1602,7 +1602,7 @@ fn select_beam_result(
 /// last decode" analog).
 #[allow(clippy::too_many_arguments)]
 fn beam_decode_window(
-    m: &LoadedModel,
+    weights: &DecoderWeights,
     st: &DecoderState,
     prefill_logits: Vec<f32>,
     tk: &Tokenizer,
@@ -1615,7 +1615,7 @@ fn beam_decode_window(
     user_max_tokens: Option<usize>,
     beam: usize,
     has_prior_segments: bool,
-    checkpoint: &dyn Fn() -> FwResult<()>,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<WindowDecode> {
     let mut active: Vec<BeamHyp> = vec![BeamHyp {
         state: st.clone(),
@@ -1806,16 +1806,15 @@ fn beam_decode_window(
         //
         // BYTE-EXACT BY CONSTRUCTION: the hypotheses are independent given their
         // states, results are reassembled in the original order, and no arithmetic
-        // is reordered. `checkpoint` is not `Sync` so the inner probe is a no-op
-        // here; cancellation is still checked once per decode step at the top of
-        // the loop, i.e. granularity drops from per-layer to per-step.
+        // is reordered. The caller's shared checkpoint reaches every hypothesis's
+        // layer boundaries, just as it does on the greedy path. Replacing it with
+        // a no-op would make cancellation wait for a complete beam forward.
         let toks: Vec<i32> = expands.iter().map(|e| e.tok).collect();
         let hiddens: Vec<FwResult<super::Mat>> = states
             .par_iter_mut()
             .zip(toks.par_iter())
             .map(|(state, &tok)| {
-                let noop = || -> FwResult<()> { Ok(()) };
-                decoder::forward_step_hidden(&m.decoder, state, &[tok], &noop).map(|(x, _)| x)
+                decoder::forward_step_hidden(weights, state, &[tok], checkpoint).map(|(x, _)| x)
             })
             .collect();
 
@@ -1841,8 +1840,8 @@ fn beam_decode_window(
         // Byte-identical to per-hypothesis `logits_last` (the `logits_all` test
         // pins that), so the beam's decisions are unchanged.
         if !next_active.is_empty() {
-            let hidden = super::Mat::from_vec(next_active.len(), m.decoder.n_state(), hidden_rows);
-            let all_logits = decoder::logits_all(&m.decoder, &hidden)?;
+            let hidden = super::Mat::from_vec(next_active.len(), weights.n_state(), hidden_rows);
+            let all_logits = decoder::logits_all(weights, &hidden)?;
             let n_vocab = all_logits.len() / next_active.len();
             for (h, hyp) in next_active.iter_mut().enumerate() {
                 hyp.next_logits = all_logits[h * n_vocab..(h + 1) * n_vocab].to_vec();
@@ -2444,6 +2443,37 @@ fn pipeline_windows_enabled() -> bool {
     })
 }
 
+/// Serve speculative encoder requests with the same cancellation policy as
+/// foreground inference. A failed encode is delivered to the consumer as an
+/// error, then terminates this worker; it is never replaced by a successful
+/// inline retry. The scoped owner closes `requests` when decoding exits.
+fn prefetch_encoder_windows(
+    weights: &EncoderWeights,
+    full_mel: &super::Mel,
+    n_threads: usize,
+    pool: Option<&rayon::ThreadPool>,
+    requests: std::sync::mpsc::Receiver<(usize, usize)>,
+    results: std::sync::mpsc::Sender<FwResult<(super::Mat, encoder::EncoderExecution)>>,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) {
+    while let Ok((offset, frames)) = requests.recv() {
+        let encode = || {
+            checkpoint()?;
+            encoder::forward_from_full_mel_window(
+                weights, full_mel, offset, frames, n_threads, checkpoint,
+            )
+        };
+        let result = match pool {
+            Some(pool) => pool.install(encode),
+            None => encode(),
+        };
+        let failed = result.is_err();
+        if results.send(result).is_err() || failed {
+            break;
+        }
+    }
+}
+
 /// Decode independent no-context windows concurrently on hosts whose Rayon
 /// pool already spans every physical core. The ordinary loop carries prompt
 /// state and therefore has to remain serial; with `max_context=0`, explicit
@@ -2885,13 +2915,8 @@ fn decode_independent_no_timestamp_window(
         // sequential path calls, seeded from this window's own `st` / prefill
         // logits, so a lane's result cannot depend on any other lane — the
         // window stays independent and the transcript is unchanged by lane count.
-        //
-        // `checkpoint` is `&(dyn Fn + Sync)` while the beam entry point takes
-        // `&dyn Fn`; trait-object-to-trait-object unsizing does not coerce, so
-        // re-wrap rather than cast.
-        let cp = || checkpoint();
         let (decoded, plogs, _has_ts, seek_delta_cs, result_len) = beam_decode_window(
-            m,
+            &m.decoder,
             &st,
             prefill_logits,
             tk,
@@ -2904,7 +2929,7 @@ fn decode_independent_no_timestamp_window(
             user_max_tokens,
             beam,
             false,
-            &cp,
+            checkpoint,
         )?;
         (decoded, plogs, seek_delta_cs, result_len)
     } else {
@@ -3599,28 +3624,15 @@ fn transcribe_samples_uncached(
             let enc_w = &m.encoder;
             let mel_ref = &full_mel;
             Some(scope.spawn(move || {
-                // Speculative prefetch: use a no-op checkpoint (cancellation of the
-                // MAIN decode still gates progress; a wasted prefetch is harmless).
-                let noop = || Ok(());
-                while let Ok((off, mf)) = req_rx.recv() {
-                    let encode = || {
-                        encoder::forward_from_full_mel_window(
-                            enc_w,
-                            mel_ref,
-                            off,
-                            mf,
-                            enc_n_threads,
-                            &noop,
-                        )
-                    };
-                    let r = match &enc_pool {
-                        Some(pool) => pool.install(encode),
-                        None => encode(),
-                    };
-                    if res_tx.send(r).is_err() {
-                        break;
-                    }
-                }
+                prefetch_encoder_windows(
+                    enc_w,
+                    mel_ref,
+                    enc_n_threads,
+                    enc_pool.as_deref(),
+                    req_rx,
+                    res_tx,
+                    checkpoint,
+                );
             }))
         } else {
             None
@@ -3853,7 +3865,7 @@ fn transcribe_samples_uncached(
                 // `st` is left intact (beam clones per hypothesis) for the DTW
                 // re-forward below, which shares this window's cross-K/V.
                 beam_decode_window(
-                    m,
+                    &m.decoder,
                     &st,
                     prefill_logits,
                     tk,
@@ -6220,6 +6232,191 @@ mod tests {
         assert_eq!(
             select_beam_result(vec![(failed.clone(), None)], std::iter::empty()),
             failed
+        );
+    }
+
+    #[test]
+    fn beam_survivors_observe_cancellation_between_layers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let weights = decoder::tests::synthetic_weights(0x0CA1_1CE1);
+        let state = DecoderState::new(&weights, &super::super::Mat::zeros(4, 8)).unwrap();
+        let mut tk = Tokenizer::from_vocab(&hp(16), (0..16).map(|i| vec![b'a' + i]).collect());
+        // The tiny decoder fixture has sixteen ordinary tokens and no
+        // timestamp lanes; keep the logit partition at its actual width.
+        tk.timestamp_begin = 16;
+        let cfg = FilterConfig {
+            no_timestamps: true,
+            ..base_cfg(&tk)
+        };
+        let params = DecodeParams::default();
+        let decode = |checkpoint: &(dyn Fn() -> FwResult<()> + Sync)| {
+            super::super::with_compute_threads(2, || {
+                beam_decode_window(
+                    &weights,
+                    &state,
+                    vec![0.0; 16],
+                    &tk,
+                    &cfg,
+                    &params,
+                    None,
+                    0,
+                    CHUNK_CS,
+                    1,
+                    None,
+                    2,
+                    false,
+                    checkpoint,
+                )
+            })
+            .unwrap()
+        };
+
+        let expected = decode(&|| Ok(())).unwrap();
+        let calls = AtomicUsize::new(0);
+        let observed = decode(&|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            observed, expected,
+            "observing checkpoints cannot change beam output"
+        );
+        // One outer step plus a checkpoint between the two real transformer
+        // layers of each of the two surviving hypotheses.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        calls.store(0, Ordering::SeqCst);
+        let cancelled = decode(&|| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err(FwError::Cancelled("beam layer cancelled".to_owned()))
+            }
+        });
+        assert!(matches!(
+            cancelled,
+            Err(FwError::Cancelled(reason)) if reason == "beam layer cancelled"
+        ));
+        // The outer loop is deliberately capped at one step: with a no-op
+        // inside the parallel forwards it would return success, never reaching
+        // a second outer checkpoint where the fault could be noticed.
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn encoder_prefetch_matches_inline_output_and_checks_each_layer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let weights = encoder::tests::synthetic_weights(16);
+        let full_mel = super::super::Mel {
+            n_mel: 4,
+            n_frames: 64,
+            data: (0..256).map(|i| (i % 17) as f32 * 0.01).collect(),
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let expected = pool
+            .install(|| {
+                encoder::forward_from_full_mel_window(&weights, &full_mel, 0, 32, 2, &|| Ok(()))
+            })
+            .unwrap();
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        request_tx.send((0, 32)).unwrap();
+        drop(request_tx);
+        let calls = AtomicUsize::new(0);
+        prefetch_encoder_windows(
+            &weights,
+            &full_mel,
+            2,
+            Some(&pool),
+            request_rx,
+            result_tx,
+            &|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let observed = result_rx.recv().unwrap().unwrap();
+        assert_eq!(observed.0.rows, expected.0.rows);
+        assert_eq!(observed.0.cols, expected.0.cols);
+        assert_eq!(
+            observed
+                .0
+                .data
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .0
+                .data
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(observed.1, expected.1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "entry plus two encoder layers"
+        );
+        assert!(
+            result_rx.recv().is_err(),
+            "worker closes when the request stream ends"
+        );
+    }
+
+    #[test]
+    fn encoder_prefetch_propagates_layer_cancellation_and_stops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let weights = encoder::tests::synthetic_weights(16);
+        let full_mel = super::super::Mel {
+            n_mel: 4,
+            n_frames: 64,
+            data: vec![0.1; 256],
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        request_tx.send((0, 32)).unwrap();
+        request_tx.send((32, 32)).unwrap();
+        drop(request_tx);
+        let calls = AtomicUsize::new(0);
+        prefetch_encoder_windows(
+            &weights,
+            &full_mel,
+            2,
+            Some(&pool),
+            request_rx,
+            result_tx,
+            &|| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(FwError::Cancelled("prefetch layer cancelled".to_owned()))
+                }
+            },
+        );
+        assert!(matches!(
+            result_rx.recv().unwrap(),
+            Err(FwError::Cancelled(reason)) if reason == "prefetch layer cancelled"
+        ));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "cancel after the first encoder layer"
+        );
+        assert!(
+            result_rx.recv().is_err(),
+            "a failed prefetch is terminal; the queued next window must not run"
         );
     }
 
