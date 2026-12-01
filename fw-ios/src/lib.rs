@@ -283,6 +283,48 @@ pub extern "C" fn fw_reset_cancel() {
     CANCEL.store(false, Ordering::Relaxed);
 }
 
+/// A cancellation token dedicated to one live decode.
+pub struct FwLiveCancellation(AtomicBool);
+
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub extern "C" fn fw_live_cancel_create() -> *mut FwLiveCancellation {
+    Box::into_raw(Box::new(FwLiveCancellation(AtomicBool::new(false))))
+}
+
+/// # Safety
+/// A non-NULL token must remain allocated throughout this call. Concurrent
+/// requests and reads on the same token are safe.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn fw_live_cancel_request(token: *const FwLiveCancellation) {
+    // SAFETY: guaranteed by the caller; only atomic operations access the flag.
+    if let Some(token) = unsafe { token.as_ref() } {
+        token.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// # Safety
+/// A non-NULL token must remain allocated throughout this call.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn fw_live_cancel_requested(token: *const FwLiveCancellation) -> bool {
+    // SAFETY: the caller owns the token's lifetime.
+    unsafe { token.as_ref() }.is_some_and(|token| token.0.load(Ordering::Relaxed))
+}
+
+/// # Safety
+/// A non-NULL token must come from fw_live_cancel_create, be released once,
+/// and have no calls still using it.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn fw_live_cancel_free(token: *mut FwLiveCancellation) {
+    if !token.is_null() {
+        // SAFETY: the caller gives the unique allocation back after its last use.
+        drop(unsafe { Box::from_raw(token) });
+    }
+}
+
 // ── Diagnostics ────────────────────────────────────────────────────────────
 
 /// See `fw_ios.h`.
@@ -1058,6 +1100,7 @@ fn run_live_decode(
     engine: &mut FwEngine,
     samples: &[f32],
     opts: &LiveDecodeOptions,
+    check: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<String> {
     let minimum_samples = if opts.end_of_utterance { 1 } else { 8_000 };
     if samples.len() < minimum_samples {
@@ -1075,6 +1118,7 @@ fn run_live_decode(
             "alignatt_holdback_ms must be at most {MAX_LIVE_HOLDBACK_MS} milliseconds"
         )));
     }
+    check()?;
     let align_words =
         !opts.end_of_utterance && opts.alignatt_grain == crate::live_policy::AlignAttGrain::Word;
     let params = DecodeParams {
@@ -1100,7 +1144,8 @@ fn run_live_decode(
         word_timestamps: align_words,
         ..DecodeParams::default()
     };
-    let out = decode::transcribe_samples(&engine.model, samples, &params, &checkpoint)?;
+    let out = decode::transcribe_samples(&engine.model, samples, &params, check)?;
+    check()?;
     let decision = if opts.end_of_utterance {
         crate::live_policy::finalize(&out)
     } else {
@@ -1138,6 +1183,27 @@ pub unsafe extern "C" fn fw_live_decode_pcm(
     options_json: *const c_char,
     out_json: *mut *mut c_char,
 ) -> i32 {
+    // SAFETY: identical pointer contract. NULL selects the process-wide flag.
+    unsafe {
+        fw_live_decode_pcm_with_cancel(engine, pcm, len, options_json, std::ptr::null(), out_json)
+    }
+}
+
+/// Decode a live slice using an independent cancellation token when supplied.
+///
+/// # Safety
+/// Same buffer and engine requirements as `fw_live_decode_pcm`. A non-NULL
+/// token must remain allocated until this synchronous call returns.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn fw_live_decode_pcm_with_cancel(
+    engine: *mut FwEngine,
+    pcm: *const f32,
+    len: usize,
+    options_json: *const c_char,
+    token: *const FwLiveCancellation,
+    out_json: *mut *mut c_char,
+) -> i32 {
     guarded(EXIT_GENERIC, || {
         clear_error();
         // SAFETY: documented as NULL or a live serialized engine handle.
@@ -1161,7 +1227,16 @@ pub unsafe extern "C" fn fw_live_decode_pcm(
                 }
             },
         };
-        match run_live_decode(engine, samples, &options) {
+        // SAFETY: the caller retains the token through all joined worker calls.
+        let token = unsafe { token.as_ref() };
+        let check = || match token {
+            None => checkpoint(),
+            Some(token) if token.0.load(Ordering::Relaxed) => {
+                Err(FwError::Cancelled("live decode cancelled by host".into()))
+            }
+            Some(_) => Ok(()),
+        };
+        match run_live_decode(engine, samples, &options, &check) {
             Ok(json) => deliver_json("fw_live_decode_pcm", json, out_json),
             Err(error) => fail("fw_live_decode_pcm", &error),
         }

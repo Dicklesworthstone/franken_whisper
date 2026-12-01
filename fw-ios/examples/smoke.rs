@@ -26,7 +26,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use fw_ios::{
     FwEngine, fw_engine_close, fw_engine_has_denoiser, fw_engine_has_sortformer,
     fw_engine_info_json, fw_engine_load_sortformer, fw_engine_open, fw_last_error_message,
-    fw_live_decode_pcm, fw_request_cancel, fw_reset_cancel, fw_run_prepared,
+    fw_live_cancel_create, fw_live_cancel_free, fw_live_cancel_request, fw_live_cancel_requested,
+    fw_live_decode_pcm, fw_live_decode_pcm_with_cancel, fw_request_cancel, fw_reset_cancel,
+    fw_run_prepared,
     fw_set_progress_callback, fw_stage_audio_file, fw_stage_pcm, fw_string_free, fw_version,
 };
 
@@ -287,17 +289,34 @@ fn main() {
             .contains("country"),
         "endpoint transcript drifted: {live_endpoint}"
     );
-    let (code, word_endpoint) = live_decode(
-        engine,
-        &pcm,
-        r#"{"alignatt_grain":"word","end_of_utterance":true}"#,
-    );
-    assert_eq!(code, 0, "word endpoint: {}", last_error());
-    assert_eq!(
-        word_endpoint.as_ref(),
-        Some(&live_endpoint),
-        "endpoint grain parity"
-    );
+    // A foreground reset cannot revive a cancelled quality pass. Conversely a
+    // fresh quality pass can still decode when the foreground flag is set.
+    let cancelled = fw_live_cancel_create();
+    let independent = fw_live_cancel_create();
+    let options = c"{\"alignatt_grain\":\"word\",\"end_of_utterance\":true}";
+    let mut out = std::ptr::null_mut();
+    unsafe {
+        fw_live_cancel_request(cancelled);
+        fw_reset_cancel();
+        assert!(fw_live_cancel_requested(cancelled));
+        assert!(!fw_live_cancel_requested(independent));
+        let code = fw_live_decode_pcm_with_cancel(
+            engine, pcm.as_ptr(), pcm.len(), options.as_ptr(), cancelled, &raw mut out,
+        );
+        assert_eq!(code, 6);
+        assert!(out.is_null());
+        fw_live_cancel_free(cancelled);
+    }
+    fw_request_cancel();
+    let code = unsafe {
+        fw_live_decode_pcm_with_cancel(
+            engine, pcm.as_ptr(), pcm.len(), options.as_ptr(), independent, &raw mut out,
+        )
+    };
+    fw_reset_cancel();
+    unsafe { fw_live_cancel_free(independent) };
+    let word_endpoint = take_json(code, out, "independently cancellable live endpoint");
+    assert_eq!(word_endpoint, live_endpoint, "endpoint grain parity");
     println!("PASS live AlignAtt segment + word previews and endpoint parity");
 
     fw_request_cancel();

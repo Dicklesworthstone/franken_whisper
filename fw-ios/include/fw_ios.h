@@ -8,7 +8,7 @@
  * Return codes (int32_t): 0 = success. Non-zero values are stable:
  *   1 generic failure          2 usage (NULL/malformed argument, bad options)
  *   3 model file I/O           4 input decode / invalid audio or request
- *   5 unsupported on target    6 cancelled via fw_request_cancel
+ *   5 unsupported on target    6 cancelled by host
  * Pointer-returning entry points return NULL on failure. In every failure
  * case a human-readable reason is available from fw_last_error_message().
  *
@@ -32,7 +32,8 @@
  *
  * Cancellation: fw_request_cancel() sets a process-wide flag checked at the
  * engine's cooperative checkpoints; the in-flight call returns code 6. Call
- * fw_reset_cancel() before the next run.
+ * fw_reset_cancel() before the next run. A live decode with its own cancellation
+ * token checks that token independently of the process-wide flag.
  *
  * Typical session:
  *   engine = fw_engine_open("/…/ggml-large-v3-turbo-q8_0.bin");
@@ -215,6 +216,21 @@ int32_t fw_live_decode_pcm(FwEngine *engine,
                            const float *pcm, size_t len,
                            const char *options_json,
                            char **out_json);
+
+/* Per-call cancellation for background live decoding. A token starts clear,
+ * is sticky once requested and may be signalled from any thread. Keep it
+ * alive until the decode and all uses return, then free it once.
+ * NULL selects the same process-wide flag as fw_live_decode_pcm. */
+typedef struct FwLiveCancellation FwLiveCancellation;
+FwLiveCancellation *fw_live_cancel_create(void);
+void fw_live_cancel_request(const FwLiveCancellation *token);
+bool fw_live_cancel_requested(const FwLiveCancellation *token);
+void fw_live_cancel_free(FwLiveCancellation *token);
+int32_t fw_live_decode_pcm_with_cancel(FwEngine *engine,
+                                       const float *pcm, size_t len,
+                                       const char *options_json,
+                                       const FwLiveCancellation *token,
+                                       char **out_json);
 
 /* ── Progress + live transcript ─────────────────────────────────────────── */
 

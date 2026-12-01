@@ -123,6 +123,16 @@ struct LiveDecodeResult: Decodable, Equatable {
     var hasFinalGap: Bool { endOfUtterance && droppedWindows > 0 }
 }
 
+/// A closed utterance can yield the quality engine to a foreground operation
+/// without touching the tiny model's cancellation state.
+final class LiveDecodeCancellation: @unchecked Sendable {
+    fileprivate let token = fw_live_cancel_create()
+
+    var isCancelled: Bool { fw_live_cancel_requested(token) }
+    func cancel() { fw_live_cancel_request(token) }
+    deinit { fw_live_cancel_free(token) }
+}
+
 // ── The actor ──────────────────────────────────────────────────────────────
 
 /// All engine access lives here. The Rust handle is not thread-safe; the
@@ -141,6 +151,11 @@ actor Engine {
     }
 
     var isLoaded: Bool { handle != nil }
+
+    func hasLoadedModel(at url: URL) -> Bool {
+        handle != nil && loadedModel == url.standardizedFileURL
+    }
+
     var hasDiarizer: Bool { fw_engine_has_sortformer(handle) == 1 }
     var hasDenoiser: Bool { fw_engine_has_denoiser(handle) == 1 }
 
@@ -226,12 +241,17 @@ actor Engine {
     /// One true-live step over the host's currently uncommitted utterance
     /// slice. Rust owns dynamic-context decode and the shared AlignAtt policy;
     /// Swift owns capture, VAD, and the exact sample cursor.
-    func liveDecode(pcm samples: [Float], options: LiveDecodeOptions) throws -> LiveDecodeResult {
+    func liveDecode(
+        pcm samples: [Float], options: LiveDecodeOptions,
+        cancellation: LiveDecodeCancellation? = nil
+    ) throws -> LiveDecodeResult {
         guard let handle else { throw EngineError.invalid("engine not loaded") }
         var out: UnsafeMutablePointer<CChar>?
-        let code = samples.withUnsafeBufferPointer { buffer in
-            fw_live_decode_pcm(
-                handle, buffer.baseAddress, buffer.count, options.json, &out)
+        let code = withExtendedLifetime(cancellation) {
+            samples.withUnsafeBufferPointer { buffer in
+                fw_live_decode_pcm_with_cancel(
+                    handle, buffer.baseAddress, buffer.count, options.json, cancellation?.token, &out)
+            }
         }
         return try Self.takeJSON(LiveDecodeResult.self, code: code, out: out)
     }
