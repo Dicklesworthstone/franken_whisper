@@ -47,7 +47,7 @@ jobs:
             features+=(--features nightly-simd)
           fi
           rustc --version
-          cargo build --locked --bin fw "${features[@]}"
+          cargo build --locked --bin fw --example listen_latency_ab --example wer_probe "${features[@]}"
           ./target/debug/fw --version
           cargo test --locked --lib "${features[@]}" -- \
             downmix resample_mono_linear \

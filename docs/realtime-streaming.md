@@ -370,6 +370,20 @@ Use the reported TTFT and commit-lag medians for a comparison only when
 sessions and a per-arm A/A ratio from 0.98 through 1.02. Inspect WER on speech
 and the number of emitted words on the tone fixture alongside the timing results.
 
+To measure vocabulary bias on the same model, build the CLI and its WER scorer.
+The paired run uses Python 3 and FFmpeg with the `flite` filter. Supply the path
+to your local GGML model file.
+
+```sh
+cargo +1.95.0 build --locked --release --bin fw --example wer_probe
+python3 scripts/custom_vocab_ab.py /path/to/ggml-tiny.en.bin > vocab-ab.json
+```
+
+Compare the baseline and custom-vocabulary corpus WER, exact name and part-code
+recovery, and the fraction of silence clips that produced text. The report
+includes the two transcripts for each input and the audio, model, and binary
+hashes. The spoken domain fixtures use a single synthetic voice.
+
 First campaign (`examples/listen_latency_ab.rs`, release build, real binary
 over `--source stdin-pcm`, paced 20 ms PCM injection; PERF_LEDGER
 2026-08-23, `bd-rt-latency-harness-3dkh`, artifact
