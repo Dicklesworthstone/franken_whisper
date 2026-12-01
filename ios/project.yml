@@ -182,6 +182,7 @@ targets:
         SKIP_INSTALL: true
     sources:
       - Keyboard
+      - Sources/DictationQualityReviewList.swift
       - Shared/DictationBridge.swift
       - Shared/DictationQualityReview.swift
     entitlements:

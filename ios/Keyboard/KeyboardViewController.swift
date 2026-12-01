@@ -102,6 +102,9 @@ final class KeyboardViewController: UIInputViewController {
     private let micButton = UIButton(type: .system)
     private let micContainer = UIView()
     private var micLinkHost: UIHostingController<DictationStartLink>?
+    private var reviewHost: UIHostingController<AnyView>?
+    private var reviewingSession: String?
+    private var lastReplacement: (document: UUID, session: String, phrase: Int, candidate: String)?
     private var letterButtons: [UIButton] = []
     private var pollTimer: Timer?
     private var delivery: DictationDelivery?
@@ -144,6 +147,8 @@ final class KeyboardViewController: UIInputViewController {
         observation = nil
         lastDocument = nil
         observedSession = nil
+        closePhraseReview()
+        lastReplacement = nil
     }
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
@@ -293,6 +298,9 @@ final class KeyboardViewController: UIInputViewController {
         let previous = latest
         latest = snapshot
         let document = textDocumentProxy.documentIdentifier
+        if let session = reviewingSession, session != snapshot.sessionID && session != snapshot.previousSessionID {
+            closePhraseReview()
+        }
         let expired = (snapshot.expiresAt ?? .infinity) <= Date().timeIntervalSince1970
         let active = snapshot.state == .listening || snapshot.state == .finishing
         if active && !expired {
@@ -305,7 +313,7 @@ final class KeyboardViewController: UIInputViewController {
         reconcileInsertion(in: document)
         // Meter-only updates carry the same transcript revision. Keep them
         // off the file coordinator and document proxy insertion path.
-        if !snapshot.sessionID.isEmpty,
+        if reviewHost == nil, !snapshot.sessionID.isEmpty,
            previous.sessionID != snapshot.sessionID || previous.revision != snapshot.revision
             || previous.state != snapshot.state || lastDocument != document || retryDelivery {
             let mayAttach = active && !expired
@@ -407,6 +415,12 @@ final class KeyboardViewController: UIInputViewController {
         explicit: Bool = false
     ) {
         retryDelivery = false
+        // New automatic text must never overwrite a host selection. The user
+        // may be selecting an earlier phrase to review.
+        if mayInsert, !explicit, textDocumentProxy.selectedText?.isEmpty == false {
+            retryDelivery = true
+            return
+        }
         var suffix: String?
         let saved = changeDelivery { receipt in
             if receipt?.sessionID != snapshot.sessionID {
@@ -445,7 +459,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func updateRecoveryMenu(_ snapshot: DictationSnapshot) {
-        let hasRecoverableText = !snapshot.text.isEmpty || snapshot.previousSessionID != nil
+        // A quality pass can recover an entire phrase when the fast decoder
+        // returned no text. Open its history on demand, outside metering.
+        let hasRecoverableText = !snapshot.sessionID.isEmpty || snapshot.previousSessionID != nil
         let canEnd = snapshot.canEndSession(at: Date().timeIntervalSince1970)
         recoveryButton.isHidden = !hasRecoverableText && !canEnd
         guard hasRecoverableText || canEnd else {
@@ -491,6 +507,11 @@ final class KeyboardViewController: UIInputViewController {
                 poll()
             })
         }
+        if !snapshot.sessionID.isEmpty {
+            actions.append(UIAction(title: "Review phrases", image: UIImage(systemName: "text.magnifyingglass")) {
+                [weak self] _ in self?.showPhraseReview(session: snapshot.sessionID)
+            })
+        }
         if !snapshot.text.isEmpty {
             actions.append(UIAction(title: "Copy full dictation") { _ in
                 let current = DictationBridge.read()
@@ -500,6 +521,9 @@ final class KeyboardViewController: UIInputViewController {
             })
         }
         if let id = snapshot.previousSessionID {
+            actions.append(UIAction(title: "Review previous phrases") {
+                [weak self] _ in self?.showPhraseReview(session: id)
+            })
             actions.append(UIAction(title: "Copy previous dictation") { _ in
                 guard DictationBridge.read().previousSessionID == id,
                       let previous = DictationBridge.readPrevious(sessionID: id) else { return }
@@ -508,6 +532,101 @@ final class KeyboardViewController: UIInputViewController {
             })
         }
         recoveryButton.menu = UIMenu(title: snapshot.message ?? "", children: actions)
+    }
+
+    private func showPhraseReview(session: String) {
+        let snapshot = DictationBridge.read()
+        guard snapshot.sessionID == session || snapshot.previousSessionID == session else {
+            closePhraseReview()
+            return
+        }
+        let history = DictationQualityStore.read(sessionID: session)
+        let content = AnyView(VStack(spacing: 4) {
+            HStack {
+                Text("Phrase review").font(.headline)
+                Spacer()
+                Button("Refresh") { [weak self] in self?.showPhraseReview(session: session) }
+                Button("Done") { [weak self] in self?.closePhraseReview() }
+            }
+            ScrollView {
+                if let history, !history.reviews.isEmpty || history.omittedCount > 0 {
+                    if snapshot.sessionID == session, history.reviews.contains(where: { $0.outcome == .corrected }) {
+                        Text("To replace or undo, select the exact phrase in the document, then tap Refresh.")
+                            .font(.footnote)
+                    }
+                    DictationQualityReviewList(history: history, selectionAction: { [weak self] review in
+                        self?.selectionAction(review, snapshot: snapshot)
+                    })
+                } else {
+                    Text("No phrase reviews available. Your original dictation is available in Dictation options.")
+                        .font(.footnote)
+                }
+            }
+        }
+        .padding(8))
+        if let reviewHost {
+            reviewHost.rootView = content
+            return
+        }
+        let host = UIHostingController(rootView: content)
+        reviewingSession = session
+        addChild(host)
+        host.view.backgroundColor = .systemBackground
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(host.view)
+        NSLayoutConstraint.activate([
+            host.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            host.view.topAnchor.constraint(equalTo: view.topAnchor),
+            host.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+        host.didMove(toParent: self)
+        reviewHost = host
+    }
+
+    private func closePhraseReview() {
+        guard let host = reviewHost else { return }
+        host.willMove(toParent: nil)
+        host.view.removeFromSuperview()
+        host.removeFromParent()
+        reviewHost = nil
+        reviewingSession = nil
+        retryDelivery = true
+    }
+
+    private func selectionAction(
+        _ review: DictationQualityReview, snapshot: DictationSnapshot
+    ) -> (String, () -> Void)? {
+        guard let candidate = review.candidate, !candidate.isEmpty, review.outcome == .corrected else {
+            return nil
+        }
+        let document = textDocumentProxy.documentIdentifier
+        let undo = lastReplacement.map {
+            $0.document == document && $0.session == review.sessionID
+                && $0.phrase == review.utteranceID && $0.candidate == candidate
+        } == true && textDocumentProxy.selectedText == candidate
+        let selected = undo ? candidate : review.original
+        guard ownsSelection(review, snapshot: snapshot, selected: selected, document: document) else { return nil }
+        return (undo ? "Undo selected correction" : "Replace selected original", { [weak self] in
+            guard let self,
+                  DictationQualityStore.read(sessionID: review.sessionID)?.reviews.contains(review) == true,
+                  self.changeDelivery({ _ in }),
+                  self.ownsSelection(review, snapshot: DictationBridge.read(), selected: selected, document: document)
+            else { self?.showPhraseReview(session: review.sessionID); return }
+            self.textDocumentProxy.insertText(undo ? review.original : candidate)
+            self.lastReplacement = undo ? nil : (document, review.sessionID, review.utteranceID, candidate)
+            self.showPhraseReview(session: review.sessionID)
+        })
+    }
+
+    private func ownsSelection(
+        _ review: DictationQualityReview, snapshot: DictationSnapshot, selected: String, document: UUID
+    ) -> Bool {
+        guard deliveryStorageAvailable, textDocumentProxy.documentIdentifier == document else { return false }
+        return review.ownsHostSelection(
+            in: snapshot, receipt: delivery, document: document, expected: selected,
+            selected: textDocumentProxy.selectedText, before: textDocumentProxy.documentContextBeforeInput,
+            after: textDocumentProxy.documentContextAfterInput)
     }
 
     private func showStartLink(title: String) {

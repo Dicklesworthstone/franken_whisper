@@ -142,3 +142,42 @@ final class DictationQualityReviewTests: XCTestCase {
         }
     }
 }
+
+final class DictationPhraseSelectionTests: XCTestCase {
+    func testReplacementAndUndoRequireConfirmedDeliveryAndExactVisibleCharacters() throws {
+        let document = UUID()
+        let prefix = "🎙️ "
+        let source = "café"
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "session"
+        snapshot.text = prefix + source + " now"
+        snapshot.state = .armed
+        let review = DictationQualityReview.reviewed(
+            sessionID: snapshot.sessionID, utteranceID: 1, startCharacter: prefix.count,
+            original: source, candidate: "coffee", confidence: nil)
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+        func matches(
+            _ selected: String?, expected: String = "café", before: String? = "🎙️ ",
+            after: String? = " now", current: UUID? = nil
+        ) -> Bool {
+            review.ownsHostSelection(in: snapshot, receipt: receipt, document: current ?? document,
+                                     expected: expected, selected: selected, before: before, after: after)
+        }
+        _ = receipt.reserve(snapshot, document: document, explicit: false)
+        XCTAssertFalse(matches(source))
+        let attempt = try XCTUnwrap(receipt.attempt)
+        receipt.confirm(attempt.id)
+        XCTAssertTrue(matches(source, before: "Earlier 🎙️ ", after: " now."))
+        XCTAssertTrue(matches("coffee", expected: "coffee"))
+        XCTAssertFalse(matches(nil))
+        XCTAssertFalse(matches("cafe\u{301}"))
+        XCTAssertFalse(matches(source, before: nil))
+        XCTAssertFalse(matches(source, after: " no"))
+        XCTAssertFalse(matches(source, current: UUID()))
+        snapshot.state = .listening
+        XCTAssertFalse(matches(source))
+        snapshot.state = .idle
+        snapshot.sessionID = "new"
+        XCTAssertFalse(matches(source))
+    }
+}
