@@ -4,7 +4,7 @@
 //! carry `#[cfg(test)]` modules that reference parent-only modules), so this
 //! example is the executable proof that the boundary behaves: it drives the
 //! exact `extern "C"` surface the Swift app calls, on the host, against the
-//! locally cached tiny.en model and the repo's jfk.wav fixture.
+//! locally cached tiny.en model and the repo's JFK speech fixture.
 //!
 //!     cargo run --release --example smoke
 //!
@@ -183,11 +183,11 @@ fn main() {
     // ── Model-gated stages ─────────────────────────────────────────────────
     let home = std::env::var("HOME").expect("HOME");
     let model = PathBuf::from(&home).join(".cache/franken_whisper/models/ggml-tiny.en.bin");
-    let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/native/jfk.wav");
-    if !model.is_file() || !wav.is_file() {
-        println!("SKIP model-gated stages (tiny.en or jfk.wav missing)");
+    if !model.is_file() {
+        println!("SKIP model-gated stages (tiny.en missing)");
         return;
     }
+    let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/native/jfk2_tiled.bin");
 
     let model_c = CString::new(model.to_string_lossy().into_owned()).expect("path");
     let engine = unsafe { fw_engine_open(model_c.as_ptr()) };
@@ -233,7 +233,9 @@ fn main() {
     assert!(last_error().contains("no audio prepared"));
 
     // Options validation: malformed JSON and unknown keys are usage errors.
-    let pcm = read_wav_16k_mono(&wav);
+    let mut pcm = read_wav_16k_mono(&wav);
+    assert_eq!(pcm.len(), 2 * 11 * 16_000, "two 11-second JFK clips");
+    pcm.truncate(11 * 16_000);
 
     // The native Live/Keyboard path calls this dedicated seam directly: a
     // mid-utterance step returns append-only commit fields plus a mutable
@@ -246,6 +248,8 @@ fn main() {
         r#"{"alignatt_holdback_ms":300001}"#,
     );
     assert_eq!(code, 4, "unbounded live holdback must be rejected");
+    let (code, _) = live_decode(engine, &pcm, r#"{"alignatt_grain":"token"}"#);
+    assert_eq!(code, 2, "unknown live commit grain must be rejected");
     let (code, live_step) = live_decode(engine, &pcm, "{}");
     assert_eq!(code, 0, "live step: {}", last_error());
     let live_step = live_step.expect("live step json");
@@ -253,6 +257,23 @@ fn main() {
     assert!(live_step["commit_text"].is_string());
     assert!(live_step["commit_tokens"].is_u64());
     assert!(live_step["holdback"].is_boolean());
+    let (code, segment) = live_decode(engine, &pcm, r#"{"alignatt_grain":"segment"}"#);
+    assert_eq!(code, 0, "segment preview: {}", last_error());
+    assert_eq!(segment.as_ref(), Some(&live_step), "default grain changed");
+
+    let (code, words) = live_decode(engine, &pcm, r#"{"alignatt_grain":"word"}"#);
+    assert_eq!(code, 0, "word preview: {}", last_error());
+    let words = words.expect("word preview json");
+    assert_eq!(words["end_of_utterance"], false);
+    let text = words["commit_text"].as_str().expect("word commit text");
+    if text.is_empty() {
+        assert!(words["commit_through_sec"].is_null(), "{words}");
+    } else {
+        let cut = words["commit_through_sec"]
+            .as_f64()
+            .expect("word commit time");
+        assert!(cut > 0.0 && cut <= pcm.len() as f64 / 16_000.0, "{words}");
+    }
     let (code, live_endpoint) = live_decode(engine, &pcm, r#"{"end_of_utterance":true}"#);
     assert_eq!(code, 0, "live endpoint: {}", last_error());
     let live_endpoint = live_endpoint.expect("live endpoint json");
@@ -265,7 +286,18 @@ fn main() {
             .contains("country"),
         "endpoint transcript drifted: {live_endpoint}"
     );
-    println!("PASS live AlignAtt step + endpoint");
+    let (code, word_endpoint) = live_decode(
+        engine,
+        &pcm,
+        r#"{"alignatt_grain":"word","end_of_utterance":true}"#,
+    );
+    assert_eq!(code, 0, "word endpoint: {}", last_error());
+    assert_eq!(
+        word_endpoint.as_ref(),
+        Some(&live_endpoint),
+        "endpoint grain parity"
+    );
+    println!("PASS live AlignAtt segment + word previews and endpoint parity");
 
     let staged = stage(engine, &pcm);
     println!("PASS stage: {staged}");

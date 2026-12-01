@@ -55,5 +55,35 @@ jobs:
             native_engine::mel::tests::log10_floor_simd8 \
             native_engine::mel::tests::compute_8_columns_matches_scalar_columns_bit_exact \
             native_engine::nn::tests::layer_norm \
+            live_policy::tests:: listen::tests::closed_utterances_skip_live_attention_and_dtw_work \
+            vocabulary_prefill_uses_sot silent_sot_blocks_vocabulary \
             runtime_context_tests:: \
             storage::tests::runtime_context_storage_executes_sql_without_regranting_caller_caps
+
+  host-live-abi:
+    name: Stable live C ABI with tiny.en
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_OPT_LEVEL: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust and prepare pinned dependencies
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          bash scripts/prepare_release_siblings.sh
+      - name: Fetch and verify the tiny.en test model
+        run: |
+          model="$HOME/.cache/franken_whisper/models/ggml-tiny.en.bin"
+          mkdir -p "$(dirname "$model")"
+          curl --fail --location --retry 3 --output "$model" \
+            https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
+          echo "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f  $model" | sha256sum --check -
+      - name: Exercise the Swift-facing ABI on speech
+        run: cargo run --locked --manifest-path fw-ios/Cargo.toml --example smoke
