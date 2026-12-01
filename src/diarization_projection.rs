@@ -714,6 +714,11 @@ fn fill_unlabeled_segments_from_turns(
             output.speaker = best.speaker_ref.clone();
             continue;
         }
+        // An explicitly unattributed acoustic turn grounds an
+        // UnknownAttribution query. It is speech, not a gap in the timeline.
+        if !overlapping.is_empty() {
+            continue;
+        }
         // (b) Nearest labeled neighbor turn within the bounded gap. Hard-hint
         // turns are excluded: a `hard_must_link` interval asserts caller
         // identity only for its own audio, and extrapolating it into a gap
@@ -1353,6 +1358,45 @@ pub fn finite_seconds_interval_to_ms(start_sec: f64, end_sec: f64) -> Option<(u6
 #[cfg(test)]
 mod tests {
     use crate::model::{DiarizationTurn, TranscriptionSegment};
+
+    #[test]
+    fn gap_fallback_preserves_explicitly_unknown_speech() {
+        let turn = |start_ms, end_ms, speaker: Option<&str>| DiarizationTurn {
+            start_ms,
+            end_ms,
+            speaker_ref: speaker.map(str::to_owned),
+            speaker_confidence: speaker.map(|_| 0.9),
+            change_confidence: None,
+            overlap_suspected: false,
+            hard_hint_attributed: false,
+        };
+        let turns = [
+            turn(0, 1_000, Some("a")),
+            turn(1_000, 2_000, None),
+            turn(3_000, 4_000, Some("b")),
+        ];
+        let units = [(0.8, 1.1), (1.1, 1.9), (2.0, 2.8)].map(|(start, end)| TranscriptionSegment {
+            start_sec: Some(start),
+            end_sec: Some(end),
+            text: "unit".to_owned(),
+            speaker: Some("stale".to_owned()),
+            confidence: Some(0.7),
+        });
+        for word_aligned in [true, false] {
+            let projection = super::project_diarization_onto_segments(&units, &turns, word_aligned)
+                .expect("an acoustic timeline may have anonymous speech");
+            let labels: Vec<_> = projection
+                .segments
+                .iter()
+                .map(|s| s.speaker.as_deref())
+                .collect();
+            assert_eq!(labels, [Some("a"), None, Some("b")]);
+            let runs = super::build_speaker_attributed_segments(&projection.segments, &turns);
+            assert_eq!(runs.len(), 3);
+            assert_eq!(runs[1].speaker, None);
+            assert_eq!(runs[1].speaker_confidence, None);
+        }
+    }
 
     #[test]
     fn turn_window_retains_nested_overlaps_and_exact_gap_neighbors() {
