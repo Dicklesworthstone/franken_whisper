@@ -10,11 +10,28 @@ use crate::native_engine::decode::DecodeOutput;
 
 /// Granularity of attention-gated live commits. Segment grain remains the
 /// default; word grain additionally requires DTW timings and BPE text taps.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AlignAttGrain {
     #[default]
     Segment,
     Word,
+}
+
+impl AlignAttGrain {
+    /// Apply this grain's live emission policy to the uncommitted audio slice.
+    #[must_use]
+    pub fn step(
+        self,
+        out: &DecodeOutput,
+        slice_sec: f64,
+        holdback_frames: u32,
+    ) -> LivePolicyDecision {
+        match self {
+            Self::Segment => alignatt_step(out, slice_sec, holdback_frames),
+            Self::Word => alignatt_word_step(out, slice_sec, holdback_frames),
+        }
+    }
 }
 
 /// One incremental decode's durable prefix and mutable tail.
@@ -69,21 +86,34 @@ fn decision(out: &DecodeOutput, committable: usize) -> LivePolicyDecision {
     result
 }
 
-fn safe_time_sec(out: &DecodeOutput, slice_sec: f64, holdback_frames: u32) -> f64 {
+fn holdback_limit_sec(slice_sec: f64, holdback_frames: u32) -> f64 {
     let slice_frames = (slice_sec.max(0.0) * 50.0) as u32;
-    let limit = slice_frames.saturating_sub(holdback_frames.max(1));
-    let limit_sec = f64::from(limit) * 0.02;
-    let mut safe_sec = 0.0_f64;
+    f64::from(slice_frames.saturating_sub(holdback_frames.max(1))) * 0.02
+}
+
+/// Traverse only the contiguous prefix for which the decoder accepted each
+/// token and recorded a safe attention focus. A later window cannot fill a
+/// missing tap in an earlier one.
+fn visit_safe_attention(
+    out: &DecodeOutput,
+    limit_sec: f64,
+    mut visit: impl FnMut(&crate::native_engine::decode::TokenAttn),
+) -> Option<f64> {
+    let mut safe_sec: Option<f64> = None;
     for window in &out.windows {
-        for tap in &window.token_attn {
-            // Attention frames are relative to their decoder window; segment
-            // times and the live holdback boundary are relative to the whole
-            // input slice. A long utterance can span several decoder windows.
+        if !window.window_offset_sec.is_finite() || window.window_offset_sec < 0.0 {
+            break;
+        }
+        for (index, tap) in window.token_attn.iter().take(window.tokens).enumerate() {
             let focus_sec = window.window_offset_sec + f64::from(tap.attn_frame) * 0.02;
-            if focus_sec > limit_sec {
+            if tap.token_index as usize != index || focus_sec > limit_sec {
                 return safe_sec;
             }
-            safe_sec = safe_sec.max(focus_sec);
+            safe_sec = Some(safe_sec.map_or(focus_sec, |prev| prev.max(focus_sec)));
+            visit(tap);
+        }
+        if window.token_attn.len() < window.tokens {
+            break;
         }
     }
     safe_sec
@@ -127,14 +157,21 @@ pub fn alignatt_step(
         return held;
     }
 
-    let safe = safe_time_sec(out, slice_sec, holdback_frames);
+    let Some(safe) = visit_safe_attention(out, holdback_limit_sec(slice_sec, holdback_frames), |_| {}) else {
+        return decision(out, 0);
+    };
     let committable = out
         .segments
         .iter()
         .take(out.segments.len().saturating_sub(1))
         .take_while(|segment| segment.end_sec.is_some_and(|end| end <= safe))
         .count();
-    decision(out, committable)
+    // An emitted prefix must advance the audio origin. A zero-duration
+    // leading segment can go with a later safe segment or the final flush.
+    match out.segments[..committable].last().and_then(|s| s.end_sec) {
+        Some(end) if end > 0.0 => decision(out, committable),
+        _ => decision(out, 0),
+    }
 }
 
 struct AlignedWord<'a> {
@@ -219,38 +256,20 @@ fn aligned_words(out: &DecodeOutput) -> Option<(String, Vec<AlignedWord<'_>>)> {
 fn attended_text_prefix(out: &DecodeOutput, limit_sec: f64) -> (Vec<u8>, Vec<usize>) {
     let mut bytes = Vec::new();
     let mut token_starts = Vec::new();
-    for window in &out.windows {
-        if !window.window_offset_sec.is_finite() || window.window_offset_sec < 0.0 {
-            break;
-        }
-        let mut expected_index = 0usize;
-        for tap in &window.token_attn {
-            if tap.token_index as usize >= window.tokens {
-                break; // Discarded tokens after the last accepted timestamp.
-            }
-            let focus = window.window_offset_sec + f64::from(tap.attn_frame) * 0.02;
-            if tap.token_index as usize != expected_index || focus > limit_sec {
-                return (bytes, token_starts);
-            }
-            expected_index += 1;
-            if tap.text_bytes.is_empty() {
-                // Timestamp/special-token boundaries separate emitted
-                // segments, whose canonical text is joined with a space.
-                if !bytes.is_empty() && bytes.last() != Some(&b' ') {
-                    bytes.push(b' ');
-                }
-            } else {
-                token_starts.push(bytes.len());
-                bytes.extend_from_slice(&tap.text_bytes);
-            }
-        }
-        if expected_index < window.tokens {
-            break;
-        }
-        if !bytes.is_empty() && bytes.last() != Some(&b' ') {
+    let _ = visit_safe_attention(out, limit_sec, |tap| {
+        // A window starts a new segment, as do timestamp/special tokens.
+        // The canonical transcript separates segments with a space.
+        if (tap.token_index == 0 || tap.text_bytes.is_empty())
+            && !bytes.is_empty()
+            && bytes.last() != Some(&b' ')
+        {
             bytes.push(b' ');
         }
-    }
+        if !tap.text_bytes.is_empty() {
+            token_starts.push(bytes.len());
+            bytes.extend_from_slice(&tap.text_bytes);
+        }
+    });
     (bytes, token_starts)
 }
 
@@ -287,8 +306,7 @@ pub fn alignatt_word_step(
     }) {
         return fallback;
     }
-    let limit_frames = ((slice_sec * 50.0) as u32).saturating_sub(holdback_frames.max(1));
-    let limit_sec = f64::from(limit_frames) * 0.02;
+    let limit_sec = holdback_limit_sec(slice_sec, holdback_frames);
     let (safe_bytes, token_starts) = attended_text_prefix(out, limit_sec);
     // A tap can end halfway through UTF-8. Retain only the valid byte prefix;
     // never fabricate replacement characters or split an emitted word.
@@ -399,6 +417,50 @@ mod tests {
         assert_eq!(step.commit_through_sec, Some(35.0));
         assert_eq!(step.commit_tokens, 2);
         assert_eq!(step.partial_tail.as_deref(), Some("mutable tail"));
+    }
+
+    #[test]
+    fn segment_and_word_fallback_require_contiguous_accepted_attention() {
+        let segments = &[
+            (0.0, 0.5, "first"),
+            (0.5, 1.5, "second"),
+            (1.5, 2.0, "tail"),
+        ];
+        let mut discarded = output(segments, &[(0.0, &[30, 80])]);
+        discarded.windows[0].tokens = 1;
+        let mut skipped = output(segments, &[(0.0, &[30, 80])]);
+        skipped.windows[0].token_attn[1].token_index = 2;
+        let mut missing = output(segments, &[(0.0, &[30]), (1.0, &[30])]);
+        missing.windows[0].tokens = 2;
+
+        for out in [discarded, skipped, missing] {
+            for grain in [AlignAttGrain::Segment, AlignAttGrain::Word] {
+                let step = grain.step(&out, 2.0, 10);
+                assert_eq!(step.commit_text, "first");
+                assert_eq!(step.commit_through_sec, Some(0.5));
+                assert_eq!(step.partial_tail.as_deref(), Some("second tail"));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_duration_prefix_needs_attention_and_an_advancing_audio_cut() {
+        let segments = &[
+            (0.0, 0.0, "first"),
+            (0.0, 0.5, "second"),
+            (0.5, 1.0, "tail"),
+        ];
+        for grain in [AlignAttGrain::Segment, AlignAttGrain::Word] {
+            for frames in [&[][..], &[0][..], &[50][..]] {
+                let out = output(segments, &[(0.0, frames)]);
+                let step = grain.step(&out, 1.0, 10);
+                assert!(step.commit_text.is_empty());
+                assert_eq!(step.commit_through_sec, None);
+                assert_eq!(step.partial_tail.as_deref(), Some("first second tail"));
+            }
+            let out = output(segments, &[(0.0, &[30])]);
+            assert_eq!(grain.step(&out, 1.0, 10).commit_text, "first second");
+        }
     }
 
     #[test]

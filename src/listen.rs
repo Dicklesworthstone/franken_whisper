@@ -1431,6 +1431,28 @@ pub struct PolicyDecision {
     pub holdback: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenDecodePhase {
+    Step,
+    Endpoint,
+    SessionEnd,
+}
+
+impl ListenDecodePhase {
+    fn configure_alignment(
+        self,
+        params: &mut crate::native_engine::decode::DecodeParams,
+        record_token_attn: bool,
+        word_timestamps: bool,
+    ) {
+        // Only an open utterance needs admission evidence. Once audio closes,
+        // every policy finalizes the decoded text without a tap or DTW pass.
+        params.record_token_attn = self == Self::Step && record_token_attn;
+        params.word_timestamps = self == Self::Step && word_timestamps;
+        params.record_token_attn_text = params.word_timestamps;
+    }
+}
+
 /// Keep a decode's effective audio origin beside its output. A requested
 /// origin can have been evicted by the rolling-buffer cap; using the old
 /// origin would shift every subsequent delta backwards and overstate the
@@ -1766,14 +1788,7 @@ impl EmissionPolicy for AlignAttPolicy {
         // music-only negative fixture; endpoint-commit did not, because it
         // only ever emits VAD-closed utterance text). The tail still flows
         // as a mutable partial; finalize/utterance close is unaffected.
-        let decision = Self::shared(match self.grain {
-            AlignAttGrain::Segment => {
-                crate::live_policy::alignatt_step(out, slice_sec, self.holdback_frames)
-            }
-            AlignAttGrain::Word => {
-                crate::live_policy::alignatt_word_step(out, slice_sec, self.holdback_frames)
-            }
-        });
+        let decision = Self::shared(self.grain.step(out, slice_sec, self.holdback_frames));
         tracing::debug!(
             slice_sec,
             segments = out.segments.len(),
@@ -3650,45 +3665,35 @@ pub fn run_listen_session(
     // rolling buffer at the utterance start so previous-utterance
     // keep-back audio is never re-transcribed; linguistic continuity
     // comes from the prompt carry instead).
+    let mut fast_params = DecodeParams {
+        timestamps: true,
+        // Auto tracks Full's text on JFK slices with a smaller encoder
+        // context (see audio_ctx_auto_probe and bd-rt-audio-ctx-auto-empty-4c2i).
+        audio_ctx: AudioCtxPolicy::Auto,
+        // Suppress bracketed noise markers on trailing silence in live captions.
+        suppress_nst: true,
+        bypass_transcript_cache: true,
+        custom_vocab: config.custom_vocab.clone(),
+        n_threads: fast_lane_threads,
+        ..DecodeParams::default()
+    };
     let noop_checkpoint = || -> FwResult<()> { Ok(()) };
-    let decode_utterance = |buffer: &SessionBuffer,
-                            from_sec: f64,
-                            through_sec: f64,
-                            pinned_language: &Option<String>,
-                            allow_cancel: bool|
+    let mut decode_utterance = |buffer: &SessionBuffer,
+                                from_sec: f64,
+                                through_sec: f64,
+                                pinned_language: &Option<String>,
+                                phase: ListenDecodePhase|
      -> FwResult<DecodedListenWindow> {
-        let params = DecodeParams {
-            language: pinned_language.clone(),
-            timestamps: true,
-            // Auto re-enabled (bd-rt-audio-ctx-auto-empty-4c2i fixed): the
-            // empty-transcript failure was the last-window rescue requiring
-            // has_ts (whisper.cpp keys it on seek coverage alone), and the
-            // repetition loops were an under-conditioned encoder below the
-            // new AUTO_MIN_ENC_CTX floor. Probe (audio_ctx_auto_probe):
-            // Auto tracks Full's text on jfk slices at 2-4x less decode.
-            audio_ctx: AudioCtxPolicy::Auto,
-            // Live caption stream: bracket-noise markers ([BLANK_AUDIO],
-            // [MUSIC]) on trailing-silence windows are chatter, not text.
-            suppress_nst: true,
-            bypass_transcript_cache: true,
-            record_token_attn,
-            record_token_attn_text: word_timestamps,
-            word_timestamps,
-            initial_prompt: buffer.prompt(),
-            custom_vocab: config.custom_vocab.clone(),
-            // This lane's share of the process default width (see
-            // `live_lane_compute_threads`).
-            n_threads: fast_lane_threads,
-            ..DecodeParams::default()
-        };
+        fast_params.language.clone_from(pinned_language);
+        fast_params.initial_prompt = buffer.prompt();
+        phase.configure_alignment(&mut fast_params, record_token_attn, word_timestamps);
         decode_listen_window(buffer, from_sec, through_sec, |samples| {
-            if allow_cancel {
-                model.transcribe(samples, &params, &checkpoint)
+            if phase == ListenDecodePhase::SessionEnd {
+                // Ctrl-C may already have fired. Finish this bounded decode
+                // to deliver the final words of the open utterance.
+                model.transcribe(samples, &fast_params, &noop_checkpoint)
             } else {
-                // Session-end flush: Ctrl-C already fired; this one bounded
-                // decode (buffer is capped) delivers the final words rather
-                // than dropping the open utterance.
-                model.transcribe(samples, &params, &noop_checkpoint)
+                model.transcribe(samples, &fast_params, &checkpoint)
             }
         })
     };
@@ -3743,7 +3748,13 @@ pub fn run_listen_session(
             if in_speech {
                 let slice_from = utterance_t0 + utterance_committed_through;
                 let t1 = buffer.session_duration_sec();
-                let decoded = decode_utterance(&buffer, slice_from, t1, &pinned_language, false)?;
+                let decoded = decode_utterance(
+                    &buffer,
+                    slice_from,
+                    t1,
+                    &pinned_language,
+                    ListenDecodePhase::SessionEnd,
+                )?;
                 report_decode_gaps!(&decoded, true);
                 if pinned_language.is_none() {
                     pinned_language.clone_from(&decoded.output.language);
@@ -3871,7 +3882,7 @@ pub fn run_listen_session(
                                 slice_from,
                                 t_sec,
                                 &pinned_language,
-                                true,
+                                ListenDecodePhase::Endpoint,
                             ) {
                                 Err(FwError::Cancelled(_)) => {
                                     cancelled = true;
@@ -3955,7 +3966,13 @@ pub fn run_listen_session(
         {
             let slice_from = utterance_t0 + utterance_committed_through;
             let t1 = buffer.session_duration_sec();
-            let decoded = match decode_utterance(&buffer, slice_from, t1, &pinned_language, true) {
+            let decoded = match decode_utterance(
+                &buffer,
+                slice_from,
+                t1,
+                &pinned_language,
+                ListenDecodePhase::Endpoint,
+            ) {
                 Err(FwError::Cancelled(_)) => {
                     cancelled = true;
                     continue 'session;
@@ -4049,7 +4066,7 @@ pub fn run_listen_session(
                 slice_from,
                 buffer.session_duration_sec(),
                 &pinned_language,
-                true,
+                ListenDecodePhase::Step,
             ) {
                 Err(FwError::Cancelled(_)) => {
                     cancelled = true;
@@ -5179,6 +5196,27 @@ mod tests {
             assert!(decision.commit_text.is_empty());
             assert!(decision.partial_tail.is_none());
             assert_eq!(decoded.duration_sec(), 0.0);
+        }
+    }
+
+    #[test]
+    fn closed_utterances_skip_live_attention_and_dtw_work() {
+        use crate::native_engine::decode::DecodeParams;
+
+        for (attention, words) in [(false, false), (true, false), (true, true)] {
+            let mut params = DecodeParams::default();
+            for phase in [
+                ListenDecodePhase::Step,
+                ListenDecodePhase::Endpoint,
+                ListenDecodePhase::Step,
+                ListenDecodePhase::SessionEnd,
+            ] {
+                phase.configure_alignment(&mut params, attention, words);
+                let live = phase == ListenDecodePhase::Step;
+                assert_eq!(params.record_token_attn, live && attention);
+                assert_eq!(params.record_token_attn_text, live && words);
+                assert_eq!(params.word_timestamps, live && words);
+            }
         }
     }
 
