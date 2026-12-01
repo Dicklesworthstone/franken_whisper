@@ -1594,6 +1594,15 @@ mod enabled {
     /// Oldest utterances drain once a live session exceeds this many, so an
     /// unbounded microphone session holds bounded memory.
     const LIVE_MAX_UTTERANCES: usize = 10_000;
+    const LIVE_MAX_SPEAKER_TURNS: usize = 32;
+
+    /// Independent, bounded speaker activity. A turn is not a claim that
+    /// every word in an overlapping transcript delta belongs to that lane.
+    #[derive(Debug, Default)]
+    struct LiveSpeakerState {
+        covered_through_sec: f64,
+        recent_turns: std::collections::VecDeque<String>,
+    }
 
     /// Quality-lane verdict on a closed utterance.
     #[derive(Debug, Clone, PartialEq)]
@@ -1622,6 +1631,7 @@ mod enabled {
     struct LiveSessionState {
         header: String,
         utterances: std::collections::VecDeque<LiveUtterance>,
+        speakers: Option<LiveSpeakerState>,
         warnings: Vec<String>,
         stats: String,
         finished: Option<String>,
@@ -1659,6 +1669,13 @@ mod enabled {
                             .unwrap_or("none"),
                         text_of("policy"),
                     );
+                    if event
+                        .get("diarization")
+                        .is_some_and(serde_json::Value::is_object)
+                    {
+                        self.speakers = Some(LiveSpeakerState::default());
+                        self.header.push_str(" speakers=sortformer");
+                    }
                 }
                 Some("speech_started") => {
                     let Some(id) = event
@@ -1740,6 +1757,37 @@ mod enabled {
                         self.warnings.remove(0);
                     }
                 }
+                Some("diarization.update") => {
+                    let Some(end) = event.get("t1_sec").and_then(serde_json::Value::as_f64) else {
+                        return;
+                    };
+                    if !end.is_finite() || end < 0.0 {
+                        return;
+                    }
+                    let speakers = self.speakers.get_or_insert_with(LiveSpeakerState::default);
+                    speakers.covered_through_sec = speakers.covered_through_sec.max(end);
+                    if let Some(turns) = event.get("turns").and_then(serde_json::Value::as_array) {
+                        for turn in turns {
+                            let (Some(start), Some(end), Some(speaker)) = (
+                                turn.get("t0_sec").and_then(serde_json::Value::as_f64),
+                                turn.get("t1_sec").and_then(serde_json::Value::as_f64),
+                                turn.get("speaker").and_then(serde_json::Value::as_str),
+                            ) else {
+                                continue;
+                            };
+                            if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start
+                            {
+                                continue;
+                            }
+                            speakers
+                                .recent_turns
+                                .push_back(format!("  {start:>7.2}–{end:.2}s  {speaker}"));
+                            while speakers.recent_turns.len() > LIVE_MAX_SPEAKER_TURNS {
+                                speakers.recent_turns.pop_front();
+                            }
+                        }
+                    }
+                }
                 Some("listen.session_stats") => {
                     let number = |key: &str| {
                         event
@@ -1774,10 +1822,10 @@ mod enabled {
         /// ✎ corrected — humans should see revisions, unlike the append-only
         /// agent contract).
         fn transcript_lines(&self) -> Vec<String> {
-            if self.utterances.is_empty() {
-                return vec!["(waiting for speech...)".to_owned()];
-            }
             let mut lines = Vec::with_capacity(self.utterances.len());
+            if self.utterances.is_empty() {
+                lines.push("(waiting for speech...)".to_owned());
+            }
             for utterance in &self.utterances {
                 let mut line = format!(
                     "#{:<3} {:>7.2}s  {}",
@@ -1801,6 +1849,13 @@ mod enabled {
                     None => {}
                 }
                 lines.push(line);
+            }
+            if let Some(speakers) = &self.speakers {
+                lines.push(format!(
+                    "Speaker activity through {:.2}s (anonymous lanes; overlapping turns may coexist):",
+                    speakers.covered_through_sec,
+                ));
+                lines.extend(speakers.recent_turns.iter().cloned());
             }
             lines
         }
@@ -2109,6 +2164,59 @@ mod enabled {
             }
             assert_eq!(state.utterances.len(), LIVE_MAX_UTTERANCES);
             assert_eq!(state.utterances.front().map(|u| u.id), Some(6));
+        }
+
+        #[test]
+        fn live_speaker_activity_preserves_text_and_displays_overlapping_lanes() {
+            let mut state = LiveSessionState::default();
+            for event in session_events() {
+                state.apply(&event);
+            }
+            let original = state.utterances[0].clone();
+            state.apply(&serde_json::json!({
+                "event": "diarization.update", "revision": 1,
+                "t0_sec": 0.0, "t1_sec": 27.2,
+                "turns": [
+                    {"t0_sec": 0.4, "t1_sec": 1.2, "speaker": "SPEAKER_00"},
+                    {"t0_sec": 0.8, "t1_sec": 1.4, "speaker": "SPEAKER_01"}
+                ]
+            }));
+            assert_eq!(state.utterances[0], original);
+            let lines = state.transcript_lines();
+            assert!(lines[1].contains("through 27.20s"));
+            assert!(lines[2].contains("0.40–1.20s  SPEAKER_00"));
+            assert!(lines[3].contains("0.80–1.40s  SPEAKER_01"));
+            state.apply(&serde_json::json!({
+                "event": "diarization.update", "revision": 2,
+                "t0_sec": 27.2, "t1_sec": 54.4, "turns": []
+            }));
+            assert_eq!(state.speakers.as_ref().unwrap().covered_through_sec, 54.4);
+            assert_eq!(state.speakers.as_ref().unwrap().recent_turns.len(), 2);
+        }
+
+        #[test]
+        fn live_speaker_activity_retention_is_bounded() {
+            let mut state = LiveSessionState::default();
+            for index in 0..(super::LIVE_MAX_SPEAKER_TURNS + 9) {
+                state.apply(&serde_json::json!({
+                    "event": "diarization.update", "t1_sec": index + 1,
+                    "turns": [{
+                        "t0_sec": index, "t1_sec": index + 1,
+                        "speaker": "SPEAKER_02"
+                    }]
+                }));
+            }
+            let speakers = state.speakers.as_ref().unwrap();
+            assert_eq!(speakers.recent_turns.len(), super::LIVE_MAX_SPEAKER_TURNS);
+            assert!(
+                speakers
+                    .recent_turns
+                    .front()
+                    .unwrap()
+                    .contains("9.00–10.00s")
+            );
+            assert_eq!(speakers.covered_through_sec, 41.0);
+            assert!(state.utterances.is_empty());
         }
     }
 

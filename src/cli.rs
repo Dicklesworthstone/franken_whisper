@@ -1542,6 +1542,25 @@ pub struct ListenArgs {
     #[arg(long, default_value_t = 4)]
     pub confirm_queue_bound: usize,
 
+    /// Opt in to session-continuous native Sortformer speaker activity.
+    /// Uses the verified `fw pull sortformer` cache; four anonymous speaker
+    /// lanes, with about 30.4 seconds of input before the first full result.
+    #[arg(long)]
+    pub diarize: bool,
+
+    /// Explicit Sortformer receipt, paired with --diarization-package.
+    #[arg(long, requires_all = ["diarize", "diarization_package"])]
+    pub diarization_receipt: Option<PathBuf>,
+
+    /// Explicit Sortformer safetensors package, paired with its receipt.
+    #[arg(long, requires_all = ["diarize", "diarization_receipt"])]
+    pub diarization_package: Option<PathBuf>,
+
+    /// Seconds to wait for pending speaker activity at session end before
+    /// emitting an explicit incomplete-coverage warning.
+    #[arg(long, default_value_t = 10.0)]
+    pub diarization_drain_sec: f64,
+
     /// Persist the session to SQLite at utterance granularity
     /// (bd-rt-persist-a66y, crash-durable). Disabled by `--no-persist`.
     #[arg(long)]
@@ -1579,6 +1598,13 @@ impl ListenArgs {
             QualityModelSetting, SessionBufferConfig, StreamingVadConfig,
         };
 
+        if !self.diarize
+            && (self.diarization_receipt.is_some() || self.diarization_package.is_some())
+        {
+            return Err(FwError::InvalidRequest(
+                "explicit live diarization artifacts require --diarize".to_owned(),
+            ));
+        }
         let source = match self.source {
             ListenSourceArg::Mic => ListenSource::Mic {
                 device: self.mic_device.clone(),
@@ -1653,6 +1679,13 @@ impl ListenArgs {
             },
             confirm_queue_bound: self.confirm_queue_bound,
             confirm_drain_sec: self.confirm_drain_sec,
+            diarization: self
+                .diarize
+                .then(|| crate::listen_diarization::ListenDiarizationConfig {
+                    receipt: self.diarization_receipt.clone(),
+                    package: self.diarization_package.clone(),
+                    drain_sec: self.diarization_drain_sec,
+                }),
             persist: !self.no_persist,
             db_path: self.db.clone(),
         })
@@ -5758,6 +5791,84 @@ mod tests {
     }
 
     #[test]
+    fn robot_listen_diarization_requires_explicit_enablement_and_paired_artifacts() {
+        for extra in [
+            vec!["--diarization-receipt", "/tmp/receipt.json"],
+            vec!["--diarize", "--diarization-receipt", "/tmp/receipt.json"],
+            vec![
+                "--diarize",
+                "--diarization-package",
+                "/tmp/model.safetensors",
+            ],
+            vec![
+                "--diarization-receipt",
+                "/tmp/receipt.json",
+                "--diarization-package",
+                "/tmp/model.safetensors",
+            ],
+        ] {
+            let mut argv = vec!["fw", "robot", "listen"];
+            argv.extend(extra);
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
+        let cli = Cli::try_parse_from(["fw", "robot", "listen", "--diarize"])
+            .expect("cached live diarization");
+        let Command::Robot {
+            command: RobotCommand::Listen(args),
+        } = cli.command
+        else {
+            panic!("expected robot listen");
+        };
+        let config = args.to_listen_config().unwrap();
+        config.validate().expect("cached diarization config");
+        let diarization = config.diarization.unwrap();
+        assert!(diarization.receipt.is_none() && diarization.package.is_none());
+        assert_eq!(diarization.drain_sec, 10.0);
+
+        let cli = Cli::try_parse_from([
+            "fw",
+            "robot",
+            "listen",
+            "--diarize",
+            "--diarization-receipt",
+            "/tmp/receipt.json",
+            "--diarization-package",
+            "/tmp/model.safetensors",
+            "--diarization-drain-sec",
+            "4.5",
+        ])
+        .expect("explicit live diarization");
+        let Command::Robot {
+            command: RobotCommand::Listen(args),
+        } = cli.command
+        else {
+            panic!("expected robot listen");
+        };
+        let mut config = args.to_listen_config().unwrap();
+        config.validate().expect("explicit diarization config");
+        let diarization = config.diarization.as_mut().unwrap();
+        assert_eq!(
+            diarization.receipt.as_deref(),
+            Some(std::path::Path::new("/tmp/receipt.json"))
+        );
+        assert_eq!(
+            diarization.package.as_deref(),
+            Some(std::path::Path::new("/tmp/model.safetensors"))
+        );
+        assert_eq!(diarization.drain_sec, 4.5);
+        diarization.package = None;
+        assert!(
+            config.validate().is_err(),
+            "library callers must also pair artifacts"
+        );
+        config.diarization.as_mut().unwrap().package = Some("/tmp/model.safetensors".into());
+        for invalid in [f64::NAN, f64::INFINITY, -1.0, 3_601.0] {
+            config.diarization.as_mut().unwrap().drain_sec = invalid;
+            assert!(config.validate().is_err(), "invalid drain {invalid}");
+        }
+    }
+
+    #[test]
     fn robot_listen_parses_defaults_and_full_flag_set() {
         // Defaults (bd-rt-listen-cmd-i48i consolidated flag list).
         let cli = Cli::try_parse_from(["fw", "robot", "listen"]).expect("bare listen");
@@ -5786,6 +5897,8 @@ mod tests {
         assert!(!args.no_partials && !args.no_vad && !args.no_context);
         assert!(!args.list_devices && !args.realtime_pace);
         assert!(args.language.is_none() && args.fast_model.is_none());
+        assert!(!args.diarize);
+        assert!(args.to_listen_config().unwrap().diarization.is_none());
 
         // Full flag exercise.
         let cli = Cli::try_parse_from([

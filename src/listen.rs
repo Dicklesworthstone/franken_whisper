@@ -845,6 +845,9 @@ pub struct ListenConfig {
     /// Seconds the session-end path waits for in-flight confirms before
     /// abandoning them with a `confirm_drain_timeout` warning.
     pub confirm_drain_sec: f64,
+    /// Explicitly enabled, session-continuous native speaker activity.
+    /// The speaker timeline is independent of fast/quality transcript text.
+    pub diarization: Option<crate::listen_diarization::ListenDiarizationConfig>,
     /// Persist the session to SQLite at utterance granularity
     /// (bd-rt-persist-a66y). Library default OFF; the CLI turns it on
     /// unless `--no-persist` (mirrors the batch transcribe flag).
@@ -906,6 +909,9 @@ impl ListenConfig {
     /// Validate the complete live-session numeric contract before model
     /// resolution, capture startup, persistence, or event emission.
     pub fn validate(&self) -> FwResult<()> {
+        if let Some(diarization) = &self.diarization {
+            diarization.validate()?;
+        }
         if self.alignatt_grain == AlignAttGrain::Word && self.policy != ListenPolicy::AlignAtt {
             return Err(invalid_listen_config(
                 "alignatt_grain",
@@ -1467,6 +1473,7 @@ impl Default for ListenConfig {
             quality_model: QualityModelSetting::Auto,
             confirm_queue_bound: CONFIRM_QUEUE_DEFAULT_BOUND,
             confirm_drain_sec: CONFIRM_DRAIN_DEFAULT_SEC,
+            diarization: None,
             persist: false,
             db_path: std::path::PathBuf::from(".franken_whisper/storage.sqlite3"),
         }
@@ -2454,7 +2461,8 @@ impl ConfirmBackpressure {
 /// One closed utterance awaiting quality-lane re-transcription.
 pub(crate) struct ConfirmJob {
     pub utterance_id: u32,
-    /// Session origin of the complete utterance PCM, for loss reporting.
+    /// Session origin of the complete utterance PCM, used for loss reporting
+    /// and converting quality-decoder timestamps into session coordinates.
     pub start_sec: f64,
     /// Full-utterance PCM captured at close (batch-grade context: no slice
     /// truncation compromises).
@@ -2505,6 +2513,39 @@ impl ConfirmJob {
     }
 }
 
+/// A quality decode sees one utterance's PCM, whereas robot events and saved
+/// history use the session clock. Translate once at the worker boundary,
+/// before the tracker can publish corrected segments.
+fn confirm_segments_to_session_time(
+    origin_sec: f64,
+    segments: &mut [crate::model::TranscriptionSegment],
+) -> FwResult<()> {
+    if !origin_sec.is_finite() || origin_sec < 0.0 {
+        return Err(FwError::ContractViolation(
+            "quality decode has an invalid session origin".to_owned(),
+        ));
+    }
+    for segment in segments.iter() {
+        if segment
+            .start_sec
+            .into_iter()
+            .chain(segment.end_sec)
+            .any(|time| !time.is_finite() || time < 0.0 || !(origin_sec + time).is_finite())
+            || matches!((segment.start_sec, segment.end_sec), (Some(start), Some(end)) if end < start)
+            || segment.confidence.is_some_and(|value| !value.is_finite())
+        {
+            return Err(FwError::ContractViolation(
+                "quality decode produced invalid segment timing or confidence".to_owned(),
+            ));
+        }
+    }
+    for segment in segments {
+        segment.start_sec = segment.start_sec.map(|time| origin_sec + time);
+        segment.end_sec = segment.end_sec.map(|time| origin_sec + time);
+    }
+    Ok(())
+}
+
 /// What the worker sends back to the session loop.
 #[derive(Debug)]
 pub(crate) enum ConfirmLaneEvent {
@@ -2526,7 +2567,7 @@ pub(crate) struct ConfirmVerdict {
     pub utterance_id: u32,
     pub confirmed: bool,
     pub correction_id: u64,
-    /// Turbo's batch-grade segments (empty on confirm).
+    /// Quality segments in session-absolute seconds (empty on confirm).
     pub corrected_segments: Vec<crate::model::TranscriptionSegment>,
     pub drift_wer: f64,
     pub drift_confidence_delta: f64,
@@ -2769,11 +2810,25 @@ impl ConfirmLane {
                                     ),
                                 });
                             }
-                            DecodeOutcome::Segments(segments, quality_model_id) => {
+                            DecodeOutcome::Segments(mut segments, quality_model_id) => {
+                                if let Err(error) =
+                                    confirm_segments_to_session_time(job.start_sec, &mut segments)
+                                {
+                                    let _ = results_tx.send(ConfirmLaneEvent::Warning {
+                                        reason: "confirm_job_failed".to_owned(),
+                                        detail: serde_json::json!({
+                                            "detail": error.to_string(),
+                                            "utterance_id": job.utterance_id,
+                                        }),
+                                    });
+                                    worker_depth
+                                        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+                                    continue;
+                                }
                                 let decode_ms = decode_started.elapsed().as_millis() as u64;
                                 let window_id = u64::from(job.utterance_id);
                                 let fast_segment = crate::model::TranscriptionSegment {
-                                    start_sec: Some(0.0),
+                                    start_sec: Some(job.start_sec),
                                     end_sec: None,
                                     text: job.committed_text.clone(),
                                     speaker: None,
@@ -2826,11 +2881,10 @@ impl ConfirmLane {
                                         prev_confirmed_text = correction
                                             .corrected_segments
                                             .iter()
-                                            .map(|s| s.text.as_str())
+                                            .map(|segment| segment.text.trim())
+                                            .filter(|text| !text.is_empty())
                                             .collect::<Vec<_>>()
-                                            .join(" ")
-                                            .trim()
-                                            .to_owned();
+                                            .join(" ");
                                         tracing::info!(
                                             utterance_id = job.utterance_id,
                                             queue_depth,
@@ -3208,7 +3262,13 @@ impl ListenPersistSink {
     }
 
     /// Buffer one committed delta slice of the open utterance.
-    pub(crate) fn record_delta(&mut self, start_sec: f64, end_sec: f64, text: &str) {
+    pub(crate) fn record_delta(
+        &mut self,
+        start_sec: f64,
+        end_sec: f64,
+        text: &str,
+        confidence: Option<f64>,
+    ) {
         let idx = self.next_segment_idx;
         self.next_segment_idx += 1;
         self.pending_segments
@@ -3217,6 +3277,7 @@ impl ListenPersistSink {
                 start_sec,
                 end_sec,
                 text: text.to_owned(),
+                confidence,
             });
     }
 
@@ -3237,13 +3298,16 @@ impl ListenPersistSink {
         if self.pending_segments.is_empty() && self.pending_events.is_empty() {
             return Ok(());
         }
-        self.store.listen_flush_utterance(
+        if let Some(projection) = self.store.listen_flush_utterance(
             &self.run_id,
             &self.pending_segments,
             &self.pending_events,
             &self.transcript_so_far,
             now_rfc3339,
-        )?;
+        )? {
+            self.transcript_so_far = projection.transcript;
+            self.next_segment_idx = projection.next_segment_idx;
+        }
         self.pending_segments.clear();
         self.pending_events.clear();
         Ok(())
@@ -3442,6 +3506,38 @@ pub fn run_listen_session(
 
     // Model first: session_start marks "ready" (agents key on it).
     let (model, fast_model_label, fallback_warning) = resolve_fast_model(config, is_cancelled)?;
+    let checkpoint = || -> FwResult<()> {
+        if is_cancelled() {
+            Err(FwError::Cancelled("listen session interrupted".to_owned()))
+        } else {
+            Ok(())
+        }
+    };
+    let confirm_label = resolve_confirm_lane(&config.quality_model, &fast_model_label);
+    let available_threads = crate::native_engine::effective_compute_threads(None);
+    let speaker_threads = if config.diarization.is_some() {
+        (available_threads / if confirm_label.is_some() { 3 } else { 2 }).max(1)
+    } else {
+        0
+    };
+    let (fast_lane_threads, confirm_lane_threads) = live_lane_compute_threads(
+        available_threads.saturating_sub(speaker_threads).max(1),
+        confirm_label.is_some(),
+    );
+    // A requested speaker model must be ready before opening capture: its
+    // authentication/load must not consume the input ring or create a hole at
+    // the beginning of the session's speaker state.
+    let diarization_lane = config
+        .diarization
+        .as_ref()
+        .map(|settings| {
+            crate::listen_diarization::ListenDiarizationLane::open(
+                settings,
+                speaker_threads,
+                &checkpoint,
+            )
+        })
+        .transpose()?;
     let (mut capture, capture_backend, device_label, capture_warning) =
         open_capture_source(config)?;
     // A source can supply its rate/channel layout only after opening (notably
@@ -3478,11 +3574,6 @@ pub fn run_listen_session(
     // Confirm lane (bd-rt-confirm-lane-3okr): resolve enablement + label
     // up front (cheap stat), spawn the worker; the model LOAD itself stays
     // lazy on the worker thread so time-to-session_start is unaffected.
-    let confirm_label = resolve_confirm_lane(&config.quality_model, &fast_model_label);
-    let (fast_lane_threads, confirm_lane_threads) = live_lane_compute_threads(
-        crate::native_engine::effective_compute_threads(None),
-        confirm_label.is_some(),
-    );
     let confirm_lane = confirm_label.as_ref().map(|spec| {
         let spec_owned = spec.clone();
         let custom_vocab = config.custom_vocab.clone();
@@ -3591,6 +3682,8 @@ pub fn run_listen_session(
             QualityModelSetting::Disabled => "none".to_owned(),
             QualityModelSetting::Explicit(spec) => spec.clone(),
         },
+        "diarization": diarization_lane.as_ref().map(|lane| lane.info()),
+        "diarization_drain_sec": config.diarization.as_ref().map(|settings| settings.drain_sec),
         "vad_enabled": config.vad_enabled,
         "emit_partials": config.emit_partials,
         "max_seconds": config.max_seconds,
@@ -3632,6 +3725,27 @@ pub fn run_listen_session(
         }};
     }
 
+    // Speaker coverage can advance during silence or long open utterances.
+    // Flush its exact event with any preceding deltas now, so durability does
+    // not depend on another VAD boundary eventually arriving.
+    macro_rules! emit_speaker_event {
+        ($event:expr) => {{
+            emit_seq!(listen_diarization_event_value(&run_id, seq, &now_ts(), $event));
+            let flush_result = persist_sink.as_mut().map(|sink| sink.flush_utterance(&now_ts()));
+            if let Some(Err(error)) = flush_result {
+                emit_seq!(robot::listen_warning_value(
+                    &run_id,
+                    seq,
+                    &now_ts(),
+                    "persist_degraded",
+                    serde_json::json!({
+                        "detail": format!("speaker event flush failed; retained for retry: {error}"),
+                    }),
+                ));
+            }
+        }};
+    }
+
     let info = ListenSessionInfo {
         source: source_label.to_owned(),
         capture_backend: capture_backend.to_owned(),
@@ -3639,6 +3753,7 @@ pub fn run_listen_session(
         sample_rate_hz: capture.sample_rate(),
         fast_model: fast_model_label.clone(),
         quality_model: confirm_label.clone(),
+        diarization: diarization_lane.as_ref().map(|lane| lane.info()),
         policy: policy.name().to_owned(),
         step_ms: config.step_ms,
         partials: config.emit_partials,
@@ -3724,14 +3839,6 @@ pub fn run_listen_session(
         config
             .source
             .step_elapsed(capture_started.elapsed(), buffer.session_duration_sec())
-    };
-
-    let checkpoint = || -> FwResult<()> {
-        if is_cancelled() {
-            Err(FwError::Cancelled("listen session interrupted".to_owned()))
-        } else {
-            Ok(())
-        }
     };
 
     // Utterance-granular durability point (bd-rt-persist-a66y): called at
@@ -3897,6 +4004,9 @@ pub fn run_listen_session(
         }};
     }
     'session: loop {
+        while let Some(event) = diarization_lane.as_ref().and_then(|lane| lane.try_recv()) {
+            emit_speaker_event!(event);
+        }
         // -- collect finished confirm-lane verdicts (non-blocking) --------
         // bd-rt-adaptive-contract-yw68: the holdback controller scores the
         // verdict batch (corrections drive holdback growth — committed-text
@@ -3953,7 +4063,7 @@ pub fn run_listen_session(
                     delta_count += 1;
                     stats.deltas += 1;
                     if let Some(sink) = persist_sink.as_mut() {
-                        sink.record_delta(delta_start, t1, delta_text);
+                        sink.record_delta(delta_start, t1, delta_text, decision.commit_confidence);
                     }
                     emit_seq!(robot::transcript_delta_value(
                         &run_id,
@@ -3990,6 +4100,11 @@ pub fn run_listen_session(
         let frames = match capture.read(&mut raw, wait) {
             Ok(read) => {
                 source_ended = read.ended;
+                if read.overrun_frames_dropped > stats.capture_overruns
+                    && let Some(lane) = &diarization_lane
+                {
+                    lane.capture_gap(read.overrun_frames_dropped);
+                }
                 stats.capture_overruns = read.overrun_frames_dropped;
                 received_capture_frames |= read.frames > 0;
                 read.frames
@@ -4015,6 +4130,11 @@ pub fn run_listen_session(
             fresh
         };
         if !fresh_16k.is_empty() {
+            if let Some(lane) = &diarization_lane {
+                // Use the same received-audio sample clock as the ASR buffer,
+                // before pushing this block. Feed all audio, including silence.
+                lane.submit(buffer.end_sample(), fresh_16k, is_cancelled);
+            }
             if watchdog.observe(fresh_16k) {
                 emit_seq!(robot::listen_warning_value(
                     &run_id,
@@ -4087,7 +4207,12 @@ pub fn run_listen_session(
                                         Some(session_started.elapsed().as_secs_f64() * 1000.0);
                                 }
                                 if let Some(sink) = persist_sink.as_mut() {
-                                    sink.record_delta(delta_start, t_sec, delta_text);
+                                    sink.record_delta(
+                                        delta_start,
+                                        t_sec,
+                                        delta_text,
+                                        decision.commit_confidence,
+                                    );
                                 }
                                 emit_seq!(robot::transcript_delta_value(
                                     &run_id,
@@ -4153,7 +4278,7 @@ pub fn run_listen_session(
                 delta_count += 1;
                 stats.deltas += 1;
                 if let Some(sink) = persist_sink.as_mut() {
-                    sink.record_delta(delta_start, t1, delta_text);
+                    sink.record_delta(delta_start, t1, delta_text, decision.commit_confidence);
                 }
                 emit_seq!(robot::transcript_delta_value(
                     &run_id,
@@ -4266,7 +4391,7 @@ pub fn run_listen_session(
                     stats.ttft_ms = Some(session_started.elapsed().as_secs_f64() * 1000.0);
                 }
                 if let Some(sink) = persist_sink.as_mut() {
-                    sink.record_delta(delta_t0, delta_t1, delta_text);
+                    sink.record_delta(delta_t0, delta_t1, delta_text, decision.commit_confidence);
                 }
                 emit_seq!(robot::transcript_delta_value(
                     &run_id,
@@ -4367,6 +4492,16 @@ pub fn run_listen_session(
         }
     }
 
+    // Finalize the short speaker tail before the terminal event and before a
+    // potentially long quality drain. Already finalized speaker coverage is
+    // still published when the input ends with an error or cancellation.
+    if let Some(lane) = &diarization_lane {
+        for event in lane.finish_and_drain(is_cancelled) {
+            emit_speaker_event!(event);
+        }
+        cancelled |= is_cancelled();
+    }
+
     if let Some(error) = source_error {
         if let Err(stop_error) = capture.stop() {
             tracing::warn!(%stop_error, "capture cleanup after input failure");
@@ -4448,6 +4583,22 @@ pub fn run_listen_session(
     Ok(cancelled)
 }
 
+fn listen_diarization_event_value(
+    run_id: &str,
+    seq: u64,
+    ts: &str,
+    event: crate::listen_diarization::ListenDiarizationEvent,
+) -> serde_json::Value {
+    match event {
+        crate::listen_diarization::ListenDiarizationEvent::Coverage(coverage) => {
+            robot::listen_diarization_update_value(run_id, seq, ts, &coverage)
+        }
+        crate::listen_diarization::ListenDiarizationEvent::Warning { reason, detail } => {
+            robot::listen_warning_value(run_id, seq, ts, reason, detail)
+        }
+    }
+}
+
 fn fill_step_stats(
     stats: &mut ListenSessionStats,
     step_latencies_ms: &[f64],
@@ -4480,6 +4631,7 @@ fn handle_confirm_event(
     sink: &mut Option<ListenPersistSink>,
     persist_warnings: &mut Vec<String>,
 ) -> FwResult<()> {
+    let correction = matches!(&event, ConfirmLaneEvent::Verdict(verdict) if !verdict.confirmed);
     let value = match event {
         ConfirmLaneEvent::Verdict(verdict) => {
             // Confirm lag = utterance_end -> verdict arrival (observation
@@ -4554,7 +4706,26 @@ fn handle_confirm_event(
             )
         }
     };
-    record_and_emit_listen_value(value, seq, emit, sink, persist_warnings)
+    let correction_timestamp = correction
+        .then(|| listen_event_identity(&value, *seq).map(|(_, timestamp)| timestamp.to_owned()))
+        .transpose()?;
+    record_and_emit_listen_value(value, seq, emit, sink, persist_warnings)?;
+    if let Some(timestamp) = correction_timestamp
+        && let Some(persist_sink) = sink.as_mut()
+        && let Err(error) = persist_sink.flush_utterance(&timestamp)
+    {
+        // The correction and its authoritative projection share a savepoint.
+        // Keep the exact pending batch on failure for the next flush or close.
+        let warning = robot::listen_warning_value(
+            run_id,
+            *seq,
+            &now_ts(),
+            "persist_degraded",
+            serde_json::json!({"detail": error.to_string()}),
+        );
+        return record_and_emit_listen_value(warning, seq, emit, sink, persist_warnings);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4785,6 +4956,26 @@ mod tests {
                 emitted.push((value, bytes));
                 Ok(())
             };
+            // The quality pass can recover speech from an empty fast
+            // utterance, but its correction still belongs to a closed one.
+            record_and_emit_listen_value(
+                robot::utterance_end_value(
+                    "listen-event-exactness",
+                    seq,
+                    "2026-08-27T00:00:00Z",
+                    2,
+                    UtteranceEndReason::Endpoint,
+                    0.0,
+                    1.0,
+                    "",
+                    0,
+                ),
+                &mut seq,
+                &mut emit,
+                &mut sink,
+                &mut warnings,
+            )
+            .expect("record closed utterance ownership");
             for event in [
                 ConfirmLaneEvent::Verdict(ConfirmVerdict {
                     utterance_id: 1,
@@ -4834,7 +5025,7 @@ mod tests {
         }
 
         assert_eq!(clock_calls.get(), 4, "one timestamp call per event");
-        assert_eq!(seq, 4);
+        assert_eq!(seq, 5);
         assert_eq!(stats.confirmations_emitted, 1);
         assert_eq!(stats.corrections_emitted, 1);
         assert_eq!(
@@ -4928,6 +5119,471 @@ mod tests {
         }
     }
 
+    struct QualityPersistenceFixture {
+        db_path: std::path::PathBuf,
+        run_id: String,
+        sink: Option<ListenPersistSink>,
+        seq: u64,
+        emitted: Vec<serde_json::Value>,
+        warnings: Vec<String>,
+        stats: ListenSessionStats,
+    }
+
+    impl QualityPersistenceFixture {
+        const TS: &'static str = "2026-12-01T00:00:00Z";
+
+        fn new(run_id: &str) -> Self {
+            // Leave the unique database in place, matching the repository's
+            // no-automatic-file-deletion policy.
+            let dir = std::env::temp_dir().join(format!(
+                "fw_{run_id}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("create persistence fixture directory");
+            let db_path = dir.join("listen.sqlite3");
+            let sink = ListenPersistSink::open(&db_path, run_id, Self::TS, "stdin-pcm", "{}")
+                .expect("open live persistence");
+            Self {
+                db_path,
+                run_id: run_id.to_owned(),
+                sink: Some(sink),
+                seq: 0,
+                emitted: Vec::new(),
+                warnings: Vec::new(),
+                stats: ListenSessionStats::default(),
+            }
+        }
+
+        fn emit(&mut self, value: serde_json::Value) {
+            record_and_emit_listen_value(
+                value,
+                &mut self.seq,
+                &mut |value| {
+                    self.emitted.push(value);
+                    Ok(())
+                },
+                &mut self.sink,
+                &mut self.warnings,
+            )
+            .expect("record exact live event");
+        }
+
+        fn delta(&mut self, utterance: u32, start: f64, end: f64, text: &str) {
+            self.sink
+                .as_mut()
+                .unwrap()
+                .record_delta(start, end, text, Some(0.75));
+            self.emit(robot::transcript_delta_value(
+                &self.run_id,
+                self.seq,
+                Self::TS,
+                utterance,
+                text,
+                start,
+                end,
+                1,
+                Some(0.75),
+            ));
+        }
+
+        fn end(&mut self, utterance: u32, text: &str, deltas: u64) {
+            self.emit(robot::utterance_end_value(
+                &self.run_id,
+                self.seq,
+                Self::TS,
+                utterance,
+                UtteranceEndReason::Endpoint,
+                0.0,
+                100.0,
+                text,
+                deltas,
+            ));
+            self.sink.as_mut().unwrap().append_transcript(text);
+            self.flush();
+        }
+
+        fn flush(&mut self) {
+            self.sink
+                .as_mut()
+                .unwrap()
+                .flush_utterance(Self::TS)
+                .expect("flush pending live data");
+        }
+
+        fn correct(
+            &mut self,
+            utterance_id: u32,
+            correction_id: u64,
+            segments: Vec<crate::model::TranscriptionSegment>,
+        ) {
+            handle_confirm_event(
+                ConfirmLaneEvent::Verdict(ConfirmVerdict {
+                    utterance_id,
+                    confirmed: false,
+                    correction_id,
+                    corrected_segments: segments,
+                    drift_wer: 1.0,
+                    drift_confidence_delta: 0.1,
+                    drift_edit_distance: 10,
+                    decode_ms: 1,
+                    quality_model_id: "fixture-quality".to_owned(),
+                }),
+                &self.run_id,
+                &mut self.seq,
+                &|| Self::TS.to_owned(),
+                &mut |value| {
+                    self.emitted.push(value);
+                    Ok(())
+                },
+                &mut self.stats,
+                &mut Vec::new(),
+                &mut std::collections::HashMap::new(),
+                &mut self.sink,
+                &mut self.warnings,
+            )
+            .expect("quality verdict remains observable");
+        }
+
+        fn assert_history(
+            &self,
+            transcript: &str,
+            segments: &[crate::model::TranscriptionSegment],
+        ) -> crate::model::StoredRunDetails {
+            let store = crate::storage::RunStore::open(&self.db_path).expect("reopen history");
+            let single = store.load_run_details(&self.run_id).unwrap().unwrap();
+            assert_eq!(single.transcript, transcript);
+            assert_eq!(single.segments.as_slice(), segments);
+            let mut other_views = store
+                .load_run_details_batch(&[self.run_id.clone(), self.run_id.clone()])
+                .unwrap();
+            other_views.push(store.load_latest_run_details().unwrap().unwrap());
+            other_views.extend(store.load_recent_run_details(10).unwrap());
+            for view in other_views {
+                assert_eq!(view.transcript, transcript);
+                assert_eq!(view.segments.as_slice(), segments);
+            }
+            single
+        }
+
+        fn assert_exact_events(&self) {
+            let store = crate::storage::RunStore::open(&self.db_path).expect("reopen events");
+            let rows = store
+                .connection()
+                .query_with_params(
+                    "SELECT payload_json FROM events WHERE run_id = ?1 ORDER BY seq",
+                    &[fsqlite_types::value::SqliteValue::Text(
+                        self.run_id.clone().into(),
+                    )],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), self.emitted.len());
+            for (row, emitted) in rows.iter().zip(&self.emitted) {
+                assert_eq!(
+                    row.get(0).and_then(|value| value.as_text()).unwrap(),
+                    emitted.to_string(),
+                    "audit events must remain byte-identical through materialization"
+                );
+            }
+        }
+
+        fn close(&mut self) {
+            let final_stats = robot::listen_session_stats_value(
+                &self.run_id,
+                self.seq,
+                Self::TS,
+                &self.stats,
+                true,
+            );
+            let mut capture = TerminalCapture {
+                fail_stop: false,
+                stop_calls: 0,
+            };
+            stop_close_and_emit_final_listen_value(
+                &mut capture,
+                final_stats,
+                self.seq,
+                &mut |value| {
+                    self.emitted.push(value);
+                    Ok(())
+                },
+                &mut self.sink,
+                &self.warnings,
+                &|| Self::TS.to_owned(),
+                Some("en"),
+            )
+            .expect("close corrected history");
+            assert!(self.sink.is_none());
+            assert_eq!(capture.stop_calls, 1);
+        }
+    }
+
+    fn quality_history_segment(
+        start: Option<f64>,
+        end: Option<f64>,
+        text: &str,
+        speaker: Option<&str>,
+        confidence: Option<f64>,
+    ) -> crate::model::TranscriptionSegment {
+        crate::model::TranscriptionSegment {
+            start_sec: start,
+            end_sec: end,
+            text: text.to_owned(),
+            speaker: speaker.map(str::to_owned),
+            confidence,
+        }
+    }
+
+    #[test]
+    fn quality_corrections_replace_saved_utterances_without_losing_pending_deltas() {
+        let mut fixture = QualityPersistenceFixture::new("quality-out-of-order");
+        fixture.delta(1, 1.0, 1.5, "first");
+        fixture.delta(1, 1.5, 2.0, " phrase");
+        fixture.end(1, "first phrase", 2);
+        fixture.delta(2, 10.0, 10.5, "second");
+        fixture.delta(2, 10.5, 11.0, " typo");
+        fixture.end(2, "second typo", 2);
+        fixture.delta(3, 20.0, 20.5, "pending");
+
+        let coverage = crate::listen_diarization::ListenDiarizationCoverage {
+            revision: 1,
+            start_sample: 0,
+            end_sample: 16_000,
+            turns: vec![
+                crate::listen_diarization::ListenDiarizationTurn {
+                    start_sample: 1_600,
+                    end_sample: 8_000,
+                    speaker: 0,
+                },
+                crate::listen_diarization::ListenDiarizationTurn {
+                    start_sample: 6_400,
+                    end_sample: 12_000,
+                    speaker: 1,
+                },
+            ],
+        };
+        fixture.emit(robot::listen_diarization_update_value(
+            &fixture.run_id,
+            fixture.seq,
+            QualityPersistenceFixture::TS,
+            &coverage,
+        ));
+
+        let second = vec![
+            quality_history_segment(
+                Some(10.0),
+                Some(10.5),
+                "  quality ",
+                Some("SPEAKER_01"),
+                Some(0.91),
+            ),
+            quality_history_segment(None, None, " \t", None, None),
+            quality_history_segment(
+                Some(10.5),
+                Some(11.0),
+                " second  ",
+                Some("SPEAKER_01"),
+                Some(0.88),
+            ),
+        ];
+        // Later verdict first, with MORE segments than the fast utterance.
+        fixture.correct(2, 1, second.clone());
+        let mut expected = vec![
+            quality_history_segment(Some(1.0), Some(1.5), "first", None, Some(0.75)),
+            quality_history_segment(Some(1.5), Some(2.0), " phrase", None, Some(0.75)),
+        ];
+        expected.extend(second.clone());
+        expected.push(quality_history_segment(
+            Some(20.0),
+            Some(20.5),
+            "pending",
+            None,
+            Some(0.75),
+        ));
+        fixture.assert_history("first phrase quality second", &expected);
+        fixture.assert_exact_events();
+        assert_eq!(fixture.sink.as_ref().unwrap().next_segment_idx, 6);
+
+        // Earlier verdict second, with FEWER segments; later utterances and
+        // the independent speaker timeline retain their data and order.
+        let first =
+            quality_history_segment(Some(1.0), Some(2.0), " fixed first ", None, Some(0.98));
+        fixture.correct(1, 2, vec![first.clone()]);
+        expected = vec![first];
+        expected.extend(second);
+        expected.push(quality_history_segment(
+            Some(20.0),
+            Some(20.5),
+            "pending",
+            None,
+            Some(0.75),
+        ));
+        fixture.assert_history("fixed first quality second", &expected);
+        assert_eq!(fixture.sink.as_ref().unwrap().next_segment_idx, 5);
+
+        // Closing the already-persisted open utterance appends it exactly
+        // once, and the next delta uses the corrected segment cardinality.
+        fixture.delta(3, 20.5, 21.0, " tail");
+        fixture.end(3, "pending tail", 2);
+        expected.push(quality_history_segment(
+            Some(20.5),
+            Some(21.0),
+            " tail",
+            None,
+            Some(0.75),
+        ));
+        fixture.assert_history("fixed first quality second pending tail", &expected);
+        fixture.close();
+        fixture.assert_history("fixed first quality second pending tail", &expected);
+        fixture.assert_exact_events();
+        assert!(fixture.warnings.is_empty());
+    }
+
+    #[test]
+    fn quality_correction_projection_rolls_back_retries_and_survives_final_close() {
+        let mut fixture = QualityPersistenceFixture::new("quality-retry");
+        fixture.delta(1, 3.0, 4.0, "first wrong");
+        fixture.end(1, "first wrong", 1);
+        fixture.delta(2, 7.0, 8.0, "second wrong");
+        fixture.end(2, "second wrong", 1);
+        let original = vec![
+            quality_history_segment(Some(3.0), Some(4.0), "first wrong", None, Some(0.75)),
+            quality_history_segment(Some(7.0), Some(8.0), "second wrong", None, Some(0.75)),
+        ];
+        let original_events = fixture.emitted.len();
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_quality_projection BEFORE INSERT ON segments \
+             WHEN NEW.run_id = 'quality-retry' AND NEW.idx = 1 \
+             BEGIN SELECT RAISE(ABORT, 'injected quality projection failure'); END;",
+            )
+            .unwrap();
+        let corrected = vec![
+            quality_history_segment(Some(3.0), Some(3.5), "first", None, Some(0.9)),
+            quality_history_segment(Some(3.5), Some(4.0), " corrected", None, Some(0.95)),
+        ];
+        fixture.correct(1, 1, corrected.clone());
+
+        // Failure occurs after the correction event, DELETE, and first new
+        // segment INSERT. Readers must still see the complete old snapshot.
+        let unchanged = fixture.assert_history("first wrong second wrong", &original);
+        assert_eq!(unchanged.events.len(), original_events);
+        assert_eq!(fixture.warnings, vec!["persist_degraded"]);
+        let retained = fixture.sink.as_ref().unwrap();
+        assert_eq!(retained.pending_events.len(), 2);
+        assert_eq!(retained.pending_events[0].code, "transcript.correct");
+        assert_eq!(
+            retained.pending_events[0].payload_json,
+            fixture.emitted[original_events].to_string()
+        );
+        assert_eq!(retained.next_segment_idx, 2);
+        assert_eq!(retained.transcript_so_far, "first wrong second wrong");
+        retained
+            .store
+            .connection()
+            .execute("DROP TRIGGER fail_quality_projection;")
+            .unwrap();
+
+        fixture.flush();
+        let mut expected = corrected.clone();
+        expected.push(original[1].clone());
+        fixture.assert_history("first corrected second wrong", &expected);
+        fixture.assert_exact_events();
+        assert_eq!(fixture.sink.as_ref().unwrap().next_segment_idx, 3);
+        fixture.flush(); // Retrying an already drained batch is a no-op.
+        fixture.assert_exact_events();
+
+        // A later quality verdict removes a false-positive utterance. Its
+        // failed flush is retried by close itself, not an ordinary flush.
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_quality_projection BEFORE INSERT ON segments \
+             WHEN NEW.run_id = 'quality-retry' AND NEW.idx = 0 \
+             BEGIN SELECT RAISE(ABORT, 'injected terminal projection failure'); END;",
+            )
+            .unwrap();
+        fixture.correct(2, 2, Vec::new());
+        fixture.assert_history("first corrected second wrong", &expected);
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute("DROP TRIGGER fail_quality_projection;")
+            .unwrap();
+        fixture.close();
+        fixture.assert_history("first corrected", &corrected);
+        fixture.assert_exact_events();
+        assert_eq!(fixture.stats.corrections_emitted, 2);
+
+        let store = crate::storage::RunStore::open(&fixture.db_path).unwrap();
+        let rows = store
+            .connection()
+            .query("SELECT result_json FROM runs WHERE id = 'quality-retry'")
+            .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(rows[0].get(0).and_then(|value| value.as_text()).unwrap())
+                .unwrap();
+        assert_eq!(result["transcript"], "first corrected");
+        assert_eq!(result["segments"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn quality_projection_uses_full_delta_text_across_event_pages() {
+        let mut fixture = QualityPersistenceFixture::new("quality-paged-history");
+        let mut text = "λ".repeat(robot::UTTERANCE_END_TEXT_CAP_BYTES / 2 + 1);
+        fixture.delta(1, 0.0, 0.01, &text);
+        let mut expected = vec![quality_history_segment(
+            Some(0.0),
+            Some(0.01),
+            &text,
+            None,
+            Some(0.75),
+        )];
+        // More than one projection page, including a multibyte transcript
+        // whose utterance_end payload is deliberately truncated.
+        for index in 1..130 {
+            let start = f64::from(index) / 100.0;
+            let end = f64::from(index + 1) / 100.0;
+            fixture.delta(1, start, end, " x");
+            text.push_str(" x");
+            expected.push(quality_history_segment(
+                Some(start),
+                Some(end),
+                " x",
+                None,
+                Some(0.75),
+            ));
+        }
+        fixture.end(1, &text, 130);
+        assert_eq!(fixture.emitted.last().unwrap()["text_truncated"], true);
+        fixture.delta(2, 2.0, 3.0, "wrong");
+        fixture.end(2, "wrong", 1);
+        let replacement =
+            quality_history_segment(Some(2.0), Some(3.0), "correct", None, Some(0.99));
+        fixture.correct(2, 1, vec![replacement.clone()]);
+        expected.push(replacement);
+        let transcript = format!("{text} correct");
+        fixture.assert_history(&transcript, &expected);
+        fixture.close();
+        fixture.assert_history(&transcript, &expected);
+        fixture.assert_exact_events();
+    }
+
     #[test]
     fn failed_persist_flush_retains_exact_rows_for_retry_and_close() {
         // Deliberately leave the unique test database in the system temp
@@ -4954,8 +5610,8 @@ mod tests {
         let inspection = crate::storage::BlockingConnection::open(db_path.display().to_string())
             .expect("open inspection connection");
 
-        sink.record_delta(0.0, 0.5, "alpha");
-        sink.record_delta(0.5, 1.0, "bravo");
+        sink.record_delta(0.0, 0.5, "alpha", None);
+        sink.record_delta(0.5, 1.0, "bravo", None);
         sink.record_event(
             7,
             "2026-08-26T00:00:01Z",
@@ -5073,7 +5729,7 @@ mod tests {
         // Recreate the same failure on a later batch, then finish the session
         // without another ordinary flush. Final close must carry the retained
         // segment into its terminal transaction with the event and envelope.
-        sink.record_delta(1.0, 1.5, "charlie");
+        sink.record_delta(1.0, 1.5, "charlie", None);
         sink.record_event(
             9,
             "2026-08-26T00:00:04Z",
@@ -5515,6 +6171,7 @@ mod tests {
             sample_rate_hz: 16_000,
             fast_model: "test-model".to_owned(),
             quality_model: None,
+            diarization: None,
             policy: policy.to_owned(),
             step_ms: 300,
             partials: false,
@@ -6025,22 +6682,39 @@ mod tests {
     #[test]
     fn confirm_lane_corrects_beyond_wer_tolerance() {
         let decoder: QualityDecoder = Box::new(move |_job, _prev, _abort| {
-            DecodeOutcome::Segments(
-                vec![segment(
-                    "the quick brown fox jumps over the lazy dog and then \
-                     keeps running far beyond every expectation",
-                )],
-                "fake-qm".to_owned(),
-            )
+            let mut quality = segment(
+                "the quick brown fox jumps over the lazy dog and then \
+                 keeps running far beyond every expectation",
+            );
+            quality.start_sec = Some(0.125);
+            quality.end_sec = Some(1.25);
+            quality.speaker = Some("SPEAKER_02".to_owned());
+            quality.confidence = Some(0.9);
+            DecodeOutcome::Segments(vec![quality], "fake-qm".to_owned())
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::DropOldest, decoder);
-        assert!(lane.submit(fake_job(1, "hello"), &|| false));
+        let mut buffer = SessionBuffer::new(SessionBufferConfig {
+            max_buffer_sec: 2.0,
+            ..cfg()
+        });
+        buffer.push(&vec![0.1; SAMPLE_RATE * 8]);
+        buffer.enforce_cap().expect("trim earlier session audio");
+        let job = ConfirmJob::from_buffer(&buffer, 7, 6.5, 8.0, "hello", &Some("en".to_owned()))
+            .expect("complete later utterance remains buffered");
+        assert!(lane.submit(job, &|| false));
         let events = collect(&lane, 1, 5);
         assert_eq!(events.len(), 1, "expected exactly one event: {events:?}");
         match &events[0] {
             ConfirmLaneEvent::Verdict(v) => {
                 assert!(!v.confirmed, "divergent text must correct");
-                assert!(!v.corrected_segments.is_empty());
+                assert_eq!(v.utterance_id, 7);
+                assert_eq!(v.corrected_segments[0].start_sec, Some(6.625));
+                assert_eq!(v.corrected_segments[0].end_sec, Some(7.75));
+                assert_eq!(
+                    v.corrected_segments[0].speaker.as_deref(),
+                    Some("SPEAKER_02")
+                );
+                assert_eq!(v.corrected_segments[0].confidence, Some(0.9));
                 assert!(
                     v.drift_wer > 0.1,
                     "wer drift {} must exceed tolerance",
@@ -6049,6 +6723,38 @@ mod tests {
             }
             other => panic!("expected verdict, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn confirm_lane_rejects_invalid_quality_times_without_advancing_prompt() {
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&prompts);
+        let decoder: QualityDecoder = Box::new(move |job, previous, _abort| {
+            seen.lock().unwrap().push(previous.to_owned());
+            let mut quality = segment(&job.committed_text);
+            if job.utterance_id == 1 {
+                quality.start_sec = Some(f64::NAN);
+            }
+            DecodeOutcome::Segments(vec![quality], "fake-qm".to_owned())
+        });
+        let lane = ConfirmLane::spawn(2, ConfirmBackpressure::Block, decoder);
+        assert!(lane.submit(
+            fake_job(1, "invalid timing must not enter the prompt"),
+            &|| false
+        ));
+        assert!(lane.submit(fake_job(2, "valid next utterance"), &|| false));
+        let events = collect(&lane, 2, 5);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            ConfirmLaneEvent::Warning { reason, detail }
+                if reason == "confirm_job_failed" && detail["utterance_id"] == 1
+        ));
+        assert!(matches!(
+            &events[1],
+            ConfirmLaneEvent::Verdict(verdict) if verdict.confirmed && verdict.utterance_id == 2
+        ));
+        assert_eq!(*prompts.lock().unwrap(), vec![String::new(), String::new()]);
     }
 
     #[test]

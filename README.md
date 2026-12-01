@@ -1118,6 +1118,10 @@ ffmpeg -i stream.mp3 -f s16le -ar 16000 -ac 1 - | fw robot listen --source stdin
 
 # Deterministic replay of a WAV through the identical event contract
 fw robot listen --source file-replay --input meeting.wav --realtime-pace
+
+# Add a session-continuous speaker timeline from the installed Sortformer package
+fw pull sortformer
+fw robot listen --diarize --quality-model none
 ```
 
 ### The event contract (schema `1.1.0`)
@@ -1132,6 +1136,7 @@ One JSON object per line on stdout, explicitly flushed. Every event carries `sch
 | `transcript.partial` | Mutable preview of the uncommitted tail (suppress with `--no-partials`; the first remedy for slow consumers) |
 | `utterance_end` | The "act now" signal: full committed `text` (32 KiB cap with `text_truncated` flag; deltas always carry the full text), `delta_count`, close `reason` = `endpoint` \| `timeout` \| `max_len` \| `session_end` |
 | `transcript.confirm` / `transcript.correct` | Quality-lane verdicts keyed by `utterance_id`; may arrive **after** their `utterance_end` (async confirm lane; never blocks the live lane) |
+| `diarization.update` | Opt-in finalized speaker activity over a contiguous session-time interval; four anonymous lanes, overlapping turns supported, independent of text deltas |
 | `listen.warning` | Structured non-fatal degradation: `silent_input`, `capture_overrun`, `fallback_capture_backend`, `fast_model_fallback`, `quality_model_unavailable`, `confirm_lag`, `forced_trim`, `decode_behind`, `persist_degraded`, `endpoint_flush_timeout`, … |
 | `listen.session_stats` | Liveness heartbeat (default every 30 s, silence included) and terminal stats: `ttft_ms`, `mean/p95_step_latency_ms`, `deltas`, `utterances`, `capture_overruns`, `policy_holdbacks`, confirm-lag p50/p95/max |
 | `listen.controller` | Default-off `--adaptive` decision evidence: bounded cadence/holdback transition, Brier calibration, observation count, and deterministic-fallback status |
@@ -1172,6 +1177,9 @@ jfk-style single-sentence utterances close before policies can differ; continuou
 | `--no-context` / `--capture-buffer-sec` | off / 30 | disable prompt carry; capture ring capacity |
 | `--no-vad`, `--vad-gate-db`, `--vad-min-speech-ms`, `--vad-endpoint-ms` | off, 9, 250, 600 | VAD gating and tuning |
 | `--quality-model`, `--confirm-drain-sec`, `--confirm-queue-bound` | auto, 10, 4 | confirm-lane controls (above) |
+| `--diarize` | off | retain native Sortformer speaker state throughout the session and emit `diarization.update` |
+| `--diarization-receipt` / `--diarization-package` | verified cache | paired explicit artifacts for `--diarize`; authenticated before capture starts |
+| `--diarization-drain-sec` | 10 | maximum wait for pending speaker activity at session end |
 | `--db` / `--no-persist` | `.franken_whisper/storage.sqlite3` / off | persistence store; disable persistence |
 | `--stdin-rate` / `--stdin-channels` / `--stdin-format` | 16000 / 1 / s16le | stdin-pcm format |
 
@@ -1183,9 +1191,66 @@ The fast lane runs a small resident model: `tiny.en` when `--language en`, multi
 
 The confirm lane re-transcribes each closed utterance with a quality model in a background thread. `--quality-model auto` (default) enables it iff the large-v3-turbo package is installed AND the fast lane did not fall back to turbo (self-confirmation is meaningless); `none` disables it; an explicit spec is honored unless it names the effective fast model. Verdicts reuse the batch CorrectionTracker and surface as `transcript.confirm`/`transcript.correct`. The live lane never blocks on the quality lane: more than `--confirm-queue-bound` (default 4) unconfirmed utterances drops the oldest with a `confirm_lag` warning, and session end waits at most `--confirm-drain-sec` (default 10) before a `confirm_drain_timeout` warning.
 
+### Optional live speaker activity
+
+`--diarize` runs the native Sortformer model on a background lane with one
+continuous frontend and one speaker-cache/FIFO state for the entire session.
+Utterance boundaries, VAD silence, and quality-model text corrections do not
+reset its anonymous speaker lanes. The model is authenticated and loaded before
+capture starts; missing or invalid requested artifacts fail startup. The normal
+verified cache comes from `fw pull sortformer`; explicit receipt/package paths
+must be supplied together.
+
+The speaker lane clamps its copied finite PCM to `[-1, 1]`, including ordinary
+FIR resampling overshoot, without changing the sample count or the audio used
+by ASR and the integrity hash. Session metadata records that normalization.
+
+The fixed model profile uses 27.2-second central blocks and 3.2 seconds of right
+context. The first full update therefore needs about 30.4 seconds of input,
+followed by inference time; later updates advance coverage by 27.2 seconds.
+Session end flushes a shorter final tail. This is delayed speaker attribution
+alongside the fast text stream. It is not a measured low-latency speaker-recognition
+claim, and the new incremental frontend remains development-uncertified.
+
+Each `diarization.update` has a monotonic `revision`, exact `start_sample` and
+`end_sample` coordinates at 16 kHz, equivalent `t0_sec`/`t1_sec` fields, and a
+`turns` array. A turn carries the same sample/time coordinates plus `speaker`
+(`SPEAKER_00` through `SPEAKER_03`). Coverage is finalized, contiguous, and
+append-only; turns are clipped to that update's interval and may overlap. An
+empty turns array means no speaker activity was detected in that covered
+interval. Audio after the coverage frontier remains pending or unknown.
+These labels identify model lanes within this session, not named people or
+biometric identities; four lanes do not establish that only four people spoke.
+
+Consumers join this independent timeline to transcript timestamps, including
+the session-absolute timestamps in later quality corrections. A text delta may
+span several speakers, so speaker updates do not rewrite deltas or assign a
+single label to all their words. The TUI shows recent speaker intervals
+separately. Speaker events are retained in the session event log; the ordinary
+saved transcript segment rows remain unlabeled.
+
+The speaker lane keeps at most 60 seconds of queued PCM and eight queued result
+messages. Capture gaps, a full input queue, worker failure, or a drain timeout
+produce explicit warnings with the last completed coverage boundary. It stops
+attributing new audio instead of silently dropping context and reusing speaker
+labels. Unpaced file replay uses the same bounded queue: use `--realtime-pace`
+when replay would outrun speaker inference. Plan memory for this additional
+model; `--quality-model none` keeps a separate quality ASR model out of that
+session when it is not needed.
+
 ### Persistence
 
-Sessions persist to SQLite by default (`--db`, default `.franken_whisper/storage.sqlite3`; disable with `--no-persist`) as ONE run row with backend `native-listen`, durability advancing at UTTERANCE granularity inside savepoint transactions. Mutable `transcript.partial` previews are deliberately NOT persisted (unlike batch, where every event is kept). A crashed session is recognizable as a listen run lacking its session-end marker; `runs.finished_at` is bumped at each flush as "last known alive".
+Sessions persist to SQLite by default (`--db`, default `.franken_whisper/storage.sqlite3`; disable with `--no-persist`) as ONE run row with backend `native-listen`. Completed utterances, quality corrections, and speaker updates advance durability inside savepoint transactions. Mutable `transcript.partial` previews are deliberately NOT persisted (unlike batch, where every event is kept). A crashed session is recognizable as a listen run lacking its session-end marker; `runs.finished_at` is bumped at each flush as "last known alive".
+
+Quality corrections replace the affected utterance in saved transcript history
+and segment rows, with the correction event committed in the same transaction.
+Replacement can change the number of segments and can arrive after later
+utterances. Reconstruction uses the exact delta events and utterance IDs, so a
+capped `utterance_end.text` cannot truncate saved text. Original emitted deltas
+remain in the audit log. Correction timestamps use the session clock, and
+failed writes retain their pending batch for retry or final close. This initial
+correctness path replays transcript history for each correction; its work grows
+with session history even though the live speaker buffers remain bounded.
 
 ### Latency expectations (measured, not aspirational)
 
@@ -1198,7 +1263,9 @@ From the first streaming latency campaign (`examples/listen_latency_ab.rs`, rele
 
 Honesty note: that campaign's A/A nulls missed the pre-declared band (host load), so it banks NO cross-policy comparison — quiet-host reruns can. Do not quote these rows as comparative wins; they are self-relative observations under load.
 
-Live sessions transcribe only: speaker diarization is not part of the live driver (attribution stays a batch/post-hoc feature), and the fast lane decodes greedy-only (AlignAtt requires the attention tap, which fails requests with beam > 1).
+Live speaker activity requires `--diarize`; the default live session transcribes
+without it. The fast lane decodes greedy-only (AlignAtt requires the attention
+tap, which fails requests with beam > 1).
 
 ### Agent integration
 
@@ -5568,7 +5635,7 @@ Before deploying `franken_whisper` to a production workflow, walk through:
 - [ ] **Native rollout stage chosen.** Default `sole` is the all-native product path. Set another stage only when you deliberately want bridge compatibility behavior.
 - [ ] **Error handling integrated.** Your downstream consumer differentiates `run_complete` from `run_error` events in robot mode, and handles each `run_error.code` (`FW-*`) appropriately.
 - [ ] **Disk monitoring in place.** Alert on `disk_free_bytes / disk_total_bytes < 0.10` and on `wal_checkpoint.log_frames` climbing across consecutive `robot health` probes.
-- [ ] **Live sessions sized** (`fw robot listen`). The confirm lane keeps a second model in memory alongside the resident fast lane — plan RAM for both (tiny fast lane + large-v3-turbo quality lane), or set `--quality-model none` on memory-constrained hosts. Grant microphone access BEFORE headless/SSH deployment (macOS TCC prompts never render over SSH); `fw robot listen --list-devices` proves capture works. Each live lane (fast and confirm) decodes on its own compute pool, built at its first decode and reused after (`native_engine::with_compute_threads`); with a confirm lane the two split the default width (`RAYON_NUM_THREADS`, else the engine default) — the fast lane gets the larger half, ceil(N/2), the confirm lane floor(N/2), at least 1 each — so both decoding at once stay within it; without one the fast lane keeps all of it. Set `RAYON_NUM_THREADS` explicitly when sizing a dedicated live host for latency rather than throughput.
+- [ ] **Live sessions sized** (`fw robot listen`). Plan RAM for the resident fast model, the optional quality model, and Sortformer when `--diarize` is enabled. `--quality-model none` removes the quality model. Grant microphone access before headless/SSH deployment; `fw robot listen --list-devices` checks capture. Each active lane uses its own reusable compute pool. With speaker activity enabled, Sortformer receives one third of the configured width when quality confirmation is enabled, or one half otherwise; the remaining width is divided between fast and quality ASR, with the fast lane receiving the larger half. Every active lane needs at least one thread, so a width smaller than the active lane count cannot avoid oversubscription. Without speakers or quality confirmation, the fast lane keeps the full width. Set `RAYON_NUM_THREADS` explicitly when sizing a dedicated host.
 
 ---
 

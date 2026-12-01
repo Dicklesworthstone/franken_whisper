@@ -65,6 +65,9 @@
       "$ref": "#/$defs/listen.controller"
     },
     {
+      "$ref": "#/$defs/diarization.update"
+    },
+    {
       "$ref": "#/$defs/batch.complete"
     },
     {
@@ -721,6 +724,75 @@
       },
       "additionalProperties": true
     },
+    "diarization.update": {
+      "type": "object",
+      "required": [
+        "event",
+        "schema_version",
+        "run_id",
+        "seq",
+        "ts",
+        "revision",
+        "sample_rate_hz",
+        "start_sample",
+        "end_sample",
+        "t0_sec",
+        "t1_sec",
+        "turns",
+        "stability"
+      ],
+      "properties": {
+        "event": {
+          "const": "diarization.update"
+        },
+        "schema_version": {
+          "const": "1.1.0"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ts": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sample_rate_hz": {
+          "const": 16000
+        },
+        "start_sample": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_sample": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "t0_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "t1_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "turns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diarization_turn"
+          }
+        },
+        "stability": {
+          "const": "finalized"
+        }
+      },
+      "additionalProperties": false
+    },
     "batch.complete": {
       "type": "object",
       "required": [
@@ -1059,6 +1131,43 @@
           "type": [
             "number",
             "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "diarization_turn": {
+      "type": "object",
+      "required": [
+        "start_sample",
+        "end_sample",
+        "t0_sec",
+        "t1_sec",
+        "speaker"
+      ],
+      "properties": {
+        "start_sample": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_sample": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "t0_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "t1_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "speaker": {
+          "enum": [
+            "SPEAKER_00",
+            "SPEAKER_01",
+            "SPEAKER_02",
+            "SPEAKER_03"
           ]
         }
       },

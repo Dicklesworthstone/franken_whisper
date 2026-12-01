@@ -4,9 +4,9 @@ Reference for the live streaming subsystem (epic `bd-rt-listen-epic-polh`). The
 agent-facing quickstart and event contract live in
 [README → Real-Time Streaming](../README.md#real-time-streaming-fw-robot-listen);
 this document is the architecture, design-rationale, tunables, and
-failure-mode reference. Every latency or quality number below traces to a
-`docs/PERF_LEDGER.md` entry — projections from planning documents are
-deliberately excluded.
+failure-mode reference. Measured latency or quality claims trace to
+`docs/PERF_LEDGER.md`; configured buffer durations and model context geometry
+describe the implementation, not measured performance.
 
 ---
 
@@ -32,10 +32,12 @@ path-typed end-to-end (`PipelineIntermediate` carries `Option<PathBuf>`) with
 fixed wall-clock budgets per stage — structurally wrong for an unbounded live
 session. This was decided in the epic bead; do not relitigate it here.
 
-Batch robot mode streams sequenced *stage* events, but those events are
-buffered per stage and only reach stdout when each stage completes
-(time-to-first-text equals full-file latency). The live driver writes NDJSON
-directly, one event per line, flushed immediately.
+Native file transcription also publishes completed ASR-window previews through
+sequenced backend stage events; its final `run_complete` remains authoritative
+after postprocessing. The live driver has a separate session lifecycle and
+writes NDJSON directly, one event per line, flushed immediately. With
+`--diarize`, contiguous resampled PCM also feeds an independent bounded speaker
+worker before VAD or utterance trimming can discard silence or context.
 
 ## 2. Design decisions and their rationale
 
@@ -247,6 +249,86 @@ events are deliberately NOT persisted (unlike batch, where every event is
 kept) — the divergence is documented in the storage row-type docs
 (`src/storage.rs`). `--no-persist` disables; `--db` selects the store.
 
+### 2.7 Persistent live speaker evidence
+
+`--diarize` opts into a session-owned Sortformer worker. Provision its pinned,
+authenticated package with `fw pull sortformer`; alternatively supply both
+`--diarization-receipt` and `--diarization-package`. Authentication and model
+loading finish before capture begins and before `listen.session_start`. An
+explicitly requested package that cannot be verified or loaded fails startup.
+The session header's `diarization` object records the model identity, package
+hash, frontend version, PCM normalization, four-lane capacity, and queue/context limits without
+recording local package paths. The field is null when the lane is disabled.
+
+The speaker queue clamps finite resampler overshoot to `[-1, 1]` in its private
+PCM copy, as declared by `normalization: "finite_pcm_clamped_to_unit_interval"`.
+Values already in range are unchanged; NaN and infinity disable the lane. This
+is a per-sample clamp, with no data-dependent rescaling across chunks. Raw ASR
+audio, the persistence integrity hash, sample counts, and timing are unchanged.
+
+One model, streaming frontend, recurrent cache, and activity hysteresis span
+the entire received 16 kHz mono stream, including silence. Utterance endpoints,
+quality corrections, and rolling ASR-buffer trims never reset speaker state.
+Labels `SPEAKER_00` through `SPEAKER_03` identify anonymous native model lanes
+within this session. They are neither named-person recognition nor an estimate
+that the recording contains no more than four physical speakers. The header
+declares `four_lane_capped_output_true_speaker_count_unknown` explicitly.
+
+The fixed model profile uses 27.2 seconds of central audio, 3.2 seconds of right
+context, and 80 ms of left context. Its first full result therefore needs about
+30.4 seconds of received audio plus centered-STFT lookahead and inference time;
+later full coverage batches advance by 27.2 seconds. EOF flushes a shorter tail.
+This is a context requirement in audio time, not a claim that inference keeps
+up with real time. The incremental frontend reports its own version
+(`sortformer-pcm-stream-v1`); model-free transport/frontend tests do not promote
+whole-file reference parity, diarization accuracy, or throughput certification.
+
+The output is an independent `diarization.update` timeline:
+
+```json
+{"event":"diarization.update","schema_version":"1.1.0","run_id":"run-123","seq":10,"ts":"2026-02-22T00:00:31Z","revision":1,"sample_rate_hz":16000,"start_sample":0,"end_sample":435200,"t0_sec":0.0,"t1_sec":27.2,"turns":[{"start_sample":20480,"end_sample":44800,"t0_sec":1.28,"t1_sec":2.8,"speaker":"SPEAKER_00"}],"stability":"finalized"}
+```
+
+Revisions start at one and advance consecutively. Coverage starts at sample
+zero; each subsequent update begins exactly where the previous one ended.
+Sample indices are the authority, and second-valued fields equal those indices
+divided by 16,000. Each turn is clipped to its update's coverage; a continuing
+speaker retains the same lane in the next update. Cross-speaker overlap is
+preserved. An empty `turns` array finalizes an unattributed interval, not a
+promise of silence. A sub-hop EOF remainder has coverage but no invented
+speaker activity. Audio beyond the last coverage end is pending or unknown.
+
+Speaker updates can arrive after `utterance_end` and after a quality verdict.
+They never rewrite `transcript.delta`, nor do they assign a single speaker to
+a delta that may span several turns. Consumers intersect speaker intervals
+with text's session-time intervals, including corrected text. The TTY relay
+preserves these events. Persistence records their exact payloads in the run's
+event history; this first live route does not materialize speaker labels into
+the coarser stored transcript segment rows. Consumers that only read those
+rows must read the event timeline to obtain live attribution. Events contain
+times and anonymous lanes, not audio, embeddings, or inferred personal names.
+
+The speaker lane admits at most 60 seconds of queued PCM in packets of at most
+one second, retains at most eight result batches, and reserves a separate
+warning slot. Submission never waits for speaker inference. At the first input
+or output overrun, capture loss, discontinuous sample clock, inference failure,
+or worker failure, it releases queued audio and disables itself for the rest of
+the session. Already published coverage remains valid. A `listen.warning`
+reports `action: "disabled_for_session"`, the covered and submitted sample
+watermarks, and a stable cause. It never skips hidden context and resumes under
+the same speaker identities. The same overflow policy currently applies to
+unpaced file replay; use `--realtime-pace` when replay would outrun the speaker
+worker. Unlike the quality lane's lossless evaluation mode, speaker replay
+does not backpressure the fast transcript.
+
+On session end, `--diarization-drain-sec` bounds queue and frontend-tail drain
+(default ten seconds, zero permits no additional wait). Cancellation or a drain
+timeout stops outstanding work at inference checkpoints and leaves the suffix
+unattributed; `diarization_drain_timeout` identifies this explicitly. Dropping
+the lane signals cancellation without joining a busy inference thread. These
+bounds cover the speaker lane; they are not a claim that every existing listen
+metric or transcript accumulator has constant memory usage.
+
 ## 3. Pipeline stages in detail
 
 | Stage | Implementation | Notes |
@@ -259,6 +341,7 @@ kept) — the divergence is documented in the storage row-type docs
 | Policy | `EmissionPolicy` trait | §2.1; quality gate holds all commits on steps with `no_speech_prob > 0.6` or `mean logprob < −1.0` (counted as `policy_holdbacks`) after alignatt hallucinated confident text on a music-only fixture |
 | Endpoint | utterance lifecycle (`bd-rt-endpoint-i3k2`) | every `speech_started` matched by exactly one `utterance_end` (same id, ids from 1, never nested); empty-text closes are normal (breath/cough); reaching `--max-utterance-sec` (90 seconds of source audio) emits `timeout`, and a close triggered by the rolling buffer limit emits `max_len`. Ctrl+C closes open utterances with reason `session_end` and maps to exit code 130 |
 | Confirm | `ConfirmLane`, `src/listen.rs` | §2.5 |
+| Speakers (opt-in) | `ListenDiarizationLane`, `src/listen_diarization.rs` + `SortformerStreamingSession`, `src/sortformer_inference.rs` | §2.7; continuous session PCM independent of VAD/utterance boundaries, bounded asynchronous inference, finalized coverage with overlap |
 | Persist | `ListenPersistSink`, `src/listen.rs` + `src/storage.rs` | §2.6 |
 
 Fast-lane model resolution (`bd-rt-model-provision-ffki`): explicit
@@ -301,6 +384,9 @@ with `fw pull tiny` / `fw pull tiny-en`.
 | `--quality-model` | `auto` | confirm-lane model: `auto` \| `none` \| explicit spec |
 | `--confirm-drain-sec` | 10 | session-end wait for in-flight confirms |
 | `--confirm-queue-bound` | 4 | max unconfirmed utterances before oldest-drop |
+| `--diarize` | off | enable the authenticated session Sortformer speaker timeline |
+| `--diarization-receipt` / `--diarization-package` | verified cache | paired explicit authenticated model files; require `--diarize` |
+| `--diarization-drain-sec` | 10 | finite session-end speaker drain budget in `[0, 3600]` when `--diarize` is enabled |
 | `--db` | `.franken_whisper/storage.sqlite3` | run-history store |
 | `--no-persist` | off | disable SQLite persistence |
 
@@ -357,6 +443,11 @@ never stderr prose. Taxonomy:
 | `confirm_decode_incomplete` | quality inference omitted one or more audio windows | keep the fast text; inspect `detail.dropped_windows` for session-time loss intervals |
 | `fast_decode_incomplete` | fast inference omitted one or more audio windows | step text stays mutable for retry; `phase: final` marks unresolved loss alongside surviving final text |
 | `confirm_lag` | queue exceeded bound; oldest unconfirmed utterance dropped | raise `--confirm-queue-bound`; faster host; smaller `--max-utterance-sec` |
+| `diarization_input_overrun` / `diarization_result_overrun` | bounded speaker queue filled | retain the finalized prefix; the remaining speaker timeline is unavailable for this session; pace file replay and check compute/output pressure |
+| `diarization_capture_overrun` / `diarization_audio_gap` | source continuity cannot be established | speaker lane stays disabled; inspect sample watermarks instead of reusing identities across missing audio |
+| `diarization_audio_invalid` / `diarization_resource_limit` | invalid PCM/clock or allocation failure | retain the transcript and finalized speaker prefix; inspect the stable cause |
+| `diarization_decode_failed` / `diarization_worker_failed` | speaker inference returned an error or the worker panicked | lane stays disabled; the warning contains an error code or stable cause, without model paths or raw inference text |
+| `diarization_cancelled` / `diarization_drain_timeout` | cancellation or terminal speaker-drain deadline | no further speaker updates; the uncovered suffix remains unknown |
 | `forced_trim` | the rolling buffer evicted older audio outside the current utterance | use `dropped_sec` to track how much history the cap removed |
 | `decode_behind` | step decodes lagging real time | reduce encode cost (quiet host, fewer threads competing); larger `--step-ms` |
 | `persist_degraded` | storage sink fell behind or failed a flush retry | check disk/space; `--no-persist` if history is optional |
@@ -438,11 +529,14 @@ default requires harness evidence per ledger discipline.
 
 ## 8. Scope boundaries
 
-- Live sessions transcribe only — no speaker diarization in the live driver;
-  attribution stays a batch/post-hoc feature.
+- Live speaker attribution is an explicit four-lane Sortformer timeline with
+  substantial model context latency. Unlimited-speaker clustering, enrollment,
+  named identities, speaker merges/splits, and retroactive speaker corrections
+  remain outside this route.
 - Fast lane decodes greedy-only; AlignAtt requires the attention tap, which
   fails requests with beam > 1 (`FW-UNSUPPORTED`).
 - `file-replay` accepts WAV (v1); other containers go through batch
   transcription or stdin-pcm piping.
 - Four-speaker Sortformer capacity limits and diarization certification
-  caveats (README) apply to batch paths, unaffected by this driver.
+  caveats (README) also apply to this opt-in live route. The incremental
+  frontend needs its own measured acoustic and performance qualification.

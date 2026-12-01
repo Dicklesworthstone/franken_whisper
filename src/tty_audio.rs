@@ -365,6 +365,7 @@ fn validate_listen_relay_event(
                     | "listen.session_stats"
                     | "listen.warning"
                     | "listen.controller"
+                    | "diarization.update"
                     | "speech_started"
                     | "transcript.delta"
                     | "transcript.partial"

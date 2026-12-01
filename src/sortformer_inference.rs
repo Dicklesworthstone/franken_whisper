@@ -5827,7 +5827,7 @@ fn frontend_error(code: &str, detail: &str) -> FwError {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use serde_json::json;
 
@@ -6206,6 +6206,533 @@ mod tests {
             energy += power[frequency] * filter[frequency];
         }
         energy
+    }
+
+    // Controlled probabilities exercise the real assembler and recurrent-state
+    // updater without weights. These fixtures make no neural accuracy claim.
+    fn synthetic_stream_inference(
+        state: &mut SortformerStreamingState,
+        features: &[f32],
+        frames: usize,
+        left: usize,
+        right: usize,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Vec<f32>> {
+        assert_eq!(features.len(), frames * SORTFORMER_MEL_BINS);
+        let (left, right, embedding_frames) =
+            validate_sortformer_feature_chunk_geometry(frames, left, right)?;
+        let embeddings = SortformerSubsamplingOutput {
+            frames: embedding_frames,
+            width: SORTFORMER_ENCODER_WIDTH,
+            data: vec![0.25; embedding_frames * SORTFORMER_ENCODER_WIDTH],
+        };
+        let rows = state.speaker_cache.rows + state.fifo.rows + embedding_frames;
+        let probabilities = Mat::from_vec(
+            rows,
+            SORTFORMER_SPEAKER_LANES,
+            vec![0.0; rows * SORTFORMER_SPEAKER_LANES],
+        );
+        Ok(SortformerF32Facade::update_streaming_state_transactionally(
+            state,
+            &embeddings,
+            &probabilities,
+            left,
+            right,
+            checkpoint,
+        )?
+        .data)
+    }
+
+    #[test]
+    fn sortformer_streaming_frontend_is_bit_exact_across_arbitrary_pcm_boundaries() {
+        let frontend = synthetic_frontend();
+        for (length, split) in [
+            (1, 1),
+            (159, 7),
+            (160, 1),
+            (161, 159),
+            (199, 160),
+            (200, 7),
+            (201, 173),
+            (319, 160),
+            (320, 159),
+            (321, 161),
+            (359, 173),
+            (360, 7),
+            (361, 1),
+            (401, 159),
+            (16_013, 173),
+            (16_013, 4096),
+            (16_013, 16_013),
+        ] {
+            let samples: Vec<f32> = (0..length)
+                .map(|index| ((index % 211) as f32 - 105.0) / 128.0)
+                .collect();
+            let finite = frontend
+                .compute(SortformerPcm::mono_16khz(&samples))
+                .expect("finite frontend fixture");
+            let mut expected = Vec::new();
+            for frame in 0..finite.valid_frames {
+                expected.extend(
+                    (0..SORTFORMER_MEL_BINS)
+                        .map(|mel| finite.data[mel * finite.valid_frames + frame].to_bits()),
+                );
+            }
+            let mut state = SortformerOnlineState::new().expect("stream state");
+            let history_capacity = state.frontend.history.capacity();
+            let mut observed = Vec::new();
+            let updates = {
+                let mut infer =
+                    |model: &mut SortformerStreamingState,
+                     features: &[f32],
+                     frames,
+                     left,
+                     right,
+                     checkpoint: &(dyn Fn() -> FwResult<()> + Sync)| {
+                        assert_eq!((left, right), (0, 0));
+                        observed.extend(features.iter().map(|value| value.to_bits()));
+                        synthetic_stream_inference(model, features, frames, left, right, checkpoint)
+                    };
+                for samples in samples.chunks(split) {
+                    let updates = transition_sortformer_stream(
+                        &mut state,
+                        &frontend,
+                        Some(SortformerPcm::mono_16khz(samples)),
+                        &|| Ok(()),
+                        &mut infer,
+                    )
+                    .expect("stream PCM block");
+                    assert!(updates.is_empty(), "short fixture awaits physical EOF");
+                    assert!(state.frontend.history.len() <= SORTFORMER_WINDOW_SAMPLES);
+                    assert_eq!(state.frontend.history.capacity(), history_capacity);
+                }
+                transition_sortformer_stream(&mut state, &frontend, None, &|| Ok(()), &mut infer)
+                    .expect("stream EOF")
+            };
+            assert_eq!(observed, expected, "length={length}, split={split}");
+            assert_eq!(updates.len(), 1);
+            assert_eq!(
+                (updates[0].start_sample, updates[0].end_sample),
+                (0, length as u64)
+            );
+            assert!(updates[0].turns.is_empty());
+            assert!(state.finished);
+        }
+    }
+
+    #[test]
+    fn sortformer_streaming_assembler_retains_context_and_bounded_state_over_many_chunks() {
+        let frontend = synthetic_frontend();
+        let mut state = SortformerOnlineState::new().expect("stream state");
+        let feature_capacity = state.features.capacity();
+        let total_frames = 12 * STREAM_CENTRAL_FEATURE_FRAMES + STREAM_RIGHT_FEATURE_FRAMES + 17;
+        let mut calls = 0;
+        let mut peak_feature_frames = 0;
+        let mut last_covered = 0;
+        let mut previous_model = SortformerStreamingState::new();
+        let mut infer = |model: &mut SortformerStreamingState,
+                         features: &[f32],
+                         frames,
+                         left,
+                         right,
+                         checkpoint: &(dyn Fn() -> FwResult<()> + Sync)| {
+            assert_eq!(
+                *model, previous_model,
+                "the next chunk must retain the complete prior state"
+            );
+            let first = calls * STREAM_CENTRAL_FEATURE_FRAMES;
+            assert_eq!(
+                left,
+                if calls == 0 {
+                    0
+                } else {
+                    STREAM_LEFT_FEATURE_FRAMES
+                }
+            );
+            if calls < 12 {
+                assert_eq!(right, STREAM_RIGHT_FEATURE_FRAMES);
+                assert_eq!(frames, left + STREAM_CENTRAL_FEATURE_FRAMES + right);
+            } else {
+                assert_eq!((frames, right), (STREAM_LEFT_FEATURE_FRAMES + 337, 0));
+            }
+            assert_eq!(features[0], (first - left) as f32);
+            assert_eq!(
+                features[(frames - 1) * SORTFORMER_MEL_BINS],
+                (first - left + frames - 1) as f32
+            );
+            if calls > 0 {
+                assert_eq!(model.speaker_cache.rows, SORTFORMER_SPEAKER_CACHE_FRAMES);
+                assert_eq!(
+                    model.silence_frames,
+                    (calls * SORTFORMER_CHUNK_FRAMES - SORTFORMER_FIFO_FRAMES) as i64
+                );
+            }
+            let output =
+                synthetic_stream_inference(model, features, frames, left, right, checkpoint)?;
+            assert!(model.speaker_cache.rows <= SORTFORMER_SPEAKER_CACHE_FRAMES);
+            assert!(model.fifo.rows <= SORTFORMER_FIFO_FRAMES);
+            previous_model = model.clone();
+            calls += 1;
+            peak_feature_frames = peak_feature_frames.max(frames);
+            Ok(output)
+        };
+        for frame in 0..total_frames {
+            // Feed precomputed features through the production assembly seam;
+            // avoid five minutes of FFT work in a model-free state test.
+            state.frontend.samples_seen = (frame as u64 + 1) * SORTFORMER_HOP_SAMPLES as u64 + 40;
+            state.frontend.next_frame = frame as u64 + 1;
+            let mut updates = Vec::new();
+            state
+                .push_features(
+                    &[frame as f32; SORTFORMER_MEL_BINS],
+                    &|| Ok(()),
+                    &mut infer,
+                    &mut updates,
+                )
+                .expect("feature row");
+            assert!(state.features.len() <= STREAM_MAX_FEATURE_FRAMES * SORTFORMER_MEL_BINS);
+            assert_eq!(state.features.capacity(), feature_capacity);
+            for update in updates {
+                assert_eq!(update.start_sample, last_covered);
+                assert!(update.turns.is_empty());
+                last_covered = update.end_sample;
+            }
+        }
+        state.frontend.samples_seen = total_frames as u64 * SORTFORMER_HOP_SAMPLES as u64 + 37;
+        state.frontend.history_start =
+            state.frontend.next_frame * SORTFORMER_HOP_SAMPLES as u64 - WINDOW_CENTER as u64;
+        state.frontend.history.resize(
+            (state.frontend.samples_seen - state.frontend.history_start) as usize,
+            0.0,
+        );
+        state.frontend.previous_sample = Some(0.0);
+        let updates =
+            transition_sortformer_stream(&mut state, &frontend, None, &|| Ok(()), &mut infer)
+                .expect("remaining feature tail");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].start_sample, last_covered);
+        assert_eq!(
+            updates[0].end_sample,
+            total_frames as u64 * SORTFORMER_HOP_SAMPLES as u64 + 37
+        );
+        assert_eq!(calls, 13);
+        assert_eq!(peak_feature_frames, STREAM_MAX_FEATURE_FRAMES);
+        assert!(state.features.capacity() <= feature_capacity);
+        assert!(state.frontend.history.len() <= SORTFORMER_WINDOW_SAMPLES);
+        assert!(state.model.speaker_cache.rows <= SORTFORMER_SPEAKER_CACHE_FRAMES);
+        assert!(state.model.fifo.rows <= SORTFORMER_FIFO_FRAMES);
+    }
+
+    #[test]
+    fn sortformer_streaming_eof_can_release_full_chunk_then_final_right_context() {
+        let frontend = synthetic_frontend();
+        let mut state = SortformerOnlineState::new().expect("stream state");
+        let frames = STREAM_CENTRAL_FEATURE_FRAMES + STREAM_RIGHT_FEATURE_FRAMES;
+        // At this exact EOF the last valid centered frame still needs 40
+        // future samples. Only finalization may zero-pad those samples.
+        state.frontend.samples_seen = (frames * SORTFORMER_HOP_SAMPLES) as u64;
+        state.frontend.next_frame = frames as u64 - 1;
+        state.frontend.history_start =
+            state.frontend.next_frame * SORTFORMER_HOP_SAMPLES as u64 - WINDOW_CENTER as u64;
+        state.frontend.history.resize(
+            (state.frontend.samples_seen - state.frontend.history_start) as usize,
+            0.0,
+        );
+        state.frontend.previous_sample = Some(0.0);
+        state
+            .features
+            .resize((frames - 1) * SORTFORMER_MEL_BINS, LOG_GUARD.ln());
+        assert!(!state.frontend.frame_ready(false).expect("live readiness"));
+        assert!(state.frontend.frame_ready(true).expect("EOF readiness"));
+        let mut geometries = Vec::new();
+        let updates = transition_sortformer_stream(
+            &mut state,
+            &frontend,
+            None,
+            &|| Ok(()),
+            &mut |model, features, frames, left, right, checkpoint| {
+                assert!(
+                    features
+                        .iter()
+                        .all(|value| value.to_bits() == LOG_GUARD.ln().to_bits())
+                );
+                geometries.push((frames, left, right));
+                synthetic_stream_inference(model, features, frames, left, right, checkpoint)
+            },
+        )
+        .expect("two-stage EOF flush");
+        assert_eq!(geometries, vec![(3040, 0, 320), (328, 8, 0)]);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            (updates[0].start_sample, updates[0].end_sample),
+            (0, 435_200)
+        );
+        assert_eq!(
+            (updates[1].start_sample, updates[1].end_sample),
+            (435_200, 486_400)
+        );
+        assert!(updates.iter().all(|update| update.turns.is_empty()));
+        assert_eq!(state.covered_samples, state.frontend.samples_seen);
+        assert!(state.finished);
+    }
+
+    #[test]
+    fn sortformer_streaming_hysteresis_and_overlap_survive_update_boundaries() {
+        let mut state = SortformerOnlineState::new().expect("stream state");
+        state.frontend.samples_seen = 6407;
+        let first = state
+            .activity_update(&[0.6, 0.5, 0.0, 0.0, 0.5, 0.6, 0.0, 0.0], 2, false)
+            .expect("first activity batch");
+        assert_eq!(
+            first.turns,
+            vec![
+                SortformerStreamingTurn {
+                    start_sample: 0,
+                    end_sample: 2560,
+                    speaker: 0
+                },
+                SortformerStreamingTurn {
+                    start_sample: 1280,
+                    end_sample: 2560,
+                    speaker: 1
+                },
+            ]
+        );
+        state.covered_samples = first.end_sample;
+        state.next_central = 16;
+        let second = state
+            .activity_update(&[0.5, 0.5, 0.5, 0.0, 0.4, 0.5, 0.6, 0.0], 2, false)
+            .expect("continuing activity batch");
+        assert_eq!(
+            second.turns,
+            vec![
+                SortformerStreamingTurn {
+                    start_sample: 2560,
+                    end_sample: 3840,
+                    speaker: 0
+                },
+                SortformerStreamingTurn {
+                    start_sample: 2560,
+                    end_sample: 5120,
+                    speaker: 1
+                },
+                SortformerStreamingTurn {
+                    start_sample: 3840,
+                    end_sample: 5120,
+                    speaker: 2
+                },
+            ]
+        );
+        state.covered_samples = second.end_sample;
+        state.next_central = 32;
+        let last = state
+            .activity_update(&[0.0, 0.5, 0.4, 0.0], 1, true)
+            .expect("final activity batch");
+        assert_eq!((last.start_sample, last.end_sample), (5120, 6407));
+        assert_eq!(
+            last.turns,
+            vec![SortformerStreamingTurn {
+                start_sample: 5120,
+                end_sample: 6240,
+                speaker: 1
+            },]
+        );
+        assert_eq!(state.active_speakers, [false, true, false, false]);
+    }
+
+    #[test]
+    fn sortformer_streaming_cancellation_and_inference_failure_roll_back_complete_input() {
+        let frontend = synthetic_frontend();
+        let mut state = SortformerOnlineState::new().expect("stream state");
+        let original = state.try_clone().expect("snapshot");
+        let samples: Vec<f32> = (0..401).map(|index| (index % 17) as f32 / 32.0).collect();
+        let checkpoints = AtomicUsize::new(0);
+        let cancelled = transition_sortformer_stream(
+            &mut state,
+            &frontend,
+            Some(SortformerPcm::mono_16khz(&samples)),
+            &|| {
+                if checkpoints.fetch_add(1, Ordering::Relaxed) == 4 {
+                    Err(FwError::Cancelled(
+                        "test after partial PCM processing".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut synthetic_stream_inference,
+        )
+        .expect_err("mid-input cancellation");
+        assert!(matches!(cancelled, FwError::Cancelled(_)));
+        assert!(
+            state == original,
+            "input cursor, preemphasis, and features must roll back"
+        );
+        transition_sortformer_stream(
+            &mut state,
+            &frontend,
+            Some(SortformerPcm::mono_16khz(&samples)),
+            &|| Ok(()),
+            &mut synthetic_stream_inference,
+        )
+        .expect("retry the same PCM once");
+        let before_finish = state.try_clone().expect("EOF snapshot");
+        let failed = transition_sortformer_stream(
+            &mut state,
+            &frontend,
+            None,
+            &|| Ok(()),
+            &mut |model, features, frames, left, right, checkpoint| {
+                synthetic_stream_inference(model, features, frames, left, right, checkpoint)?;
+                Err(reference_error(
+                    "test_inference_failure",
+                    "controlled failure after cache mutation",
+                ))
+            },
+        )
+        .expect_err("inference failure");
+        assert!(failed.to_string().contains("test_inference_failure"));
+        assert!(
+            state == before_finish,
+            "failed inference must not consume EOF or recurrent state"
+        );
+        let cancel_after_model = AtomicBool::new(false);
+        let cancelled = transition_sortformer_stream(
+            &mut state,
+            &frontend,
+            None,
+            &|| {
+                if cancel_after_model.load(Ordering::Acquire) {
+                    Err(FwError::Cancelled(
+                        "test after candidate model update".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |model, features, frames, left, right, checkpoint| {
+                let output =
+                    synthetic_stream_inference(model, features, frames, left, right, checkpoint)?;
+                cancel_after_model.store(true, Ordering::Release);
+                Ok(output)
+            },
+        )
+        .expect_err("cancellation after neural-state candidate update");
+        assert!(matches!(cancelled, FwError::Cancelled(_)));
+        assert!(
+            state == before_finish,
+            "cancelled finish must remain retryable"
+        );
+        let updates = transition_sortformer_stream(
+            &mut state,
+            &frontend,
+            None,
+            &|| Ok(()),
+            &mut synthetic_stream_inference,
+        )
+        .expect("retry physical EOF");
+        assert_eq!(updates.len(), 1);
+        assert_eq!((updates[0].start_sample, updates[0].end_sample), (0, 401));
+        assert!(state.finished);
+        assert_eq!(state.model.fifo.rows, 1);
+    }
+
+    #[test]
+    fn sortformer_streaming_subhop_eof_and_invalid_pushes_do_not_invent_activity() {
+        let frontend = synthetic_frontend();
+        for length in [0, 1, 15, 16, 159] {
+            let mut state = SortformerOnlineState::new().expect("stream state");
+            let samples = vec![0.25; length];
+            let mut no_inference = |_: &mut SortformerStreamingState,
+                                    _: &[f32],
+                                    _,
+                                    _,
+                                    _,
+                                    _: &(dyn Fn() -> FwResult<()> + Sync)|
+             -> FwResult<Vec<f32>> {
+                panic!("sub-hop input has no valid frontend/model frames")
+            };
+            let updates = transition_sortformer_stream(
+                &mut state,
+                &frontend,
+                Some(SortformerPcm::mono_16khz(&samples)),
+                &|| Ok(()),
+                &mut no_inference,
+            )
+            .expect("sub-hop input");
+            assert!(updates.is_empty());
+            let updates = transition_sortformer_stream(
+                &mut state,
+                &frontend,
+                None,
+                &|| Ok(()),
+                &mut no_inference,
+            )
+            .expect("sub-hop EOF");
+            assert_eq!(updates.len(), usize::from(length > 0));
+            if length > 0 {
+                assert_eq!(
+                    (updates[0].start_sample, updates[0].end_sample),
+                    (0, length as u64)
+                );
+                assert!(updates[0].turns.is_empty());
+            }
+            let finished = state.try_clone().expect("finished snapshot");
+            assert!(
+                transition_sortformer_stream(
+                    &mut state,
+                    &frontend,
+                    None,
+                    &|| Ok(()),
+                    &mut no_inference,
+                )
+                .is_err()
+            );
+            assert!(
+                transition_sortformer_stream(
+                    &mut state,
+                    &frontend,
+                    Some(SortformerPcm::mono_16khz(&[0.0])),
+                    &|| Ok(()),
+                    &mut no_inference,
+                )
+                .is_err()
+            );
+            assert!(state == finished);
+        }
+        let mut state = SortformerOnlineState::new().expect("stream state");
+        let original = state.try_clone().expect("input snapshot");
+        let too_large = vec![0.0; SORTFORMER_STREAM_MAX_PUSH_SAMPLES + 1];
+        for pcm in [
+            SortformerPcm::mono_16khz(&[f32::NAN]),
+            SortformerPcm::mono_16khz(&[1.01]),
+            SortformerPcm::mono_16khz(&too_large),
+            SortformerPcm {
+                samples: &[0.0],
+                sample_rate_hz: 8000,
+                channels: 1,
+            },
+            SortformerPcm {
+                samples: &[0.0],
+                sample_rate_hz: 16_000,
+                channels: 2,
+            },
+        ] {
+            assert!(
+                transition_sortformer_stream(
+                    &mut state,
+                    &frontend,
+                    Some(pcm),
+                    &|| Ok(()),
+                    &mut synthetic_stream_inference,
+                )
+                .is_err()
+            );
+            assert!(
+                state == original,
+                "rejected PCM must leave the session untouched"
+            );
+        }
     }
 
     #[test]

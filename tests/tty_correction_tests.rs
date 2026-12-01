@@ -49,6 +49,7 @@ fn listen_relay_events() -> Vec<serde_json::Value> {
         sample_rate_hz: 16_000,
         fast_model: "tiny.en".to_owned(),
         quality_model: Some("quality".to_owned()),
+        diarization: Some(franken_whisper::listen_diarization::ListenDiarizationInfo::default()),
         policy: "alignatt".to_owned(),
         step_ms: 300,
         partials: true,
@@ -128,10 +129,32 @@ fn listen_relay_events() -> Vec<serde_json::Value> {
             "test_fixture",
             serde_json::json!({"extra": ["preserved", null]}),
         ),
-        robot::listen_session_stats_value(
+        robot::listen_diarization_update_value(
             "relay-run",
             11,
             "t11",
+            &franken_whisper::listen_diarization::ListenDiarizationCoverage {
+                revision: 1,
+                start_sample: 0,
+                end_sample: 32_000,
+                turns: vec![
+                    franken_whisper::listen_diarization::ListenDiarizationTurn {
+                        start_sample: 0,
+                        end_sample: 24_000,
+                        speaker: 0,
+                    },
+                    franken_whisper::listen_diarization::ListenDiarizationTurn {
+                        start_sample: 16_000,
+                        end_sample: 32_000,
+                        speaker: 1,
+                    },
+                ],
+            },
+        ),
+        robot::listen_session_stats_value(
+            "relay-run",
+            12,
+            "t12",
             &ListenSessionStats {
                 deltas: 2,
                 utterances: 2,

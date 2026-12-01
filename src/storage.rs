@@ -212,13 +212,14 @@ pub(crate) struct ListenRunOpen<'a> {
     pub request_json: &'a str,
 }
 
-/// One committed delta persisted as a segment row (speaker/confidence NULL:
-/// the live lane carries no diarization attribution).
+/// One committed delta persisted as a segment row. Speaker attribution is
+/// independent of the fast transcript; its ASR confidence is retained.
 pub(crate) struct ListenSegmentRow {
     pub idx: usize,
     pub start_sec: f64,
     pub end_sec: f64,
     pub text: String,
+    pub confidence: Option<f64>,
 }
 
 /// One buffered stream event persisted verbatim at flush time. Note the
@@ -246,6 +247,140 @@ pub(crate) struct ListenCloseRow<'a> {
     pub replay_json: &'a str,
     pub transcript: &'a str,
     pub finished_at_rfc3339: &'a str,
+}
+
+/// A successful correction can change segment cardinality and previously
+/// closed text. Publish these cursors to the live sink only after commit.
+pub(crate) struct ListenProjectionSummary {
+    pub transcript: String,
+    pub next_segment_idx: usize,
+}
+
+#[derive(Default)]
+struct ListenProjectedUtterance {
+    segments: Vec<TranscriptionSegment>,
+    delta_count: u64,
+    closed: bool,
+    corrected: bool,
+}
+
+/// Parse one bounded page's events individually. Only the fields needed for
+/// the materialized transcript are decoded; capped utterance_end.text is
+/// deliberately absent because the exact text lives in the delta stream.
+#[derive(serde::Deserialize)]
+#[serde(tag = "event")]
+enum ListenTranscriptEvent {
+    #[serde(rename = "transcript.delta")]
+    Delta {
+        utterance_id: u32,
+        text: String,
+        t0_sec: f64,
+        t1_sec: f64,
+        confidence: Option<f64>,
+    },
+    #[serde(rename = "utterance_end")]
+    End { utterance_id: u32, delta_count: u64 },
+    #[serde(rename = "transcript.correct")]
+    Correct {
+        utterance_id: u32,
+        segments: Vec<TranscriptionSegment>,
+    },
+}
+
+fn listen_projection_error(seq: i64, detail: &str) -> FwError {
+    // Neither event payloads nor parser errors belong in diagnostics: both
+    // can contain transcript text.
+    FwError::Storage(format!(
+        "invalid live transcript event at seq {seq}: {detail}"
+    ))
+}
+
+fn validate_listen_projected_segment(segment: &TranscriptionSegment, seq: i64) -> FwResult<()> {
+    if segment
+        .start_sec
+        .into_iter()
+        .chain(segment.end_sec)
+        .any(|time| !time.is_finite() || time < 0.0)
+        || matches!((segment.start_sec, segment.end_sec), (Some(start), Some(end)) if end < start)
+        || segment.confidence.is_some_and(|value| !value.is_finite())
+    {
+        return Err(listen_projection_error(
+            seq,
+            "invalid segment geometry or confidence",
+        ));
+    }
+    Ok(())
+}
+
+fn apply_listen_transcript_event(
+    utterances: &mut std::collections::BTreeMap<u32, ListenProjectedUtterance>,
+    seq: i64,
+    payload: &str,
+) -> FwResult<()> {
+    let event = serde_json::from_str::<ListenTranscriptEvent>(payload)
+        .map_err(|_| listen_projection_error(seq, "invalid event payload"))?;
+    match event {
+        ListenTranscriptEvent::Delta {
+            utterance_id,
+            text,
+            t0_sec,
+            t1_sec,
+            confidence,
+        } => {
+            let utterance = utterances.entry(utterance_id).or_default();
+            if utterance.closed {
+                return Err(listen_projection_error(
+                    seq,
+                    "delta follows utterance close",
+                ));
+            }
+            let segment = TranscriptionSegment {
+                start_sec: Some(t0_sec),
+                end_sec: Some(t1_sec),
+                text,
+                speaker: None,
+                confidence,
+            };
+            validate_listen_projected_segment(&segment, seq)?;
+            utterance.segments.push(segment);
+            utterance.delta_count = utterance
+                .delta_count
+                .checked_add(1)
+                .ok_or_else(|| listen_projection_error(seq, "delta count overflow"))?;
+        }
+        ListenTranscriptEvent::End {
+            utterance_id,
+            delta_count,
+        } => {
+            let utterance = utterances.entry(utterance_id).or_default();
+            if utterance.closed || utterance.delta_count != delta_count {
+                return Err(listen_projection_error(
+                    seq,
+                    "utterance delta history is incomplete",
+                ));
+            }
+            utterance.closed = true;
+        }
+        ListenTranscriptEvent::Correct {
+            utterance_id,
+            segments,
+        } => {
+            let utterance = utterances
+                .get_mut(&utterance_id)
+                .filter(|utterance| utterance.closed)
+                .ok_or_else(|| {
+                    listen_projection_error(seq, "correction has no closed utterance")
+                })?;
+            for segment in &segments {
+                validate_listen_projected_segment(segment, seq)?;
+            }
+            // A verdict replaces only its utterance, regardless of verdict
+            // arrival order or a changed number of quality segments.
+            utterance.segments = segments;
+            utterance.corrected = true;
+        }
+    }
+    Ok(())
 }
 
 impl RunStore {
@@ -2627,6 +2762,176 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
             .unwrap_or(0))
     }
 
+    fn listen_insert_delta_segments(
+        &self,
+        run_id: &str,
+        segments: &[ListenSegmentRow],
+    ) -> FwResult<()> {
+        for segment in segments {
+            self.connection
+                .execute_with_params(
+                    "INSERT OR REPLACE INTO segments (run_id, idx, start_sec, end_sec, \
+                     speaker, text, confidence) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+                    &[
+                        SqliteValue::Text(run_id.to_owned().into()),
+                        SqliteValue::Integer(i64::try_from(segment.idx).map_err(|_| {
+                            FwError::Storage("live segment index exceeds SQLite range".to_owned())
+                        })?),
+                        SqliteValue::Float(segment.start_sec),
+                        SqliteValue::Float(segment.end_sec),
+                        SqliteValue::Text(segment.text.clone().into()),
+                        segment
+                            .confidence
+                            .map_or(SqliteValue::Null, SqliteValue::Float),
+                    ],
+                )
+                .map_err(|error| FwError::Storage(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn listen_insert_events(&self, run_id: &str, events: &[ListenEventRow]) -> FwResult<()> {
+        for event in events {
+            self.connection
+                .execute_with_params(
+                    "INSERT OR REPLACE INTO events (run_id, seq, ts_rfc3339, stage, code, \
+                     message, payload_json) VALUES (?1, ?2, ?3, 'listen', ?4, '', ?5)",
+                    &[
+                        SqliteValue::Text(run_id.to_owned().into()),
+                        SqliteValue::Integer(i64::try_from(event.seq).map_err(|_| {
+                            FwError::Storage("live event sequence exceeds SQLite range".to_owned())
+                        })?),
+                        SqliteValue::Text(event.ts_rfc3339.clone().into()),
+                        SqliteValue::Text(event.code.clone().into()),
+                        SqliteValue::Text(event.payload_json.clone().into()),
+                    ],
+                )
+                .map_err(|error| FwError::Storage(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn listen_has_corrections(&self, run_id: &str) -> FwResult<bool> {
+        self.connection
+            .query_with_params(
+                "SELECT seq FROM events WHERE run_id = ?1 AND code = 'transcript.correct' LIMIT 1",
+                &[SqliteValue::Text(run_id.to_owned().into())],
+            )
+            .map(|rows| !rows.is_empty())
+            .map_err(|error| FwError::Storage(error.to_string()))
+    }
+
+    /// Rebuild the materialized transcript inside the caller's savepoint.
+    /// The audit trail remains unchanged. Ownership comes from utterance_id,
+    /// never timestamp overlap or a remembered segment-index range.
+    ///
+    /// Corrections cost O(session transcript history). Reads are paged and
+    /// each event is parsed separately; the temporary utterance projection is
+    /// discarded after this write, rather than retained for the live session.
+    fn listen_reproject_transcript(&self, run_id: &str) -> FwResult<ListenProjectionSummary> {
+        let mut utterances = std::collections::BTreeMap::new();
+        let mut after_seq = -1_i64;
+        loop {
+            let rows = self
+                .connection
+                .query_with_params(
+                    "SELECT seq, payload_json FROM events WHERE run_id = ?1 AND seq > ?2 \
+                     AND code IN ('transcript.delta', 'utterance_end', 'transcript.correct') \
+                     ORDER BY seq LIMIT 128",
+                    &[
+                        SqliteValue::Text(run_id.to_owned().into()),
+                        SqliteValue::Integer(after_seq),
+                    ],
+                )
+                .map_err(|error| FwError::Storage(error.to_string()))?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                let seq = row
+                    .get(0)
+                    .and_then(SqliteValue::as_integer)
+                    .filter(|seq| *seq > after_seq)
+                    .ok_or_else(|| listen_projection_error(after_seq, "invalid event sequence"))?;
+                let payload = row
+                    .get(1)
+                    .and_then(SqliteValue::as_text)
+                    .ok_or_else(|| listen_projection_error(seq, "missing event payload"))?;
+                apply_listen_transcript_event(&mut utterances, seq, payload)?;
+                after_seq = seq;
+            }
+        }
+
+        self.connection
+            .execute_with_params(
+                "DELETE FROM segments WHERE run_id = ?1",
+                &[SqliteValue::Text(run_id.to_owned().into())],
+            )
+            .map_err(|error| FwError::Storage(error.to_string()))?;
+        let mut summary = ListenProjectionSummary {
+            transcript: String::new(),
+            next_segment_idx: 0,
+        };
+        for utterance in utterances.into_values() {
+            // Open utterances can have durable deltas (a verdict for an older
+            // utterance or another lane's event may flush them). Keep their
+            // rows, but do not append their text twice when they later close.
+            if utterance.closed {
+                let text = if utterance.corrected {
+                    utterance
+                        .segments
+                        .iter()
+                        .map(|segment| segment.text.trim())
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    utterance
+                        .segments
+                        .iter()
+                        .map(|segment| segment.text.as_str())
+                        .collect()
+                };
+                if !text.is_empty() {
+                    if !summary.transcript.is_empty() {
+                        summary.transcript.push(' ');
+                    }
+                    summary.transcript.push_str(&text);
+                }
+            }
+            for segment in utterance.segments {
+                let idx = i64::try_from(summary.next_segment_idx).map_err(|_| {
+                    FwError::Storage("live segment index exceeds SQLite range".to_owned())
+                })?;
+                self.connection
+                    .execute_with_params(
+                        "INSERT INTO segments (run_id, idx, start_sec, end_sec, speaker, text, \
+                         confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        &[
+                            SqliteValue::Text(run_id.to_owned().into()),
+                            SqliteValue::Integer(idx),
+                            segment
+                                .start_sec
+                                .map_or(SqliteValue::Null, SqliteValue::Float),
+                            segment
+                                .end_sec
+                                .map_or(SqliteValue::Null, SqliteValue::Float),
+                            segment
+                                .speaker
+                                .map_or(SqliteValue::Null, |value| SqliteValue::Text(value.into())),
+                            SqliteValue::Text(segment.text.into()),
+                            segment
+                                .confidence
+                                .map_or(SqliteValue::Null, SqliteValue::Float),
+                        ],
+                    )
+                    .map_err(|error| FwError::Storage(error.to_string()))?;
+                summary.next_segment_idx += 1;
+            }
+        }
+        Ok(summary)
+    }
+
     /// Append one closed utterance's delta segments plus every stream event
     /// buffered since the previous flush, inside ONE savepoint transaction;
     /// advance `finished_at` to the last-known-alive time and refresh the
@@ -2638,46 +2943,29 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
         events: &[ListenEventRow],
         transcript_so_far: &str,
         finished_at_rfc3339: &str,
-    ) -> FwResult<()> {
+    ) -> FwResult<Option<ListenProjectionSummary>> {
+        let reproject = events
+            .iter()
+            .any(|event| event.code == "transcript.correct");
         self.retry_busy(|store| {
             let savepoint = next_persist_savepoint_name();
             store
                 .connection
                 .execute(&format!("SAVEPOINT {savepoint};"))
                 .map_err(|error| FwError::Storage(error.to_string()))?;
-            let inner = (|| -> Result<(), FwError> {
-                for segment in segments {
-                    store
-                        .connection
-                        .execute_with_params(
-                            "INSERT OR REPLACE INTO segments (run_id, idx, start_sec, end_sec, \
-                             speaker, text, confidence) VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL)",
-                            &[
-                                SqliteValue::Text(run_id.to_owned().into()),
-                                SqliteValue::Integer(segment.idx as i64),
-                                SqliteValue::Float(segment.start_sec),
-                                SqliteValue::Float(segment.end_sec),
-                                SqliteValue::Text(segment.text.clone().into()),
-                            ],
-                        )
-                        .map_err(|error| FwError::Storage(error.to_string()))?;
+            let inner = (|| -> FwResult<Option<ListenProjectionSummary>> {
+                if !reproject {
+                    store.listen_insert_delta_segments(run_id, segments)?;
                 }
-                for event in events {
-                    store
-                        .connection
-                        .execute_with_params(
-                            "INSERT OR REPLACE INTO events (run_id, seq, ts_rfc3339, stage, code, \
-                             message, payload_json) VALUES (?1, ?2, ?3, 'listen', ?4, '', ?5)",
-                            &[
-                                SqliteValue::Text(run_id.to_owned().into()),
-                                SqliteValue::Integer(event.seq as i64),
-                                SqliteValue::Text(event.ts_rfc3339.clone().into()),
-                                SqliteValue::Text(event.code.clone().into()),
-                                SqliteValue::Text(event.payload_json.clone().into()),
-                            ],
-                        )
-                        .map_err(|error| FwError::Storage(error.to_string()))?;
-                }
+                store.listen_insert_events(run_id, events)?;
+                let projection = if reproject {
+                    Some(store.listen_reproject_transcript(run_id)?)
+                } else {
+                    None
+                };
+                let transcript = projection.as_ref().map_or(transcript_so_far, |projection| {
+                    projection.transcript.as_str()
+                });
                 if !segments.is_empty() || !events.is_empty() {
                     store
                         .connection
@@ -2686,19 +2974,24 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                             &[
                                 SqliteValue::Text(run_id.to_owned().into()),
                                 SqliteValue::Text(finished_at_rfc3339.to_owned().into()),
-                                SqliteValue::Text(transcript_so_far.to_owned().into()),
+                                SqliteValue::Text(transcript.to_owned().into()),
                             ],
                         )
                         .map_err(|error| FwError::Storage(error.to_string()))?;
                 }
-                Ok(())
+                Ok(projection)
             })();
             match inner {
-                Ok(()) => store
+                Ok(projection) => match store
                     .connection
                     .execute(&format!("RELEASE SAVEPOINT {savepoint};"))
-                    .map(|_| ())
-                    .map_err(|error| FwError::Storage(error.to_string())),
+                {
+                    Ok(_) => Ok(projection),
+                    Err(error) => {
+                        let _ = rollback_savepoint(&store.connection, &savepoint);
+                        Err(FwError::Storage(error.to_string()))
+                    }
+                },
                 Err(error) => {
                     let _ = rollback_savepoint(&store.connection, &savepoint);
                     Err(error)
@@ -2730,38 +3023,31 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                 .execute(&format!("SAVEPOINT {savepoint};"))
                 .map_err(|error| FwError::Storage(error.to_string()))?;
             let inner = (|| -> Result<(), FwError> {
-                for segment in segments {
-                    store
-                        .connection
-                        .execute_with_params(
-                            "INSERT OR REPLACE INTO segments (run_id, idx, start_sec, end_sec, \
-                             speaker, text, confidence) VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL)",
-                            &[
-                                SqliteValue::Text(run_id.to_owned().into()),
-                                SqliteValue::Integer(segment.idx as i64),
-                                SqliteValue::Float(segment.start_sec),
-                                SqliteValue::Float(segment.end_sec),
-                                SqliteValue::Text(segment.text.clone().into()),
-                            ],
-                        )
-                        .map_err(|error| FwError::Storage(error.to_string()))?;
+                let reproject = events
+                    .iter()
+                    .any(|event| event.code == "transcript.correct")
+                    || store.listen_has_corrections(run_id)?;
+                if !reproject {
+                    store.listen_insert_delta_segments(run_id, segments)?;
                 }
-                for event in events {
-                    store
-                        .connection
-                        .execute_with_params(
-                            "INSERT OR REPLACE INTO events (run_id, seq, ts_rfc3339, stage, code, \
-                             message, payload_json) VALUES (?1, ?2, ?3, 'listen', ?4, '', ?5)",
-                            &[
-                                SqliteValue::Text(run_id.to_owned().into()),
-                                SqliteValue::Integer(event.seq as i64),
-                                SqliteValue::Text(event.ts_rfc3339.clone().into()),
-                                SqliteValue::Text(event.code.clone().into()),
-                                SqliteValue::Text(event.payload_json.clone().into()),
-                            ],
-                        )
-                        .map_err(|error| FwError::Storage(error.to_string()))?;
-                }
+                store.listen_insert_events(run_id, events)?;
+                let projection = if reproject {
+                    Some(store.listen_reproject_transcript(run_id)?)
+                } else {
+                    None
+                };
+                let transcript = projection
+                    .as_ref()
+                    .map_or(transcript, |projection| projection.transcript.as_str());
+                // Terminal summaries must not resurrect a fast-lane version
+                // after a correction, including a retained failed flush.
+                let result_json = if projection.is_some() {
+                    let mut result: serde_json::Value = serde_json::from_str(result_json)?;
+                    result["transcript"] = serde_json::Value::String(transcript.to_owned());
+                    serde_json::to_string(&result)?
+                } else {
+                    result_json.to_owned()
+                };
 
                 store
                     .connection
@@ -2771,7 +3057,7 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                         &[
                             SqliteValue::Text(run_id.to_owned().into()),
                             SqliteValue::Text(finished_at_rfc3339.to_owned().into()),
-                            SqliteValue::Text(result_json.to_owned().into()),
+                            SqliteValue::Text(result_json.into()),
                             SqliteValue::Text(warnings_json.to_owned().into()),
                             SqliteValue::Text(replay_json.to_owned().into()),
                             SqliteValue::Text(transcript.to_owned().into()),
@@ -2781,11 +3067,16 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                 Ok(())
             })();
             match inner {
-                Ok(()) => store
+                Ok(()) => match store
                     .connection
                     .execute(&format!("RELEASE SAVEPOINT {savepoint};"))
-                    .map(|_| ())
-                    .map_err(|error| FwError::Storage(error.to_string())),
+                {
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        let _ = rollback_savepoint(&store.connection, &savepoint);
+                        Err(FwError::Storage(error.to_string()))
+                    }
+                },
                 Err(error) => {
                     let _ = rollback_savepoint(&store.connection, &savepoint);
                     Err(error)
@@ -3937,6 +4228,7 @@ mod tests {
                     start_sec: 0.0,
                     end_sec: 1.0,
                     text: "before".to_owned(),
+                    confidence: None,
                 }],
                 &[],
                 "before",
@@ -3948,23 +4240,26 @@ mod tests {
     }
 
     fn append_live_history_snapshot_mutation(writer: &RunStore, run_id: &str) -> FwResult<()> {
-        writer.listen_flush_utterance(
-            run_id,
-            &[super::ListenSegmentRow {
-                idx: 1,
-                start_sec: 1.0,
-                end_sec: 2.0,
-                text: "after".to_owned(),
-            }],
-            &[super::ListenEventRow {
-                seq: 1,
-                ts_rfc3339: "2026-08-27T12:00:02Z".to_owned(),
-                code: "listen.snapshot.after".to_owned(),
-                payload_json: "{}".to_owned(),
-            }],
-            "before after",
-            "2026-08-27T12:00:02Z",
-        )
+        writer
+            .listen_flush_utterance(
+                run_id,
+                &[super::ListenSegmentRow {
+                    idx: 1,
+                    start_sec: 1.0,
+                    end_sec: 2.0,
+                    text: "after".to_owned(),
+                    confidence: None,
+                }],
+                &[super::ListenEventRow {
+                    seq: 1,
+                    ts_rfc3339: "2026-08-27T12:00:02Z".to_owned(),
+                    code: "listen.snapshot.after".to_owned(),
+                    payload_json: "{}".to_owned(),
+                }],
+                "before after",
+                "2026-08-27T12:00:02Z",
+            )
+            .map(|_| ())
     }
 
     fn assert_pre_flush_history_snapshot(details: &StoredRunDetails) {
@@ -7229,18 +7524,21 @@ mod tests {
                         start_sec: 2.0,
                         end_sec: 3.25,
                         text: "third".to_owned(),
+                        confidence: None,
                     },
                     ListenSegmentRow {
                         idx: 0,
                         start_sec: 0.0,
                         end_sec: 0.75,
                         text: "first".to_owned(),
+                        confidence: None,
                     },
                     ListenSegmentRow {
                         idx: 1,
                         start_sec: 0.75,
                         end_sec: 2.0,
                         text: "second".to_owned(),
+                        confidence: None,
                     },
                 ],
                 &[],
@@ -7324,6 +7622,7 @@ mod tests {
                     start_sec: 0.0,
                     end_sec: 1.0,
                     text: "durable listen segment".to_owned(),
+                    confidence: None,
                 }],
                 &[],
                 "durable listen segment",

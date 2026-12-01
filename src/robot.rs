@@ -1050,6 +1050,8 @@ pub fn emit_speculation_stats(
 //   later deltas. `transcript.partial` remains the mutable tail preview.
 // - `transcript.confirm` / `transcript.correct` may arrive AFTER their
 //   utterance's `utterance_end` (async quality lane) and carry `utterance_id`.
+// - `diarization.update` is a separate finalized session-time speaker timeline;
+//   it can arrive after text closes and never rewrites committed deltas.
 // ---------------------------------------------------------------------------
 
 pub const LISTEN_SESSION_START_REQUIRED_FIELDS: &[&str] = &[
@@ -1153,6 +1155,22 @@ pub const LISTEN_CONTROLLER_REQUIRED_FIELDS: &[&str] = &[
     "fallback_active",
 ];
 
+pub const LISTEN_DIARIZATION_UPDATE_REQUIRED_FIELDS: &[&str] = &[
+    "event",
+    "schema_version",
+    "run_id",
+    "seq",
+    "ts",
+    "revision",
+    "sample_rate_hz",
+    "start_sample",
+    "end_sample",
+    "t0_sec",
+    "t1_sec",
+    "turns",
+    "stability",
+];
+
 /// `utterance_end.text` cap: beyond this the field is truncated (on a UTF-8
 /// boundary) with `text_truncated: true`; the full text remains
 /// reconstructable from the utterance's deltas, which are never truncated.
@@ -1207,6 +1225,9 @@ pub struct ListenSessionInfo {
     pub partials: bool,
     /// VAD parameter snapshot (opaque object; agents display, not parse).
     pub vad: serde_json::Value,
+    /// Explicitly enabled session speaker lane; absent/null means disabled.
+    /// Contains authenticated model identity and bounds, never package paths.
+    pub diarization: Option<crate::listen_diarization::ListenDiarizationInfo>,
 }
 
 /// Session counters for `listen.session_stats` (periodic heartbeat and the
@@ -1267,6 +1288,49 @@ pub fn listen_session_start_value(
         "step_ms": info.step_ms,
         "partials": info.partials,
         "vad": info.vad,
+        "diarization": info.diarization,
+    })
+}
+
+/// Finalized session-time speaker evidence, independent of the append-only
+/// text stream. One text delta can overlap several turns or speakers. Consumers
+/// overlay this timeline on fast deltas or session-timed quality corrections;
+/// they must not treat a model lane as a verified named identity.
+#[must_use]
+pub fn listen_diarization_update_value(
+    run_id: &str,
+    seq: u64,
+    ts: &str,
+    coverage: &crate::listen_diarization::ListenDiarizationCoverage,
+) -> serde_json::Value {
+    let rate = crate::sortformer_inference::SORTFORMER_SAMPLE_RATE_HZ as f64;
+    let turns = coverage
+        .turns
+        .iter()
+        .map(|turn| {
+            json!({
+                "start_sample": turn.start_sample,
+                "end_sample": turn.end_sample,
+                "t0_sec": turn.start_sample as f64 / rate,
+                "t1_sec": turn.end_sample as f64 / rate,
+                "speaker": format!("SPEAKER_{:02}", turn.speaker),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "event": "diarization.update",
+        "schema_version": ROBOT_SCHEMA_VERSION,
+        "run_id": run_id,
+        "seq": seq,
+        "ts": ts,
+        "revision": coverage.revision,
+        "sample_rate_hz": crate::sortformer_inference::SORTFORMER_SAMPLE_RATE_HZ,
+        "start_sample": coverage.start_sample,
+        "end_sample": coverage.end_sample,
+        "t0_sec": coverage.start_sample as f64 / rate,
+        "t1_sec": coverage.end_sample as f64 / rate,
+        "turns": turns,
+        "stability": "finalized",
     })
 }
 
@@ -1501,6 +1565,8 @@ impl NdjsonStreamValidator {
 
         // Per-event structural checks.
         let mut last_seq: Option<u64> = None;
+        let mut speaker_revision = 0;
+        let mut speaker_coverage_end = 0;
         for (idx, event) in events.iter().enumerate() {
             let kind = name(event);
             if kind == "<missing>" {
@@ -1549,6 +1615,31 @@ impl NdjsonStreamValidator {
                     ));
                 }
                 last_seq = Some(seq);
+            }
+            if kind == "diarization.update" {
+                if !events[0].get("diarization").is_some_and(Value::is_object) {
+                    return Err(violation(
+                        events,
+                        idx,
+                        "speaker coverage requires an enabled diarization lane in session_start",
+                    ));
+                }
+                if event.get("run_id").and_then(Value::as_str).is_none()
+                    || event.get("run_id") != events[0].get("run_id")
+                {
+                    return Err(violation(
+                        events,
+                        idx,
+                        "speaker coverage must belong to its listen session",
+                    ));
+                }
+                let coverage = parse_listen_diarization_update(event)
+                    .map_err(|error| violation(events, idx, &error))?;
+                coverage
+                    .validate_after(speaker_coverage_end, speaker_revision)
+                    .map_err(|error| violation(events, idx, &error.to_string()))?;
+                speaker_revision = coverage.revision;
+                speaker_coverage_end = coverage.end_sample;
             }
         }
 
@@ -1726,9 +1817,81 @@ fn listen_required_fields(event: &str) -> Option<&'static [&'static str]> {
         "listen.warning" => Some(LISTEN_WARNING_REQUIRED_FIELDS),
         "listen.session_stats" => Some(LISTEN_SESSION_STATS_REQUIRED_FIELDS),
         "listen.controller" => Some(LISTEN_CONTROLLER_REQUIRED_FIELDS),
+        "diarization.update" => Some(LISTEN_DIARIZATION_UPDATE_REQUIRED_FIELDS),
         "run_error" => Some(RUN_ERROR_REQUIRED_FIELDS),
         _ => None,
     }
+}
+
+fn parse_listen_diarization_update(
+    value: &Value,
+) -> Result<crate::listen_diarization::ListenDiarizationCoverage, String> {
+    use crate::listen_diarization::{ListenDiarizationCoverage, ListenDiarizationTurn};
+    const RATE: u64 = crate::sortformer_inference::SORTFORMER_SAMPLE_RATE_HZ as u64;
+    let integer = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("diarization.update `{key}` must be a nonnegative integer"))
+    };
+    let check_seconds = |value: &Value, key: &str, sample: u64| {
+        if value.get(key).and_then(Value::as_f64) == Some(sample as f64 / RATE as f64) {
+            Ok(())
+        } else {
+            Err(format!(
+                "diarization.update `{key}` must match its session sample clock"
+            ))
+        }
+    };
+    if integer(value, "sample_rate_hz")? != RATE
+        || value.get("stability").and_then(Value::as_str) != Some("finalized")
+    {
+        return Err("diarization.update requires finalized 16 kHz coverage".to_owned());
+    }
+    integer(value, "seq")?;
+    if !value.get("ts").is_some_and(Value::is_string) {
+        return Err("diarization.update ts must be a string".to_owned());
+    }
+    let start_sample = integer(value, "start_sample")?;
+    let end_sample = integer(value, "end_sample")?;
+    check_seconds(value, "t0_sec", start_sample)?;
+    check_seconds(value, "t1_sec", end_sample)?;
+    let turn_values = value
+        .get("turns")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "diarization.update turns must be an array".to_owned())?;
+    if turn_values.len() > crate::listen_diarization::MAX_TURNS_PER_UPDATE {
+        return Err("diarization.update exceeds the bounded turn capacity".to_owned());
+    }
+    let mut turns = Vec::with_capacity(turn_values.len());
+    for turn in turn_values {
+        let start_sample = integer(turn, "start_sample")?;
+        let end_sample = integer(turn, "end_sample")?;
+        check_seconds(turn, "t0_sec", start_sample)?;
+        check_seconds(turn, "t1_sec", end_sample)?;
+        let speaker = match turn.get("speaker").and_then(Value::as_str) {
+            Some("SPEAKER_00") => 0,
+            Some("SPEAKER_01") => 1,
+            Some("SPEAKER_02") => 2,
+            Some("SPEAKER_03") => 3,
+            _ => {
+                return Err(
+                    "diarization.update speaker must name one of four session lanes".to_owned(),
+                );
+            }
+        };
+        turns.push(ListenDiarizationTurn {
+            start_sample,
+            end_sample,
+            speaker,
+        });
+    }
+    Ok(ListenDiarizationCoverage {
+        revision: integer(value, "revision")?,
+        start_sample,
+        end_sample,
+        turns,
+    })
 }
 
 /// Format a validator violation with the offending event and ±3 events of
@@ -3031,6 +3194,7 @@ pub fn robot_schema_value() -> serde_json::Value {
                     step_ms: 300,
                     partials: true,
                     vad: json!({"min_speech_ms": 250, "endpoint_ms": 600, "gate_db": 9}),
+                    diarization: None,
                 }),
             },
             "speech_started": {
@@ -3089,6 +3253,24 @@ pub fn robot_schema_value() -> serde_json::Value {
                     observations: 12,
                     fallback_active: false,
                 }),
+            },
+            "diarization.update": {
+                "required": LISTEN_DIARIZATION_UPDATE_REQUIRED_FIELDS,
+                "default_on": false,
+                "contract": "contiguous finalized coverage of received session PCM; independent of append-only text; four anonymous model lanes, with overlap preserved",
+                "example": listen_diarization_update_value(
+                    "run-123", 10, "2026-02-22T00:00:31Z",
+                    &crate::listen_diarization::ListenDiarizationCoverage {
+                        revision: 1,
+                        start_sample: 0,
+                        end_sample: 435_200,
+                        turns: vec![crate::listen_diarization::ListenDiarizationTurn {
+                            start_sample: 20_480,
+                            end_sample: 44_800,
+                            speaker: 0,
+                        }],
+                    },
+                ),
             },
             "health.report": {
                 "required": HEALTH_REPORT_REQUIRED_FIELDS,
@@ -3298,8 +3480,8 @@ fn youtube_event_schema_value() -> serde_json::Value {
 ///
 /// Every catalog event gets a definition carrying its `*_REQUIRED_FIELDS`, its
 /// `event` constant and `schema_version`. The `fw robot run` events
-/// (`run_start`, `stage`, `run_complete`, `run_error`, `batch.complete`) are
-/// closed: every field their emitters write is typed here, so a field added to
+/// (`run_start`, `stage`, `run_complete`, `run_error`, `batch.complete`) and
+/// `diarization.update` are closed: every emitted field is typed here, so a field added to
 /// an emitter fails validation until it is described. `run_error.code` is the
 /// [`crate::error::ERROR_CODE_CATALOG`] family ([`FwError::error_code`]).
 /// The other events (listen, youtube, routing, health, discovery) are checked
@@ -3398,6 +3580,21 @@ pub fn robot_event_json_schema() -> Value {
         }),
     );
     defs.insert(
+        "diarization_turn".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["start_sample", "end_sample", "t0_sec", "t1_sec", "speaker"],
+            "properties": {
+                "start_sample": { "type": "integer", "minimum": 0 },
+                "end_sample": { "type": "integer", "minimum": 0 },
+                "t0_sec": { "type": "number", "minimum": 0 },
+                "t1_sec": { "type": "number", "minimum": 0 },
+                "speaker": { "enum": ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02", "SPEAKER_03"] },
+            },
+            "additionalProperties": false,
+        }),
+    );
+    defs.insert(
         "acceleration_report".to_owned(),
         json!({
             "type": ["object", "null"],
@@ -3435,8 +3632,8 @@ pub fn robot_event_json_schema() -> Value {
     })
 }
 
-/// Typed fields of the closed `fw robot run` events, beyond `event` and
-/// `schema_version`; `None` for every other event.
+/// Typed fields of the closed robot events, beyond `event` and
+/// `schema_version`; `None` for events with an open field catalog.
 fn run_event_properties(name: &str, error_codes: &[&str]) -> Option<Map<String, Value>> {
     let batch = json!({ "$ref": "#/$defs/batch" });
     let string = json!({ "type": "string" });
@@ -3475,6 +3672,19 @@ fn run_event_properties(name: &str, error_codes: &[&str]) -> Option<Map<String, 
             "message": string,
             "clap_error_kind": string,
             "batch": batch,
+        }),
+        "diarization.update" => json!({
+            "run_id": string,
+            "seq": { "type": "integer", "minimum": 0 },
+            "ts": string,
+            "revision": { "type": "integer", "minimum": 1 },
+            "sample_rate_hz": { "const": crate::sortformer_inference::SORTFORMER_SAMPLE_RATE_HZ },
+            "start_sample": { "type": "integer", "minimum": 0 },
+            "end_sample": { "type": "integer", "minimum": 0 },
+            "t0_sec": { "type": "number", "minimum": 0 },
+            "t1_sec": { "type": "number", "minimum": 0 },
+            "turns": { "type": "array", "items": { "$ref": "#/$defs/diarization_turn" } },
+            "stability": { "const": "finalized" },
         }),
         "batch.complete" => {
             let tallies = [
@@ -3786,7 +3996,7 @@ mod tests {
         std::env::var("FRANKEN_WHISPER_ULTRA_STRESS").is_ok_and(|value| value == "1")
     }
 
-    const ROBOT_SCHEMA_EVENT_TYPES: [&str; 31] = [
+    const ROBOT_SCHEMA_EVENT_TYPES: [&str; 32] = [
         "run_start",
         "stage",
         "run_complete",
@@ -3808,6 +4018,7 @@ mod tests {
         "listen.warning",
         "listen.session_stats",
         "listen.controller",
+        "diarization.update",
         "youtube.run_start",
         "youtube.discovered",
         "youtube.downloading",
@@ -8746,6 +8957,7 @@ mod tests {
             step_ms: 300,
             partials: true,
             vad: json!({"min_speech_ms": 250, "endpoint_ms": 600, "gate_db": 9}),
+            diarization: None,
         }
     }
 
@@ -8929,6 +9141,126 @@ mod tests {
         NdjsonStreamValidator::new(StreamOutcome::Success)
             .validate(&events)
             .expect("well-formed stream must validate");
+    }
+
+    fn sample_diarization_stream() -> Vec<serde_json::Value> {
+        use crate::listen_diarization::{
+            ListenDiarizationCoverage, ListenDiarizationInfo, ListenDiarizationTurn,
+        };
+        let mut events = sample_success_stream();
+        events[0]["diarization"] =
+            serde_json::to_value(ListenDiarizationInfo::default()).expect("speaker info");
+        let mut final_stats = events.pop().expect("final stats");
+        events.push(super::listen_diarization_update_value(
+            "run-l",
+            6,
+            "t6",
+            &ListenDiarizationCoverage {
+                revision: 1,
+                start_sample: 0,
+                end_sample: 16_000,
+                turns: vec![
+                    ListenDiarizationTurn {
+                        start_sample: 6_400,
+                        end_sample: 14_500,
+                        speaker: 0,
+                    },
+                    ListenDiarizationTurn {
+                        start_sample: 12_800,
+                        end_sample: 16_000,
+                        speaker: 1,
+                    },
+                ],
+            },
+        ));
+        events.push(super::listen_diarization_update_value(
+            "run-l",
+            7,
+            "t7",
+            &ListenDiarizationCoverage {
+                revision: 2,
+                start_sample: 16_000,
+                end_sample: 40_000,
+                turns: Vec::new(),
+            },
+        ));
+        final_stats["seq"] = json!(8);
+        events.push(final_stats);
+        events
+    }
+
+    #[test]
+    fn listen_diarization_events_preserve_overlap_after_text_closes() {
+        let events = sample_diarization_stream();
+        NdjsonStreamValidator::new(StreamOutcome::Success)
+            .validate(&events)
+            .expect("independent session coverage");
+        for field in super::LISTEN_DIARIZATION_UPDATE_REQUIRED_FIELDS {
+            assert!(events[6].get(*field).is_some(), "missing {field}");
+        }
+        assert_eq!(events[6]["turns"][0]["speaker"], "SPEAKER_00");
+        assert_eq!(events[6]["turns"][1]["speaker"], "SPEAKER_01");
+        assert_eq!(events[6]["turns"][0]["t1_sec"], 14_500.0 / 16_000.0);
+        assert_eq!(events[7]["turns"], json!([]));
+        assert_eq!(events[5]["text"], "hello world");
+        assert!(events[6].get("text").is_none());
+        assert!(events[6].get("utterance_id").is_none());
+        let schema = super::robot_event_json_schema();
+        assert_eq!(
+            schema["$defs"]["diarization.update"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            schema["$defs"]["diarization_turn"]["additionalProperties"],
+            false
+        );
+    }
+
+    #[test]
+    fn listen_diarization_validator_rejects_revisions_gaps_and_ambiguous_clocks() {
+        let baseline = sample_diarization_stream();
+        let validator = NdjsonStreamValidator::new(StreamOutcome::Success);
+        let mut cases = Vec::new();
+
+        let mut disabled = baseline.clone();
+        disabled[0]["diarization"] = serde_json::Value::Null;
+        cases.push(("disabled lane", disabled));
+        let mut revision = baseline.clone();
+        revision[7]["revision"] = json!(1);
+        cases.push(("revision regression", revision));
+        let mut gap = baseline.clone();
+        gap[7]["start_sample"] = json!(16_160);
+        gap[7]["t0_sec"] = json!(1.01);
+        cases.push(("hidden coverage gap", gap));
+        let mut clock = baseline.clone();
+        clock[6]["t1_sec"] = json!(1.1);
+        cases.push(("inconsistent sample clock", clock));
+        let mut lane = baseline.clone();
+        lane[6]["turns"][0]["speaker"] = json!("SPEAKER_04");
+        cases.push(("fifth lane", lane));
+        let mut overlap = baseline.clone();
+        overlap[6]["turns"][1]["speaker"] = json!("SPEAKER_00");
+        cases.push(("same-lane overlap", overlap));
+        let mut outside = baseline.clone();
+        outside[6]["turns"][1]["end_sample"] = json!(17_600);
+        outside[6]["turns"][1]["t1_sec"] = json!(1.1);
+        cases.push(("turn outside coverage", outside));
+        let mut session = baseline.clone();
+        session[6]["run_id"] = json!("another-session");
+        cases.push(("cross-session identity", session));
+        let mut sequence = baseline.clone();
+        sequence[6]["seq"] = json!("6");
+        cases.push(("untyped sequence", sequence));
+        let mut required = baseline;
+        required[6]
+            .as_object_mut()
+            .expect("coverage object")
+            .remove("turns");
+        cases.push(("missing turn list", required));
+
+        for (name, events) in cases {
+            assert!(validator.validate(&events).is_err(), "accepted {name}");
+        }
     }
 
     #[test]
@@ -9121,6 +9453,7 @@ mod tests {
             "listen.warning",
             "listen.session_stats",
             "listen.controller",
+            "diarization.update",
         ] {
             let entry = events
                 .get(name)
