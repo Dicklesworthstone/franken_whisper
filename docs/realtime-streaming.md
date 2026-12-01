@@ -309,8 +309,10 @@ requires a readable file instead of interpreting a missing filename as a
 phrase. Limits are 512 phrases, 256 UTF-8 bytes each, and 64 KiB of input.
 
 Bias begins only after a non-whitespace BPE prefix has already been emitted
-at a text boundary. It cannot choose a phrase's first token, boost a one-token
-phrase, unmask a suppressed token, or override mandatory timestamp selection.
+at a text boundary. The decoder can split that prefix across different BPE
+tokens and still favor the next piece of the same phrase. The first text
+token, suppressed tokens, and mandatory timestamp selection retain their
+ordinary behavior.
 Matching is case-sensitive. The model's valid, unbiased prefill no-speech
 estimate must indicate speech; this remains required with `--no-vad` and
 is separate from the live energy gate. Reported model confidence and quality

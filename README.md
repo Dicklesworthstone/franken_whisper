@@ -947,9 +947,11 @@ persisted request unless `--no-persist` is set.
 `--custom-vocab-bias` defaults to 2 and accepts finite values from 0 through 5.
 The native decoder compiles phrases into model-specific BPE prefixes and boosts
 only continuations of a phrase prefix it has already emitted. Matching is
-case-sensitive; the first token and a phrase represented by only one token
-receive no boost. A whitespace-only prefix cannot start a boost. This is a
-bounded preference, not a forced substitution or a guarantee of recognition.
+case-sensitive and follows the bytes already emitted, including when the
+decoder splits a name or part number differently from the prompt tokenizer.
+For example, after emitting ` Em` it can favor `erson` to complete
+`Emerson`. Emitting the whole name in a single token receives no bonus.
+A whitespace-only prefix cannot start a boost.
 
 Timestamp and suppression rules retain priority, and the model's unbiased
 no-speech estimate gates the preference. Reported confidence and quality gates

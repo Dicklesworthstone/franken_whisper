@@ -108,8 +108,8 @@ pub const TIMESTAMP_STEP_SEC: f32 = 0.02;
 ///
 /// The first text token of a phrase is always selected without this bias.
 /// Only an already-emitted BPE prefix can favor its remaining tokens, and
-/// decoder speech/timestamp/suppression rules still take precedence. A phrase
-/// encoded as one token therefore receives no boost. Matching is case-sensitive.
+/// decoder speech/timestamp/suppression rules still take precedence. A whole phrase
+/// emitted in one token receives no boost. Matching is case-sensitive.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "CustomVocabularyConfig", into = "CustomVocabularyConfig")]
 pub struct CustomVocabulary {
@@ -231,7 +231,7 @@ impl CustomVocabulary {
         f32::from_bits(self.bias_bits)
     }
 
-    /// Compile the validated text against this model, once per decode call.
+    /// Compile the validated text against this model.
     /// The ordinary prompt encoder intentionally skips unknown bytes; custom
     /// vocabulary must instead fail closed rather than bias a different word.
     pub(crate) fn compile(
@@ -241,7 +241,7 @@ impl CustomVocabulary {
     ) -> FwResult<CompiledVocabulary> {
         let mut compiled = CompiledVocabulary {
             nodes: vec![VocabularyNode::default()],
-            max_prefix_tokens: 0,
+            max_prefix_bytes: 0,
             bias: self.bias(),
         };
         for (index, phrase) in self.phrases.iter().enumerate() {
@@ -264,28 +264,12 @@ impl CustomVocabulary {
                         index + 1
                     )));
                 }
-                compiled.max_prefix_tokens = compiled
-                    .max_prefix_tokens
-                    .max(tokens.len().saturating_sub(1));
-                let mut node = 0usize;
-                let mut has_text = false;
-                for token in tokens {
-                    has_text |= tokenizer
-                        .token_bytes(token)
-                        .is_some_and(|bytes| bytes.iter().any(|byte| !byte.is_ascii_whitespace()));
-                    let next = match compiled.nodes[node].next.get(&token).copied() {
-                        Some(next) => next,
-                        None => {
-                            let next = compiled.nodes.len();
-                            compiled.nodes.push(VocabularyNode::default());
-                            compiled.nodes[node].next.insert(token, next);
-                            next
-                        }
-                    };
-                    compiled.nodes[next].has_text |= has_text;
-                    node = next;
-                }
+                compiled.insert(&text, tokenizer);
             }
+        }
+        for node in &mut compiled.nodes {
+            node.continuations.sort_unstable();
+            node.continuations.dedup();
         }
         checkpoint()?;
         Ok(compiled)
@@ -294,8 +278,8 @@ impl CustomVocabulary {
 
 #[derive(Default)]
 struct VocabularyNode {
-    next: BTreeMap<i32, usize>,
-    has_text: bool,
+    next: BTreeMap<u8, usize>,
+    continuations: Vec<i32>,
 }
 
 /// Immutable model-specific trie; each beam/candidate supplies its own emitted
@@ -303,13 +287,50 @@ struct VocabularyNode {
 /// windows, retries, or concurrent independent-window workers.
 pub(crate) struct CompiledVocabulary {
     nodes: Vec<VocabularyNode>,
-    max_prefix_tokens: usize,
+    max_prefix_bytes: usize,
     bias: f32,
 }
 
 impl CompiledVocabulary {
+    // Index emitted bytes to accept alternate BPE segmentations. A matched
+    // prefix still proposes just the tokenizer's preferred next piece for
+    // each phrase, subject to its ordinary pre-tokenization word boundaries.
+    fn insert(&mut self, text: &str, tokenizer: &Tokenizer) {
+        let mut node = 0usize;
+        let mut depth = 0;
+        let mut has_text = false;
+        for word in gpt2_split_words(text) {
+            let mut continuations = vec![None; word.len()];
+            for offset in (0..word.len()).rev() {
+                if let Some((id, length)) = tokenizer.longest_piece(&word[offset..]) {
+                    let end = offset + length;
+                    if end == word.len() || continuations[end].is_some() {
+                        continuations[offset] = Some(id);
+                    }
+                }
+            }
+            for (&byte, continuation) in word.iter().zip(continuations) {
+                if has_text && let Some(id) = continuation {
+                    self.nodes[node].continuations.push(id);
+                    self.max_prefix_bytes = self.max_prefix_bytes.max(depth);
+                }
+                node = match self.nodes[node].next.get(&byte).copied() {
+                    Some(next) => next,
+                    None => {
+                        let next = self.nodes.len();
+                        self.nodes.push(VocabularyNode::default());
+                        self.nodes[node].next.insert(byte, next);
+                        next
+                    }
+                };
+                depth += 1;
+                has_text |= !byte.is_ascii_whitespace();
+            }
+        }
+    }
+
     pub(super) fn can_bias(&self) -> bool {
-        self.bias > 0.0 && self.max_prefix_tokens > 0
+        self.bias > 0.0 && self.max_prefix_bytes > 0
     }
 
     /// Apply at most one bounded bonus to each already-permitted continuation.
@@ -330,23 +351,33 @@ impl CompiledVocabulary {
             return false;
         }
         let mut continuations = Vec::new();
-        let first = previous.len().saturating_sub(self.max_prefix_tokens);
-        for start in first..previous.len() {
+        let mut byte_count = 0;
+        'suffix: for start in (0..previous.len()).rev() {
+            let token = previous[start];
+            let Some(bytes) = tokenizer.token_bytes(token) else {
+                break;
+            };
+            if tokenizer.is_special(token) || bytes.is_empty() {
+                break;
+            }
+            byte_count += bytes.len();
+            if byte_count > self.max_prefix_bytes {
+                break;
+            }
             if !vocabulary_prefix_boundary(tokenizer, previous, start) {
                 continue;
             }
-            let mut node = Some(0usize);
-            for token in &previous[start..] {
-                node = node.and_then(|index| self.nodes[index].next.get(token).copied());
-                if node.is_none() {
-                    break;
+            let mut node = 0usize;
+            for &token in &previous[start..] {
+                // Every token in this bounded suffix was checked above.
+                for byte in tokenizer.token_bytes(token).unwrap() {
+                    let Some(&next) = self.nodes[node].next.get(byte) else {
+                        continue 'suffix;
+                    };
+                    node = next;
                 }
             }
-            if let Some(index) = node
-                && self.nodes[index].has_text
-            {
-                continuations.extend(self.nodes[index].next.keys().copied());
-            }
+            continuations.extend_from_slice(&self.nodes[node].continuations);
         }
         continuations.sort_unstable();
         continuations.dedup();
@@ -811,28 +842,26 @@ impl Tokenizer {
     pub fn encode(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
         for wb in gpt2_split_words(text) {
-            let n = wb.len();
-            let mut i = 0;
-            while i < n {
-                // Greedy longest-prefix match: try [i, n), [i, n-1), … [i, i+1).
-                let mut j = n;
-                let mut matched = false;
-                while j > i {
-                    if let Some(&id) = self.token_to_id.get(&wb[i..j]) {
-                        out.push(id);
-                        i = j;
-                        matched = true;
-                        break;
-                    }
-                    j -= 1;
-                }
-                if !matched {
-                    // No token covers this byte (whisper.cpp: "unknown token").
-                    i += 1;
+            let mut offset = 0;
+            while offset < wb.len() {
+                if let Some((id, length)) = self.longest_piece(&wb[offset..]) {
+                    out.push(id);
+                    offset += length;
+                } else {
+                    // whisper.cpp skips a byte when no base token covers it.
+                    offset += 1;
                 }
             }
         }
         out
+    }
+
+    fn longest_piece(&self, bytes: &[u8]) -> Option<(i32, usize)> {
+        (1..=bytes.len()).rev().find_map(|length| {
+            self.token_to_id
+                .get(&bytes[..length])
+                .map(|&id| (id, length))
+        })
     }
 
     /// Decode token ids to text by concatenating their raw bytes and applying a
@@ -1196,6 +1225,66 @@ mod tests {
         let mut after_punctuation = vec![0.0; logits.len()];
         assert!(trie.apply(&tk, &[23, 16], &mut after_punctuation));
         assert_eq!(after_punctuation[17], 2.0);
+    }
+
+    #[test]
+    fn custom_vocabulary_accepts_alternate_english_model_pieces_at_text_boundaries() {
+        // Real tiny.en / GPT-2 token ids. " Emerson" normally occupies a
+        // single token, but the model can also emit " Em" then "erson".
+        let mut pieces = vec![Vec::new(); 51864];
+        for (id, bytes) in [
+            (12, "-"),
+            (17, "2"),
+            (19, "4"),
+            (49, "R"),
+            (220, " "),
+            (795, " em"),
+            (882, "erson"),
+            (1559, "son"),
+            (2295, " Em"),
+            (9634, " Tech"),
+            (13752, "MT"),
+            (19308, " MT"),
+            (21943, "foo"),
+            (31115, "448"),
+            (32779, "Emer"),
+            (40149, "482"),
+            (41886, " Emerson"),
+        ] {
+            pieces[id] = bytes.as_bytes().to_vec();
+        }
+        let tk = Tokenizer::from_vocab(&hp(51864, 4), pieces);
+        assert_eq!(tk.encode(" Emerson"), [41886]);
+        assert_eq!(tk.encode(" MTR-4482"), [19308, 49, 12, 31115, 17]);
+        let trie = vocabulary(&["Emerson", "Emerson Tech", "MTR-4482"], 2.0)
+            .compile(&tk, &|| Ok(()))
+            .unwrap();
+        let boosted = |history: &[i32]| {
+            let mut logits = vec![0.0; 51864];
+            trie.apply(&tk, history, &mut logits);
+            logits
+                .iter()
+                .enumerate()
+                .filter_map(|(id, &score)| {
+                    assert!(score == 0.0 || score == 2.0);
+                    (score > 0.0).then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(boosted(&[2295]), [882]); // Em -> erson (two phrases, one bonus)
+        assert_eq!(boosted(&[2295, 882]), [9634]); // same bytes as the single model token
+        assert_eq!(boosted(&[41886]), [9634]); // canonical path stays intact
+        assert_eq!(boosted(&[19308, 49, 12, 19]), [40149]); // MTR-4 -> 482
+        assert_eq!(boosted(&[19308, 49, 12, 31115]), [17]); // MTR-448 -> 2
+        for history in [
+            &[][..],
+            &[220],
+            &[795],
+            &[21943, 13752],
+            &[2295, tk.timestamp_begin],
+        ] {
+            assert!(boosted(history).is_empty(), "{history:?}");
+        }
     }
 
     #[test]
