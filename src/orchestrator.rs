@@ -1647,9 +1647,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> FwResult<T> + Send + 'static,
 {
-    run_stage_with_token_budget_streaming(stage, budget_ms, token, &mut |_| {}, move |_| {
-        operation()
-    })
+    run_stage_with_token_budget_streaming(
+        stage,
+        budget_ms,
+        token,
+        &mut |_: RunEvent| {},
+        move |_| operation(),
+    )
 }
 
 /// Like [`run_stage_with_token_budget`], but the operation may publish
@@ -1657,16 +1661,17 @@ where
 /// on the calling thread as soon as it arrives — not after the stage
 /// completes — so stage progress reaches the run's live event stream in real
 /// time (bd-r4dy). Events published before a timeout are still forwarded.
-fn run_stage_with_token_budget_streaming<T, F>(
+fn run_stage_with_token_budget_streaming<T, P, F>(
     stage: &'static str,
     budget_ms: u64,
     token: CancellationToken,
-    on_event: &mut dyn FnMut(RunEvent),
+    on_event: &mut dyn FnMut(P),
     operation: F,
 ) -> FwResult<T>
 where
     T: Send + 'static,
-    F: FnOnce(StageEventPublisher) -> FwResult<T> + Send + 'static,
+    P: Send + 'static,
+    F: FnOnce(StageEventPublisher<P>) -> FwResult<T> + Send + 'static,
 {
     let timeout = token
         .remaining()
@@ -1687,11 +1692,11 @@ where
     )
 }
 
-/// Publishes [`RunEvent`]s from a stage worker to the supervising thread.
-pub(crate) type StageEventPublisher = Box<dyn Fn(RunEvent) + Send + Sync>;
+/// Publishes typed progress from a stage worker to the supervising thread.
+pub(crate) type StageEventPublisher<P = RunEvent> = Box<dyn Fn(P) + Send + Sync>;
 
-enum StageMessage<T> {
-    Event(RunEvent),
+enum StageMessage<T, P> {
+    Event(P),
     Finished(FwResult<T>),
 }
 
@@ -1706,26 +1711,31 @@ where
     F: FnOnce() -> FwResult<T> + Send + 'static,
     E: FnOnce() -> FwError,
 {
-    run_stage_with_timeout_streaming(stage, timeout, timeout_error, &mut |_| {}, move |_| {
-        operation()
-    })
+    run_stage_with_timeout_streaming(
+        stage,
+        timeout,
+        timeout_error,
+        &mut |_: RunEvent| {},
+        move |_| operation(),
+    )
 }
 
-fn run_stage_with_timeout_streaming<T, F, E>(
+fn run_stage_with_timeout_streaming<T, P, F, E>(
     stage: &'static str,
     timeout: Duration,
     timeout_error: E,
-    on_event: &mut dyn FnMut(RunEvent),
+    on_event: &mut dyn FnMut(P),
     operation: F,
 ) -> FwResult<T>
 where
     T: Send + 'static,
-    F: FnOnce(StageEventPublisher) -> FwResult<T> + Send + 'static,
+    P: Send + 'static,
+    F: FnOnce(StageEventPublisher<P>) -> FwResult<T> + Send + 'static,
     E: FnOnce() -> FwError,
 {
-    let (tx, rx) = mpsc::channel::<StageMessage<T>>();
+    let (tx, rx) = mpsc::channel::<StageMessage<T, P>>();
     let event_tx = tx.clone();
-    let publisher: StageEventPublisher = Box::new(move |event| {
+    let publisher: StageEventPublisher<P> = Box::new(move |event| {
         let _ = event_tx.send(StageMessage::Event(event));
     });
     let worker = std::thread::Builder::new()
@@ -2830,28 +2840,27 @@ async fn execute_backend(
     let backend_dir = run_tmp_dir.path().to_path_buf();
     let backend_budget_ms = stage_budgets.backend_ms;
     let cancel_token = pcx.named_stage_token("backend", backend_budget_ms); // ubs:ignore — token is not a secret
-    let execution_result =
-        run_stage_with_token_budget("backend", backend_budget_ms, cancel_token, move || {
-            let tok = Some(&cancel_token);
-            if let Some(order) = backend_order {
-                backend::execute_with_order(
-                    &backend_request,
-                    &backend_wav,
-                    &backend_dir,
-                    budget_duration(backend_budget_ms),
-                    &order,
-                    tok,
-                )
-            } else {
-                backend::execute(
-                    &backend_request,
-                    &backend_wav,
-                    &backend_dir,
-                    budget_duration(backend_budget_ms),
-                    tok,
-                )
-            }
-        });
+    let stream_segments = log.event_tx.is_some();
+    let mut stream_attempt = 0;
+    let execution_result = run_stage_with_token_budget_streaming(
+        "backend",
+        backend_budget_ms,
+        cancel_token,
+        &mut |event| log.push_backend_progress(event, &mut stream_attempt),
+        move |publish| {
+            let observer: Option<&(dyn Fn(backend::BackendStreamEvent) + Sync)> =
+                stream_segments.then_some(publish.as_ref());
+            backend::execute_with_progress(
+                &backend_request,
+                &backend_wav,
+                &backend_dir,
+                budget_duration(backend_budget_ms),
+                backend_order.as_deref(),
+                Some(&cancel_token),
+                observer,
+            )
+        },
+    );
 
     if let Some((top_backend, predicted_success)) = adaptive_prediction {
         let top_succeeded = match &execution_result {
@@ -3185,7 +3194,7 @@ async fn execute_backend_speculative(
         "backend",
         backend_budget_ms,
         cancel_token,
-        &mut |event| log.push(&event.stage, &event.code, &event.message, event.payload),
+        &mut |event: RunEvent| log.push(&event.stage, &event.code, &event.message, event.payload),
         move |publish| {
             let tok = cancel_token;
             let mut pipeline =
@@ -7762,7 +7771,84 @@ impl EventLog {
             .map(|start| start.elapsed().as_millis() as u64)
     }
 
-    fn push(&mut self, stage: &str, code: &str, message: &str, mut payload: serde_json::Value) {
+    fn push(&mut self, stage: &str, code: &str, message: &str, payload: serde_json::Value) {
+        self.push_at(stage, code, message, payload, Utc::now().to_rfc3339());
+    }
+
+    /// Native backend previews use the existing partial vocabulary, and
+    /// share the run's sequence/timestamp rather than inventing a second
+    /// counter. Final pipeline output remains authoritative after later
+    /// punctuation, alignment, confidence normalization, and diarization.
+    fn push_backend_progress(
+        &mut self,
+        progress: backend::BackendStreamEvent,
+        attempt: &mut usize,
+    ) {
+        let ts = Utc::now().to_rfc3339();
+        match progress {
+            backend::BackendStreamEvent::Segment {
+                backend,
+                implementation,
+                segment_index,
+                segment,
+            } => {
+                let mut payload = crate::robot::transcript_partial_value(
+                    &self.run_id,
+                    self.seq + 1,
+                    &ts,
+                    &segment,
+                );
+                payload["attempt"] = json!(*attempt);
+                payload["segment_index"] = json!(segment_index);
+                payload["backend"] = json!(backend.as_str());
+                payload["implementation"] = json!(implementation.as_str());
+                payload["provisional"] = json!(true);
+                self.push_at(
+                    "backend",
+                    "transcript.partial",
+                    "backend emitted a provisional transcript segment",
+                    payload,
+                    ts,
+                );
+            }
+            backend::BackendStreamEvent::Reset {
+                backend,
+                implementation,
+                discarded_segments,
+                reason,
+            } => {
+                let payload = json!({
+                    "event": "transcript.reset",
+                    "schema_version": crate::robot::ROBOT_SCHEMA_VERSION,
+                    "run_id": self.run_id,
+                    "seq": self.seq + 1,
+                    "ts": ts,
+                    "attempt": *attempt,
+                    "backend": backend.as_str(),
+                    "implementation": implementation.as_str(),
+                    "discarded_segments": discarded_segments,
+                    "reason": reason,
+                });
+                self.push_at(
+                    "backend",
+                    "transcript.reset",
+                    "failed backend attempt withdrew its provisional transcript",
+                    payload,
+                    ts,
+                );
+                *attempt += 1;
+            }
+        }
+    }
+
+    fn push_at(
+        &mut self,
+        stage: &str,
+        code: &str,
+        message: &str,
+        mut payload: serde_json::Value,
+        timestamp: String,
+    ) {
         if let Value::Object(ref mut map) = payload {
             map.insert("trace_id".to_owned(), json!(self.trace_id));
             if let Some(elapsed) = self.stage_elapsed_ms() {
@@ -7773,7 +7859,7 @@ impl EventLog {
         self.seq += 1;
         let event = RunEvent {
             seq: self.seq,
-            ts_rfc3339: Utc::now().to_rfc3339(),
+            ts_rfc3339: timestamp,
             stage: stage.to_owned(),
             code: code.to_owned(),
             message: message.to_owned(),
@@ -10441,6 +10527,113 @@ mod tests {
             message: String::new(),
             payload: json!({}),
         }
+    }
+
+    #[test]
+    fn backend_stream_events_share_run_identity_and_reset_attempts() {
+        use crate::backend::{BackendImplementation, BackendStreamEvent};
+        let (tx, rx) = mpsc::channel();
+        let mut log = EventLog::new("stream-run".to_owned(), "trace".to_owned(), Some(tx));
+        log.push("backend", "backend.start", "starting", json!({}));
+        let mut attempt = 0;
+        let preview = |text: &str, implementation| BackendStreamEvent::Segment {
+            backend: BackendKind::WhisperCpp,
+            implementation,
+            segment_index: 0,
+            segment: TranscriptionSegment {
+                start_sec: Some(30.0),
+                end_sec: Some(31.0),
+                text: text.to_owned(),
+                speaker: None,
+                confidence: Some(0.75),
+            },
+        };
+        log.push_backend_progress(
+            preview("first", BackendImplementation::Native),
+            &mut attempt,
+        );
+        log.push_backend_progress(
+            BackendStreamEvent::Reset {
+                backend: BackendKind::WhisperCpp,
+                implementation: BackendImplementation::Native,
+                discarded_segments: 1,
+                reason: "FW-BACKEND-UNAVAILABLE",
+            },
+            &mut attempt,
+        );
+        log.push_backend_progress(
+            preview("replacement", BackendImplementation::Bridge),
+            &mut attempt,
+        );
+        log.push("backend", "backend.ok", "completed", json!({}));
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert_eq!(emitted.len(), 5);
+        for (index, streamed) in emitted.iter().enumerate() {
+            assert_eq!(streamed.run_id, "stream-run");
+            assert_eq!(streamed.event.seq, index as u64 + 1);
+            assert_eq!(
+                serde_json::to_value(&streamed.event).unwrap(),
+                serde_json::to_value(&log.events[index]).unwrap()
+            );
+            if streamed.event.code.starts_with("transcript.") {
+                assert_eq!(streamed.event.payload["run_id"], streamed.run_id);
+                assert_eq!(streamed.event.payload["seq"], streamed.event.seq);
+                assert_eq!(streamed.event.payload["ts"], streamed.event.ts_rfc3339);
+                assert_eq!(
+                    streamed.event.payload["schema_version"],
+                    crate::robot::ROBOT_SCHEMA_VERSION
+                );
+            }
+        }
+        assert_eq!(emitted[1].event.payload["attempt"], 0);
+        assert_eq!(emitted[1].event.payload["provisional"], true);
+        assert_eq!(emitted[2].event.code, "transcript.reset");
+        assert_eq!(emitted[2].event.payload["discarded_segments"], 1);
+        assert_eq!(emitted[3].event.payload["attempt"], 1);
+        assert_eq!(emitted[3].event.payload["text"], "replacement");
+    }
+
+    #[test]
+    fn backend_stream_reaches_consumer_before_inference_finishes() {
+        use crate::backend::{BackendImplementation, BackendStreamEvent};
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let mut log = EventLog::new("stream-run".to_owned(), "trace".to_owned(), None);
+        let mut attempt = 0;
+        let result = run_stage_with_timeout_streaming(
+            "backend",
+            Duration::from_secs(30),
+            || FwError::StageTimeout {
+                stage: "backend".to_owned(),
+                budget_ms: 30_000,
+            },
+            &mut |event| {
+                log.push_backend_progress(event, &mut attempt);
+                ack_tx.send(()).unwrap();
+            },
+            move |publish| {
+                publish(BackendStreamEvent::Segment {
+                    backend: BackendKind::WhisperCpp,
+                    implementation: BackendImplementation::Native,
+                    segment_index: 0,
+                    segment: TranscriptionSegment {
+                        start_sec: Some(0.0),
+                        end_sec: Some(1.0),
+                        text: "first window".to_owned(),
+                        speaker: None,
+                        confidence: Some(0.8),
+                    },
+                });
+                ack_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| {
+                    FwError::ContractViolation(
+                        "backend preview was buffered until completion".to_owned(),
+                    )
+                })?;
+                Ok(())
+            },
+        );
+        result.expect("consumer sees preview before producer completes");
+        assert_eq!(log.events.len(), 1);
+        assert_eq!(log.events[0].code, "transcript.partial");
     }
 
     #[test]
