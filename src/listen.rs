@@ -206,7 +206,11 @@ impl SessionBuffer {
     /// Total audio pushed since session start, in seconds.
     #[must_use]
     pub fn session_duration_sec(&self) -> f64 {
-        samples_to_seconds(self.trimmed + self.samples.len() as u64)
+        samples_to_seconds(self.end_sample())
+    }
+
+    fn end_sample(&self) -> u64 {
+        self.trimmed + self.samples.len() as u64
     }
 
     /// Map a buffer-relative time (e.g. a segment timestamp from decoding
@@ -772,6 +776,37 @@ impl ListenSource {
         } else {
             wall
         }
+    }
+}
+
+/// A decode deadline can expire while a mic or pipe has supplied no new
+/// samples. Re-decoding that same audio would let LocalAgreement use a
+/// hypothesis as its own independent confirmation.
+#[derive(Default)]
+struct LiveStepSchedule {
+    deadline: std::time::Duration,
+    last_audio_end: u64,
+}
+
+impl LiveStepSchedule {
+    fn capture_wait(&self, now: std::time::Duration, audio_end: u64) -> std::time::Duration {
+        let poll = std::time::Duration::from_millis(100);
+        if audio_end <= self.last_audio_end {
+            // Capture returns as soon as data arrives. Give it time to wait
+            // even when the wall-clock deadline is already in the past.
+            poll
+        } else {
+            self.deadline.saturating_sub(now).min(poll)
+        }
+    }
+
+    fn due(&self, now: std::time::Duration, audio_end: u64) -> bool {
+        now >= self.deadline && audio_end > self.last_audio_end
+    }
+
+    fn advance(&mut self, now: std::time::Duration, audio_end: u64, step_ms: u64) {
+        self.last_audio_end = audio_end;
+        self.deadline = now + std::time::Duration::from_millis(step_ms);
     }
 }
 
@@ -3673,7 +3708,7 @@ pub fn run_listen_session(
     let mut confirm_lag_ms: Vec<f64> = Vec::new();
     let mut step_latencies_ms: Vec<f64> = Vec::new();
     let mut last_stats_emit = std::time::Instant::now();
-    let mut next_step = std::time::Duration::ZERO;
+    let mut step_schedule = LiveStepSchedule::default();
     let mut raw = vec![0f32; 48_000];
     let mut resampled: Vec<f32> = Vec::new();
     let mut source_ended = false;
@@ -3940,8 +3975,8 @@ pub fn run_listen_session(
         }
 
         // -- pull audio up to the next step deadline ----------------------
-        let wait = next_step.saturating_sub(step_time(&buffer));
-        let read = capture.read(&mut raw, wait.min(std::time::Duration::from_millis(100)))?;
+        let wait = step_schedule.capture_wait(step_time(&buffer), buffer.end_sample());
+        let read = capture.read(&mut raw, wait)?;
         if read.ended {
             source_ended = true;
         }
@@ -4162,7 +4197,7 @@ pub fn run_listen_session(
         }
 
         // -- step decode (mid-utterance partials) ---------------------------
-        if in_speech && step_time(&buffer) >= next_step {
+        if in_speech && step_schedule.due(step_time(&buffer), buffer.end_sample()) {
             let step_started = std::time::Instant::now();
             if let Some(controller) = step_ctrl.as_mut() {
                 controller.begin_step();
@@ -4269,9 +4304,9 @@ pub fn run_listen_session(
             let effective_step_ms = step_ctrl
                 .as_ref()
                 .map_or(config.step_ms, |c| c.current_step_ms());
-            next_step = step_time(&buffer) + std::time::Duration::from_millis(effective_step_ms);
+            step_schedule.advance(step_time(&buffer), buffer.end_sample(), effective_step_ms);
         } else if !in_speech {
-            next_step = step_time(&buffer) + std::time::Duration::from_millis(config.step_ms);
+            step_schedule.advance(step_time(&buffer), buffer.end_sample(), config.step_ms);
         }
 
         // -- periodic stats heartbeat ---------------------------------------
@@ -6073,6 +6108,33 @@ mod tests {
     }
 
     #[test]
+    fn capture_timeouts_cannot_confirm_a_hypothesis_against_the_same_audio() {
+        let mut steps = LiveStepSchedule::default();
+        let ms = Duration::from_millis;
+        let mut buffer = SessionBuffer::new(cfg());
+        buffer.push(&[0.3; 1_600]);
+        assert!(steps.due(ms(0), buffer.end_sample()));
+        steps.advance(ms(0), buffer.end_sample(), 300);
+
+        // A stalled pipe can time out repeatedly while the VAD stays open.
+        // It should sleep for capture and never ask for an identical decode.
+        for time in [300, 600, 900] {
+            assert!(!steps.due(ms(time), buffer.end_sample()));
+            assert_eq!(steps.capture_wait(ms(time), buffer.end_sample()), ms(100));
+        }
+        buffer.push(&[0.0; 160]); // silence is real new audio
+        assert!(steps.due(ms(901), buffer.end_sample()));
+        steps.advance(ms(901), buffer.end_sample(), 300);
+
+        // New audio arriving early still gets decoded at the deadline,
+        // even if the subsequent read itself supplied zero frames.
+        buffer.push(&[0.4; 160]);
+        assert_eq!(steps.capture_wait(ms(1_200), buffer.end_sample()), ms(1));
+        assert!(!steps.due(ms(1_200), buffer.end_sample()));
+        assert!(steps.due(ms(1_201), buffer.end_sample()));
+    }
+
+    #[test]
     fn unpaced_replay_steps_follow_delivered_fixture_audio_regardless_of_host_speed() {
         use crate::capture::{CaptureSource, FixtureCaptureSource};
 
@@ -6080,23 +6142,22 @@ mod tests {
             path: "fixture.wav".into(),
             realtime_pace: false,
         };
-        let step = Duration::from_millis(300);
         let run = |wall_per_read: Duration| {
             let mut input =
                 FixtureCaptureSource::new_unpaced(vec![0.25; 16_000], 16_000, 1, 1_600).unwrap();
             let mut pcm = [0.0; 1_600];
             let mut wall = Duration::ZERO;
             let mut frames = 0;
-            let mut deadline = Duration::ZERO;
+            let mut schedule = LiveStepSchedule::default();
             let mut step_frames = Vec::new();
             loop {
                 let read = input.read(&mut pcm, Duration::ZERO).unwrap();
                 frames += read.frames;
                 wall += wall_per_read;
                 let elapsed = source.step_elapsed(wall, frames as f64 / 16_000.0);
-                if elapsed >= deadline {
+                if schedule.due(elapsed, frames as u64) {
                     step_frames.push(frames);
-                    deadline = elapsed + step;
+                    schedule.advance(elapsed, frames as u64, 300);
                 }
                 if read.ended {
                     break;
