@@ -4634,9 +4634,11 @@ fn window_word_timings(
     st.reset();
     let prev_record = st.record_cross_attn;
     st.record_cross_attn = true;
-    let _ = decoder::forward_step(&m.decoder, st, &prompt, checkpoint)?;
-    let attn = st.cross_attn_weights().to_vec();
+    // DTW consumes attention only. The hidden-state forward records the same
+    // weights without running the tied full-vocabulary output projection.
+    let recording = decoder::forward_step_hidden(&m.decoder, st, &prompt, checkpoint);
     st.record_cross_attn = prev_record;
+    let _ = recording?;
 
     // Audio length for this window in encoder frames (whisper.cpp
     // `n_frames = min(min(3000, seek_delta), seek_end - seek)`, then
@@ -4648,7 +4650,7 @@ fn window_word_timings(
     // `[not, text...]`, upstream's END-boundary convention (see
     // `dtw::token_timestamps`).
     let text_ends = dtw::token_timestamps(
-        &attn,
+        st.cross_attn_weights(),
         m.hparams.n_text_head.max(0) as usize,
         align_heads,
         sot_sequence_len,
@@ -4799,15 +4801,27 @@ fn emit_segment_words(
         return;
     }
 
-    // Segment end: the next segment's start_sec, else this segment's end_sec,
-    // else the window end.
-    let seg_end = win_segments
-        .get(*seg_idx)
+    // The final word ends at its segment boundary, or at the window end
+    // if the segment carries no closing time.
+    let segment = win_segments.get(*seg_idx);
+    let seg_end = segment
         .and_then(|s| s.end_sec)
         .unwrap_or(seek_sec + seek_delta_cs as f64 / 100.0);
 
     let slices: Vec<&[u8]> = span_bytes.iter().map(Vec::as_slice).collect();
-    let words = dtw::group_tokens_into_words(&slices, &text_starts[start..end], seg_end);
+    let mut words = dtw::group_tokens_into_words(&slices, &text_starts[start..end], seg_end);
+    // DTW yields token ends. The first token has no preceding end, so its
+    // start was filled with the window origin. An opening timestamp after
+    // leading silence gives a tighter start without moving any DTW cut.
+    if start == 0
+        && let Some(first) = words.first_mut()
+        && first.start_sec == f64::from(seek_sec as f32)
+        && let Some(seg_start) = segment.and_then(|s| s.start_sec)
+        && first.start_sec < seg_start
+        && seg_start <= first.end_sec
+    {
+        first.start_sec = seg_start;
+    }
     per_segment.push(words);
     *seg_idx += 1;
 }
@@ -5283,6 +5297,68 @@ mod tests {
         v[4] = b"(".to_vec(); // non-speech symbol
         v[5] = b" -".to_vec(); // non-speech special hyphen
         Tokenizer::from_vocab(&hp(n_vocab), v)
+    }
+
+    #[test]
+    fn word_commits_survive_a_nonzero_opening_timestamp() {
+        let tk = synth_tokenizer();
+        let tokens = [tk.timestamp_begin + 21, 2, 3, tk.timestamp_begin + 95];
+        let segments = build_segments(&tk, &tokens, &[-0.1; 4], 0, 200, 200, true);
+        assert_eq!(segments[0].start_sec, Some(0.42));
+        let mut timings = Vec::new();
+        let mut segment_index = 0;
+        emit_segment_words(
+            &tokens[1..3],
+            &[0.0, 1.0],
+            0,
+            2,
+            &segments,
+            &mut segment_index,
+            &mut timings,
+            0.0,
+            200,
+            &|id| tk.token_bytes(id).unwrap().to_vec(),
+        );
+        assert_eq!(timings[0][0].start_sec, 0.42);
+        assert_eq!(timings[0][0].end_sec, 1.0);
+        assert_eq!(timings[0][1].start_sec, 1.0);
+        let token_attn = tokens
+            .iter()
+            .zip([20, 25, 50, 92])
+            .enumerate()
+            .map(|(i, (&id, frame))| TokenAttn {
+                token_index: i as u32,
+                attn_frame: frame,
+                text_bytes: if tk.is_special(id) {
+                    Vec::new()
+                } else {
+                    tk.token_bytes(id).unwrap().to_vec()
+                },
+            })
+            .collect();
+        let out = DecodeOutput {
+            segments,
+            language: Some("en".into()),
+            windows: vec![WindowStats {
+                avg_logprob: -0.1,
+                no_speech_prob: 0.01,
+                tokens: tokens.len(),
+                window_offset_sec: 0.0,
+                token_attn,
+            }],
+            dropped_windows: Vec::new(),
+            work: DecodeWorkStats::default(),
+            word_timings: Some(timings),
+        };
+        let previous = vec!["hello world".to_owned()];
+        for step in [
+            crate::live_policy::alignatt_word_step(&out, 2.0, 10),
+            crate::live_policy::local_agreement_word_step(&previous, &out, 2.0).unwrap(),
+        ] {
+            assert_eq!(step.commit_text, "hello");
+            assert_eq!(step.commit_through_sec, Some(1.0));
+            assert_eq!(step.partial_tail.as_deref(), Some("world"));
+        }
     }
 
     #[test]
