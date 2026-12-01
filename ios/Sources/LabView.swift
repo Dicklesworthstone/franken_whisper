@@ -207,6 +207,11 @@ struct LabView: View {
             Button("Download \(Self.gigabytes(ModelManifest.totalBytes))") {
                 model.store.startDownload()
             }
+            if model.supportsRealtimeDownload, !model.store.realtimeModelVerified {
+                Button("Live and Keyboard only (78 MB)") {
+                    model.store.startDownload(.realtime)
+                }
+            }
             Button("Not now", role: .cancel) {}
         } message: {
             Text(
@@ -219,7 +224,7 @@ struct LabView: View {
             "Clear downloaded models?", isPresented: $showClearConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Clear \(Self.gigabytes(ModelManifest.totalBytes))", role: .destructive) {
+            Button("Clear downloaded models", role: .destructive) {
                 model.clearModels()
             }
             Button("Keep models", role: .cancel) {}
@@ -311,6 +316,11 @@ struct LabView: View {
         content
         .onChange(of: model.store.phase) { _, phase in
             if phase == .ready, scenePhase == .active, !profilingRequested {
+                model.prepareEngines()
+            }
+        }
+        .onChange(of: model.store.realtimeModelVerified) { _, verified in
+            if verified, model.supportsRealtimeDownload, scenePhase == .active, !profilingRequested {
                 model.prepareEngines()
             }
         }
@@ -415,6 +425,7 @@ struct LabView: View {
 #if targetEnvironment(macCatalyst)
             signalCard
 #else
+            if model.supportsRealtimeDownload, !model.store.realtimeModelVerified { specimenCard }
             dictationCard
 #endif
         case .result:
@@ -568,7 +579,7 @@ struct LabView: View {
                 case .idle:
                     Button("Enable 1-hour keyboard session") { model.startLiveDictation() }
                         .buttonStyle(PrimaryButtonStyle())
-                        .disabled(model.liveEngineState != .ready || model.isBusy)
+                        .disabled(model.liveEngineState != .ready || !model.canAcceptInput)
                 case .starting(let stage):
                     HStack(spacing: 8) {
                         ProgressView().tint(Lab.emerald)
@@ -779,10 +790,9 @@ struct LabView: View {
 
                 switch model.store.phase {
                 case .idle:
-                    Text(
-                        "The machine needs its brain: \(Self.gigabytes(ModelManifest.totalBytes)) "
-                            + "of verified model weights, downloaded once."
-                    )
+                    Text(model.store.realtimeModelVerified
+                        ? "Live and Keyboard weights are verified. Download the remaining models for full transcription."
+                        : "Download verified model weights for on-device transcription.")
                     .font(.system(size: Lab.typeSize(13), design: .monospaced))
                     .foregroundStyle(Lab.textSecondary)
                     Button("Fetch the models") { showDownloadConsent = true }
@@ -804,11 +814,15 @@ struct LabView: View {
 
                 case .failed(let reason):
                     StatusLine(kind: .err, text: reason)
-                    Button("Retry") { model.store.startDownload() }
+                    Button("Retry") { model.store.startDownload(model.store.selection) }
                         .buttonStyle(PrimaryButtonStyle())
 
                 case .ready:
                     engineRows
+                }
+                if model.store.phase == .idle, model.store.cachedBytes > 0, !model.isBusy {
+                    Button("Clear downloaded models") { showClearConfirmation = true }
+                        .buttonStyle(GhostButtonStyle(tint: Lab.danger))
                 }
             }
         }

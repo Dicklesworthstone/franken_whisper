@@ -400,6 +400,12 @@ final class LabModel {
 #endif
     }()
 
+    var supportsRealtimeDownload: Bool { Self.usesFastLiveModel }
+
+    private var hasLiveModelFiles: Bool {
+        Self.usesFastLiveModel ? store.realtimeModelVerified : store.phase == .ready
+    }
+
     private var generation = 0
     private var liveEngineGeneration = 0
     private var runTask: Task<Void, Never>?
@@ -730,7 +736,7 @@ final class LabModel {
     /// start immediately. This makes a cold keyboard launch pay ~78 MB of
     /// model load instead of the full 874 MB + auxiliary models.
     func prepareEngines() {
-        if Self.usesFastLiveModel {
+        if Self.usesFastLiveModel && liveEngineState != .ready {
             assembleLiveEngine()
         } else {
             assembleEngine()
@@ -750,7 +756,7 @@ final class LabModel {
         // Resetting the native cancellation flag is process-wide. Never do it
         // from a background hydration while the batch engine owns that flag.
         guard runTask == nil, !recorder.isRecording, !micRequestInFlight,
-              store.phase == .ready,
+              store.realtimeModelVerified,
               liveEngineState == .notLoaded || isFailed(liveEngineState)
         else { return }
         if case .loading = engineState { return }
@@ -988,12 +994,6 @@ final class LabModel {
             return
         }
 
-        guard store.phase == .ready else {
-            failLiveDictation(
-                "Download and verify the local models in FrankenWhisper before using its keyboard.")
-            return
-        }
-
         prepareKeyboardStart()
     }
 
@@ -1027,6 +1027,10 @@ final class LabModel {
     /// in-app Start. A ready independent tiny model can acquire the mic while
     /// the batch engine is loading; a cold or shared model must wait.
     private func prepareKeyboardStart() {
+        guard hasLiveModelFiles else {
+            failLiveDictation("Open Models and download the speech model for keyboard dictation.")
+            return
+        }
         if waitsForLiveModelDuringBatchLoad {
             liveDictationState = .starting("Finishing local model setup…")
             publishLiveSnapshot(state: .idle, message: "Finishing local model setup…")

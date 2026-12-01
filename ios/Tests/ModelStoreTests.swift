@@ -1,6 +1,40 @@
 import XCTest
 
 final class ModelStoreTests: XCTestCase {
+    @MainActor
+    func testRealtimeInstallSurvivesRelaunchWithoutTheBatchModels() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ModelStore(modelDirectory: directory)
+        let model = ModelManifest.tiny
+        let file = store.url(for: model)
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: UInt64(model.bytes))
+        try handle.close()
+        store.refreshCachedBytes()
+        XCTAssertFalse(store.realtimeModelVerified)
+
+        let receipt = file.appendingPathExtension("verified")
+        try Data("wrong digest\n".utf8).write(to: receipt)
+        store.refreshCachedBytes()
+        XCTAssertFalse(store.realtimeModelVerified)
+        try Data("\(model.sha256)\n".utf8).write(to: receipt)
+        store.refreshCachedBytes()
+        XCTAssertTrue(store.realtimeModelVerified)
+
+        let relaunched = ModelStore(modelDirectory: directory)
+        XCTAssertTrue(relaunched.realtimeModelVerified)
+        XCTAssertFalse(relaunched.isComplete)
+        XCTAssertEqual(relaunched.phase, .idle)
+        XCTAssertEqual(ModelDownload.realtime.files.map(\.relativePath), [model.relativePath])
+        XCTAssertEqual(ModelDownload.realtime.totalBytes, model.bytes)
+        await relaunched.clear()
+        XCTAssertFalse(relaunched.realtimeModelVerified)
+    }
+
     func testEngineLifecycleFenceRejectsDelayedOlderUnload() {
         var fence = EngineLifecycleFence()
 

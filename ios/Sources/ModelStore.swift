@@ -110,31 +110,44 @@ enum DownloadPhase: Equatable {
     case failed(String)
 }
 
+enum ModelDownload {
+    case realtime, all
+
+    var files: [ModelFile] {
+        self == .realtime ? [ModelManifest.tiny] : ModelManifest.files
+    }
+
+    var totalBytes: Int64 {
+        self == .realtime ? ModelManifest.tiny.bytes : ModelManifest.totalBytes
+    }
+}
+
 @MainActor
 @Observable
 final class ModelStore {
     var phase: DownloadPhase = .idle
     var cachedBytes: Int64 = 0
+    private(set) var realtimeModelVerified = false
 
     private var task: Task<Void, Never>?
+    private(set) var selection = ModelDownload.all
     private var isClearing = false
 
-    let modelDirectory: URL = {
+    let modelDirectory: URL
+
+    init(modelDirectory: URL? = nil) {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("franken_whisper/models", isDirectory: true)
-    }()
-
-    func url(for file: ModelFile) -> URL {
-        modelDirectory.appendingPathComponent(file.relativePath)
-    }
-
-    init() {
+        self.modelDirectory = modelDirectory ?? base.appendingPathComponent("franken_whisper/models", isDirectory: true)
         refreshCachedBytes()
         // A receipt is published only after the full digest succeeds. Size
         // alone is insufficient: the app can be killed after the last range
         // lands but before verification finishes. Receipts retain fast launch
         // without trusting that crash-window file on the next run.
         if isComplete { phase = .ready }
+    }
+
+    func url(for file: ModelFile) -> URL {
+        modelDirectory.appendingPathComponent(file.relativePath)
     }
 
     var isComplete: Bool {
@@ -169,10 +182,12 @@ final class ModelStore {
 
     func refreshCachedBytes() {
         cachedBytes = ModelManifest.files.reduce(Int64(0)) { $0 + sizeOnDisk(of: $1) }
+        realtimeModelVerified = hasValidVerificationReceipt(for: ModelManifest.tiny)
     }
 
-    func startDownload() {
+    func startDownload(_ selection: ModelDownload = .all) {
         guard task == nil, !isClearing else { return }
+        self.selection = selection
         task = Task { [weak self] in
             await self?.run()
             self?.task = nil
@@ -225,12 +240,12 @@ final class ModelStore {
             try? directory.setResourceValues(values)
 
             var doneBytes: Int64 = 0
-            for file in ModelManifest.files {
+            for file in selection.files {
                 try await ensure(file: file, alreadyDone: doneBytes)
                 doneBytes += file.bytes
                 refreshCachedBytes()
             }
-            phase = .ready
+            phase = isComplete ? .ready : .idle
         } catch is CancellationError {
             phase = .idle
         } catch {
@@ -327,10 +342,10 @@ final class ModelStore {
             let elapsed = Date().timeIntervalSince(started)
             let rate = elapsed > 1 ? Double(offset - startedOffset) / elapsed : 0
             let remaining =
-                rate > 0 ? Double(ModelManifest.totalBytes - alreadyDone - offset) / rate : 0
+                rate > 0 ? Double(selection.totalBytes - alreadyDone - offset) / rate : 0
             let eta = rate > 0 ? Self.formatEta(seconds: remaining) : "estimating…"
             phase = .downloading(
-                label: file.label, done: alreadyDone + offset, total: ModelManifest.totalBytes,
+                label: file.label, done: alreadyDone + offset, total: selection.totalBytes,
                 eta: eta)
         }
         try sink.close()
