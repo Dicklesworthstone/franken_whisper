@@ -591,17 +591,20 @@ pub fn project_diarization_onto_segments(
     let mut mixed = Vec::new();
     let mut overlaps = Vec::new();
     let mut hard_hint_words = Vec::new();
+    let mut nearby = TurnWindow { remaining: turns };
+    let mut multiple_speakers = None;
     for (index, segment) in canonical_segments.iter().enumerate() {
         let mut output = segment.clone();
         output.speaker = None;
         let Some((start_sec, end_sec)) = segment.start_sec.zip(segment.end_sec) else {
-            if distinct_known_speakers(turns) > 1 {
+            if *multiple_speakers.get_or_insert_with(|| distinct_known_speakers(turns) > 1) {
                 mixed.push(index);
             }
             projected.push(output);
             continue;
         };
-        let overlapping = overlapping_turns(start_sec, end_sec, turns);
+        let overlapping =
+            overlapping_turns(start_sec, end_sec, nearby.around(start_sec, end_sec, 0.0));
         if overlapping.iter().any(|(_, turn)| turn.overlap_suspected) {
             overlaps.push(index);
         }
@@ -676,6 +679,7 @@ fn fill_unlabeled_segments_from_turns(
     canonical_segments: &[TranscriptionSegment],
     turns: &[DiarizationTurn],
 ) {
+    let mut nearby = TurnWindow { remaining: turns };
     for (index, output) in projected.iter_mut().enumerate() {
         if output.speaker.is_some() {
             continue;
@@ -688,6 +692,7 @@ fn fill_unlabeled_segments_from_turns(
         };
         // (a) Best labeled overlap, regardless of the primary pass's
         // confidence/dominance gates.
+        let turns = nearby.around(start_sec, end_sec, NEIGHBOR_FALLBACK_MAX_GAP_SEC);
         let overlapping = overlapping_turns(start_sec, end_sec, turns);
         let mut ranked = overlapping
             .iter()
@@ -1023,6 +1028,28 @@ pub(crate) fn validate_projection_segments(
     Ok(())
 }
 
+/// Queries arrive in nondecreasing start order after timeline validation.
+/// Permanently skip expired turns, then bound the other end by sorted start
+/// times. Turn *ends* may be unordered when two speakers talk over each other.
+struct TurnWindow<'a> {
+    remaining: &'a [DiarizationTurn],
+}
+
+impl<'a> TurnWindow<'a> {
+    fn around(&mut self, start_sec: f64, end_sec: f64, margin_sec: f64) -> &'a [DiarizationTurn] {
+        while let Some((turn, rest)) = self.remaining.split_first() {
+            if start_sec - turn.end_ms as f64 / 1_000.0 <= margin_sec {
+                break;
+            }
+            self.remaining = rest;
+        }
+        let end = self
+            .remaining
+            .partition_point(|turn| turn.start_ms as f64 / 1_000.0 - end_sec <= margin_sec);
+        &self.remaining[..end]
+    }
+}
+
 fn overlapping_turns(
     start_sec: f64,
     end_sec: f64,
@@ -1291,6 +1318,52 @@ pub fn finite_seconds_interval_to_ms(start_sec: f64, end_sec: f64) -> Option<(u6
 #[cfg(test)]
 mod tests {
     use crate::model::{DiarizationTurn, TranscriptionSegment};
+
+    #[test]
+    fn turn_window_retains_nested_overlaps_and_exact_gap_neighbors() {
+        let turn = |start_ms, end_ms| DiarizationTurn {
+            start_ms,
+            end_ms,
+            speaker_ref: Some(format!("speaker-{start_ms}")),
+            speaker_confidence: None,
+            change_confidence: None,
+            overlap_suspected: true,
+            hard_hint_attributed: false,
+        };
+        // Turn starts are ordered, but the long first turn outlives its
+        // nested neighbors. Segment ends can also regress in coarse mode.
+        let turns = [
+            turn(0, 8000),
+            turn(1000, 2000),
+            turn(3000, 4000),
+            turn(12000, 14000),
+        ];
+        let queries = [
+            (0.0, 10.0),
+            (1.0, 1.8),
+            (6.0, 6.4),
+            (9.0, 10.0),
+            (10.0, 10.1),
+            (18.0, 19.0),
+        ];
+        for margin in [0.0, super::NEIGHBOR_FALLBACK_MAX_GAP_SEC] {
+            let mut window = super::TurnWindow { remaining: &turns };
+            for (start, end) in queries {
+                let eligible = |turn: &&DiarizationTurn| {
+                    start - turn.end_ms as f64 / 1_000.0 <= margin
+                        && turn.start_ms as f64 / 1_000.0 - end <= margin
+                };
+                let expected: Vec<_> = turns.iter().filter(eligible).map(|t| t.start_ms).collect();
+                let observed: Vec<_> = window
+                    .around(start, end, margin)
+                    .iter()
+                    .filter(eligible)
+                    .map(|t| t.start_ms)
+                    .collect();
+                assert_eq!(observed, expected);
+            }
+        }
+    }
 
     #[test]
     fn punctuation_cannot_shrink_or_extend_a_hard_speaker_interval() {
