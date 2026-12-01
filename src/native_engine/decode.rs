@@ -3282,21 +3282,24 @@ pub fn transcribe_samples(
     transcribe_samples_with_window_hook(m, samples_16k_mono, params, checkpoint, None)
 }
 
-/// Per-window segment callback: fires on the decode thread with each
-/// finished window's segments (window-relative times).
-pub type WindowHook<'a> = &'a (dyn Fn(&[TranscriptionSegment]) + Sync);
+/// Per-window callback, including the matching attention-DTW observations.
+/// Times use the input slice's timebase, including the current window seek.
+/// Returning an error stops decoding before the next window.
+pub type WindowHook<'a> =
+    &'a (dyn Fn(&[TranscriptionSegment], Option<&[Vec<WordTiming>]>) -> FwResult<()> + Sync);
 
 /// Scoped-hook variant of [`transcribe_samples`]
 /// (bd-rt-segment-hook-vo6p): `on_window` receives each finished long-form
-/// window's segments (window-relative times, after timestamp rules, on the
+/// window's segments (slice-relative times, after timestamp rules, on the
 /// decode thread) while the transcription is still running — the confirm
 /// lane streams long-utterance output through this, and it avoids the
 /// process-global [`crate::native_engine::plat::set_segment_hook`] registry
 /// so concurrent sessions cannot observe each other's windows. The hook is
 /// deliberately NOT part of [`DecodeParams`], which must stay
 /// `Clone + Hash + Eq` as the transcription-cache key. A cache hit returns the full
-/// cached output WITHOUT window-by-window hook calls (hits are instant;
-/// progressive delivery is meaningless there); a panicking hook propagates.
+/// cached output through one callback, including its word timings, after
+/// releasing the cache lock. A hook error aborts the request; a panicking hook
+/// propagates.
 pub fn transcribe_samples_with_window_hook(
     m: &LoadedModel,
     samples_16k_mono: &[f32],
@@ -3316,17 +3319,22 @@ pub fn transcribe_samples_with_window_hook(
     let fingerprint = if cacheable {
         checkpoint()?;
         let fingerprint = batch_job_fingerprint(samples_16k_mono, params);
-        if let Some(output) = m
+        let cached = m
             .transcription_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .lookup(fingerprint, samples_16k_mono, params)
-        {
+            .lookup(fingerprint, samples_16k_mono, params);
+        if let Some(output) = cached {
             super::perf_span(
                 "transcription_cache_hit",
                 0.0,
                 &format!("\"samples\":{}", samples_16k_mono.len()),
             );
+            if let Some(hook) = on_window {
+                checkpoint()?;
+                hook(&output.segments, output.word_timings.as_deref())?;
+                checkpoint()?;
+            }
             return Ok(output);
         }
         Some(fingerprint)
@@ -4294,6 +4302,7 @@ fn transcribe_samples_uncached(
                 // before `win_segments` is moved so we stay 1:1 with it. When
                 // requested we always push one (possibly empty) word vec per emitted
                 // segment so `word_timings` stays aligned with `segments`.
+                let first_word_timing = word_timings.len();
                 if params.word_timestamps {
                     // Span coverage for the word-timestamp stage (bd-vsg6): DTW
                     // was the one production stage with no `perf_span`, so its
@@ -4332,14 +4341,19 @@ fn transcribe_samples_uncached(
                 // (transcribe_samples_with_window_hook) receives the typed
                 // segments without any JSON round-trip. Ordering contract:
                 // fires on the decode thread, after timestamp rules, before
-                // the next window's encode; times are window-relative.
+                // the next window's decode; times include this window's seek.
                 if crate::native_engine::plat::segment_hook_active()
                     && let Ok(json) = serde_json::to_string(&win_segments)
                 {
                     crate::native_engine::plat::emit_partial_segments(&json);
                 }
                 if let Some(hook) = on_window {
-                    hook(&win_segments);
+                    checkpoint()?;
+                    let timed = params
+                        .word_timestamps
+                        .then_some(&word_timings[first_word_timing..]);
+                    hook(&win_segments, timed)?;
+                    checkpoint()?;
                 }
                 segments.extend(win_segments);
 
@@ -7135,7 +7149,7 @@ mod tests {
     #[test]
     fn independent_windows_require_batch_only_outputs() {
         let batch = DecodeParams::default();
-        let hook = |_: &[TranscriptionSegment]| {};
+        let hook = |_: &[TranscriptionSegment], _: Option<&[Vec<WordTiming>]>| Ok(());
         assert!(supports_independent_window_outputs(&batch, None, false));
         assert!(!supports_independent_window_outputs(
             &batch,
@@ -7821,6 +7835,91 @@ mod tests {
     }
 
     #[test]
+    fn gated_window_hook_cache_hit_delivers_words_without_holding_cache_lock() {
+        if !transcription_cache_enabled() {
+            eprintln!("SKIP window hook cache: transcript cache disabled");
+            return;
+        }
+        let Some(loaded) = load_tiny_en() else {
+            eprintln!("SKIP window hook cache: tiny.en model missing");
+            return;
+        };
+        let Some(samples) = load_jfk_samples() else {
+            eprintln!("SKIP window hook cache: jfk.wav missing");
+            return;
+        };
+        let params = DecodeParams {
+            word_timestamps: true,
+            model_hint: Some("tiny.en".into()),
+            ..e2e_params()
+        };
+        let batch = transcribe_samples(&loaded, &samples, &params, &noop).unwrap();
+        let observed = std::sync::Mutex::new(Vec::new());
+        let hook = |segments: &[TranscriptionSegment], timings: Option<&[Vec<WordTiming>]>| {
+            assert!(
+                loaded.transcription_cache.try_lock().is_ok(),
+                "callback must not hold the model cache lock"
+            );
+            assert_eq!(timings.unwrap(), batch.word_timings.as_deref().unwrap());
+            observed.lock().unwrap().push(segments.to_vec());
+            Ok(())
+        };
+        let cached =
+            transcribe_samples_with_window_hook(&loaded, &samples, &params, &noop, Some(&hook))
+                .unwrap();
+        assert_eq!(
+            cached.work.encoder_calls, 0,
+            "this invocation must hit the cache"
+        );
+        let observed = observed.lock().unwrap();
+        assert_eq!(
+            observed.len(),
+            1,
+            "one cache delivery, no second completion replay"
+        );
+        assert_eq!(
+            serde_json::to_value(&observed[0]).unwrap(),
+            serde_json::to_value(&batch.segments).unwrap()
+        );
+        let reject = |_: &[TranscriptionSegment], _: Option<&[Vec<WordTiming>]>| {
+            Err(FwError::Cancelled("cached output consumer stopped".into()))
+        };
+        assert!(matches!(
+            transcribe_samples_with_window_hook(&loaded, &samples, &params, &noop, Some(&reject)),
+            Err(FwError::Cancelled(message)) if message == "cached output consumer stopped"
+        ));
+    }
+
+    #[test]
+    fn gated_window_hook_error_aborts_long_form_decode() {
+        let Some(loaded) = load_tiny_en() else {
+            eprintln!("SKIP window hook cancellation: tiny.en model missing");
+            return;
+        };
+        let samples =
+            read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk3_tiled.bin"))
+                .unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let hook = |segments: &[TranscriptionSegment], _: Option<&[Vec<WordTiming>]>| {
+            assert!(!segments.is_empty());
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(FwError::Cancelled(
+                "stream consumer stopped after first window".into(),
+            ))
+        };
+        let params = DecodeParams {
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        let result =
+            transcribe_samples_with_window_hook(&loaded, &samples, &params, &noop, Some(&hook));
+        assert!(
+            matches!(result, Err(FwError::Cancelled(message)) if message == "stream consumer stopped after first window")
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn gated_window_hook_streams_each_window_in_order() {
         let _hook_guard = crate::native_engine::plat::SEGMENT_HOOK_TEST_LOCK
             .lock()
@@ -7865,7 +7964,7 @@ mod tests {
             bypass_transcript_cache: true,
             ..e2e_params()
         };
-        let hook = |windows: &[TranscriptionSegment]| {
+        let hook = |windows: &[TranscriptionSegment], _timings: Option<&[Vec<WordTiming>]>| {
             global
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7874,6 +7973,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(windows.to_vec());
+            Ok(())
         };
         let out = transcribe_samples_with_window_hook(&loaded, &tiled, &params, &noop, Some(&hook))
             .expect("tiled transcribe");
@@ -8208,7 +8308,7 @@ mod tests {
                 b_done_tx.send(()).expect("signal B done");
                 out
             });
-            let hook = |_window: &[TranscriptionSegment]| {
+            let hook = |_window: &[TranscriptionSegment], _timings: Option<&[Vec<WordTiming>]>| {
                 let first = handoff
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8217,6 +8317,7 @@ mod tests {
                     encoded.send(()).expect("signal A encoded");
                     b_done.recv().expect("B finished");
                 }
+                Ok(())
             };
             let a_out =
                 transcribe_samples_with_window_hook(&a, &samples, &params, &noop, Some(&hook))
