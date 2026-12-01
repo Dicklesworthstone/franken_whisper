@@ -3100,14 +3100,11 @@ async fn execute_backend_speculative(
         )
     })?;
 
-    // Loud ignore (bd-vgod): the speculative window manager slices audio on
-    // its own schedule and does not honor the audio-window flags.
-    if request.backend_params.offset_ms.is_some_and(|v| v > 0)
-        || request.backend_params.duration_ms.is_some_and(|v| v > 0)
-    {
+    let audio_window = backend::requested_audio_window(request);
+    if audio_window.is_some() && request.diarize {
         inter.warnings.push(
-            "--offset-ms/--duration-ms are not supported in speculative mode; the full input \
-             was transcribed"
+            "audio window applied to transcription only; diarization/VAD still cover the full \
+             normalized clip"
                 .to_owned(),
         );
     }
@@ -3172,7 +3169,12 @@ async fn execute_backend_speculative(
     let cancel_token = pcx.named_stage_token("backend", backend_budget_ms); // ubs:ignore — token, not a secret
     let normalized_wav = normalized_wav.clone();
     let backend_dir = run_tmp_dir.path().to_path_buf();
-    let base_request = backend_request_for_waveform(request, inter.vocal_isolated);
+    let mut base_request = backend_request_for_waveform(request, inter.vocal_isolated);
+    // The outer schedule owns the requested source interval. Passing these
+    // flags through would clip EVERY already-sliced window again, silently
+    // losing audio and shifting timestamps twice.
+    base_request.backend_params.offset_ms = None;
+    base_request.backend_params.duration_ms = None;
     let run_id = log.run_id.clone();
     let per_invocation_timeout = budget_duration(backend_budget_ms);
 
@@ -3197,6 +3199,19 @@ async fn execute_backend_speculative(
         &mut |event: RunEvent| log.push(&event.stage, &event.code, &event.message, event.payload),
         move |publish| {
             let tok = cancel_token;
+            tok.checkpoint()?;
+            let duration_sec = audio::probe_duration_seconds_with_timeout(
+                &normalized_wav,
+                Duration::from_secs(10),
+            )
+            .ok_or_else(|| {
+                FwError::InvalidRequest(format!(
+                    "failed to probe audio duration for {}",
+                    normalized_wav.display()
+                ))
+            })?;
+            let source_range =
+                speculative_source_range((duration_sec * 1000.0).round() as u64, audio_window);
             let mut pipeline =
                 crate::streaming::SpeculativeStreamingPipeline::new(spec_config.clone(), run_id)
                     .with_event_sink(Box::new(move |event| publish(event.clone())));
@@ -3242,20 +3257,33 @@ async fn execute_backend_speculative(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .record(lane, &execution);
-                Ok(slice
+                let mut segments = slice
                     .window
-                    .localize_segments(overlap_ms, execution.result.segments))
+                    .localize_segments(overlap_ms, execution.result.segments);
+                // Ownership is relative to the selected interval: its first
+                // window must keep its full leading edge even when the source
+                // offset is nonzero. Rebase only AFTER overlap ownership, and
+                // before either lane publishes partial/correction events.
+                if source_range.start > 0 {
+                    let offset_sec = source_range.start as f64 / 1000.0;
+                    for segment in &mut segments {
+                        segment.start_sec = segment.start_sec.map(|value| value + offset_sec);
+                        segment.end_sec = segment.end_sec.map(|value| value + offset_sec);
+                    }
+                }
+                Ok(segments)
             };
 
-            let inner_result = pipeline.process_file_with_lanes(
-                &normalized_wav,
+            let inner_result = pipeline.process_duration_with_lanes(
+                source_range.end - source_range.start,
+                &normalized_wav.display().to_string(),
                 || tok.checkpoint(),
-                |audio_path, window| {
+                |window| {
                     crate::audio::slice_pcm_wav_to_temp_path(
-                        audio_path,
+                        &normalized_wav,
                         &backend_dir,
-                        window.start_ms,
-                        window.end_ms,
+                        source_range.start.saturating_add(window.start_ms),
+                        source_range.start.saturating_add(window.end_ms),
                     )
                     .map(|path| SpeculativeWindowSlice { path, window })
                 },
@@ -3303,8 +3331,14 @@ async fn execute_backend_speculative(
     });
 
     match inner_result {
-        Ok(spec_result) => {
-            let language = spec_result.language.or_else(|| Some("en".to_owned()));
+        Ok(_) => {
+            let language = telemetry.quality_language();
+            if telemetry.quality_languages.len() > 1 {
+                inter.warnings.push(format!(
+                    "speculative quality windows reported multiple languages ({}); the merged language is unknown",
+                    telemetry.quality_languages.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
             let transcript = merged
                 .iter()
                 .map(|seg| seg.text.as_str())
@@ -3333,6 +3367,8 @@ async fn execute_backend_speculative(
                     "implementation": telemetry.implementation_label(),
                     "fast_lane_implementation": SpeculativeLaneTelemetry::label(&telemetry.fast_implementations),
                     "quality_lane_implementation": SpeculativeLaneTelemetry::label(&telemetry.quality_implementations),
+                    "quality_languages": telemetry.quality_languages,
+                    "language": language,
                     "lane_concurrency": "concurrent",
                     "execution_mode": "speculative_streaming",
                     "native_rollout_stage": telemetry.rollout_stage,
@@ -3344,6 +3380,18 @@ async fn execute_backend_speculative(
 
             inter.backend_runtime = Some(backend_runtime);
             inter.backend_output_sha256 = output_payload_hash;
+            let mut raw_output = serde_json::json!({
+                "speculative": true,
+                "windows_processed": stats.windows_processed,
+                "confirmations_emitted": stats.confirmations_emitted,
+                "corrections_emitted": stats.corrections_emitted,
+                "correction_rate": stats.correction_rate,
+                "mean_fast_latency_ms": stats.mean_fast_latency_ms,
+                "mean_quality_latency_ms": stats.mean_quality_latency_ms,
+                "current_window_size_ms": stats.current_window_size_ms,
+                "mean_drift_wer": stats.mean_drift_wer,
+            });
+            backend::tag_audio_window(&mut raw_output, audio_window, stats.windows_processed == 0);
             inter.result = Some(crate::model::TranscriptionResult {
                 backend: resolved_backend,
                 transcript,
@@ -3351,17 +3399,7 @@ async fn execute_backend_speculative(
                 segments: merged,
                 acceleration: None,
                 diarization: None,
-                raw_output: serde_json::json!({
-                    "speculative": true,
-                    "windows_processed": stats.windows_processed,
-                    "confirmations_emitted": stats.confirmations_emitted,
-                    "corrections_emitted": stats.corrections_emitted,
-                    "correction_rate": stats.correction_rate,
-                    "mean_fast_latency_ms": stats.mean_fast_latency_ms,
-                    "mean_quality_latency_ms": stats.mean_quality_latency_ms,
-                    "current_window_size_ms": stats.current_window_size_ms,
-                    "mean_drift_wer": stats.mean_drift_wer,
-                }),
+                raw_output,
                 artifact_paths: vec![],
             });
             Ok(())
@@ -3383,6 +3421,21 @@ async fn execute_backend_speculative(
             Err(error)
         }
     }
+}
+
+/// Clamp one requested source interval before scheduling speculative windows.
+/// A zero duration has already been normalized to `None` by
+/// `backend::requested_audio_window`, matching ordinary native transcription.
+fn speculative_source_range(
+    total_duration_ms: u64,
+    requested: Option<(u64, Option<u64>)>,
+) -> std::ops::Range<u64> {
+    let (offset_ms, duration_ms) = requested.unwrap_or((0, None));
+    let start = offset_ms.min(total_duration_ms);
+    let end = duration_ms
+        .map(|duration| offset_ms.saturating_add(duration).min(total_duration_ms))
+        .unwrap_or(total_duration_ms);
+    start..end
 }
 
 /// Which speculative lane produced a backend execution.
@@ -3411,6 +3464,7 @@ impl Drop for SpeculativeWindowSlice {
 struct SpeculativeLaneTelemetry {
     fast_implementations: BTreeSet<&'static str>,
     quality_implementations: BTreeSet<&'static str>,
+    quality_languages: BTreeSet<String>,
     quality_runtime: Option<backend::BackendRuntimeMetadata>,
     rollout_stage: Option<String>,
     native_fallback_error: Option<String>,
@@ -3425,6 +3479,15 @@ impl SpeculativeLaneTelemetry {
             }
             SpeculativeLane::Quality => {
                 self.quality_implementations.insert(implementation);
+                if let Some(language) = execution
+                    .result
+                    .language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+                {
+                    self.quality_languages.insert(language.to_owned());
+                }
                 if self.quality_runtime.is_none() {
                     self.quality_runtime = Some(execution.runtime.clone());
                 }
@@ -3435,6 +3498,17 @@ impl SpeculativeLaneTelemetry {
         }
         if self.native_fallback_error.is_none() {
             self.native_fallback_error = execution.native_fallback_error.clone();
+        }
+    }
+
+    /// The segment-only pipeline cannot infer a language. Preserve actual
+    /// quality-lane evidence when it agrees; absent or conflicting evidence
+    /// leaves the merged result honestly unknown.
+    fn quality_language(&self) -> Option<String> {
+        if self.quality_languages.len() == 1 {
+            self.quality_languages.first().cloned()
+        } else {
+            None
         }
     }
 
@@ -10696,6 +10770,73 @@ mod tests {
         assert_eq!(SpeculativeLaneTelemetry::label(&implementations), "native");
         implementations.insert("bridge");
         assert_eq!(SpeculativeLaneTelemetry::label(&implementations), "mixed");
+    }
+
+    #[test]
+    fn speculative_language_uses_only_consistent_quality_evidence() {
+        let mut execution = crate::backend::BackendExecution {
+            result: TranscriptionResult {
+                backend: BackendKind::WhisperCpp,
+                transcript: String::new(),
+                language: Some("en".to_owned()),
+                segments: Vec::new(),
+                acceleration: None,
+                diarization: None,
+                raw_output: json!({}),
+                artifact_paths: Vec::new(),
+            },
+            runtime: crate::backend::BackendRuntimeMetadata {
+                identity: "test-quality-backend".to_owned(),
+                version: None,
+            },
+            implementation: crate::backend::BackendImplementation::Bridge,
+            execution_mode: "bridge_only".to_owned(),
+            rollout_stage: "off".to_owned(),
+            native_fallback_error: None,
+        };
+        let mut telemetry = SpeculativeLaneTelemetry::default();
+        telemetry.record(super::SpeculativeLane::Fast, &execution);
+        assert_eq!(telemetry.quality_language(), None);
+        execution.result.language = None;
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+        assert_eq!(telemetry.quality_language(), None);
+        execution.result.language = Some("auto".to_owned());
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+        assert_eq!(telemetry.quality_language(), None);
+        execution.result.language = Some("es".to_owned());
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+        assert_eq!(telemetry.quality_language().as_deref(), Some("es"));
+        execution.result.language = Some("  ".to_owned());
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+        assert_eq!(telemetry.quality_language().as_deref(), Some("es"));
+        execution.result.language = Some("fr".to_owned());
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+        assert_eq!(telemetry.quality_language(), None);
+        assert_eq!(
+            telemetry.quality_languages,
+            BTreeSet::from(["es".to_owned(), "fr".to_owned()])
+        );
+    }
+
+    #[test]
+    fn speculative_source_range_clamps_before_scheduling() {
+        use super::speculative_source_range;
+
+        assert_eq!(speculative_source_range(4250, None), 0..4250);
+        assert_eq!(speculative_source_range(4250, Some((750, None))), 750..4250);
+        assert_eq!(
+            speculative_source_range(4250, Some((750, Some(2500)))),
+            750..3250
+        );
+        assert_eq!(
+            speculative_source_range(4250, Some((750, Some(u64::MAX)))),
+            750..4250
+        );
+        assert_eq!(
+            speculative_source_range(4250, Some((u64::MAX, Some(u64::MAX)))),
+            4250..4250
+        );
+        assert_eq!(speculative_source_range(0, Some((750, None))), 0..0);
     }
 
     // ── budget_duration edge cases ──

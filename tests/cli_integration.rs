@@ -6179,6 +6179,189 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn speculative_cli_applies_source_window_once_and_preserves_quality_language() {
+    let dir = tempdir().expect("tempdir");
+    let input_wav = dir.path().join("window_source.wav");
+    let source_samples: Vec<i16> = (0..68_000).map(|index| (index % 30_000) as i16).collect();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&input_wav, spec).expect("create source WAV");
+    for sample in &source_samples {
+        writer.write_sample(*sample).expect("write source sample");
+    }
+    writer.finalize().expect("finish source WAV");
+    let stub = write_whisper_cpp_stub_binary(&dir.path().join("bin"));
+
+    for (case, offset_ms, duration_ms, overlap_ms, expected_ranges, quality_language) in [
+        (
+            "bounded",
+            750,
+            2500,
+            0,
+            vec![(750_u64, 1750_u64), (1750, 2750), (2750, 3250)],
+            "\"es\"",
+        ),
+        (
+            "overlapping",
+            750,
+            2500,
+            200,
+            vec![(750, 1750), (1550, 2550), (2350, 3250)],
+            "\"es\"",
+        ),
+        (
+            "remaining",
+            750,
+            0,
+            0,
+            vec![(750, 1750), (1750, 2750), (2750, 3750), (3750, 4250)],
+            "null",
+        ),
+        ("past_eof", u64::MAX, u64::MAX, 0, Vec::new(), "\"es\""),
+    ] {
+        let captured = dir.path().join(case);
+        std::fs::create_dir_all(&captured).expect("capture directory");
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+            .args([
+                "robot",
+                "run",
+                "--backend",
+                "whisper-cpp",
+                "--no-diarize",
+                "--no-persist",
+                "--speculative",
+                "--fast-model",
+                "tiny",
+                "--quality-model",
+                "large",
+                "--speculative-window-ms",
+                "1000",
+                "--no-adaptive",
+                "--always-correct",
+            ])
+            .arg("--speculative-overlap-ms")
+            .arg(overlap_ms.to_string())
+            .arg("--input")
+            .arg(&input_wav)
+            .arg("--offset-ms")
+            .arg(offset_ms.to_string())
+            .arg("--duration-ms")
+            .arg(duration_ms.to_string())
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub)
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+            .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+            .env("FRANKEN_WHISPER_WAV_PASSTHROUGH", "1")
+            .env("FRANKEN_WHISPER_FORCE_FFMPEG_NORMALIZE", "0")
+            .env("FW_TEST_STUB_AUDIO_DIR", &captured)
+            .env("FW_TEST_STUB_LANGUAGE_JSON", "\"en\"")
+            .env("FW_TEST_STUB_QUALITY_MODEL", "large")
+            .env("FW_TEST_STUB_QUALITY_LANGUAGE_JSON", quality_language)
+            .output()
+            .expect("run speculative source window");
+        let stdout = String::from_utf8(output.stdout).expect("stdout UTF-8");
+        let stderr = String::from_utf8(output.stderr).expect("stderr UTF-8");
+        assert!(
+            output.status.success(),
+            "{case}: speculative run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let events: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("robot line must be JSON"))
+            .collect();
+        let complete = events.last().expect("terminal event");
+        assert_eq!(complete["event"], "run_complete", "{case}: {stdout}");
+        let expected_starts: Vec<f64> = expected_ranges
+            .iter()
+            .map(|(start, _)| *start as f64 / 1000.0)
+            .collect();
+        let final_starts: Vec<f64> = complete["segments"]
+            .as_array()
+            .expect("final segments")
+            .iter()
+            .map(|segment| segment["start_sec"].as_f64().expect("source timestamp"))
+            .collect();
+        let partial_starts: Vec<f64> = events
+            .iter()
+            .filter(|event| event["code"] == "transcript.partial")
+            .map(|event| {
+                event["payload"]["start_sec"]
+                    .as_f64()
+                    .expect("partial time")
+            })
+            .collect();
+        let corrected_starts: Vec<f64> = events
+            .iter()
+            .filter(|event| event["code"] == "transcript.correct")
+            .flat_map(|event| event["payload"]["segments"].as_array().expect("correction"))
+            .map(|segment| segment["start_sec"].as_f64().expect("correction time"))
+            .collect();
+        assert_eq!(final_starts, expected_starts, "{case}: final source times");
+        assert_eq!(
+            partial_starts, expected_starts,
+            "{case}: partial source times"
+        );
+        assert_eq!(
+            corrected_starts, expected_starts,
+            "{case}: correction source times"
+        );
+        let backend_ok = events
+            .iter()
+            .find(|event| event["code"] == "backend.ok")
+            .expect("backend.ok");
+        assert_eq!(
+            backend_ok["payload"]["windows_processed"].as_u64(),
+            Some(expected_ranges.len() as u64),
+            "{case}: only selected windows run"
+        );
+        if expected_ranges.is_empty() || quality_language == "null" {
+            assert!(complete["language"].is_null(), "{case}: unknown language");
+        } else {
+            assert_eq!(complete["language"], "es", "quality language must win");
+        }
+        assert!(
+            complete["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .all(|warning| !warning
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("full input was transcribed")),
+            "{case}: window must not be ignored"
+        );
+        assert_eq!(
+            std::fs::read_dir(&captured)
+                .expect("captured slices")
+                .count(),
+            expected_ranges.len() * 2,
+            "{case}: exactly one captured slice per lane and window"
+        );
+        for (start, end) in &expected_ranges {
+            for model in ["tiny", "large"] {
+                let path = captured.join(format!("{model}-slice_{start}_{end}.wav"));
+                let mut reader = hound::WavReader::open(&path).expect("captured WAV");
+                assert_eq!(reader.spec(), spec, "{case}: {}", path.display());
+                let actual = reader
+                    .samples::<i16>()
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("captured samples");
+                assert_eq!(
+                    actual,
+                    source_samples[*start as usize * 16..*end as usize * 16],
+                    "{case}: both lanes must receive the exact selected source samples"
+                );
+            }
+        }
+    }
+}
+
 /// File previews share the run's stage ordering and remain provisional until
 /// the final result. This helper checks the wire contract, not inference speed.
 #[cfg(unix)]

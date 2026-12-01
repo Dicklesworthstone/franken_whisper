@@ -1326,8 +1326,8 @@ franken_whisper transcribe [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--offset-ms <N>` | 0 | Start transcription at offset (ms); honored by every native backend (PCM sliced before decode) and the whisper.cpp bridge (`-ot`). Emitted timestamps stay in source-file time; VAD and diarization still cover the whole clip |
-| `--duration-ms <N>` | — | Transcribe only this duration (ms); wall-clock scales with the slice. Bridges that cannot honor the window (insanely-fast-whisper, whisper-diarization) record it in `warnings` |
+| `--offset-ms <N>` | 0 | Start transcription at offset (ms); honored by every native backend, the whisper.cpp bridge (`-ot`), and both lanes of speculative mode. Emitted timestamps stay in source-file time; VAD and diarization still cover the whole clip |
+| `--duration-ms <N>` | — | Transcribe only this duration (ms); zero means the remaining audio. Speculative mode schedules only the selected interval and applies the window once. Non-speculative bridges that cannot honor the window (insanely-fast-whisper, whisper-diarization) record it in `warnings` |
 | `--audio-ctx <N>` | — | Encoder audio context in frames (0 = full 30 s window); the native engine maps N > 0 to a fixed encoder context |
 | `--word-threshold <F>` | — | Per-word confidence threshold (drop words below) |
 | `--suppress-regex <REGEX>` | — | Suppress tokens matching regex |
@@ -2690,6 +2690,8 @@ described under Installation.
 The speculative streaming system combines dual-model execution with Bayesian window sizing, drift quantification, and deterministic fallback.
 
 **WindowManager.** Divides the audio stream into overlapping windows. Each window gets a unique `window_id`, an SHA-256 hash of its audio content, and slots for both the fast and quality model results. Window sizes range from 1,000 ms to 30,000 ms, with the default starting at the configured `--speculative-window-ms` (default: 3,000 ms).
+
+`--offset-ms` and `--duration-ms` select the source interval before this schedule runs. Each lane receives only its window's audio; partials, corrections, and final segments retain source-file timestamps. A selection starting at or beyond EOF produces an empty transcript without running either lane. The merged language comes from the quality lane's reported language: absent or conflicting language evidence remains `null`, with a warning for conflicting windows. The segment-only library pipeline also leaves language unknown unless a caller supplies backend metadata.
 
 **CorrectionDrift Metrics.** When the quality model disagrees with the fast model, the system quantifies the disagreement using four metrics:
 

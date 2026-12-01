@@ -700,7 +700,10 @@ fn pipeline_build_result_joins_segments() {
     let result = pipeline.build_result();
     assert_eq!(result.transcript, "hello world");
     assert_eq!(result.segments.len(), 2);
-    assert_eq!(result.language, Some("en".to_owned()));
+    assert_eq!(
+        result.language, None,
+        "segment-only callbacks supply no language evidence"
+    );
 }
 
 // ===========================================================================

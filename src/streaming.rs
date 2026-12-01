@@ -800,7 +800,9 @@ impl SpeculativeStreamingPipeline {
         TranscriptionResult {
             backend: BackendKind::Auto,
             transcript,
-            language: Some("en".to_owned()),
+            // Model callbacks provide segments only. A language must come from
+            // actual backend metadata at the caller, never from a default here.
+            language: None,
             segments,
             acceleration: None,
             diarization: None,
@@ -1316,7 +1318,7 @@ mod tests {
         assert!(result.transcript.is_empty());
         assert!(result.segments.is_empty());
         assert_eq!(result.backend, BackendKind::Auto);
-        assert_eq!(result.language, Some("en".to_owned()));
+        assert_eq!(result.language, None);
         assert_eq!(pipeline.run_id(), "test-run");
     }
 
@@ -1471,7 +1473,7 @@ mod tests {
             "transcript should not be empty"
         );
         assert!(!result.segments.is_empty(), "segments should not be empty");
-        assert_eq!(result.language, Some("en".to_owned()));
+        assert_eq!(result.language, None);
         assert_eq!(result.backend, BackendKind::Auto);
     }
 
@@ -2707,16 +2709,15 @@ mod tests {
     }
 
     #[test]
-    fn build_result_language_is_en_and_backend_is_auto() {
+    fn build_result_keeps_language_unknown_without_backend_metadata() {
         let pipeline = SpeculativeStreamingPipeline::new(
             SpeculativeConfig::default(),
             "test-lang-backend".to_owned(),
         );
         let result = pipeline.build_result();
         assert_eq!(
-            result.language,
-            Some("en".to_owned()),
-            "language should be Some(\"en\")"
+            result.language, None,
+            "segment-only callbacks cannot establish a language"
         );
         assert_eq!(result.backend, BackendKind::Auto, "backend should be Auto");
     }
