@@ -26,7 +26,7 @@ THREADED_WASM="$THREADED_TARGET_DIR/wasm32-unknown-unknown/release/fw_wasm.wasm"
 echo "== cargo build (serial, +simd128) =="
 RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--max-memory=4294967296" \
   cargo build --manifest-path fw-wasm/Cargo.toml \
-  --target wasm32-unknown-unknown --release
+  --target wasm32-unknown-unknown --release --locked --target-dir "$TARGET_DIR"
 
 echo "== wasm-bindgen -> site/pkg =="
 wasm-bindgen "$SERIAL_WASM" --out-dir site/pkg --target web
@@ -49,7 +49,7 @@ done
 
 echo "== cargo build (threaded, +simd128,+atomics; -Z build-std) =="
 RUSTFLAGS="$THREADED_RUSTFLAGS" \
-  cargo build --manifest-path fw-wasm/Cargo.toml --features threads \
+  cargo "+$(cat scripts/nightly-toolchain)" build --locked --manifest-path fw-wasm/Cargo.toml --features threads \
   --target wasm32-unknown-unknown --release \
   --target-dir "$THREADED_TARGET_DIR" \
   -Z build-std=std,panic_abort

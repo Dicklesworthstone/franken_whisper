@@ -364,10 +364,10 @@ cd franken_whisper
 scripts/prepare_release_siblings.sh
 
 # Stable SIMD, using the pinned sibling checkouts
-cargo +1.95.0 build --locked --release --bin fw
+cargo build --locked --release --bin fw
 
 # Optional std::simd implementation, using the repository's pinned nightly
-cargo build --locked --release --bin fw --features nightly-simd
+cargo "+$(cat scripts/nightly-toolchain)" build --locked --release --bin fw --features nightly-simd
 
 # with TUI support
 cargo build --release --features tui
@@ -384,7 +384,7 @@ stripped symbols.
 
 ### Prerequisites
 
-- **Rust 1.95.0 or later** for the default source build. Use an explicit toolchain such as `cargo +1.95.0` to override the dated nightly in `rust-toolchain.toml`. The nightly pin also serves the project’s benchmark probes and release qualification.
+- **Rust 1.95.0 or later** for the default source build. The checkout pins 1.95.0 for the CLI, Apple bindings, and serial WebAssembly builds. The optional `nightly-simd` backend and threaded WebAssembly build use the dated nightly in `scripts/nightly-toolchain`. The threaded build also needs that toolchain’s `rust-src` component.
 - **ALSA on Linux.** Version 0.10.0 adds native microphone capture through CPAL. Both Linux executables require the ALSA runtime library `libasound.so.2` at startup, including for file transcription. Install your distribution's ALSA runtime package before using a prebuilt release; source builds also require the ALSA development headers and `pkg-config`. The installer validates both executable names before replacing an existing installation and reports this prerequisite if executable validation fails.
 - **ffmpeg** (optional): needed for video files, exotic codecs `symphonia` cannot decode, batch `transcribe --mic`, and as the fallback live-capture backend when cpal cannot open the device. On Linux x86_64 it is auto-provisioned on first use unless `FRANKEN_WHISPER_AUTO_PROVISION_FFMPEG=0`.
 - **The two native default model packages.** The installer provisions them, or run `fw pull all`. Native Whisper uses the pinned `whisper-large-v3-turbo-f16-v1` GGML f16 release; native diarization uses the pinned four-lane `sortformer-v2.1-f32-v1` package. Both are hash-checked against compiled trust roots. No external backend binary is required for the default pipeline. For an operator-selected `--model` path or short name, native discovery and loading also accept GGML f32, f16, Q4_0, Q4_1, Q8_0, Q5_0, Q5_1, and Q2_K–Q6_K `.bin` files, including versioned quantization headers such as `2007` for Q8_0. On desktop, quantized weights can expand to f32 for inference; file-format support is not a speed, memory, or transcript-quality guarantee. The authenticated default stays f16 (see [`docs/native_engine_contract.md`](docs/native_engine_contract.md#13-model-file-formats) for the format contract and [`docs/PERF_LEDGER.md`](docs/PERF_LEDGER.md) for measured performance).
@@ -4909,7 +4909,7 @@ hosts.
 
 - **Rust 2024 edition** keeps the crate on the current language edition and
   its updated lifetime, pattern, and unsafe-operation rules.
-- **Nightly toolchain** is pinned in `rust-toolchain.toml` so local and DSR
+- **Stable Rust 1.95.0** is pinned in `rust-toolchain.toml` so local and DSR
   release builds use the same compiler.
 - **`#![deny(unsafe_code)]`** rejects unannotated unsafe code. Explicit
   native-engine exceptions carry local safety arguments; dependency safety

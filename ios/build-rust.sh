@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 
 TARGET_DIR="${CARGO_TARGET_DIR:-fw-ios/target}"
 PROFILE="${FW_IOS_PROFILE:-release}"
-APPLE_RUST_TOOLCHAIN="${APPLE_RUST_TOOLCHAIN:-nightly-2026-08-25-aarch64-apple-darwin}"
+APPLE_RUST_TOOLCHAIN="${APPLE_RUST_TOOLCHAIN:-$(cd fw-ios && rustup show active-toolchain | awk 'NR==1 { print $1 }')}"
 APPLE_CARGO="${APPLE_CARGO:-$(rustup which --toolchain "$APPLE_RUST_TOOLCHAIN" cargo)}"
 
 for target in \

@@ -187,7 +187,7 @@ We do not care about backwards compatibility—we're in early development with n
 ## Toolchain
 
 - Rust 2024 edition.
-- Nightly toolchain (`rust-toolchain.toml`).
+- Rust 1.95.0 toolchain (`rust-toolchain.toml`). Nightly SIMD probes use the dated pin in `scripts/nightly-toolchain`.
 - `#![deny(unsafe_code)]` (`src/lib.rs`, and `unsafe_code = "deny"` in `[lints.rust]`), not `forbid`: new `unsafe` needs an explicit, reviewed `#[allow(unsafe_code)]` on the smallest item (existing islands: native-engine SIMD kernels and buffers, the fw-ios FFI).
 - Cargo only.
 

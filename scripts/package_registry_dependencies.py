@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import shlex
 import subprocess
 import sys
@@ -189,8 +190,10 @@ def prepare(repo: Path, output: Path, family: str, specs: list[dict], toolchain:
     if overrides and not without_overrides:
         raise archives.AuditError("workspace overrides do not ship; explicitly select --without-workspace-overrides to test the unpatched closure")
     channel = tomllib.loads(toolchain.decode())["toolchain"]["channel"]
-    if not isinstance(channel, str) or not channel.startswith("nightly-"):
-        raise archives.AuditError("use Whisper's committed dated nightly toolchain")
+    if not isinstance(channel, str) or not re.fullmatch(
+        r"(?:[0-9]+\.[0-9]+\.[0-9]+|nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})", channel
+    ):
+        raise archives.AuditError("pin an exact Rust release or a dated nightly in the toolchain file")
     staged = output / "source"
     staged.mkdir()
     # Keep paths, licenses, tests, fixtures and benches inside each selected crate.

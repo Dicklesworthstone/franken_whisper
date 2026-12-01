@@ -30,8 +30,8 @@ python3 scripts/package_registry_dependencies.py \
 
 The default command runner is `rch exec -- cargo`. Dedicated qualification hosts
 and CI explicitly choose `--cargo-command cargo`; other command strings and
-arbitrary Cargo source overrides are rejected. The committed Whisper dated
-nightly is copied into each bundle. `--jobs` limits compilation concurrency and
+arbitrary Cargo source overrides are rejected. The pinned Whisper
+Rust toolchain is copied into each bundle. `--jobs` limits compilation concurrency and
 `--timeout` bounds each Cargo command. A missing compiler, failed command,
 missing fixture or missing artifact is a failed qualification, not a skip.
 

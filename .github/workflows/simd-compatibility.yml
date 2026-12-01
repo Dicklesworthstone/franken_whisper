@@ -30,8 +30,9 @@ jobs:
           persist-credentials: false
       - name: Install toolchain and Linux audio prerequisites
         run: |
-          toolchain=1.95.0
           if [[ "$SIMD_BACKEND" == nightly-simd ]]; then
+            toolchain=$(cat scripts/nightly-toolchain)
+          else
             toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           fi
           rustup toolchain install "$toolchain" --profile minimal

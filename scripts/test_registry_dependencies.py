@@ -19,7 +19,7 @@ import verify_registry_archives as archives
 
 VERSIONS = {"frankentorch-core": "0.1.1", "frankentorch-kernel-cpu": "0.1.2", "ft-kernel-metal": "0.1.1",
             "frankenjax-core": "0.1.0", "frankenjax-lax": "0.1.0", "frankenjax-test-utils": "0.1.0"}
-TOOLCHAIN = b'[toolchain]\nchannel = "nightly-2026-08-31"\n'
+TOOLCHAIN = b'[toolchain]\nchannel = "1.95.0"\n'
 
 
 def lock_bytes(local, bundled=None):

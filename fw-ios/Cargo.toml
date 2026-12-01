@@ -15,6 +15,7 @@
 name = "fw-ios"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 license-file = "../LICENSE"
 description = "franken_whisper iOS bindings: the native Whisper engine as a C-ABI static library"
 publish = false
