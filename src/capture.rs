@@ -32,7 +32,7 @@
 //!   ring consumer plus a stop channel and is therefore `Send`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,8 @@ pub trait CaptureSource: Send {
     /// Fills `out` with interleaved samples in whole frames only. Returns
     /// `frames: 0` on timeout (not an error). `out.len()` must be at least
     /// one frame (`channels()` samples).
+    /// A failing producer delivers its buffered frames before its terminal
+    /// error. Those reads keep `ended` false until the caller sees the error.
     fn read(&mut self, out: &mut [f32], max_wait: Duration) -> FwResult<CaptureRead>;
     /// Stop the source. Idempotent; `read` after `stop` drains any buffered
     /// audio then reports `ended: true`. Cleanup failures are returned so a
@@ -188,31 +190,80 @@ pub(crate) fn capture_ring_capacity_samples(
 struct SharedState {
     overrun_frames: AtomicU64,
     overrun_logged: AtomicU64,
-    /// Stream stopped or errored; set by the error callback or teardown.
-    ended: AtomicBool,
+    /// A terminal signal can arrive while a callback is publishing to the
+    /// ring. Both flags share an atomic so an admitted write finishes before
+    /// a consumer can observe the final terminal state.
+    phase: AtomicU8,
     /// First stream error message, if any (consumer-side reads only).
     error: std::sync::Mutex<Option<String>>,
 }
 
 impl SharedState {
+    const PUBLISHING: u8 = 1;
+    const CLOSING: u8 = 2;
+
     fn new() -> Arc<Self> {
         Arc::new(Self {
             overrun_frames: AtomicU64::new(0),
             overrun_logged: AtomicU64::new(0),
-            ended: AtomicBool::new(false),
+            phase: AtomicU8::new(0),
             error: std::sync::Mutex::new(None),
         })
     }
 
     fn record_error(&self, message: String) {
-        if let Ok(mut slot) = self.error.lock() {
-            slot.get_or_insert(message);
+        let mut slot = self
+            .error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !self.is_closing() {
+            *slot = Some(message);
+            self.close();
         }
-        self.ended.store(true, Ordering::Release);
     }
 
-    fn take_error(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|mut slot| slot.take())
+    fn close(&self) {
+        self.phase.fetch_or(Self::CLOSING, Ordering::Release);
+    }
+
+    fn is_closing(&self) -> bool {
+        self.phase.load(Ordering::Acquire) & Self::CLOSING != 0
+    }
+
+    fn producer_finished(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == Self::CLOSING
+    }
+
+    fn publish(&self, write_frames: impl FnOnce() -> u64) {
+        // A single callback owns this producer. Once closed, future callbacks
+        // cannot reopen it, even after the terminal error has been delivered.
+        if self
+            .phase
+            .compare_exchange(0, Self::PUBLISHING, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let dropped = write_frames();
+        if dropped > 0 {
+            self.overrun_frames.fetch_add(dropped, Ordering::Relaxed);
+        }
+        self.phase.fetch_and(!Self::PUBLISHING, Ordering::Release);
+    }
+
+    /// Called only after observing the closed producer and draining the ring.
+    /// A nonempty read delivers its PCM before the next read takes the error.
+    fn terminal_read(&self, written: usize) -> Result<bool, String> {
+        let mut slot = self
+            .error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if written == 0
+            && let Some(message) = slot.take()
+        {
+            return Err(message);
+        }
+        Ok(slot.is_none())
     }
 }
 
@@ -320,19 +371,16 @@ impl CpalCaptureSource {
                         device.build_input_stream(
                             &config,
                             move |data: &[$ty], _info: &cpal::InputCallbackInfo| {
-                                scratch.clear();
-                                if scratch.capacity() < data.len() {
-                                    scratch.reserve(data.len() - scratch.capacity());
-                                }
-                                #[allow(clippy::redundant_closure_call)]
-                                scratch.extend(data.iter().map(|&s| ($to_f32)(s)));
-                                let aligned = scratch.len() - (scratch.len() % ch);
-                                let dropped = feed_ring(&mut producer, &scratch[..aligned], ch);
-                                if dropped > 0 {
-                                    shared_data
-                                        .overrun_frames
-                                        .fetch_add(dropped, Ordering::Relaxed);
-                                }
+                                shared_data.publish(|| {
+                                    scratch.clear();
+                                    if scratch.capacity() < data.len() {
+                                        scratch.reserve(data.len() - scratch.capacity());
+                                    }
+                                    #[allow(clippy::redundant_closure_call)]
+                                    scratch.extend(data.iter().map(|&s| ($to_f32)(s)));
+                                    let aligned = scratch.len() - (scratch.len() % ch);
+                                    feed_ring(&mut producer, &scratch[..aligned], ch)
+                                });
                             },
                             err_cb,
                             None,
@@ -388,7 +436,7 @@ impl CpalCaptureSource {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
                 }
-                shared_audio.ended.store(true, Ordering::Release);
+                shared_audio.close();
                 tracing::debug!("cpal capture stream torn down");
             })
             .map_err(FwError::Io)?;
@@ -460,20 +508,23 @@ impl CaptureSource for CpalCaptureSource {
         let deadline = Instant::now() + max_wait;
         let mut written = 0usize;
         loop {
+            let finished = self.shared.producer_finished();
             written += self.consumer.pop_slice(&mut out[written..usable]);
             // Return as soon as we have data (whole frames are guaranteed by
             // the producer's alignment), or on deadline, or at stream end.
-            let ended_flag = self.shared.ended.load(Ordering::Acquire);
-            if written > 0 || Instant::now() >= deadline || ended_flag {
-                if let Some(message) = self.shared.take_error() {
-                    return Err(FwError::Io(std::io::Error::other(message)));
-                }
+            if written > 0 || Instant::now() >= deadline || finished {
+                let ended = finished
+                    && self.consumer.is_empty()
+                    && self
+                        .shared
+                        .terminal_read(written)
+                        .map_err(|message| FwError::Io(std::io::Error::other(message)))?;
                 let total_overruns = self.shared.overrun_frames.load(Ordering::Relaxed);
                 maybe_log_overruns(total_overruns, &self.shared.overrun_logged, "cpal");
                 debug_assert_eq!(written % ch, 0);
                 return Ok(CaptureRead {
                     frames: written / ch,
-                    ended: ended_flag && self.consumer.is_empty(),
+                    ended,
                     overrun_frames_dropped: total_overruns,
                 });
             }
@@ -493,7 +544,7 @@ impl CaptureSource for CpalCaptureSource {
                 "cpal capture worker panicked during shutdown".to_owned(),
             ));
         }
-        self.shared.ended.store(true, Ordering::Release);
+        self.shared.close();
         match join_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -847,6 +898,9 @@ pub struct PipePcmSource {
     join: Option<std::thread::JoinHandle<()>>,
     /// Child owner when this pipe is a subprocess's stdout (kill-on-stop).
     child: Option<crate::process::StreamingChild>,
+    /// Set until the first terminal verdict for an owned child. The child
+    /// stays owned for stop/drop cleanup even if the reader fails first.
+    check_child_exit: bool,
     /// Only an owned child gives us authority to close the reader's pipe.
     /// Externally owned readers such as stdin must be detached on stop rather
     /// than joined while another process can keep them blocked indefinitely.
@@ -910,7 +964,7 @@ impl PipePcmSource {
                 // frame split by a chunk boundary is completed, never lost).
                 let mut pending: Vec<f32> = Vec::with_capacity(raw.len() / bps + 8);
                 loop {
-                    if shared_reader.ended.load(Ordering::Acquire) {
+                    if shared_reader.is_closing() {
                         break; // stop() requested
                     }
                     // Carry holds less than one interleaved frame. Reading up to
@@ -966,17 +1020,12 @@ impl PipePcmSource {
                             // by the chunk boundary stay pending for the next
                             // read (never lost, never misaligned).
                             let aligned = pending.len() - pending.len() % ch;
-                            let dropped = feed_ring(&mut producer, &pending[..aligned], ch);
-                            if dropped > 0 {
-                                shared_reader
-                                    .overrun_frames
-                                    .fetch_add(dropped, Ordering::Relaxed);
-                            }
+                            shared_reader.publish(|| feed_ring(&mut producer, &pending[..aligned], ch));
                             pending.drain(..aligned);
                         }
                     }
                 }
-                shared_reader.ended.store(true, Ordering::Release);
+                shared_reader.close();
                 tracing::debug!("pipe capture reader thread exited");
             })
             .map_err(FwError::Io)?;
@@ -985,6 +1034,7 @@ impl PipePcmSource {
             shared,
             join: Some(join),
             child: None,
+            check_child_exit: false,
             join_reader_on_stop: false,
             sample_rate,
             channels,
@@ -994,6 +1044,7 @@ impl PipePcmSource {
     /// Attach the owning child process (killed on stop/drop).
     fn with_child(mut self, child: crate::process::StreamingChild) -> Self {
         self.child = Some(child);
+        self.check_child_exit = true;
         self.join_reader_on_stop = true;
         self
     }
@@ -1020,31 +1071,34 @@ impl CaptureSource for PipePcmSource {
         let deadline = Instant::now() + max_wait;
         let mut written = 0usize;
         loop {
+            let finished = self.shared.producer_finished();
             written += self.consumer.pop_slice(&mut out[written..usable]);
-            let ended_flag = self.shared.ended.load(Ordering::Acquire);
-            if written > 0 || Instant::now() >= deadline || ended_flag {
-                if let Some(message) = self.shared.take_error() {
-                    // Enrich subprocess failures with the stderr tail.
-                    let detail = self
-                        .child
-                        .as_ref()
-                        .map(|c| {
-                            let tail = c.stderr_tail();
-                            if tail.is_empty() {
-                                message.clone()
-                            } else {
-                                format!("{message}; stderr tail: {tail}")
-                            }
-                        })
-                        .unwrap_or(message);
-                    return Err(FwError::Io(std::io::Error::other(detail)));
-                }
+            if written > 0 || Instant::now() >= deadline || finished {
                 let total_overruns = self.shared.overrun_frames.load(Ordering::Relaxed);
                 maybe_log_overruns(total_overruns, &self.shared.overrun_logged, "pipe");
                 debug_assert_eq!(written % ch, 0);
-                let ended = ended_flag && self.consumer.is_empty();
-                if ended && let Some(child) = self.child.as_mut() {
-                    child.finish_after_stdout_eof(PIPE_CHILD_EXIT_WAIT)?;
+                let mut ended = finished
+                    && self.consumer.is_empty()
+                    && self.shared.terminal_read(written).map_err(|mut message| {
+                        self.check_child_exit = false;
+                        if let Some(child) = &self.child {
+                            let tail = child.stderr_tail();
+                            if !tail.is_empty() {
+                                message.push_str("; stderr tail: ");
+                                message.push_str(&tail);
+                            }
+                        }
+                        FwError::Io(std::io::Error::other(message))
+                    })?;
+                if ended && self.check_child_exit {
+                    if written != 0 {
+                        ended = false;
+                    } else {
+                        self.check_child_exit = false;
+                        if let Some(child) = self.child.as_mut() {
+                            child.finish_after_stdout_eof(PIPE_CHILD_EXIT_WAIT)?;
+                        }
+                    }
                 }
                 return Ok(CaptureRead {
                     frames: written / ch,
@@ -1057,7 +1111,8 @@ impl CaptureSource for PipePcmSource {
     }
 
     fn stop(&mut self) -> FwResult<()> {
-        self.shared.ended.store(true, Ordering::Release);
+        self.shared.close();
+        self.check_child_exit = false;
         let cleanup = match self.child.take() {
             Some(mut child) => child.kill().map(drop),
             None => Ok(()),
@@ -1609,6 +1664,48 @@ mod tests {
         (0..n * 2).map(|i| i as f32).collect()
     }
 
+    #[test]
+    fn cpal_delivers_buffered_frames_before_the_first_error_then_stays_closed() {
+        let (mut producer, consumer) = HeapRb::<f32>::new(16).split();
+        let shared = SharedState::new();
+        let mut source = CpalCaptureSource {
+            shared: Arc::clone(&shared),
+            consumer,
+            stop_tx: None,
+            join: None,
+            sample_rate: 16_000,
+            channels: 2,
+        };
+        let samples = stereo_frames(3);
+        shared.publish(|| {
+            // Simulate a device error arriving during this admitted callback.
+            shared.record_error("device lost".into());
+            assert!(!shared.producer_finished());
+            feed_ring(&mut producer, &samples, 2)
+        });
+        shared.publish(|| panic!("callback accepted after device error"));
+        shared.record_error("repeated device notification".into());
+        let mut out = [0.0; 3];
+        for frame in samples.chunks_exact(2) {
+            let read = source.read(&mut out, Duration::ZERO).unwrap();
+            assert_eq!(read.frames, 1);
+            assert!(!read.ended);
+            assert_eq!(&out[..2], frame);
+        }
+        assert!(
+            source
+                .read(&mut out, Duration::ZERO)
+                .unwrap_err()
+                .to_string()
+                .contains("device lost")
+        );
+        shared.record_error("later device notification".into());
+        shared.publish(|| panic!("callback accepted after terminal read"));
+        let final_read = source.read(&mut out, Duration::ZERO).unwrap();
+        assert!(final_read.ended);
+        assert_eq!(final_read.frames, 0);
+    }
+
     // ---- feed_ring: overrun accounting + frame alignment ----
 
     #[test]
@@ -2098,6 +2195,36 @@ mod tests {
     }
 
     #[test]
+    fn pipe_drains_valid_stereo_frames_before_a_truncated_tail_error() {
+        let samples = [0.25f32, -0.25, 0.5, -0.5, 0.75, -0.75];
+        let mut bytes: Vec<_> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        bytes.push(0);
+        let mut source = PipePcmSource::from_reader(
+            std::io::Cursor::new(bytes),
+            PcmFormat::F32le,
+            16_000,
+            2,
+            1.0,
+        )
+        .unwrap();
+        // Finish the producer before the first read so the error and all
+        // three whole frames are simultaneously observable.
+        source.join.take().unwrap().join().unwrap();
+        let mut out = [0.0; 2];
+        for frame in samples.chunks_exact(2) {
+            let read = source.read(&mut out, Duration::ZERO).unwrap();
+            assert_eq!(read.frames, 1);
+            assert!(!read.ended);
+            assert_eq!(&out, frame);
+        }
+        let error = source.read(&mut out, Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("incomplete PCM frame"));
+        let eof = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!(eof.frames, 0);
+        assert!(eof.ended);
+    }
+
+    #[test]
     fn pipe_f32le_passes_values_verbatim_across_ragged_chunks() {
         let values: Vec<f32> = vec![0.0, 1.0, -1.0, 0.5, -0.25, f32::MIN_POSITIVE];
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2161,7 +2288,7 @@ mod tests {
         .unwrap();
         // Wait for this finite device fixture to finish before pulling.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !src.shared.ended.load(Ordering::Acquire) {
+        while !src.shared.producer_finished() {
             assert!(
                 Instant::now() < deadline,
                 "device reader blocked on the full ring"
@@ -2352,9 +2479,19 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn ffmpeg_command_source_surfaces_stderr_tail_on_failure() {
-        let args: Vec<String> = vec!["-c".into(), "echo device gone >&2; exit 3".into()];
+        let args: Vec<String> = vec![
+            "-c".into(),
+            "printf abcd; echo device gone >&2; exit 3".into(),
+        ];
         let mut src = FfmpegCaptureSource::open_with_command("sh", &args, 1.0).unwrap();
+        src.join.take().unwrap().join().unwrap();
         let mut out = vec![0f32; 64];
+        let read = src.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!(
+            read.frames, 2,
+            "deliver stdout before checking child status"
+        );
+        assert!(!read.ended);
         let deadline = Instant::now() + Duration::from_secs(5);
         let error = loop {
             match src.read(&mut out, Duration::from_millis(50)) {
@@ -2373,6 +2510,7 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("status: 3"), "exit status was lost: {text}");
         assert!(text.contains("device gone"), "stderr tail was lost: {text}");
+        assert!(src.read(&mut out, Duration::ZERO).unwrap().ended);
     }
 
     #[cfg(not(windows))]

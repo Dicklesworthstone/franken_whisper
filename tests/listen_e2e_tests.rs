@@ -573,19 +573,32 @@ fn stdin_pcm_ending_inside_a_sample_fails_the_session() {
     if !require_fast_model() {
         return;
     }
-    let (events, code, _) = run_stdin_listen(&[], |mut stdin| {
-        use std::io::Write as _;
-        // 0.5 s of s16le silence plus one stray byte (half a sample).
-        let mut bytes = vec![0_u8; 16_000];
-        bytes.push(0x7f);
-        let _ = stdin.write_all(&bytes);
-        // Dropping stdin closes the pipe: EOF lands mid-sample.
-    });
+    let (events, code, _) =
+        run_stdin_listen(&["--no-vad", "--stdin-rate", "48000"], |mut stdin| {
+            use std::io::Write as _;
+            // 0.5 s of 48 kHz s16le silence plus half a sample. Disabling VAD
+            // makes the complete frames an open utterance independently of WER.
+            let mut bytes = vec![0_u8; 48_000];
+            bytes.push(0x7f);
+            let _ = stdin.write_all(&bytes);
+            // Dropping stdin closes the pipe: EOF lands mid-sample.
+        });
     assert_ne!(code, 0, "a torn PCM stream must not exit successfully");
     let error = events
         .iter()
         .find(|event| event["event"] == "run_error")
         .unwrap_or_else(|| panic!("expected run_error, got {events:?}"));
+    assert_eq!(events.last(), Some(error), "run_error must be terminal");
+    let ended = events
+        .iter()
+        .find(|event| event["event"] == "utterance_end")
+        .unwrap_or_else(|| panic!("valid PCM must close before the error: {events:?}"));
+    assert_eq!(ended["reason"], "session_end");
+    let through = ended["t1_sec"].as_f64().expect("utterance audio end");
+    assert!(
+        (0.5..0.51).contains(&through),
+        "valid resampled audio ended at {through}"
+    );
     let message = error["message"].as_str().unwrap_or_default();
     assert!(
         message.contains("incomplete PCM frame") || message.contains("trailing byte"),

@@ -3712,6 +3712,8 @@ pub fn run_listen_session(
     let mut raw = vec![0f32; 48_000];
     let mut resampled: Vec<f32> = Vec::new();
     let mut source_ended = false;
+    let mut source_error = None;
+    let mut received_capture_frames = false;
     let mut cancelled = false;
     // `--max-seconds` bounds the listening itself: it starts when capture
     // reading begins, not at process start, so a slow model load (e.g. the
@@ -3756,7 +3758,9 @@ pub fn run_listen_session(
 
     macro_rules! submit_confirm {
         ($through_sec:expr) => {{
-            if let Some(lane) = confirm_lane.as_ref() {
+            if source_error.is_none()
+                && let Some(lane) = confirm_lane.as_ref()
+            {
                 match ConfirmJob::from_buffer(
                     &buffer,
                     utterance_id,
@@ -3841,7 +3845,7 @@ pub fn run_listen_session(
             let phase = $phase;
             // Unpaced replay is an accuracy/evaluation path: host speed must
             // not decide which words make it into a clean replay transcript.
-            let budget_ms = (!config.source.is_unpaced_replay() || cancelled || config.max_seconds > 0.0)
+            let budget_ms = (!config.source.is_unpaced_replay() || cancelled || source_error.is_some() || config.max_seconds > 0.0)
                 .then(|| endpoint_flush_budget_ms(&step_latencies_ms));
             let started = std::time::Instant::now();
             let stop_check = || {
@@ -3880,6 +3884,13 @@ pub fn run_listen_session(
                 Err(FwError::Cancelled(_)) if !cancelled => {
                     cancelled = true;
                     continue $session;
+                }
+                Err(error) if source_error.is_some() => {
+                    emit_seq!(robot::listen_warning_value(
+                        &run_id, seq, &now_ts(), "endpoint_flush_failed",
+                        serde_json::json!({"utterance_id": utterance_id, "detail": error.to_string()}),
+                    ));
+                    (from, PolicyDecision::default())
                 }
                 Err(error) => return Err(error),
             }
@@ -3976,16 +3987,27 @@ pub fn run_listen_session(
 
         // -- pull audio up to the next step deadline ----------------------
         let wait = step_schedule.capture_wait(step_time(&buffer), buffer.end_sample());
-        let read = capture.read(&mut raw, wait)?;
-        if read.ended {
-            source_ended = true;
-        }
-        stats.capture_overruns = read.overrun_frames_dropped;
-        let fresh: &[f32] = &raw[..read.frames * usize::from(capture.channels())];
+        let frames = match capture.read(&mut raw, wait) {
+            Ok(read) => {
+                source_ended = read.ended;
+                stats.capture_overruns = read.overrun_frames_dropped;
+                received_capture_frames |= read.frames > 0;
+                read.frames
+            }
+            Err(error) => {
+                // The source drained its valid frames before reporting the
+                // failure. Finish the resampler and the pending utterance
+                // over exactly that audio, then return the original error.
+                source_error = Some(error);
+                source_ended = true;
+                0
+            }
+        };
+        let fresh: &[f32] = &raw[..frames * usize::from(capture.channels())];
         let fresh_16k: &[f32] = if let Some(rs) = resampler.as_mut() {
             resampled.clear();
             rs.process(fresh, &mut resampled)?;
-            if source_ended {
+            if source_ended && received_capture_frames {
                 rs.flush(&mut resampled);
             }
             &resampled
@@ -4343,6 +4365,13 @@ pub fn run_listen_session(
             ));
             last_stats_emit = std::time::Instant::now();
         }
+    }
+
+    if let Some(error) = source_error {
+        if let Err(stop_error) = capture.stop() {
+            tracing::warn!(%stop_error, "capture cleanup after input failure");
+        }
+        return Err(error);
     }
 
     // Terminal: confirm-lane drain (bd-rt-confirm-lane-3okr) — a bounded

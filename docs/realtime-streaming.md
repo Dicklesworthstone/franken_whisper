@@ -162,6 +162,13 @@ The live contract splits the stream instead:
 Consumers key durable actions on deltas + `utterance_end` and treat partials
 as ephemeral.
 
+If the microphone disconnects, a capture subprocess fails, or stdin ends
+inside a PCM frame, the session drains complete buffered frames, flushes the
+resampler, and makes a bounded attempt to finish any open utterance. Its
+`utterance_end` carries the text recovered up to that point. The terminal
+`run_error` reports the original capture failure. A failure during that last
+decode emits `endpoint_flush_failed` and preserves earlier committed words.
+
 An incomplete native decode is not an authoritative prefix. If the engine
 reports a dropped window, every surviving word from that step stays mutable,
 the audio origin does not advance, and LocalAgreement discards its comparison
