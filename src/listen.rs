@@ -1478,6 +1478,48 @@ impl ListenDecodePhase {
     }
 }
 
+/// Use recent step costs so a long-running session adapts to its current
+/// model and load. The median is robust to one anomalously slow step.
+fn endpoint_flush_budget_ms(step_latencies_ms: &[f64]) -> u64 {
+    let recent = &step_latencies_ms[step_latencies_ms.len().saturating_sub(31)..];
+    let mut samples = [0.0; 31];
+    let samples = &mut samples[..recent.len()];
+    samples.copy_from_slice(recent);
+    samples.sort_unstable_by(f64::total_cmp);
+    let twice_median = match samples.len() {
+        0 => 0.0,
+        n if n.is_multiple_of(2) => samples[n / 2 - 1] + samples[n / 2],
+        n => 2.0 * samples[n / 2],
+    };
+    (twice_median.ceil() as u64).max(1_000)
+}
+
+/// A deadline stops expensive inference at its next native checkpoint. A
+/// completed result is still usable even if the last kernel ran long.
+fn decode_endpoint_with_budget<T>(
+    budget_ms: Option<u64>,
+    elapsed: impl Fn() -> std::time::Duration + Sync,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    decode: impl FnOnce(&(dyn Fn() -> FwResult<()> + Sync)) -> FwResult<T>,
+) -> FwResult<Option<T>> {
+    let check = || {
+        checkpoint()?;
+        if let Some(ms) = budget_ms
+            && elapsed() >= std::time::Duration::from_millis(ms)
+        {
+            return Err(FwError::StageTimeout {
+                stage: "listen.endpoint".to_owned(),
+                budget_ms: ms,
+            });
+        }
+        Ok(())
+    };
+    match decode(&check) {
+        Err(FwError::StageTimeout { stage, .. }) if stage == "listen.endpoint" => Ok(None),
+        other => other.map(Some),
+    }
+}
+
 /// Keep a decode's effective audio origin beside its output. A requested
 /// origin can have been evicted by the rolling-buffer cap; using the old
 /// origin would shift every subsequent delta backwards and overstate the
@@ -3742,26 +3784,72 @@ pub fn run_listen_session(
         n_threads: fast_lane_threads,
         ..DecodeParams::default()
     };
-    let noop_checkpoint = || -> FwResult<()> { Ok(()) };
     let mut decode_utterance = |buffer: &SessionBuffer,
                                 from_sec: f64,
                                 through_sec: f64,
                                 pinned_language: &Option<String>,
-                                phase: ListenDecodePhase|
+                                phase: ListenDecodePhase,
+                                check: &(dyn Fn() -> FwResult<()> + Sync)|
      -> FwResult<DecodedListenWindow> {
         fast_params.language.clone_from(pinned_language);
         fast_params.initial_prompt = buffer.prompt();
         phase.configure_alignment(&mut fast_params, record_token_attn, word_timestamps);
         decode_listen_window(buffer, from_sec, through_sec, |samples| {
-            if phase == ListenDecodePhase::SessionEnd {
-                // Ctrl-C may already have fired. Finish this bounded decode
-                // to deliver the final words of the open utterance.
-                model.transcribe(samples, &fast_params, &noop_checkpoint)
-            } else {
-                model.transcribe(samples, &fast_params, &checkpoint)
-            }
+            model.transcribe(samples, &fast_params, check)
         })
     };
+    // All three close paths share the same deadline, loss report, and
+    // language/finalization policy. The caller always emits utterance_end.
+    macro_rules! finalize_tail {
+        ($through:expr, $phase:expr, $session:lifetime) => {{
+            let from = utterance_t0 + utterance_committed_through;
+            let phase = $phase;
+            // Unpaced replay is an accuracy/evaluation path: host speed must
+            // not decide which words make it into a clean replay transcript.
+            let budget_ms = (!config.source.is_unpaced_replay() || cancelled || config.max_seconds > 0.0)
+                .then(|| endpoint_flush_budget_ms(&step_latencies_ms));
+            let started = std::time::Instant::now();
+            let stop_check = || {
+                // Once interrupted, give the open utterance one bounded
+                // attempt. A fresh interrupt during an ordinary decode is
+                // still observed immediately by the existing session loop.
+                if phase == ListenDecodePhase::SessionEnd && cancelled {
+                    Ok(())
+                } else {
+                    checkpoint()
+                }
+            };
+            let result = decode_endpoint_with_budget(budget_ms, || started.elapsed(), &stop_check, |check| {
+                decode_utterance(&buffer, from, $through, &pinned_language, phase, check)
+            });
+            match result {
+                Ok(Some(decoded)) => {
+                    report_decode_gaps!(&decoded, true);
+                    if pinned_language.is_none() {
+                        pinned_language.clone_from(&decoded.output.language);
+                    }
+                    (decoded.start_sec, policy.finalize(&decoded.output, decoded.duration_sec()))
+                }
+                Ok(None) => {
+                    emit_seq!(robot::listen_warning_value(
+                        &run_id, seq, &now_ts(), "endpoint_flush_timeout",
+                        serde_json::json!({
+                            "utterance_id": utterance_id, "budget_ms": budget_ms,
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "t0_sec": from.max(buffer.session_offset_sec()), "t1_sec": $through,
+                            "detail": "Final decode exceeded its budget; retained previously committed words.",
+                        }),
+                    ));
+                    (from, PolicyDecision::default())
+                }
+                Err(FwError::Cancelled(_)) if !cancelled => {
+                    cancelled = true;
+                    continue $session;
+                }
+                Err(error) => return Err(error),
+            }
+        }};
+    }
     'session: loop {
         // -- collect finished confirm-lane verdicts (non-blocking) --------
         // bd-rt-adaptive-contract-yw68: the holdback controller scores the
@@ -3811,26 +3899,15 @@ pub fn run_listen_session(
         if cancelled || out_of_time || source_ended {
             // Final flush when speech is open.
             if in_speech {
-                let slice_from = utterance_t0 + utterance_committed_through;
                 let t1 = buffer.session_duration_sec();
-                let decoded = decode_utterance(
-                    &buffer,
-                    slice_from,
-                    t1,
-                    &pinned_language,
-                    ListenDecodePhase::SessionEnd,
-                )?;
-                report_decode_gaps!(&decoded, true);
-                if pinned_language.is_none() {
-                    pinned_language.clone_from(&decoded.output.language);
-                }
-                let decision = policy.finalize(&decoded.output, decoded.duration_sec());
+                let (delta_start, decision) =
+                    finalize_tail!(t1, ListenDecodePhase::SessionEnd, 'session);
                 if !decision.commit_text.is_empty() {
                     let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
                     delta_count += 1;
                     stats.deltas += 1;
                     if let Some(sink) = persist_sink.as_mut() {
-                        sink.record_delta(decoded.start_sec, t1, delta_text);
+                        sink.record_delta(delta_start, t1, delta_text);
                     }
                     emit_seq!(robot::transcript_delta_value(
                         &run_id,
@@ -3838,7 +3915,7 @@ pub fn run_listen_session(
                         &now_ts(),
                         utterance_id,
                         delta_text,
-                        decoded.start_sec,
+                        delta_start,
                         t1,
                         decision.commit_tokens,
                         decision.commit_confidence,
@@ -3941,25 +4018,8 @@ pub fn run_listen_session(
                             // frame. A recent length split can already own that frame.
                             let t_sec = t_sec.max(utterance_t0);
                             let flush_started = std::time::Instant::now();
-                            let slice_from = utterance_t0 + utterance_committed_through;
-                            let decoded = match decode_utterance(
-                                &buffer,
-                                slice_from,
-                                t_sec,
-                                &pinned_language,
-                                ListenDecodePhase::Endpoint,
-                            ) {
-                                Err(FwError::Cancelled(_)) => {
-                                    cancelled = true;
-                                    continue 'session;
-                                }
-                                other => other?,
-                            };
-                            report_decode_gaps!(&decoded, true);
-                            if pinned_language.is_none() {
-                                pinned_language.clone_from(&decoded.output.language);
-                            }
-                            let decision = policy.finalize(&decoded.output, decoded.duration_sec());
+                            let (delta_start, decision) =
+                                finalize_tail!(t_sec, ListenDecodePhase::Endpoint, 'session);
                             if !decision.commit_text.is_empty() {
                                 let delta_text =
                                     append_live_commit(&mut committed_text, &decision.commit_text);
@@ -3970,7 +4030,7 @@ pub fn run_listen_session(
                                         Some(session_started.elapsed().as_secs_f64() * 1000.0);
                                 }
                                 if let Some(sink) = persist_sink.as_mut() {
-                                    sink.record_delta(decoded.start_sec, t_sec, delta_text);
+                                    sink.record_delta(delta_start, t_sec, delta_text);
                                 }
                                 emit_seq!(robot::transcript_delta_value(
                                     &run_id,
@@ -3978,7 +4038,7 @@ pub fn run_listen_session(
                                     &now_ts(),
                                     utterance_id,
                                     delta_text,
-                                    decoded.start_sec,
+                                    delta_start,
                                     t_sec,
                                     decision.commit_tokens,
                                     decision.commit_confidence,
@@ -4029,32 +4089,14 @@ pub fn run_listen_session(
         if in_speech
             && let Some(reason) = buffer.utterance_limit(utterance_t0, config.max_utterance_sec)
         {
-            let slice_from = utterance_t0 + utterance_committed_through;
             let t1 = buffer.session_duration_sec();
-            let decoded = match decode_utterance(
-                &buffer,
-                slice_from,
-                t1,
-                &pinned_language,
-                ListenDecodePhase::Endpoint,
-            ) {
-                Err(FwError::Cancelled(_)) => {
-                    cancelled = true;
-                    continue 'session;
-                }
-                other => other?,
-            };
-            report_decode_gaps!(&decoded, true);
-            if pinned_language.is_none() {
-                pinned_language.clone_from(&decoded.output.language);
-            }
-            let decision = policy.finalize(&decoded.output, decoded.duration_sec());
+            let (delta_start, decision) = finalize_tail!(t1, ListenDecodePhase::Endpoint, 'session);
             if !decision.commit_text.is_empty() {
                 let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
                 delta_count += 1;
                 stats.deltas += 1;
                 if let Some(sink) = persist_sink.as_mut() {
-                    sink.record_delta(decoded.start_sec, t1, delta_text);
+                    sink.record_delta(delta_start, t1, delta_text);
                 }
                 emit_seq!(robot::transcript_delta_value(
                     &run_id,
@@ -4062,7 +4104,7 @@ pub fn run_listen_session(
                     &now_ts(),
                     utterance_id,
                     delta_text,
-                    decoded.start_sec,
+                    delta_start,
                     t1,
                     decision.commit_tokens,
                     decision.commit_confidence,
@@ -4132,6 +4174,7 @@ pub fn run_listen_session(
                 buffer.session_duration_sec(),
                 &pinned_language,
                 ListenDecodePhase::Step,
+                &checkpoint,
             ) {
                 Err(FwError::Cancelled(_)) => {
                     cancelled = true;
@@ -5260,6 +5303,44 @@ mod tests {
             assert!(decision.partial_tail.is_none());
             assert_eq!(decoded.duration_sec(), 0.0);
         }
+    }
+
+    #[test]
+    fn endpoint_flush_budget_tracks_recent_step_costs_with_a_one_second_floor() {
+        assert_eq!(endpoint_flush_budget_ms(&[]), 1_000);
+        assert_eq!(endpoint_flush_budget_ms(&[100.0, 125.0, 12_000.0]), 1_000);
+        assert_eq!(endpoint_flush_budget_ms(&[500.0, 800.0]), 1_300);
+        let mut costs = vec![10_000.0; 32];
+        costs.extend([600.5; 31]);
+        assert_eq!(endpoint_flush_budget_ms(&costs), 1_201);
+    }
+
+    #[test]
+    fn endpoint_timeout_keeps_prior_words_and_does_not_mask_interrupts_or_replay() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        let ticks = AtomicU64::new(999);
+        let elapsed = || Duration::from_millis(ticks.load(Ordering::Relaxed));
+        let tail = decode_endpoint_with_budget(Some(1_000), elapsed, &|| Ok(()), |check| {
+            check()?;
+            ticks.store(1_000, Ordering::Relaxed);
+            check()?;
+            Ok("unfinished tail")
+        })
+        .unwrap();
+        assert_eq!(tail, None);
+        let replay = decode_endpoint_with_budget(None, elapsed, &|| Ok(()), |check| {
+            check()?;
+            Ok("completed tail")
+        })
+        .unwrap();
+        assert_eq!(replay, Some("completed tail"));
+        let cancelled = || Err(FwError::Cancelled("operator".to_owned()));
+        assert!(matches!(
+            decode_endpoint_with_budget(Some(1_000), elapsed, &cancelled, |check| check()),
+            Err(FwError::Cancelled(_))
+        ));
     }
 
     #[test]

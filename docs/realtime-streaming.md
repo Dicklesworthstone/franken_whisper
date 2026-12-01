@@ -200,6 +200,14 @@ retaining the fast transcript. The verdict stream of an unpaced
 replay therefore no longer depends on host speed. The `confirm_drain_timeout`
 detail records which drain ran (`"drain": "bounded" | "until_idle"`).
 
+The fast lane gives the last decode of a live utterance twice the median
+latency of its most recent 31 step decodes, with a one-second minimum.
+When inference reaches a checkpoint after the deadline, the stream emits
+`endpoint_flush_timeout` and closes the utterance with the words committed
+so far. The quality lane can still review the complete buffered utterance.
+Uninterrupted, unpaced file replay uses the full final decode unless a
+wall-time limit was explicitly set with `--max-seconds`.
+
 Capture, persistence, or output errors also shut down the quality queue:
 queued audio is released, an idle worker wakes and exits, and in-flight
 inference receives cancellation at its next checkpoint. If a worker cannot
@@ -345,7 +353,7 @@ never stderr prose. Taxonomy:
 | `forced_trim` | the rolling buffer evicted older audio outside the current utterance | use `dropped_sec` to track how much history the cap removed |
 | `decode_behind` | step decodes lagging real time | reduce encode cost (quiet host, fewer threads competing); larger `--step-ms` |
 | `persist_degraded` | storage sink fell behind or failed a flush retry | check disk/space; `--no-persist` if history is optional |
-| `endpoint_flush_timeout` | endpoint decode overran its budget | see detail payload; usually transient load |
+| `endpoint_flush_timeout` | final fast decode reached its deadline at an inference checkpoint | the utterance closes with its committed words; the warning identifies the unfinished audio interval and budget |
 
 Device discovery is metadata-only (`enumerate_input_devices`): opening a
 stream is what triggers the macOS TCC prompt, so health probes never do it.
