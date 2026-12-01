@@ -40,6 +40,11 @@ struct DictationSnapshot: Codable, Equatable {
     static let empty = DictationSnapshot(
         sessionID: "", state: .idle, text: "", revision: 0,
         message: nil, level: nil, spectrum: nil, expiresAt: nil, updatedAt: 0)
+
+    func canEndSession(at time: TimeInterval) -> Bool {
+        guard !sessionID.isEmpty, let expiresAt, time < expiresAt else { return false }
+        return state == .armed || state == .listening || state == .finishing
+    }
 }
 
 /// One superseded transaction from this containing-app launch. It can be
@@ -121,6 +126,13 @@ struct DictationCommand: Codable, Equatable {
     var id: String
     var action: Action
     var createdAt: TimeInterval
+    /// Older extensions do not send a target. New commands belong to the
+    /// transaction visible when the user tapped the keyboard.
+    var targetSessionID: String?
+
+    func applies(to sessionID: String) -> Bool {
+        !sessionID.isEmpty && (targetSessionID == nil || targetSessionID == sessionID)
+    }
 }
 
 enum DictationBridge {
@@ -183,13 +195,14 @@ enum DictationBridge {
         return try? JSONDecoder().decode(DictationCommand.self, from: data)
     }
 
-    static func writeCommand(_ action: DictationCommand.Action) {
-        guard let defaults = UserDefaults(suiteName: appGroup),
+    static func writeCommand(_ action: DictationCommand.Action, for sessionID: String) {
+        guard !sessionID.isEmpty, let defaults = UserDefaults(suiteName: appGroup),
               let data = try? JSONEncoder().encode(
                   DictationCommand(
                       id: UUID().uuidString,
                       action: action,
-                      createdAt: Date().timeIntervalSince1970))
+                      createdAt: Date().timeIntervalSince1970,
+                      targetSessionID: sessionID))
         else { return }
         defaults.set(data, forKey: commandKey)
         defaults.synchronize()

@@ -1203,7 +1203,8 @@ final class LabModel {
                     try? await Task.sleep(for: .milliseconds(100))
                     guard !Task.isCancelled else { break }
                     if let command = DictationBridge.readCommand(),
-                       command.id != self.lastHandledDictationCommandID
+                       command.id != self.lastHandledDictationCommandID,
+                       command.applies(to: self.liveSessionID)
                     {
                         self.lastHandledDictationCommandID = command.id
                         switch command.action {
@@ -1228,12 +1229,7 @@ final class LabModel {
                         self.consumeLiveSamples(fresh)
                     }
                     if let expires = self.liveSessionExpiresAt, Date() >= expires {
-                        self.liveEndSessionRequested = true
-                        if self.liveDictationState == .listening {
-                            self.stopLiveDictation()
-                        } else if self.liveDecodeTask == nil, self.liveQueue.isEmpty {
-                            self.finishLiveService()
-                        }
+                        self.endLiveDictationSession()
                     }
                 }
             }
@@ -1328,9 +1324,15 @@ final class LabModel {
     }
 
     func endLiveDictationSession() {
+        guard liveSessionExpiresAt != nil, recorder.isRecording else { return }
+        let tail = recorder.stop()
+        liveSessionExpiresAt = nil
         liveEndSessionRequested = true
         if liveDictationState == .listening {
-            stopLiveDictation()
+            finishLiveUtterance(tail: tail)
+        } else if liveDictationState == .finishing {
+            publishLiveSnapshot(state: .finishing, message: nil)
+            finishLiveDictationIfReady()
         } else if liveDecodeTask == nil, liveQueue.isEmpty {
             finishLiveService()
         }

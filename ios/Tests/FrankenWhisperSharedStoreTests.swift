@@ -2,6 +2,35 @@ import XCTest
 import UIKit
 
 final class FrankenWhisperSharedStoreTests: XCTestCase {
+    func testKeyboardCanEndAnActiveMicrophoneWithoutAnyDictatedText() {
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "first"
+        snapshot.expiresAt = 20
+        for state in [DictationSnapshot.State.armed, .listening, .finishing] {
+            snapshot.state = state
+            XCTAssertTrue(snapshot.canEndSession(at: 19))
+            XCTAssertFalse(snapshot.canEndSession(at: 20))
+        }
+        snapshot.state = .idle
+        XCTAssertFalse(snapshot.canEndSession(at: 19))
+        snapshot.state = .failed
+        XCTAssertFalse(snapshot.canEndSession(at: 19))
+        snapshot.state = .finishing
+        snapshot.expiresAt = nil
+        XCTAssertFalse(snapshot.canEndSession(at: 19))
+    }
+
+    func testDelayedKeyboardCommandCannotControlTheNextTransaction() throws {
+        let command = DictationCommand(id: "id", action: .endSession, createdAt: 1, targetSessionID: "first")
+        let decoded = try JSONDecoder().decode(DictationCommand.self, from: JSONEncoder().encode(command))
+        XCTAssertTrue(decoded.applies(to: "first"))
+        XCTAssertFalse(decoded.applies(to: "next"))
+        let old = Data(#"{"id":"old","action":"stop","createdAt":1}"#.utf8)
+        let legacy = try JSONDecoder().decode(DictationCommand.self, from: old)
+        XCTAssertTrue(legacy.applies(to: "first"))
+        XCTAssertFalse(legacy.applies(to: ""))
+    }
+
     func testRecoveryRollsOverWithoutReplayingPriorDictationIntoTheNewField() throws {
         let suite = "frankenwhisper.dictation.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

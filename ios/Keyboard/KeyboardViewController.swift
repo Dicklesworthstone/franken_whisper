@@ -111,6 +111,7 @@ final class KeyboardViewController: UIInputViewController {
     private var lastRecoveryMenu: RecoveryMenuState?
     private struct RecoveryMenuState: Equatable {
         let sessionID: String
+        let canEndSession: Bool
         let revision: Int
         let receipt: DictationDelivery?
         let previousSessionID: String?
@@ -200,7 +201,7 @@ final class KeyboardViewController: UIInputViewController {
         ])
 
         recoveryButton.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
-        recoveryButton.accessibilityLabel = "Recover dictation"
+        recoveryButton.accessibilityLabel = "Dictation options"
         recoveryButton.tintColor = accentColor
         recoveryButton.showsMenuAsPrimaryAction = true
         recoveryButton.isHidden = true
@@ -445,20 +446,31 @@ final class KeyboardViewController: UIInputViewController {
 
     private func updateRecoveryMenu(_ snapshot: DictationSnapshot) {
         let hasRecoverableText = !snapshot.text.isEmpty || snapshot.previousSessionID != nil
-        recoveryButton.isHidden = !hasRecoverableText
-        guard hasRecoverableText else {
+        let canEnd = snapshot.canEndSession(at: Date().timeIntervalSince1970)
+        recoveryButton.isHidden = !hasRecoverableText && !canEnd
+        guard hasRecoverableText || canEnd else {
             lastRecoveryMenu = nil
             recoveryButton.menu = nil
             return
         }
         let receipt = delivery?.sessionID == snapshot.sessionID ? delivery : nil
         let menuState = RecoveryMenuState(
-            sessionID: snapshot.sessionID, revision: snapshot.revision, receipt: receipt,
+            sessionID: snapshot.sessionID, canEndSession: canEnd,
+            revision: snapshot.revision, receipt: receipt,
             previousSessionID: snapshot.previousSessionID,
             storageAvailable: deliveryStorageAvailable, message: snapshot.message)
         guard lastRecoveryMenu != menuState else { return }
         lastRecoveryMenu = menuState
         var actions: [UIAction] = []
+        if canEnd {
+            let session = snapshot.sessionID
+            actions.append(UIAction(title: "End microphone session", image: UIImage(systemName: "mic.slash")) { _ in
+                let current = DictationBridge.read()
+                guard current.sessionID == session, current.canEndSession(at: Date().timeIntervalSince1970)
+                else { return }
+                DictationBridge.writeCommand(.endSession, for: session)
+            })
+        }
         if deliveryStorageAvailable, (receipt?.confirmedCharacters ?? 0) < snapshot.text.count {
             let title = receipt?.attempt == nil ? "Insert remaining text here" : "Retry unconfirmed text here"
             actions.append(UIAction(title: title) { [weak self] _ in
@@ -524,11 +536,11 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func toggleDictation() {
         switch latest.state {
         case .armed:
-            DictationBridge.writeCommand(.start)
+            DictationBridge.writeCommand(.start, for: latest.sessionID)
             statusLabel.text = "STARTING…"
             micButton.isEnabled = false
         case .listening:
-            DictationBridge.writeCommand(.stop)
+            DictationBridge.writeCommand(.stop, for: latest.sessionID)
             statusLabel.text = "PROCESSING…"
             micButton.isEnabled = false
         case .finishing:
