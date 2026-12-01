@@ -1572,7 +1572,8 @@ fn select_beam_result(
     } else if finished.iter().all(|(result, _)| result.4 == 0) {
         finished.extend(active.filter(|(result, _)| result.4 > 0));
     }
-    finished.into_iter()
+    finished
+        .into_iter()
         .max_by(|a, b| {
             (a.0.4 > 0).cmp(&(b.0.4 > 0)).then_with(|| {
                 selection_sequence_score(&a.0.1, a.1.as_deref(), a.0.4)
@@ -1721,15 +1722,19 @@ fn beam_decode_window(
                     // Retain an end-covering unclosed transcript only when it
                     // cannot duplicate prior output; see
                     // `should_rescue_unclosed_window`.
-                    if result_len == 0
-                        && params.timestamps
-                        && should_rescue_unclosed_window(
+                    if params.timestamps
+                        && let Some(span) = unclosed_result_span(
+                            &tokens,
+                            result_len,
+                            tk,
                             seek_cs,
-                            covers_audio_end,
+                            seek_end_cs - seek_cs,
+                            cfg.window_cs,
                             has_prior_segments,
                         )
                     {
                         result_len = i + 1;
+                        seek_delta_cs = span;
                     }
                     if !params.timestamps {
                         result_len = i + 1;
@@ -2718,6 +2723,45 @@ fn should_rescue_unclosed_window(
     has_prior_segments: bool,
 ) -> bool {
     covers_audio_end && (seek_cs == 0 || !has_prior_segments)
+}
+
+/// A positive first timestamp opens speech just like 0.00, but the
+/// timestamp tracker has already counted it in `result_len`. On a final
+/// EOT with no subsequent close, it cannot serve as both start and end.
+fn unclosed_result_span(
+    tokens: &[i32],
+    result_len: usize,
+    tk: &Tokenizer,
+    seek_cs: i64,
+    remaining_cs: i64,
+    window_cs: i64,
+    has_prior_segments: bool,
+) -> Option<i64> {
+    if !should_rescue_unclosed_window(
+        seek_cs,
+        window_cs + DELTA_MIN >= remaining_cs,
+        has_prior_segments,
+    ) {
+        return None;
+    }
+    if result_len == 0 {
+        return Some(window_cs);
+    }
+    let [opening, text @ .., last] = tokens else {
+        return None;
+    };
+    if result_len == 1
+        && *opening > tk.timestamp_begin
+        && *last == tk.eot
+        && remaining_cs <= window_cs
+        && ts_offset_cs(Some(*opening), tk.timestamp_begin) < remaining_cs
+        && !text.is_empty()
+        && text.iter().all(|&id| !tk.is_special(id))
+    {
+        Some(remaining_cs)
+    } else {
+        None
+    }
 }
 
 /// TEST-ONLY seam, compiled into this crate's unit-test binary and nowhere
@@ -3909,19 +3953,19 @@ fn transcribe_samples_uncached(
                     let reached_end =
                         has_ts && cfg.reached_window_end(seek_delta_cs, covers_audio_end);
                     if tok == tk.eot || budget_reached || reached_end {
-                        if result_len == 0 && params.timestamps {
-                            // Retain an end-covering unclosed transcript only when
-                            // it cannot duplicate prior emitted output.
-                            if should_rescue_unclosed_window(
+                        if params.timestamps
+                            && let Some(span) = unclosed_result_span(
+                                &decoded,
+                                result_len,
+                                tk,
                                 seek_cs,
-                                covers_audio_end,
+                                seek_end_cs - seek_cs,
+                                cfg.window_cs,
                                 !segments.is_empty(),
-                            ) {
-                                result_len = i + 1;
-                            } else {
-                                // Decoder failed with no timestamps closed.
-                                break;
-                            }
+                            )
+                        {
+                            result_len = i + 1;
+                            seek_delta_cs = span;
                         }
                         if !params.timestamps {
                             result_len = i + 1;
@@ -3966,7 +4010,8 @@ fn transcribe_samples_uncached(
                 (decoded, plogs, has_ts, seek_delta_cs, result_len)
             };
             work.sampled_tokens += decoded.len();
-            if params.timestamps && result_len > 0 && !has_ts {
+            if params.timestamps && result_len > 0
+                && (!has_ts || decoded.get(result_len - 1) == Some(&tk.eot)) {
                 work.unclosed_window_rescue_attempts += 1;
             }
 
@@ -5373,6 +5418,43 @@ mod tests {
     }
 
     #[test]
+    fn final_unclosed_speech_survives_both_zero_and_nonzero_opening_timestamps() {
+        let tk = synth_tokenizer();
+        for (tick, tracked) in [(0, 0), (21, 1)] {
+            let tokens = [tk.timestamp_begin + tick, 2, 3, tk.eot];
+            let span = unclosed_result_span(&tokens, tracked, &tk, 3000, 200, CHUNK_CS, false)
+                .expect("end-covering speech with no previous output");
+            let segments = build_segments(&tk, &tokens, &[-0.2; 4], 3000, span, 3200, true);
+            assert_eq!(segments.len(), 1);
+            assert_eq!(segments[0].text, "hello world");
+            assert_eq!(
+                segments[0].start_sec,
+                Some(f64::from(3000 + 2 * tick) / 100.0)
+            );
+            assert_eq!(segments[0].end_sec, Some(32.0));
+            assert!(
+                unclosed_result_span(&tokens, tracked, &tk, 3000, 200, CHUNK_CS, true).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn opening_timestamp_rescue_requires_real_text_eot_and_full_audio_coverage() {
+        let tk = synth_tokenizer();
+        let open = tk.timestamp_begin + 21;
+        let rescue = |tokens: &[i32], tracked, remaining| {
+            unclosed_result_span(tokens, tracked, &tk, 0, remaining, 200, false)
+        };
+        assert_eq!(rescue(&[open, 2, tk.eot], 1, 200), Some(200));
+        assert_eq!(rescue(&[open, 2, tk.eot], 1, 201), None);
+        assert_eq!(rescue(&[open, 2, tk.eot], 1, 42), None);
+        assert_eq!(rescue(&[open, tk.eot], 1, 200), None);
+        assert_eq!(rescue(&[open, tk.sot, tk.eot], 1, 200), None);
+        assert_eq!(rescue(&[open, 2, 3], 1, 200), None);
+        assert_eq!(rescue(&[open, 2, open + 10, 3, tk.eot], 3, 200), None);
+    }
+
+    #[test]
     fn dtw_alignment_rows_start_at_the_notimestamps_row() {
         // bd-dtw-word-lag-10ov: whisper.cpp's sot_sequence_length counts the
         // tokens BEFORE <|notimestamps|>, so the DTW rows begin at `not` (the
@@ -5780,7 +5862,10 @@ mod tests {
         );
         assert_eq!(baseline.0, vec![2]);
         let selected = select_beam_result(
-            vec![(first, Some(vec![-4.0, 0.0])), (second.clone(), Some(vec![-0.2, -999.0]))],
+            vec![
+                (first, Some(vec![-4.0, 0.0])),
+                (second.clone(), Some(vec![-0.2, -999.0])),
+            ],
             std::iter::empty(),
         );
         assert_eq!(
@@ -6060,17 +6145,32 @@ mod tests {
             [(partial.clone(), None)].into_iter(),
         );
         assert_eq!(winner, partial);
-        assert!(!accepted_result_ends_window(&winner.0, winner.4, begin, eot, true, None));
+        assert!(!accepted_result_ends_window(
+            &winner.0, winner.4, begin, eot, true, None
+        ));
         assert_eq!(winner.3, 100);
         // An actual completed result still has priority over a live branch
         // even when the live branch had better model scores.
         let complete = (vec![begin, 4, begin + 75, eot], vec![-1.0; 4], true, 150, 3);
-        assert!(accepted_result_ends_window(&complete.0, complete.4, begin, eot, true, None));
+        assert!(accepted_result_ends_window(
+            &complete.0,
+            complete.4,
+            begin,
+            eot,
+            true,
+            None
+        ));
         assert_eq!(
-            select_beam_result(vec![(complete.clone(), None)], [(partial, None)].into_iter()),
+            select_beam_result(
+                vec![(complete.clone(), None)],
+                [(partial, None)].into_iter()
+            ),
             complete,
         );
-        assert_eq!(select_beam_result(vec![(failed.clone(), None)], std::iter::empty()), failed);
+        assert_eq!(
+            select_beam_result(vec![(failed.clone(), None)], std::iter::empty()),
+            failed
+        );
     }
 
     #[test]
