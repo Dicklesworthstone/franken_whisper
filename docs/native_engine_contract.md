@@ -332,10 +332,13 @@ request that passes none of them decodes byte-identically to the default
 
 `FW_TEMP_FALLBACK` / `FW_TEMP_BEST_OF` / `FW_BEAM_SIZE` remain the process-wide
 operator hatches (`FW_TEMP_FALLBACK` only applies when the request makes no
-explicit choice). Flags the engine cannot honor — `--word-threshold` and
-`--suppress-regex` — are reported
-as run warnings (`native engine ignored
-unsupported option ...`) instead of being dropped silently. The CLI rejects non-finite thresholds, a negative
+explicit choice). Native `--suppress-regex` uses Rust regex syntax and matches
+the complete byte sequence of each text token, including leading spaces.
+For example, `' ?[0-9]+'` suppresses a token consisting of digits with an
+optional leading space. It operates on individual model tokens, so several
+allowed tokens can still spell the same text. Invalid patterns return a
+request error. Control and timestamp tokens keep their structural roles.
+`--word-threshold` is reported as an unsupported native option. The CLI rejects non-finite thresholds, a negative
 `--temperature`, a `--temperature-increment` outside [0, 1], and `--best-of 0`.
 
 ## 7. Implementation Guidance

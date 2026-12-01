@@ -321,6 +321,9 @@ pub struct DecodeParams {
     /// during decoding for cleaner text. `false` = whisper.cpp default
     /// (byte-identical). Applied by the logit filter (`ProcessLogitsConfig`).
     pub suppress_nst: bool,
+    /// Full-token Rust regular expression applied to text-token bytes before
+    /// sampling. The expression cannot suppress control or timestamp tokens.
+    pub suppress_regex: Option<String>,
     /// Max carried previous-context tokens (whisper `--max-context` /
     /// `n_max_text_ctx`). `None` uses the model policy: normally `n_text_ctx/2`,
     /// while tiny.en segment-timestamp decoding suppresses cross-window carry to
@@ -710,7 +713,8 @@ impl TranscriptionCache {
 
 /// Configuration the logit filter needs that does not change per step.
 #[derive(Clone, Copy)]
-struct FilterConfig {
+struct FilterConfig<'a> {
+    regex_suppressed: &'a [i32],
     /// Maximum seek advance and timestamp span for this encoder pass.
     window_cs: i64,
     /// Suppress the leading blank (`" "`) + `eot` on the first step
@@ -736,7 +740,7 @@ struct FilterConfig {
     max_tokens: Option<usize>,
 }
 
-impl FilterConfig {
+impl FilterConfig<'_> {
     fn for_window(self, mel_frames: usize, real_frames: usize) -> Self {
         // Only a fixed encoder context can cut through real audio. Trimming
         // zero padding alone keeps the historical end-of-window semantics.
@@ -753,6 +757,50 @@ impl FilterConfig {
     }
 }
 
+/// Resolve the regular expression once per decode, before computing audio
+/// features. Anchor its parsed form so alternation has whole-token semantics.
+fn regex_suppressed_tokens(
+    tk: &Tokenizer,
+    params: &DecodeParams,
+    checkpoint: &dyn Fn() -> FwResult<()>,
+) -> FwResult<Vec<i32>> {
+    use regex_syntax::hir::{Hir, Look};
+
+    let Some(pattern) = params.suppress_regex.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let expr = regex_syntax::ParserBuilder::new()
+        .utf8(false)
+        .build()
+        .parse(pattern)
+        .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?;
+    let anchored = Hir::concat(vec![Hir::look(Look::Start), expr, Hir::look(Look::End)]);
+    let regex = regex_automata::meta::Regex::builder()
+        .build_from_hir(&anchored)
+        .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?;
+
+    let mut suppressed = Vec::new();
+    let mut has_text = false;
+    for id in 0..tk.eot.min(tk.vocab_size()) {
+        if id % 256 == 0 {
+            checkpoint()?;
+        }
+        if let Some(bytes) = tk.token_bytes(id) {
+            if regex.is_match(bytes) {
+                suppressed.push(id);
+            } else if !has_text && !bytes.is_empty() && bytes != b" " {
+                has_text = !params.suppress_nst || !tk.non_speech_tokens().contains(&id);
+            }
+        }
+    }
+    if !has_text {
+        return Err(FwError::InvalidRequest(
+            "--suppress-regex leaves no selectable initial text token".into(),
+        ));
+    }
+    Ok(suppressed)
+}
+
 /// Apply whisper's logit-filter suite IN ORDER and return the (mutated) logits
 /// plus the log-softmax `logprobs`. `prev_tokens` is the decoded text so far
 /// (excluding the prompt); `seek_delta_cs` is the running window shift in
@@ -762,7 +810,7 @@ impl FilterConfig {
 /// comments for the matching upstream line ranges.
 fn process_logits(
     tk: &Tokenizer,
-    cfg: &FilterConfig,
+    cfg: &FilterConfig<'_>,
     mut logits: Vec<f32>,
     prev_tokens: &[i32],
     has_ts: bool,
@@ -824,6 +872,10 @@ fn process_logits(
     for (_, lang_id, _) in LANGUAGES {
         // language token for id n is sot+1+n (whisper.cpp whisper_token_lang).
         set(&mut logits, tk.sot + 1 + *lang_id);
+    }
+
+    for &id in cfg.regex_suppressed {
+        set(&mut logits, id);
     }
 
     // suppress non-speech tokens (whisper.cpp 6279-6296), opt-in.
@@ -940,7 +992,7 @@ impl ProcessedLogits {
 #[allow(clippy::too_many_arguments)]
 fn process_logits_with_vocabulary(
     tk: &Tokenizer,
-    cfg: &FilterConfig,
+    cfg: &FilterConfig<'_>,
     logits: Vec<f32>,
     prev_tokens: &[i32],
     has_ts: bool,
@@ -1542,7 +1594,7 @@ fn beam_decode_window(
     st: &DecoderState,
     prefill_logits: Vec<f32>,
     tk: &Tokenizer,
-    cfg: &FilterConfig,
+    cfg: &FilterConfig<'_>,
     params: &DecodeParams,
     vocabulary: Option<&CompiledVocabulary>,
     seek_cs: i64,
@@ -2703,7 +2755,7 @@ fn decode_independent_no_timestamp_window(
     m: &LoadedModel,
     full_mel: &super::Mel,
     params: &DecodeParams,
-    cfg: &FilterConfig,
+    cfg: &FilterConfig<'_>,
     vocabulary: Option<&CompiledVocabulary>,
     language: &str,
     seek_cs: i64,
@@ -2877,7 +2929,7 @@ fn greedy_independent_window_loop(
     st: &mut DecoderState,
     prefill_logits: Vec<f32>,
     tk: &Tokenizer,
-    cfg: &FilterConfig,
+    cfg: &FilterConfig<'_>,
     vocabulary: Option<&CompiledVocabulary>,
     seek_cs: i64,
     seek_end_cs: i64,
@@ -2962,7 +3014,7 @@ fn decode_independent_no_timestamp_windows(
     m: &LoadedModel,
     full_mel: &super::Mel,
     params: &DecodeParams,
-    cfg: &FilterConfig,
+    cfg: &FilterConfig<'_>,
     vocabulary: Option<&CompiledVocabulary>,
     language: &str,
     seek_end_cs: i64,
@@ -3223,6 +3275,7 @@ fn transcribe_samples_uncached(
         ));
     }
     let initial_temperature = params.initial_temperature.value()?;
+    let regex_suppressed = regex_suppressed_tokens(&m.tokenizer, params, checkpoint)?;
 
     let tk = &m.tokenizer;
     let vocabulary = params
@@ -3294,6 +3347,7 @@ fn transcribe_samples_uncached(
         .map(|mt| mt.min(n_max_tokens));
 
     let cfg = FilterConfig {
+        regex_suppressed: &regex_suppressed,
         suppress_blank: true,
         window_cs: CHUNK_CS,
         space_token,
@@ -5262,9 +5316,10 @@ mod tests {
         );
     }
 
-    fn base_cfg(tk: &Tokenizer) -> FilterConfig {
+    fn base_cfg(tk: &Tokenizer) -> FilterConfig<'static> {
         let space = (0..tk.vocab_size()).find(|&id| tk.token_bytes(id) == Some(b" ".as_slice()));
         FilterConfig {
+            regex_suppressed: &[],
             suppress_blank: true,
             space_token: space,
             suppress_nst: false,
@@ -5273,6 +5328,62 @@ mod tests {
             window_cs: CHUNK_CS,
             max_tokens: None,
         }
+    }
+
+    #[test]
+    fn regex_suppression_masks_whole_tokens_before_sampling() {
+        let tk = synth_tokenizer();
+        let params = DecodeParams {
+            suppress_regex: Some("he|hello|world".into()),
+            ..DecodeParams::default()
+        };
+        let blocked = regex_suppressed_tokens(&tk, &params, &|| Ok(())).unwrap();
+        // "hello" matches despite the earlier short alternative. " world"
+        // has a leading space, and this expression cannot match its full bytes.
+        assert_eq!(blocked, [2]);
+        let cfg = FilterConfig {
+            regex_suppressed: &blocked,
+            no_timestamps: true,
+            ..base_cfg(&tk)
+        };
+        let mut raw = zeros(&tk);
+        raw[2] = 100.0;
+        raw[3] = 50.0;
+        let (logits, logprobs) = process_logits(&tk, &cfg, raw, &[2], false, CHUNK_CS, 1);
+        assert_eq!(logits[2], f32::NEG_INFINITY);
+        assert_eq!(argmax(&logits, &logprobs).0, 3);
+        let beam_candidates = top_k_logprob_indices(&logprobs, 5);
+        assert_eq!(beam_candidates.first(), Some(&3));
+        assert!(!beam_candidates.contains(&2));
+        assert_eq!(
+            sample_token_at_temperature(&logits, &logprobs, 0.1, &mut 7).0,
+            3
+        );
+    }
+
+    #[test]
+    fn regex_suppression_rejects_invalid_or_exhausted_vocab_and_polls() {
+        let tk = synth_tokenizer();
+        let params = |pattern: &str| DecodeParams {
+            suppress_regex: Some(pattern.into()),
+            ..DecodeParams::default()
+        };
+        for pattern in ["[", "a)|(?:b", ".*"] {
+            assert!(matches!(
+                regex_suppressed_tokens(&tk, &params(pattern), &|| Ok(())),
+                Err(FwError::InvalidRequest(_))
+            ));
+        }
+        let cancel = || Err(FwError::Cancelled("stop".into()));
+        assert!(matches!(
+            regex_suppressed_tokens(&tk, &params("hello"), &cancel),
+            Err(FwError::Cancelled(_))
+        ));
+        assert!(
+            regex_suppressed_tokens(&tk, &DecodeParams::default(), &cancel)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn zeros(tk: &Tokenizer) -> Vec<f32> {
@@ -6272,6 +6383,7 @@ mod tests {
         // the live loop passes on sampled-token index `mt` (pre-push count).
         let tk = synth_tokenizer();
         let cfg = FilterConfig {
+            regex_suppressed: &[],
             suppress_blank: false,
             space_token: None,
             suppress_nst: false,

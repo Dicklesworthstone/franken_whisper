@@ -1995,7 +1995,7 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub word_threshold: Option<f32>,
 
-    /// Regex pattern to suppress matching tokens (whisper.cpp).
+    /// Suppress matching whole text tokens, including leading spaces (Rust regex on native).
     #[arg(long)]
     pub suppress_regex: Option<String>,
 

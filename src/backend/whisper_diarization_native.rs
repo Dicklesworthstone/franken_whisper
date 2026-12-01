@@ -666,6 +666,8 @@ mod tests {
         // Every native backend implements language-only detection.
         req.backend_params.detect_language_only = true;
         req.backend_params.suppress_regex = Some("[0-9]".to_owned());
+        req.backend_params.word_threshold = Some(0.25);
+        assert_eq!(decode_params(&req).suppress_regex.as_deref(), Some("[0-9]"));
         req.backend_params.timestamp_level = Some(crate::model::TimestampLevel::Word);
         let warnings = warnings_for(&req);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -676,7 +678,8 @@ mod tests {
         );
         assert!(!warnings.iter().any(|w| w.contains("--temperature")));
         assert!(!warnings.iter().any(|w| w.contains("--max-segment-length")));
-        assert!(warnings.iter().any(|w| w.contains("--suppress-regex")));
+        assert!(!warnings.iter().any(|w| w.contains("--suppress-regex")));
+        assert!(warnings.iter().any(|w| w.contains("--word-threshold")));
         assert!(
             warnings
                 .iter()

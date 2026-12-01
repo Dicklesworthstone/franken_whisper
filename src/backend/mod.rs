@@ -1467,6 +1467,7 @@ pub(crate) fn apply_native_decode_controls(
 ) {
     let backend_params = &request.backend_params;
     params.custom_vocab = backend_params.custom_vocab.clone();
+    params.suppress_regex = backend_params.suppress_regex.clone();
     if let Some(decoding) = backend_params.decoding.as_ref() {
         params.initial_temperature = decoding.temperature.unwrap_or_default().into();
         params.best_of = decoding.best_of.map(|n| n as usize);
@@ -1562,9 +1563,6 @@ pub(crate) fn native_ignored_option_warnings(
     let mut ignored = Vec::new();
     if backend_params.word_threshold.is_some() {
         ignored.push("--word-threshold");
-    }
-    if backend_params.suppress_regex.is_some() {
-        ignored.push("--suppress-regex");
     }
     ignored
         .into_iter()

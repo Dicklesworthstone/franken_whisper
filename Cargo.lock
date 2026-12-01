@@ -1334,6 +1334,8 @@ dependencies = [
  "libc",
  "process-wrap",
  "rayon",
+ "regex-automata",
+ "regex-syntax",
  "ringbuf",
  "rustix",
  "serde",

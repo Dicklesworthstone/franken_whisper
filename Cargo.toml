@@ -87,6 +87,8 @@ symphonia = { version = "0.5.5", features = ["mp3", "aac", "isomp4", "ogg", "fla
 # serialize the per-token mid GEMVs (bd-6qih, L11). Already in the tree via
 # ft-kernel-cpu; pinned to the same minor.
 rayon = "1.10"
+regex-automata = "0.4"
+regex-syntax = "0.8"
 
 # Continuous microphone capture for the real-time listen driver
 # (bd-rt-capture-trait-lckq). cpal is the Rust ecosystem standard for input
