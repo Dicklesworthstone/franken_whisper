@@ -87,11 +87,16 @@ struct StageInfo: Decodable {
     var denoised: Bool
 }
 
+enum LiveCommitGrain: String, Encodable {
+    case segment, word
+}
+
 struct LiveDecodeOptions: Encodable {
     var language: String?
     var initialPrompt: String?
     var endOfUtterance: Bool
     var alignattHoldbackMs: UInt64 = 200
+    var alignattGrain: LiveCommitGrain = .segment
     var nThreads: Int = 4
 
     var json: String {

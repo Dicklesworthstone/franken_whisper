@@ -79,7 +79,9 @@ Model-free regressions cover exact append-only reconstruction, BPE/UTF-8
 boundaries, missing/unsafe taps, and window offsets. Model-backed WER, silence
 hallucination, and end-to-end latency qualification remain required before any
 default change. The library exposes `AlignAttPolicy::with_grain` and the shared
-`live_policy::alignatt_word_step`; Apple Live keeps its segment default.
+`live_policy::AlignAttGrain::step`. Apple Live offers the same choice in the
+Live Dictation panel. The C ABI accepts `"alignatt_grain":"word"` in
+`fw_live_decode_pcm` options. Both default to segment commits.
 
 LocalAgreement-2 (`--policy local-agreement`, arXiv 2307.14743, ~3.3 s average
 lag, double decode) ships as model-agnostic insurance and A/B baseline — never

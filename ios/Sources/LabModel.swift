@@ -269,6 +269,11 @@ final class LabModel {
     /// source-language transcription for predictable latency and insertion.
     var translateToEnglish = false
     var language = "auto"
+    var liveCommitGrain = LiveCommitGrain(
+        rawValue: UserDefaults.standard.string(forKey: "fw.live-commit-grain") ?? ""
+    ) ?? .segment {
+        didSet { UserDefaults.standard.set(liveCommitGrain.rawValue, forKey: "fw.live-commit-grain") }
+    }
     var decodeMode = DecodeMode(
         rawValue: UserDefaults.standard.string(forKey: "fw.decode-mode") ?? ""
     ) ?? .fast {
@@ -1371,7 +1376,8 @@ final class LabModel {
         let options = LiveDecodeOptions(
             language: language,
             initialPrompt: prompt.isEmpty ? nil : prompt,
-            endOfUtterance: false)
+            endOfUtterance: false,
+            alignattGrain: liveCommitGrain)
         let inferenceEngine = Self.usesFastLiveModel ? liveEngine : engine
 
         liveDecodeTask = Task { [inferenceEngine] in

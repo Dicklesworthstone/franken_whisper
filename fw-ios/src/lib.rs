@@ -1012,6 +1012,7 @@ struct LiveDecodeOptions {
     initial_prompt: Option<String>,
     end_of_utterance: bool,
     alignatt_holdback_ms: u64,
+    alignatt_grain: crate::live_policy::AlignAttGrain,
     n_threads: usize,
 }
 
@@ -1027,6 +1028,7 @@ impl Default for LiveDecodeOptions {
             initial_prompt: None,
             end_of_utterance: false,
             alignatt_holdback_ms: 200,
+            alignatt_grain: crate::live_policy::AlignAttGrain::Segment,
             n_threads: 4,
         }
     }
@@ -1053,6 +1055,8 @@ fn run_live_decode(
             "alignatt_holdback_ms must be at most {MAX_LIVE_HOLDBACK_MS} milliseconds"
         )));
     }
+    let align_words =
+        !opts.end_of_utterance && opts.alignatt_grain == crate::live_policy::AlignAttGrain::Word;
     let params = DecodeParams {
         language: opts
             .language
@@ -1072,6 +1076,8 @@ fn run_live_decode(
         suppress_nst: true,
         bypass_transcript_cache: true,
         record_token_attn: !opts.end_of_utterance,
+        record_token_attn_text: align_words,
+        word_timestamps: align_words,
         ..DecodeParams::default()
     };
     let out = decode::transcribe_samples(&engine.model, samples, &params, &checkpoint)?;
@@ -1079,7 +1085,8 @@ fn run_live_decode(
         crate::live_policy::finalize(&out)
     } else {
         let frames = ((opts.alignatt_holdback_ms / 20).max(1)) as u32;
-        crate::live_policy::alignatt_step(&out, samples.len() as f64 / 16_000.0, frames)
+        opts.alignatt_grain
+            .step(&out, samples.len() as f64 / 16_000.0, frames)
     };
     Ok(serde_json::json!({
         "language": out.language,

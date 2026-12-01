@@ -552,6 +552,18 @@ struct LabView: View {
                 .font(.system(size: Lab.typeSize(12), design: .monospaced))
                 .foregroundStyle(Lab.textSecondary)
 
+                Picker("Commit dictation by", selection: $model.liveCommitGrain) {
+                    Text("Segment").tag(LiveCommitGrain.segment)
+                    Text("Word").tag(LiveCommitGrain.word)
+                }
+                .pickerStyle(.segmented)
+                .disabled(model.isLiveDictationActive)
+                if model.liveCommitGrain == .word {
+                    Text("Word alignment can insert stable words before a segment ends. It uses extra processing during dictation.")
+                        .font(.footnote)
+                        .foregroundStyle(Lab.textSecondary)
+                }
+
                 switch model.liveDictationState {
                 case .idle:
                     Button("Enable 1-hour keyboard session") { model.startLiveDictation() }

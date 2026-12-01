@@ -2,6 +2,18 @@ import FwCore
 import XCTest
 
 final class LiveUtteranceDetectorTests: XCTestCase {
+    func testLiveCommitGrainEncodesForTheRustABI() throws {
+        var options = LiveDecodeOptions(language: "en", endOfUtterance: false)
+        func grain() throws -> String? {
+            let object = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(options.json.utf8)) as? [String: Any])
+            return object["alignatt_grain"] as? String
+        }
+        XCTAssertEqual(try grain(), "segment")
+        options.alignattGrain = .word
+        XCTAssertEqual(try grain(), "word")
+    }
+
     private let frame = 320
 
     func testSilenceDoesNotProduceAnUtterance() {

@@ -146,7 +146,8 @@ remains in the app's existing handoff until you clear it or start a new one.
   decodes use the core's dynamic encoder context, attention tap, and the exact
   AlignAtt policy shared with `fw robot listen`, keeping mutable preview text
   separate from append-only committed text. Endpoint decodes restore full
-  context before committing the remainder.
+  context before committing the remainder. In Live Dictation, select **Word**
+  to align individual words during previews. **Segment** is the default.
 - **Speaker names, like the website**: an optional pre-run names field feeds
   Whisper's decoding prompt (so names come out spelled right) and then labels
   the detected `SPEAKER_NN` lanes in order of first appearance; after a run,

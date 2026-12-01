@@ -182,7 +182,7 @@ int32_t fw_run_prepared(FwEngine *engine,
  *
  * options_json (NULL or "" = defaults; unknown keys rejected):
  *   {"language":null,"initial_prompt":null,"end_of_utterance":false,
- *    "alignatt_holdback_ms":200,"n_threads":4}
+ *    "alignatt_holdback_ms":200,"alignatt_grain":"segment","n_threads":4}
  *
  * Mid-utterance calls use dynamic AudioCtx and the real attention tap. The
  * result separates append-only `commit_text` from mutable `partial_tail` and
@@ -190,6 +190,10 @@ int32_t fw_run_prepared(FwEngine *engine,
  * full encoder context and commit the complete remaining transcript. Result:
  *   {language, commit_text, commit_through_sec, partial_tail, commit_tokens,
  *    commit_confidence, holdback, end_of_utterance}
+ *
+ * `alignatt_grain` accepts "segment" (default) or "word". Word mode runs DTW
+ * during previews so stable words can commit before their segment ends.
+ * Both modes finalize the complete remainder at the endpoint.
  *
  * `alignatt_holdback_ms` is bounded to 0..300000 and 0 retains a one-frame
  * safety floor, matching the core live driver.
