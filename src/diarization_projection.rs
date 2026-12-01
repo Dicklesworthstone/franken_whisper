@@ -15,6 +15,10 @@ use crate::error::{FwError, FwResult};
 use crate::model::{DiarizationTurn, TranscriptionSegment};
 use crate::native_engine::dtw::WordTiming;
 
+#[path = "diarization_projection/speaker_runs.rs"]
+mod speaker_runs;
+pub use speaker_runs::build_word_timed_speaker_runs;
+
 /// The canonical projection timestamp epsilon (seconds). Mirrors
 /// `crate::conformance::CANONICAL_PROJECTION_EPSILON_SEC`; the parent crate
 /// asserts the two stay equal (`projection_epsilon_matches_conformance`), and

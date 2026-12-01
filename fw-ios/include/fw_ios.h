@@ -157,6 +157,11 @@ int32_t fw_stage_pcm(FwEngine *engine,
  *     "diarization_error": "…" | null
  *   }
  *
+ * Speaker runs can split a decoder segment at an aligned word boundary.
+ * The words array and mixed/overlap indices refer to the original segments.
+ * Diarization may compute DTW internally with supported model families;
+ * only an explicit word_timestamps request includes the words array.
+ *
  * Diarization degrades, transcription does not: requesting diarize without a
  * loaded diarizer fails fast (code 4) BEFORE the decode starts, but a
  * diarize-stage failure AFTER a successful decode (e.g. audio beyond

@@ -1185,7 +1185,13 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
             .n_threads
             .unwrap_or_else(crate::native_engine::default_threads),
         translate: opts.translate,
-        word_timestamps: opts.word_timestamps,
+        // A 32-layer large checkpoint needs a trusted model name to select
+        // its DTW heads. Use the browser's family guard for implicit DTW.
+        word_timestamps: opts.word_timestamps
+            || (opts.diarize
+                && opts.timestamps.unwrap_or(true)
+                && !(engine.model.hparams.n_text_layer == 32
+                    && engine.model.hparams.n_text_state == 1_280)),
         beam_size: opts.beam_size,
         initial_prompt: opts.initial_prompt.clone().filter(|p| !p.trim().is_empty()),
         language: opts
@@ -1236,25 +1242,28 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
                     &diarization,
                     &checkpoint,
                 )?;
-            // Projection runs at segment granularity (`word_aligned = false`),
-            // matching the browser lane; word timestamps, when requested, ride
-            // alongside in `words` without changing speaker attribution.
+            // Keep segment-level evidence indexed by the original decoder
+            // segments. The display and export runs may split at timed words.
             let projection = crate::diarization_projection::project_diarization_onto_segments(
                 &segments,
                 &mapped_turns,
                 false,
             )?;
-            Ok((mapped_turns, projection))
+            let runs = crate::diarization_projection::build_word_timed_speaker_runs(
+                &projection.segments,
+                word_timings.as_deref(),
+                &mapped_turns,
+                checkpoint,
+            )?;
+            Ok((mapped_turns, projection, runs))
         };
         match attempt() {
-            Ok((mapped_turns, projection)) => {
+            Ok((mapped_turns, projection, runs)) => {
                 segments = projection.segments;
                 mixed_indices = projection.mixed_speaker_segment_indices;
                 overlap_indices = projection.overlap_suspected_segment_indices;
                 turns = mapped_turns;
-                speaker_segments = crate::diarization_projection::build_speaker_attributed_segments(
-                    &segments, &turns,
-                );
+                speaker_segments = runs;
             }
             // A host cancel must still abort the whole call.
             Err(err @ FwError::Cancelled(_)) => return Err(err),
@@ -1262,6 +1271,9 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
         }
     }
 
+    if !opts.word_timestamps {
+        word_timings = None;
+    }
     // Add the trimmed leading-silence offset back to every emitted time, so
     // output timestamps stay truthful to the ORIGINAL audio.
     if offset_sec > 0.0 {
