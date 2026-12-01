@@ -156,10 +156,17 @@ mod tests {
             word("乙", 0.6, 1.0),
             word("丙", 1.0, 1.9),
         ]];
-        let runs = build_word_timed_speaker_runs(&parents, Some(&timings), &turns, || Ok(())).unwrap();
+        let runs =
+            build_word_timed_speaker_runs(&parents, Some(&timings), &turns, || Ok(())).unwrap();
         assert_eq!(runs.len(), 2);
-        assert_eq!((&*runs[0].text, runs[0].speaker.as_deref()), ("甲乙", Some("A")));
-        assert_eq!((&*runs[1].text, runs[1].speaker.as_deref()), ("丙", Some("B")));
+        assert_eq!(
+            (&*runs[0].text, runs[0].speaker.as_deref()),
+            ("甲乙", Some("A"))
+        );
+        assert_eq!(
+            (&*runs[1].text, runs[1].speaker.as_deref()),
+            ("丙", Some("B"))
+        );
         assert_eq!((runs[0].start_sec, runs[0].end_sec), (Some(0.0), Some(1.0)));
         assert_eq!((runs[1].start_sec, runs[1].end_sec), (Some(1.0), Some(2.0)));
         assert_eq!(runs[0].segment_count, 1);
@@ -179,7 +186,8 @@ mod tests {
                 word("last", 1.0, 1.9),
             ],
         ] {
-            let runs = build_word_timed_speaker_runs(&parents, Some(&[words]), &turns, || Ok(())).unwrap();
+            let runs =
+                build_word_timed_speaker_runs(&parents, Some(&[words]), &turns, || Ok(())).unwrap();
             assert_eq!(runs, coarse);
         }
     }

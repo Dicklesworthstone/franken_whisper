@@ -928,7 +928,11 @@ pub unsafe extern "C" fn fw_stage_audio_file(
             if let Err(err) = checkpoint() {
                 return fail("fw_stage_audio_file", &err);
             }
-            let samples = match crate::audio_decode::decode_to_16k_mono(bytes.to_vec(), ext) {
+            let samples = match crate::audio_decode::decode_to_16k_mono_with_checkpoint(
+                bytes.to_vec(),
+                ext,
+                checkpoint,
+            ) {
                 Ok(samples) => samples,
                 Err(err) => return fail("fw_stage_audio_file(decode)", &err),
             };

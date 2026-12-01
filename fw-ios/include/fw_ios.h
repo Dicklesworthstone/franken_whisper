@@ -110,8 +110,9 @@ int32_t fw_engine_has_denoiser(const FwEngine *engine);
  * long stage starts. Denoise runs only when requested AND a denoiser is
  * loaded. Leading silence is trimmed before the model hears anything; every
  * emitted timestamp gets the offset added back. Staged PCM is consumed by
- * the next fw_run_prepared. Cancellation is checked before and after each
- * denoising chunk. A cancelled stage returns 6 without replacing staged PCM. */
+ * the next fw_run_prepared. Cancellation is checked between file packets
+ * and before and after each denoising chunk. A cancelled stage returns 6
+ * without replacing staged PCM. */
 
 /* Decode an audio file held in memory (mp3/m4a/aac/wav; `ext` is a lowercase
  * extension hint, "" lets the demuxer probe) to 16 kHz mono and stage it.

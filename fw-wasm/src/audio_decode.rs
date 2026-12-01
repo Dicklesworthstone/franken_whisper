@@ -21,7 +21,7 @@
 
 // Also mounted by fw-ios (the phone app's FFI crate), which needs the same
 // streaming bytes→PCM decode for imported audio files.
-#![cfg(any(target_arch = "wasm32", target_os = "ios"))]
+#![cfg(any(target_arch = "wasm32", target_os = "ios", test))]
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
@@ -161,6 +161,17 @@ impl StreamingResampler {
 /// streaming packet-by-packet (see module docs). `ext` is a lowercase
 /// extension hint from the picked file's name; empty lets symphonia probe.
 pub fn decode_to_16k_mono(bytes: Vec<u8>, ext: &str) -> FwResult<Vec<f32>> {
+    decode_to_16k_mono_with_checkpoint(bytes, ext, || Ok(()))
+}
+
+/// Decode with a host cancellation checkpoint before probing and between
+/// packets, including packets belonging to another track.
+pub fn decode_to_16k_mono_with_checkpoint(
+    bytes: Vec<u8>,
+    ext: &str,
+    mut checkpoint: impl FnMut() -> FwResult<()>,
+) -> FwResult<Vec<f32>> {
+    checkpoint()?;
     let mss = MediaSourceStream::new(
         Box::new(std::io::Cursor::new(bytes)),
         symphonia::core::io::MediaSourceStreamOptions::default(),
@@ -194,6 +205,7 @@ pub fn decode_to_16k_mono(bytes: Vec<u8>, ext: &str) -> FwResult<Vec<f32>> {
     let mut mono_chunk: Vec<f32> = Vec::new();
     let mut src_rate_seen: u32 = 0;
     loop {
+        checkpoint()?;
         let packet = match format.next_packet() {
             Ok(p) => p,
             // End of stream: symphonia signals it as an IoError with
@@ -269,6 +281,7 @@ pub fn decode_to_16k_mono(bytes: Vec<u8>, ext: &str) -> FwResult<Vec<f32>> {
         ));
     };
     let out = rs.finish()?;
+    checkpoint()?;
     if out.is_empty() {
         return Err(FwError::InvalidRequest(
             "decoded zero audio samples".to_string(),

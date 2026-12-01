@@ -303,7 +303,13 @@ fn main() {
     fw_request_cancel();
     let mut cancelled_out = std::ptr::null_mut();
     let code = unsafe {
-        fw_stage_pcm(engine, pcm.as_ptr(), pcm.len(), false, &raw mut cancelled_out)
+        fw_stage_pcm(
+            engine,
+            pcm.as_ptr(),
+            pcm.len(),
+            false,
+            &raw mut cancelled_out,
+        )
     };
     assert_eq!(code, 6, "staging should honor host cancellation");
     assert!(cancelled_out.is_null());
