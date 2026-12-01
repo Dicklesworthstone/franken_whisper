@@ -2979,55 +2979,12 @@ fn surface_backend_result_diagnostics(
     result: &crate::model::TranscriptionResult,
     inter: &mut PipelineIntermediate,
 ) {
-    // Dropped long-form windows: warning + evidence + stage event.
     if let Some(dropped) = result
         .raw_output
         .get("dropped_windows")
         .and_then(Value::as_array)
-        .filter(|windows| !windows.is_empty())
     {
-        let total_sec: f64 = dropped
-            .iter()
-            .map(|w| {
-                let start = w.get("start_sec").and_then(Value::as_f64).unwrap_or(0.0);
-                let end = w.get("end_sec").and_then(Value::as_f64).unwrap_or(start);
-                (end - start).max(0.0)
-            })
-            .sum();
-        let ranges: Vec<String> = dropped
-            .iter()
-            .map(|w| {
-                format!(
-                    "{:.1}-{:.1}s",
-                    w.get("start_sec").and_then(Value::as_f64).unwrap_or(0.0),
-                    w.get("end_sec").and_then(Value::as_f64).unwrap_or(0.0)
-                )
-            })
-            .collect();
-        inter.warnings.push(format!(
-            "native decode dropped {} window(s) (~{:.0}s of audio) without emitting a transcript: {}; \
-             the audio in these ranges is missing from the transcript \
-             (re-transcribe the ranges individually to recover; FW_TEMP_FALLBACK=1 enables sampling-ladder recovery)",
-            dropped.len(),
-            total_sec,
-            ranges.join(", ")
-        ));
-        pcx.record_evidence_values(&[json!({
-            "kind": "native_decode_dropped_windows",
-            "count": dropped.len(),
-            "total_dropped_sec": total_sec,
-            "windows": dropped,
-        })]);
-        log.push(
-            "backend",
-            "backend.dropped_windows",
-            "native decode dropped long-form windows without transcript output",
-            json!({
-                "count": dropped.len(),
-                "total_dropped_sec": total_sec,
-                "windows": dropped,
-            }),
-        );
+        surface_dropped_window_diagnostics(pcx, log, dropped, inter);
     }
 
     // Audio-window flags: every in-process native engine and the whisper.cpp
@@ -3049,6 +3006,68 @@ fn surface_backend_result_diagnostics(
                 .to_owned(),
         );
     }
+}
+
+/// Publish source-time decode gaps once through the run's sequenced event log.
+/// Speculative runs call this even when a later window fails, preserving the
+/// diagnostics from quality windows that completed before the failure.
+fn surface_dropped_window_diagnostics(
+    pcx: &mut PipelineCx,
+    log: &mut EventLog,
+    dropped: &[Value],
+    inter: &mut PipelineIntermediate,
+) {
+    if dropped.is_empty() {
+        return;
+    }
+    let total_sec: f64 = dropped
+        .iter()
+        .map(|window| {
+            let start = window
+                .get("start_sec")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let end = window
+                .get("end_sec")
+                .and_then(Value::as_f64)
+                .unwrap_or(start);
+            (end - start).max(0.0)
+        })
+        .sum();
+    let ranges: Vec<String> = dropped
+        .iter()
+        .map(|window| {
+            format!(
+                "{:.1}-{:.1}s",
+                window.get("start_sec").and_then(Value::as_f64).unwrap_or(0.0),
+                window.get("end_sec").and_then(Value::as_f64).unwrap_or(0.0)
+            )
+        })
+        .collect();
+    inter.warnings.push(format!(
+        "native decode dropped {} window(s) (~{:.0}s of audio) without emitting a transcript: {}; \
+         the audio in these ranges is missing from the transcript \
+         (re-transcribe the ranges individually to recover; FW_TEMP_FALLBACK=1 enables sampling-ladder recovery)",
+        dropped.len(),
+        total_sec,
+        ranges.join(", ")
+    ));
+    pcx.record_evidence_values(&[json!({
+        "kind": "native_decode_dropped_windows",
+        "count": dropped.len(),
+        "total_dropped_sec": total_sec,
+        "windows": dropped,
+    })]);
+    log.push(
+        "backend",
+        "backend.dropped_windows",
+        "native decode dropped long-form windows without transcript output",
+        json!({
+            "count": dropped.len(),
+            "total_dropped_sec": total_sec,
+            "windows": dropped,
+        }),
+    );
 }
 
 /// Speculative replacement for [`execute_backend`].
@@ -3256,7 +3275,13 @@ async fn execute_backend_speculative(
                 telemetry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record(lane, &execution);
+                    .record_window(
+                        lane,
+                        &execution,
+                        slice.window,
+                        overlap_ms,
+                        source_range.start,
+                    )?;
                 let mut segments = slice
                     .window
                     .localize_segments(overlap_ms, execution.result.segments);
@@ -3330,6 +3355,8 @@ async fn execute_backend_speculative(
         conformance::validate_segment_invariants(&merged).map(|()| spec_result)
     });
 
+    surface_dropped_window_diagnostics(pcx, log, &telemetry.quality_dropped_windows, inter);
+
     match inner_result {
         Ok(_) => {
             let language = telemetry.quality_language();
@@ -3391,6 +3418,7 @@ async fn execute_backend_speculative(
                 "current_window_size_ms": stats.current_window_size_ms,
                 "mean_drift_wer": stats.mean_drift_wer,
             });
+            telemetry.annotate_raw_output(&mut raw_output);
             backend::tag_audio_window(&mut raw_output, audio_window, stats.windows_processed == 0);
             inter.result = Some(crate::model::TranscriptionResult {
                 backend: resolved_backend,
@@ -3458,6 +3486,8 @@ impl Drop for SpeculativeWindowSlice {
     }
 }
 
+const SPECULATIVE_TIMING_SCHEMA_VERSION: &str = "speculative-timing-v1";
+
 /// What actually served each speculative lane, accumulated across windows so
 /// the stage reports the real implementation instead of assuming a bridge.
 #[derive(Debug, Default)]
@@ -3465,6 +3495,12 @@ struct SpeculativeLaneTelemetry {
     fast_implementations: BTreeSet<&'static str>,
     quality_implementations: BTreeSet<&'static str>,
     quality_languages: BTreeSet<String>,
+    quality_windows: u64,
+    quality_authoritative_timing_windows: u64,
+    quality_timing_sources: BTreeSet<&'static str>,
+    quality_dropped_windows: Vec<Value>,
+    quality_prompt_reset_retries: u64,
+    quality_temperature_fallback_retries: u64,
     quality_runtime: Option<backend::BackendRuntimeMetadata>,
     rollout_stage: Option<String>,
     native_fallback_error: Option<String>,
@@ -3479,6 +3515,23 @@ impl SpeculativeLaneTelemetry {
             }
             SpeculativeLane::Quality => {
                 self.quality_implementations.insert(implementation);
+                self.quality_windows += 1;
+                let timing_source = if execution.implementation
+                    == backend::BackendImplementation::Native
+                    && has_canonical_word_alignment(&execution.result.raw_output)
+                {
+                    "dtw_attention"
+                } else if execution.implementation == backend::BackendImplementation::Native
+                    && is_native_in_process_result(&execution.result.raw_output)
+                {
+                    "native_timestamp_tokens"
+                } else {
+                    "unknown"
+                };
+                if timing_source != "unknown" {
+                    self.quality_authoritative_timing_windows += 1;
+                }
+                self.quality_timing_sources.insert(timing_source);
                 if let Some(language) = execution
                     .result
                     .language
@@ -3499,6 +3552,105 @@ impl SpeculativeLaneTelemetry {
         if self.native_fallback_error.is_none() {
             self.native_fallback_error = execution.native_fallback_error.clone();
         }
+    }
+
+    /// Quality owns the final transcript, including empty quality results.
+    /// Fast-lane gaps may be recovered by quality and must not be reported as
+    /// missing final audio. Native gaps use slice-local times here.
+    fn record_window(
+        &mut self,
+        lane: SpeculativeLane,
+        execution: &backend::BackendExecution,
+        window: crate::streaming::LaneWindow,
+        overlap_ms: u64,
+        source_offset_ms: u64,
+    ) -> FwResult<()> {
+        self.record(lane, execution);
+        if lane != SpeculativeLane::Quality
+            || execution.implementation != backend::BackendImplementation::Native
+        {
+            return Ok(());
+        }
+
+        let raw = &execution.result.raw_output;
+        let prompt_retries = raw
+            .pointer("/decode_work/prompt_reset_retries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let temperature_retries = raw
+            .pointer("/decode_work/temperature_fallback_retries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.quality_prompt_reset_retries = self
+            .quality_prompt_reset_retries
+            .saturating_add(prompt_retries);
+        self.quality_temperature_fallback_retries = self
+            .quality_temperature_fallback_retries
+            .saturating_add(temperature_retries);
+
+        let Some(dropped) = raw.get("dropped_windows") else {
+            return Ok(());
+        };
+        let invalid_gap = || {
+            FwError::ContractViolation(format!(
+                "speculative quality window {} returned invalid native dropped-window bounds",
+                window.window_id
+            ))
+        };
+        let dropped = dropped.as_array().ok_or_else(invalid_gap)?;
+        let (owned_start_ms, owned_end_ms) = window.owned_range_ms(overlap_ms);
+        let owned_start_sec = owned_start_ms.max(window.start_ms) as f64 / 1000.0;
+        let owned_end_sec = owned_end_ms
+            .min(window.end_ms)
+            .min(window.total_duration_ms) as f64
+            / 1000.0;
+        let window_start_sec = window.start_ms as f64 / 1000.0;
+        let source_offset_sec = source_offset_ms as f64 / 1000.0;
+        for dropped_window in dropped {
+            let start = dropped_window
+                .get("start_sec")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+                .ok_or_else(invalid_gap)?;
+            let end = dropped_window
+                .get("end_sec")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value >= start)
+                .ok_or_else(invalid_gap)?;
+            // Intersect ranges, rather than midpoint-filtering them: a decode
+            // gap can cross an overlap seam or extend into a padded final
+            // window. Owned spans tile the selected interval without overlap.
+            let start = (window_start_sec + start).max(owned_start_sec);
+            let end = (window_start_sec + end).min(owned_end_sec);
+            if end <= start {
+                continue;
+            }
+            let mut projected = dropped_window.clone();
+            projected["start_sec"] = json!(source_offset_sec + start);
+            projected["end_sec"] = json!(source_offset_sec + end);
+            projected["speculative_window_id"] = json!(window.window_id);
+            self.quality_dropped_windows.push(projected);
+        }
+        Ok(())
+    }
+
+    /// Keep a distinct merge provenance record. Seam deduplication/repair can
+    /// change canonical word geometry, so a merged result must never inherit
+    /// the native result's canonical DTW projection proof.
+    fn annotate_raw_output(&self, raw: &mut Value) {
+        raw["speculative_timing"] = json!({
+            "schema_version": SPECULATIVE_TIMING_SCHEMA_VERSION,
+            "timestamp_domain": "source",
+            "quality_windows": self.quality_windows,
+            "authoritative_windows": self.quality_authoritative_timing_windows,
+            "sources": self.quality_timing_sources,
+        });
+        raw["dropped_windows"] = json!(self.quality_dropped_windows);
+        raw["decode_work"] = json!({
+            "scope": "speculative_quality_lane",
+            "prompt_reset_retries": self.quality_prompt_reset_retries,
+            "temperature_fallback_retries": self.quality_temperature_fallback_retries,
+        });
     }
 
     /// The segment-only pipeline cannot infer a language. Preserve actual
@@ -4019,6 +4171,19 @@ fn align_transcription_result(
         });
     }
 
+    if has_preserved_speculative_timing(&result.raw_output) {
+        token.checkpoint()?;
+        return Ok(AlignmentReport {
+            segments_total: result.segments.len(),
+            segments_corrected: 0,
+            segments_fallback: result.segments.len(),
+            method: "speculative_native_timestamps",
+            energy_valley_snaps: 0,
+            energy_evidence_available: false,
+            notes: Vec::new(),
+        });
+    }
+
     // bd-azpf: the in-process engine's segment boundaries are the model's own
     // timestamp tokens. The character-density heuristic only rewrites
     // segments that already carry timestamps, so applying it here would trade
@@ -4123,10 +4288,11 @@ async fn execute_align(
         match run_stage_with_budget("align", align_budget_ms, move || {
             let config = AlignConfig::default();
             align_token.checkpoint()?;
-            let canonical_dtw = has_canonical_word_alignment(&result.raw_output);
-            // Canonical DTW geometry is preserved byte-exact, so no
-            // energy-valley refinement is attempted for it.
-            let (energy_valleys, energy_evidence_note) = if canonical_dtw {
+            let preserve_timing = has_canonical_word_alignment(&result.raw_output)
+                || has_preserved_speculative_timing(&result.raw_output);
+            // Preserve canonical DTW and merged native quality timing without
+            // a second heuristic or energy refinement after seam processing.
+            let (energy_valleys, energy_evidence_note) = if preserve_timing {
                 (None, None)
             } else {
                 load_energy_valley_evidence(normalized_wav.as_deref(), &align_token)?
@@ -4163,6 +4329,7 @@ async fn execute_align(
 
     let align_code = if report.method == "dtw_attention"
         || report.method == "native_timestamp_tokens"
+        || report.method == "speculative_native_timestamps"
         || report.segments_corrected > 0
         || report.energy_valley_snaps > 0
     {
@@ -7220,6 +7387,36 @@ fn tiny_diarize_boundary_hints(
 fn is_native_in_process_result(raw_output: &Value) -> bool {
     raw_output.get("in_process").and_then(Value::as_bool) == Some(true)
         && raw_output.get("implementation").and_then(Value::as_str) == Some("real-inference")
+}
+
+/// Speculation may preserve model-derived times without claiming that seam
+/// processing retained the canonical DTW word projection. Every completed
+/// quality window must supply timing evidence; fast-only, mixed, incomplete,
+/// and empty runs cannot establish this provenance.
+fn has_preserved_speculative_timing(raw_output: &Value) -> bool {
+    if raw_output.get("speculative").and_then(Value::as_bool) != Some(true)
+        || raw_output
+            .pointer("/speculative_timing/schema_version")
+            .and_then(Value::as_str)
+            != Some(SPECULATIVE_TIMING_SCHEMA_VERSION)
+        || raw_output
+            .pointer("/speculative_timing/timestamp_domain")
+            .and_then(Value::as_str)
+            != Some("source")
+    {
+        return false;
+    }
+    let quality_windows = raw_output
+        .pointer("/speculative_timing/quality_windows")
+        .and_then(Value::as_u64);
+    quality_windows.is_some_and(|count| {
+        count > 0
+            && raw_output
+                .pointer("/speculative_timing/authoritative_windows")
+                .and_then(Value::as_u64)
+                == Some(count)
+            && raw_output.get("windows_processed").and_then(Value::as_u64) == Some(count)
+    })
 }
 
 fn has_canonical_word_alignment(raw_output: &Value) -> bool {
@@ -10780,6 +10977,249 @@ mod tests {
         assert_eq!(SpeculativeLaneTelemetry::label(&implementations), "native");
         implementations.insert("bridge");
         assert_eq!(SpeculativeLaneTelemetry::label(&implementations), "mixed");
+    }
+
+    fn speculative_native_execution(raw_output: Value) -> crate::backend::BackendExecution {
+        crate::backend::BackendExecution {
+            result: TranscriptionResult {
+                backend: BackendKind::WhisperCpp,
+                transcript: String::new(),
+                language: None,
+                segments: Vec::new(),
+                acceleration: None,
+                diarization: None,
+                raw_output,
+                artifact_paths: Vec::new(),
+            },
+            runtime: crate::backend::BackendRuntimeMetadata {
+                identity: "test-native-quality-backend".to_owned(),
+                version: None,
+            },
+            implementation: crate::backend::BackendImplementation::Native,
+            execution_mode: "native_only".to_owned(),
+            rollout_stage: "sole".to_owned(),
+            native_fallback_error: None,
+        }
+    }
+
+    #[test]
+    fn speculative_quality_timing_survives_merge_without_claiming_canonical_dtw() {
+        let mut execution = speculative_native_execution(json!({
+            "in_process": true,
+            "implementation": "real-inference",
+        }));
+        let mut telemetry = SpeculativeLaneTelemetry::default();
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+        execution.result.raw_output["projection_timeline"] = json!({
+            "schema_version": crate::conformance::DTW_PROJECTION_SCHEMA_VERSION,
+            "word_aligned_safe": true,
+        });
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+
+        let mut result = execution.result;
+        result.raw_output = json!({"speculative": true, "windows_processed": 2});
+        telemetry.annotate_raw_output(&mut result.raw_output);
+        assert!(super::has_preserved_speculative_timing(&result.raw_output));
+        assert!(!has_canonical_word_alignment(&result.raw_output));
+        assert!(!super::is_native_in_process_result(&result.raw_output));
+        assert_eq!(
+            result.raw_output["speculative_timing"]["sources"],
+            json!(["dtw_attention", "native_timestamp_tokens"])
+        );
+        let valleys = crate::backend::native_audio::EnergyValleyProfile {
+            frame_ms: 20,
+            activity_threshold: 0.05,
+            valleys: vec![crate::backend::native_audio::EnergyValley {
+                timestamp_ms: 1_000,
+                rms: 0.0,
+            }],
+        };
+        for segments in [
+            // Both the character-density heuristic and energy snap would move
+            // the 1.04 s seam; merged native geometry must survive both.
+            vec![
+                make_segment(0.0, 1.04, "abcdefgh"),
+                make_segment(1.04, 2.0, "abcdefghijkl"),
+            ],
+            vec![TranscriptionSegment {
+                start_sec: None,
+                end_sec: None,
+                text: "untimed native output".to_owned(),
+                speaker: None,
+                confidence: Some(0.9),
+            }],
+        ] {
+            result.segments = segments;
+            let original = serde_json::to_value(&result.segments).expect("original segments");
+            let report = align_transcription_result(
+                &mut result,
+                Some(2.0),
+                &AlignConfig::default(),
+                Some(&valleys),
+                &CancellationToken::no_deadline(),
+            )
+            .expect("preserve merged quality timing");
+            assert_eq!(report.method, "speculative_native_timestamps");
+            assert_eq!(report.segments_corrected, 0);
+            assert_eq!(report.energy_valley_snaps, 0);
+            assert!(!report.energy_evidence_available);
+            assert!(report.notes.is_empty());
+            assert_eq!(
+                serde_json::to_value(&result.segments).expect("preserved segments"),
+                original,
+                "alignment must neither retime native output nor invent missing timestamps"
+            );
+        }
+    }
+
+    #[test]
+    fn speculative_timing_requires_complete_quality_evidence() {
+        let mut execution = speculative_native_execution(json!({
+            "in_process": true,
+            "implementation": "real-inference",
+        }));
+        let mut telemetry = SpeculativeLaneTelemetry::default();
+        telemetry.record(super::SpeculativeLane::Fast, &execution);
+        let mut raw = json!({"speculative": true, "windows_processed": 0});
+        telemetry.annotate_raw_output(&mut raw);
+        assert!(!super::has_preserved_speculative_timing(&raw));
+
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+        raw["windows_processed"] = json!(1);
+        telemetry.annotate_raw_output(&mut raw);
+        assert!(super::has_preserved_speculative_timing(&raw));
+        raw["windows_processed"] = json!(2);
+        assert!(
+            !super::has_preserved_speculative_timing(&raw),
+            "a missing quality window cannot establish complete provenance"
+        );
+
+        // A bridge cannot qualify merely by echoing native-looking raw JSON.
+        execution.implementation = crate::backend::BackendImplementation::Bridge;
+        telemetry.record(super::SpeculativeLane::Quality, &execution);
+        telemetry.annotate_raw_output(&mut raw);
+        assert!(!super::has_preserved_speculative_timing(&raw));
+        assert_eq!(raw["speculative_timing"]["quality_windows"], 2);
+        assert_eq!(raw["speculative_timing"]["authoritative_windows"], 1);
+        assert!(!has_canonical_word_alignment(&raw));
+    }
+
+    #[test]
+    fn speculative_quality_gaps_are_owned_source_ranges_with_sequenced_diagnostics() {
+        let execution = speculative_native_execution(json!({
+            "in_process": true,
+            "implementation": "real-inference",
+            "dropped_windows": [
+                {
+                    "start_sec": -0.1, "end_sec": 30.0,
+                    "reason": "quality_rejected", "retried": true,
+                    "no_speech_prob": 0.1, "avg_logprob": -2.0
+                },
+                {"start_sec": 40.0, "end_sec": 50.0, "reason": "outside_slice"}
+            ],
+            "decode_work": {
+                "prompt_reset_retries": 2,
+                "temperature_fallback_retries": 3
+            }
+        }));
+        let windows = [
+            crate::streaming::LaneWindow {
+                window_id: 0,
+                start_ms: 0,
+                end_ms: 1000,
+                total_duration_ms: 2500,
+            },
+            crate::streaming::LaneWindow {
+                window_id: 1,
+                start_ms: 800,
+                end_ms: 1800,
+                total_duration_ms: 2500,
+            },
+            crate::streaming::LaneWindow {
+                window_id: 2,
+                start_ms: 1600,
+                end_ms: 2500,
+                total_duration_ms: 2500,
+            },
+        ];
+        let mut telemetry = SpeculativeLaneTelemetry::default();
+        telemetry
+            .record_window(super::SpeculativeLane::Fast, &execution, windows[0], 200, 750)
+            .expect("fast diagnostics are provisional");
+        assert!(telemetry.quality_dropped_windows.is_empty());
+        assert_eq!(telemetry.quality_prompt_reset_retries, 0);
+        for window in windows {
+            telemetry
+                .record_window(super::SpeculativeLane::Quality, &execution, window, 200, 750)
+                .expect("project quality diagnostics");
+        }
+        let mut raw = json!({"speculative": true, "windows_processed": 3});
+        telemetry.annotate_raw_output(&mut raw);
+        let dropped = raw["dropped_windows"].as_array().expect("projected gaps");
+        assert_eq!(dropped.len(), 3);
+        for (index, (gap, (start, end))) in dropped
+            .iter()
+            .zip([(0.75, 1.65), (1.65, 2.45), (2.45, 3.25)])
+            .enumerate()
+        {
+            assert!((gap["start_sec"].as_f64().unwrap() - start).abs() < 1e-9);
+            assert!((gap["end_sec"].as_f64().unwrap() - end).abs() < 1e-9);
+            assert_eq!(gap["speculative_window_id"], index);
+            assert_eq!(gap["reason"], "quality_rejected");
+            assert_eq!(gap["retried"], true);
+        }
+        assert_eq!(raw["decode_work"]["prompt_reset_retries"], 6);
+        assert_eq!(raw["decode_work"]["temperature_fallback_retries"], 9);
+
+        let mut pcx = PipelineCx::new(None);
+        let mut log = EventLog::new("run".to_owned(), "trace".to_owned(), None);
+        let mut inter = super::PipelineIntermediate::new();
+        log.push("speculation", "transcript.partial", "partial", json!({}));
+        super::surface_dropped_window_diagnostics(&mut pcx, &mut log, dropped, &mut inter);
+        super::surface_dropped_window_diagnostics(&mut pcx, &mut log, &[], &mut inter);
+        // The same publication point precedes terminal failure when a later
+        // window fails; completed quality gaps must remain observable.
+        log.push("backend", "backend.error", "later window failed", json!({}));
+        assert_eq!(
+            log.events.iter().map(|event| event.code.as_str()).collect::<Vec<_>>(),
+            ["transcript.partial", "backend.dropped_windows", "backend.error"]
+        );
+        assert!(log.events.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        assert_eq!(inter.warnings.len(), 1);
+        assert!(inter.warnings[0].contains("native decode dropped 3 window(s)"));
+        assert_eq!(pcx.evidence().len(), 1);
+        assert_eq!(pcx.evidence()[0]["windows"], raw["dropped_windows"]);
+        assert_eq!(log.events[1].payload["windows"], raw["dropped_windows"]);
+        assert!(
+            (log.events[1].payload["total_dropped_sec"].as_f64().unwrap() - 2.5).abs()
+                < 1e-9,
+            "overlapping slices must not double-count missing audio"
+        );
+    }
+
+    #[test]
+    fn speculative_native_gap_metadata_rejects_unknown_bounds() {
+        let window = crate::streaming::LaneWindow {
+            window_id: 7,
+            start_ms: 0,
+            end_ms: 1000,
+            total_duration_ms: 1000,
+        };
+        for dropped in [
+            json!([{"start_sec": 2.0, "end_sec": 1.0}]),
+            json!([{"end_sec": 1.0}]),
+            json!([{"start_sec": "unknown", "end_sec": 1.0}]),
+            json!({"start_sec": 0.0, "end_sec": 1.0}),
+        ] {
+            let execution = speculative_native_execution(json!({"dropped_windows": dropped}));
+            let mut telemetry = SpeculativeLaneTelemetry::default();
+            let error = telemetry
+                .record_window(super::SpeculativeLane::Quality, &execution, window, 0, 750)
+                .expect_err("invalid recovery metadata must not invent a source range");
+            assert!(matches!(error, FwError::ContractViolation(_)));
+            assert!(error.to_string().contains("quality window 7"));
+            assert!(telemetry.quality_dropped_windows.is_empty());
+        }
     }
 
     #[test]

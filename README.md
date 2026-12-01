@@ -2696,6 +2696,8 @@ The speculative streaming system combines dual-model execution with Bayesian win
 
 `--offset-ms` and `--duration-ms` select the source interval before this schedule runs. Each lane receives only its window's audio; partials, corrections, and final segments retain source-file timestamps. A selection starting at or beyond EOF produces an empty transcript without running either lane. The merged language comes from the quality lane's reported language: absent or conflicting language evidence remains `null`, with a warning for conflicting windows. The segment-only library pipeline also leaves language unknown unless a caller supplies backend metadata.
 
+Quality-lane timing evidence also survives merging. When every quality window supplies native timestamp or attention-DTW evidence, alignment preserves the merged source timestamps without another heuristic or energy-based adjustment. This aggregate provenance does not claim that seam processing retained a canonical DTW word projection. Native quality decode gaps are clipped to each window's owned overlap region and the selected input bounds, then included in `raw_output.dropped_windows`, run warnings, evidence, and a sequenced `backend.dropped_windows` event. Fast-lane gaps do not mark audio missing from the final quality transcript. Recovery retry totals describe the quality lane only.
+
 **CorrectionDrift Metrics.** When the quality model disagrees with the fast model, the system quantifies the disagreement using four metrics:
 
 | Metric | Meaning | Typical Range |
