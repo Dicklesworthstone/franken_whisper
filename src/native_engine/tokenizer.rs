@@ -308,6 +308,10 @@ pub(crate) struct CompiledVocabulary {
 }
 
 impl CompiledVocabulary {
+    pub(super) fn can_bias(&self) -> bool {
+        self.bias > 0.0 && self.max_prefix_tokens > 0
+    }
+
     /// Apply at most one bounded bonus to each already-permitted continuation.
     /// Returns true only if a finite text logit changed, so the caller can
     /// preserve the original probability bits whenever this is a no-op.
@@ -317,8 +321,7 @@ impl CompiledVocabulary {
         previous: &[i32],
         logits: &mut [f32],
     ) -> bool {
-        if self.bias == 0.0
-            || self.max_prefix_tokens == 0
+        if !self.can_bias()
             || previous.is_empty()
             || previous
                 .last()

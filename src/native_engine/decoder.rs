@@ -1757,6 +1757,18 @@ pub fn forward_step_hidden(
     tokens: &[i32],
     checkpoint: &dyn Fn() -> FwResult<()>,
 ) -> FwResult<(Mat, Option<u32>)> {
+    let (rows, draft_arg) = forward_hidden_rows(w, st, tokens, checkpoint)?;
+    let last = Mat::from_vec(1, w.n_state, rows.row(rows.rows - 1).to_vec());
+    Ok((last, draft_arg))
+}
+
+// Prefill can also read the hidden state at SOT, where Whisper predicts no-speech.
+fn forward_hidden_rows(
+    w: &DecoderWeights,
+    st: &mut DecoderState,
+    tokens: &[i32],
+    checkpoint: &dyn Fn() -> FwResult<()>,
+) -> FwResult<(Mat, Option<u32>)> {
     if tokens.is_empty() {
         return Err(FwError::InvalidRequest(
             "forward_step: empty token batch".into(),
@@ -1881,13 +1893,8 @@ pub fn forward_step_hidden(
     // Advance the logical cache length once (all layers appended in lockstep).
     st.len += tokens.len();
 
-    // Final layer norm; return the last-position hidden state. The caller
-    // projects it to logits (batched across a beam when applicable) — see
-    // [`forward_step`] and `beam_decode_window`.
     timed!(Sub::FinalLn, w.ln.apply(&mut x));
-    let last = x.rows - 1;
-    let x_last = Mat::from_vec(1, w.n_state, x.row(last).to_vec());
-    Ok((x_last, draft_arg))
+    Ok((x, draft_arg))
 }
 
 /// Advance one token in each of several independent decoder states as a single
@@ -2071,6 +2078,35 @@ pub fn forward_step(
         }
     }
     Ok(logits)
+}
+
+/// Project the last prompt row for generation and, when requested, a separate
+/// SOT row for vocabulary admission. Both rows share one transformer prefill.
+pub(super) fn forward_prefill(
+    w: &DecoderWeights,
+    st: &mut DecoderState,
+    tokens: &[i32],
+    sot_position: Option<usize>,
+    checkpoint: &dyn Fn() -> FwResult<()>,
+) -> FwResult<(Vec<f32>, Option<Vec<f32>>)> {
+    let Some(sot) = sot_position else {
+        return Ok((forward_step(w, st, tokens, checkpoint)?, None));
+    };
+    if sot >= tokens.len() {
+        return Err(FwError::InvalidRequest(
+            "prefill SOT position is outside the prompt".into(),
+        ));
+    }
+    if sot + 1 == tokens.len() {
+        return Ok((forward_step(w, st, tokens, checkpoint)?, None));
+    }
+    let (rows, _) = forward_hidden_rows(w, st, tokens, checkpoint)?;
+    let mut selected = Vec::with_capacity(2 * w.n_state);
+    selected.extend_from_slice(rows.row(sot));
+    selected.extend_from_slice(rows.row(rows.rows - 1));
+    let mut sot_logits = logits_all(w, &Mat::from_vec(2, w.n_state, selected))?;
+    let next_logits = sot_logits.split_off(w.n_vocab);
+    Ok((next_logits, Some(sot_logits)))
 }
 
 /// Tied output projection for a single position.
@@ -2674,6 +2710,35 @@ mod tests {
         let logits2 = forward_step(&w, &mut st, &[2], &noop_checkpoint).unwrap();
         assert_eq!(logits2.len(), N_VOCAB);
         assert_eq!(st.len(), 2);
+    }
+
+    #[test]
+    fn vocabulary_prefill_uses_sot_after_carried_text_and_preserves_next_logits() {
+        let w = synthetic_weights(21);
+        let enc = Lcg::new(12).mat(6, N_STATE);
+        let prompt = [5, 6, 1, 2, 3];
+        let sot = 2;
+        let state = || DecoderState::new(&w, &enc).unwrap();
+
+        let next_ref = forward_step(&w, &mut state(), &prompt, &noop_checkpoint).unwrap();
+        let sot_ref = forward_step(&w, &mut state(), &prompt[..=sot], &noop_checkpoint).unwrap();
+        let mut st = state();
+        let (next, separate) =
+            forward_prefill(&w, &mut st, &prompt, Some(sot), &noop_checkpoint).unwrap();
+        assert_eq!(st.len(), prompt.len());
+        assert_eq!(next, next_ref);
+        let observed = separate.expect("SOT precedes the final prompt token");
+        assert_ne!(observed, next);
+        assert_eq!(observed.len(), sot_ref.len());
+        for (actual, expected) in observed.iter().zip(sot_ref) {
+            assert!((actual - expected).abs() < 1e-4);
+        }
+        for position in [None, Some(prompt.len() - 1)] {
+            let (next, separate) =
+                forward_prefill(&w, &mut state(), &prompt, position, &noop_checkpoint).unwrap();
+            assert_eq!(next, next_ref);
+            assert!(separate.is_none());
+        }
     }
 
     #[test]

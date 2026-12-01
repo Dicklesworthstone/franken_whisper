@@ -968,6 +968,23 @@ fn process_logits_with_vocabulary(
     }
 }
 
+/// Preserve the public final-row probability used by existing quality gates.
+/// Vocabulary admission uses Whisper's SOT row, which can precede language,
+/// task, and no-timestamps tokens. If SOT is last its projection is shared.
+fn window_speech_probabilities(
+    next_logits: &[f32],
+    sot_logits: Option<&[f32]>,
+    no_speech_token: i32,
+) -> (f64, Option<f64>) {
+    let (public, last_evidence) =
+        prefill_no_speech_probability(&compute_logprobs(next_logits), no_speech_token);
+    let evidence = match sot_logits {
+        Some(sot) => prefill_no_speech_probability(&compute_logprobs(sot), no_speech_token).1,
+        None => last_evidence,
+    };
+    (public, evidence)
+}
+
 /// The model's unmodified prefill no-speech probability must indicate speech.
 /// A stricter request threshold stays authoritative; a relaxed silence gate
 /// cannot relax this conservative admission rule. This is per-window evidence,
@@ -2726,7 +2743,13 @@ fn decode_independent_no_timestamp_window(
     // disabled, so the prompt is exactly the per-window SOT sequence.
     let prompt = tk.sot_sequence(Some(language), params.translate, false);
     let t_prefill = crate::native_engine::plat::Instant::now();
-    let prefill_logits = decoder::forward_step(&m.decoder, &mut st, &prompt, checkpoint)?;
+    let (prefill_logits, sot_logits) = decoder::forward_prefill(
+        &m.decoder,
+        &mut st,
+        &prompt,
+        vocabulary.map(|_| 0),
+        checkpoint,
+    )?;
     work.decoder_prefill_calls = 1;
     work.decoder_prefill_tokens = prompt.len();
     super::perf_span(
@@ -2734,10 +2757,8 @@ fn decode_independent_no_timestamp_window(
         t_prefill.elapsed().as_secs_f64() * 1e3,
         &format!("\"prompt_tokens\":{}", prompt.len()),
     );
-    let (no_speech_prob, no_speech_evidence) = {
-        let lp = compute_logprobs(&prefill_logits);
-        prefill_no_speech_probability(&lp, tk.no_speech)
-    };
+    let (no_speech_prob, no_speech_evidence) =
+        window_speech_probabilities(&prefill_logits, sot_logits.as_deref(), tk.no_speech);
 
     let active_vocabulary = vocabulary_for_window(
         vocabulary,
@@ -3208,7 +3229,8 @@ fn transcribe_samples_uncached(
         .custom_vocab
         .as_ref()
         .map(|request| request.compile(tk, checkpoint))
-        .transpose()?;
+        .transpose()?
+        .filter(CompiledVocabulary::can_bias);
 
     // Full-audio log-mel spectrogram (whisper computes once, then windows it).
     // mel is compute-bound FFT-per-frame (bit-identical for ANY thread count), and
@@ -3676,12 +3698,18 @@ fn transcribe_samples_uncached(
                     max_prompt_ctx,
                 );
             }
+            let sot_position = prompt.len();
             prompt.extend_from_slice(&sot_seq);
 
-            // Prefill the prompt; the first forward's softmax gives no_speech_prob
-            // (whisper.cpp 7165-7182). Compute it BEFORE filtering.
+            // Collect the unfiltered prefill probabilities before token selection.
             let t_prefill = crate::native_engine::plat::Instant::now();
-            let prefill_logits = decoder::forward_step(&m.decoder, &mut st, &prompt, checkpoint)?;
+            let (prefill_logits, sot_logits) = decoder::forward_prefill(
+                &m.decoder,
+                &mut st,
+                &prompt,
+                vocabulary.as_ref().map(|_| sot_position),
+                checkpoint,
+            )?;
             work.decoder_prefill_calls += 1;
             work.decoder_prefill_tokens += prompt.len();
             super::perf_span(
@@ -3689,10 +3717,8 @@ fn transcribe_samples_uncached(
                 t_prefill.elapsed().as_secs_f64() * 1e3,
                 &format!("\"prompt_tokens\":{}", prompt.len()),
             );
-            let (no_speech_prob, no_speech_evidence) = {
-                let lp = compute_logprobs(&prefill_logits);
-                prefill_no_speech_probability(&lp, tk.no_speech)
-            };
+            let (no_speech_prob, no_speech_evidence) =
+                window_speech_probabilities(&prefill_logits, sot_logits.as_deref(), tk.no_speech);
 
             // Only a zero-temperature pass can use beam search. Each positive
             // temperature draws independent candidates with the seeded sampler.
@@ -5313,6 +5339,19 @@ mod tests {
                 std::borrow::Cow::Borrowed(_)
             ));
         }
+    }
+
+    #[test]
+    fn silent_sot_blocks_vocabulary_even_when_final_prompt_row_predicts_text() {
+        let tk = synth_tokenizer();
+        let vocabulary = decode_test_vocabulary(&tk, "hello world", 2.0);
+        let next = [-10.0, 0.0];
+        let sot = [0.0, -10.0];
+        let (original, last_evidence) = window_speech_probabilities(&next, None, 0);
+        let (reported, evidence) = window_speech_probabilities(&next, Some(&sot), 0);
+        assert_eq!(reported.to_bits(), original.to_bits());
+        assert!(vocabulary_for_window(Some(&vocabulary), last_evidence, 0.6).is_some());
+        assert!(vocabulary_for_window(Some(&vocabulary), evidence, 0.6).is_none());
     }
 
     #[test]
