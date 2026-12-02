@@ -734,9 +734,9 @@ pub fn run(
 ) -> FwResult<TranscriptionResult> {
     // `--threads` bounds the model load and the decode alike
     // (bd-threads-flag-unbounded-f4pq).
-    native_engine::with_compute_threads(super::request_compute_threads(request), || {
+    super::with_native_compute(request, super::request_compute_threads(request), || {
         run_in_compute_pool(request, normalized_wav, work_dir, timeout, token, None)
-    })?
+    })
 }
 
 fn run_in_compute_pool(
@@ -951,7 +951,7 @@ pub fn run_streaming(
     on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
     let mut result =
-        native_engine::with_compute_threads(super::request_compute_threads(request), || {
+        super::with_native_compute(request, super::request_compute_threads(request), || {
             run_in_compute_pool(
                 request,
                 normalized_wav,
@@ -960,7 +960,7 @@ pub fn run_streaming(
                 token,
                 Some(on_segment),
             )
-        })??;
+        })?;
     // Silence and language-only results return before constructing a decoder.
     if result
         .raw_output
@@ -1890,6 +1890,14 @@ mod tests {
         // A --suppress-nst request reaches the engine's logit filter.
         request.backend_params.suppress_nst = true;
         assert!(decode_params(&request, false, "tiny.en").suppress_nst);
+    }
+
+    #[test]
+    fn decode_params_maps_cpu_only_request() {
+        let mut request = native_request();
+        assert!(!decode_params(&request, false, "tiny.en").no_gpu);
+        request.backend_params.no_gpu = true;
+        assert!(decode_params(&request, false, "tiny.en").no_gpu);
     }
 
     #[test]

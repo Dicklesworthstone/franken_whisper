@@ -1387,7 +1387,7 @@ franken_whisper transcribe [OPTIONS]
 |------|---------|-------------|
 | `--threads <N>` | `RAYON_NUM_THREADS`, else every logical CPU on a host with at most 32, else the physical core count but at least 32 | Compute threads: the whole run (model load, mel, encoder/decoder kernels, diarization) computes on one pool of the effective width, reused across a batch's inputs; the process adds at most 12 fixed non-compute threads (6 in a plain single-input run). All width sources, including environment and direct library calls, are clamped to the CPUs the process may use (affinity mask, cgroup CPU quota). An explicit oversized N emits a `warning:` on stderr (robot mode: an `orchestration.threads_clamped` stage event and a `run_complete` warning). Completed runs retain at most one idle pool per width and four idle pools in total; active runs keep their isolated workers |
 | `--processors <N>` | 1 | Parallel processors |
-| `--no-gpu` | `false` | Force CPU-only |
+| `--no-gpu` | `false` | Force CPU-only native inference, including native source separation and speaker diarization; preserve the existing bridge flag behavior |
 | `--beam-size <N>` | 5 | Beam search width |
 | `--best-of <N>` | 5 | Sampling candidates |
 | `--temperature <F>` | 0.0 | Sampling temperature |
@@ -1959,6 +1959,28 @@ count request exceeds four lanes, the default `acoustic` policy runs the
 bounded Rust acoustic engine. Explicit engine selection remains available.
 Every run emits `diarize.rollout` with the requested and resolved engine,
 configuration validity, and fallback evidence.
+
+### Native CPU-only Requests
+
+`--no-gpu` applies to all three native adapters and the native source-separation
+and diarization stages. The policy reaches model loading, decoder kernels,
+encoder helpers, and nested compute work. CPU-only requests decline the fused
+Metal encoder and per-matrix offload before device probing or weight uploads
+for that work. Concurrent automatic requests keep their own policy; the engine
+does not change process environment variables to enforce a request flag.
+
+Native results expose `raw_output.compute_device_policy` as `auto` or
+`cpu_only`. This records permission, while `encoder_execution` records the
+encoder route actually used. A separate machine-capability probe can still
+initialize or discover a device outside a request, and earlier automatic runs
+may have cached GPU resources.
+
+Library callers can set `DecodeParams.no_gpu` or use `with_compute_policy`.
+CPU-only permission is inherited and included in transcript-cache identity.
+A batch mixing automatic and CPU-only jobs runs those jobs sequentially within
+its worker budget. Nested calls cannot relax CPU-only permission. A nested
+call that needs another pool while its current run holds an encoder policy
+pin returns an error instead of waiting on a lock its caller cannot release.
 
 ---
 

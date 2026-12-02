@@ -455,3 +455,32 @@
   `bd-threads-unclamped-pools-never-retired-7kuk`; no performance improvement is
   claimed without the separate incumbent comparison.
 - **Review date:** 2026-12-02
+
+## DISC-018: Native CPU-only requests enforce device permission throughout inference
+
+- **Previous behavior:** Native adapters accepted `--no-gpu` without forwarding
+  it to the decoder or the automatic Metal execution paths. Process-level GPU
+  switches could disable acceleration, but could not isolate concurrent
+  requests with different permissions.
+- **Corrected behavior:** Each native compute pool has an immutable device
+  policy on every worker. CPU-only runs decline the fused encoder stem, fused
+  transformer stack, and per-matrix Metal offload before their device work.
+  All three native adapters, model-load caps, encoder prefetch, source
+  separation, and diarization retain the effective policy. CPU-only permission
+  is inherited and normalized before transcript-cache lookup. Mixed-policy
+  library batches execute sequentially within their shared worker budget.
+- **Concurrency:** Idle reuse matches policy without increasing the one-pool
+  per-width or four-pool global idle limits. Same-pool nesting stays supported.
+  A pool transition during an active encoder policy pin fails explicitly,
+  preventing a nested request from waiting on its caller's SDPA policy lock.
+- **Provenance:** `compute_device_policy` records permission, independently of
+  actual encoder execution. Capability discovery outside a request and GPU
+  resources cached by earlier automatic runs remain separate. Finalized-event
+  replay through the legacy non-Send callback API occurs on its caller after
+  the inference scope; it is not a native compute operation.
+- **Evidence scope:** Model-free tests exercise real Rayon workers, concurrent
+  and nested policies, capped loading, bounded idle reuse, cache separation,
+  mixed-batch ordering, and pre-probe rejection. They do not qualify Metal
+  execution on Apple hardware, model accuracy, or CPU/GPU performance parity.
+  Automatic dispatch remains the default when CPU-only mode is not requested.
+- **Review date:** 2026-12-02

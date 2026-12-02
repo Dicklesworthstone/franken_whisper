@@ -649,7 +649,8 @@ fn matmul_into_uninit(
     // GPU auto-offload (Apple Silicon): route large GEMMs to the Metal tiled
     // kernel when a GPU is present. Falls through to the CPU sgemm on any error,
     // for small matmuls (launch overhead), or when disabled by
-    // `FRANKEN_WHISPER_GPU=0`. All Metal/unsafe is isolated in ft-kernel-metal, so
+    // `FRANKEN_WHISPER_GPU=0` or the run's CPU-only permission. All Metal/unsafe
+    // is isolated in ft-kernel-metal, so
     // this crate keeps `#![deny(unsafe_code)]`.
     #[cfg(target_os = "macos")]
     {
@@ -673,17 +674,20 @@ fn matmul_into_uninit(
 }
 
 /// Runtime gate for GPU matmul offload (Apple Silicon). `true` iff a Metal GPU is
-/// present and the user hasn't set `FRANKEN_WHISPER_GPU=0`. Probed once, cached.
+/// present and the user hasn't set `FRANKEN_WHISPER_GPU=0`. Platform availability
+/// is cached; the request permission is checked before even probing the GPU.
 #[cfg(target_os = "macos")]
 fn metal_offload_enabled() -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let disabled = matches!(
-            std::env::var("FRANKEN_WHISPER_GPU").ok().as_deref(),
-            Some("0") | Some("off") | Some("false") | Some("no")
-        );
-        !disabled && ft_kernel_metal::is_available()
+    super::gpu_available_for_run(|| {
+        *ENABLED.get_or_init(|| {
+            let disabled = matches!(
+                std::env::var("FRANKEN_WHISPER_GPU").ok().as_deref(),
+                Some("0") | Some("off") | Some("false") | Some("no")
+            );
+            !disabled && ft_kernel_metal::is_available()
+        })
     })
 }
 

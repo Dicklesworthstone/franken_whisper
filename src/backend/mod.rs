@@ -1522,6 +1522,7 @@ pub(crate) fn apply_native_decode_controls(
     params.custom_vocab = backend_params.custom_vocab.clone();
     params.suppress_regex = backend_params.suppress_regex.clone();
     params.tiny_diarize = backend_params.tiny_diarize;
+    params.no_gpu = backend_params.no_gpu;
     if let Some(decoding) = backend_params.decoding.as_ref() {
         params.initial_temperature = decoding.temperature.unwrap_or_default().into();
         params.best_of = decoding.best_of.map(|n| n as usize);
@@ -1687,6 +1688,35 @@ pub fn request_compute_threads(request: &TranscribeRequest) -> usize {
             .threads
             .and_then(|t| usize::try_from(t).ok()),
     )
+}
+
+/// Execute a native backend's whole request under one device permission,
+/// including model loading, language detection, silence/early returns, and
+/// in-flight streaming callbacks. Finalized diarization replay happens after
+/// this scope. Record permission separately from actual encoder
+/// execution provenance; permitting a GPU does not claim that one was used.
+pub(crate) fn with_native_compute(
+    request: &TranscribeRequest,
+    threads: usize,
+    operation: impl FnOnce() -> FwResult<TranscriptionResult> + Send,
+) -> FwResult<TranscriptionResult> {
+    native_engine::with_compute_policy(
+        threads,
+        native_engine::ComputeDevicePolicy::from_no_gpu(request.backend_params.no_gpu),
+        || {
+            let mut result = operation()?;
+            if let serde_json::Value::Object(fields) = &mut result.raw_output {
+                fields.insert(
+                    "compute_device_policy".to_owned(),
+                    serde_json::json!(match native_engine::current_compute_device_policy() {
+                        native_engine::ComputeDevicePolicy::Auto => "auto",
+                        native_engine::ComputeDevicePolicy::CpuOnly => "cpu_only",
+                    }),
+                );
+            }
+            Ok(result)
+        },
+    )?
 }
 
 /// `Some` when the request's `--threads` / `BackendParams.threads` exceeds
@@ -4921,6 +4951,61 @@ mod tests {
         request.backend_params.custom_vocab = None;
         super::apply_native_decode_controls(&mut params, &request);
         assert!(params.custom_vocab.is_none());
+    }
+
+    #[test]
+    fn cpu_only_request_controls_are_forwarded_and_cleared_when_absent() {
+        let mut request = test_request(false);
+        let mut params = crate::native_engine::decode::DecodeParams::default();
+        request.backend_params.no_gpu = true;
+        super::apply_native_decode_controls(&mut params, &request);
+        assert!(params.no_gpu);
+        request.backend_params.no_gpu = false;
+        super::apply_native_decode_controls(&mut params, &request);
+        assert!(!params.no_gpu);
+    }
+
+    #[test]
+    fn native_request_scope_reports_permission_without_claiming_gpu_work() {
+        use crate::native_engine::{ComputeDevicePolicy, current_compute_device_policy};
+        let result = || TranscriptionResult {
+            backend: BackendKind::WhisperCpp,
+            transcript: String::new(),
+            language: Some("en".to_owned()),
+            segments: Vec::new(),
+            acceleration: None,
+            diarization: None,
+            raw_output: serde_json::json!({"in_process": true, "silence": true}),
+            artifact_paths: Vec::new(),
+        };
+        let mut request = test_request(false);
+        for no_gpu in [false, true, false] {
+            request.backend_params.no_gpu = no_gpu;
+            let expected = ComputeDevicePolicy::from_no_gpu(no_gpu);
+            let output = super::with_native_compute(&request, 2, || {
+                assert_eq!(current_compute_device_policy(), expected);
+                assert!(
+                    rayon::broadcast(|_| current_compute_device_policy())
+                        .into_iter()
+                        .all(|policy| policy == expected)
+                );
+                Ok(result())
+            })
+            .unwrap();
+            assert_eq!(
+                output.raw_output["compute_device_policy"],
+                if no_gpu { "cpu_only" } else { "auto" }
+            );
+            assert!(output.raw_output.get("encoder_execution").is_none());
+            assert!(output.raw_output.get("gpu_used").is_none());
+        }
+        let inherited =
+            crate::native_engine::with_compute_policy(1, ComputeDevicePolicy::CpuOnly, || {
+                super::with_native_compute(&request, 2, || Ok(result()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(inherited.raw_output["compute_device_policy"], "cpu_only");
     }
 
     #[test]

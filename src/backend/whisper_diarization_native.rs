@@ -223,9 +223,9 @@ pub fn run(
 ) -> FwResult<TranscriptionResult> {
     // `--threads` bounds the model load, the decode and the diarizer alike
     // (bd-threads-flag-unbounded-f4pq).
-    native_engine::with_compute_threads(super::request_compute_threads(request), || {
+    super::with_native_compute(request, super::request_compute_threads(request), || {
         run_in_compute_pool(request, normalized_wav, work_dir, timeout, token, None)
-    })?
+    })
 }
 
 /// Deliver provisional, unlabeled ASR segments to the pipeline while native
@@ -245,7 +245,7 @@ pub(crate) fn run_with_progress(
     on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
     let mut result =
-        native_engine::with_compute_threads(super::request_compute_threads(request), || {
+        super::with_native_compute(request, super::request_compute_threads(request), || {
             run_in_compute_pool(
                 request,
                 normalized_wav,
@@ -254,7 +254,7 @@ pub(crate) fn run_with_progress(
                 token,
                 Some(on_segment),
             )
-        })??;
+        })?;
     // Silence, empty slices, and language-only detection return before the ASR
     // projector is constructed, but still identify their zero-preview path.
     if result
@@ -680,6 +680,14 @@ mod tests {
             silence_result(&req, "small.en-tdrz", 5_000).raw_output["tiny_diarize"]["boundaries_ms"],
             json!([])
         );
+    }
+
+    #[test]
+    fn decode_params_maps_cpu_only_request() {
+        let mut req = request();
+        assert!(!decode_params(&req).no_gpu);
+        req.backend_params.no_gpu = true;
+        assert!(decode_params(&req).no_gpu);
     }
 
     #[test]

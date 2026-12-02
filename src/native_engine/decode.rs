@@ -158,7 +158,7 @@ impl LoadedModel {
         // everywhere.
         // The weight build runs in the run's compute pool (`--threads`,
         // bd-threads-flag-unbounded-f4pq). FW_LOAD_WORKERS=N below that width
-        // opts into a transient N-worker pool for the build — both builds'
+        // opts into a capped N-worker pool for the build — both builds'
         // internal layer `into_par_iter`s run inside it, so a single cap covers
         // the whole load (incl. the decoder's ~133 MB token embedding). A smaller
         // N caps the live per-tensor load buffers — under the streaming loader
@@ -189,11 +189,7 @@ impl LoadedModel {
             .filter(|_| cfg!(not(target_arch = "wasm32")))
             .filter(|&cap| cap < rayon::current_num_threads())
         {
-            Some(cap) => rayon::ThreadPoolBuilder::new()
-                .num_threads(cap)
-                .build()
-                .map_err(|e| FwError::Io(std::io::Error::other(format!("load worker pool: {e}"))))?
-                .install(build_weights),
+            Some(cap) => super::with_compute_worker_cap(cap, build_weights)?,
             None => build_weights(),
         };
         checkpoint()?;
@@ -348,6 +344,11 @@ pub struct DecodeParams {
     /// [`super::default_threads`]); see [`super::with_compute_threads`]
     /// (bd-threads-flag-unbounded-f4pq).
     pub n_threads: usize,
+    /// Decline native GPU dispatch for this decode, including encoder, decoder,
+    /// and nested kernel work. A CPU-only enclosing run also forces this on
+    /// before cache lookup, so a GPU-permitted result cannot satisfy a CPU-only
+    /// request. False preserves automatic dispatch and environment gates.
+    pub no_gpu: bool,
     /// Optional per-window token *budget* — the port of whisper.cpp's
     /// `params.max_tokens` (default off). When set, the EOT-forcing logit
     /// filter (whisper.cpp 6234) closes the window once this many tokens have
@@ -3346,6 +3347,22 @@ pub fn transcribe_samples(
 pub type WindowHook<'a> =
     &'a (dyn Fn(&[TranscriptionSegment], Option<&[Vec<WordTiming>]>) -> FwResult<()> + Sync);
 
+/// Cache identity follows the effective device permission, including a
+/// stricter enclosing backend/stage. Preserve borrowed params on the common
+/// path; only an inherited CPU-only permission needs a normalized copy.
+fn params_for_compute_policy(
+    params: &DecodeParams,
+    policy: super::ComputeDevicePolicy,
+) -> std::borrow::Cow<'_, DecodeParams> {
+    if !policy.allows_gpu() && !params.no_gpu {
+        let mut effective = params.clone();
+        effective.no_gpu = true;
+        std::borrow::Cow::Owned(effective)
+    } else {
+        std::borrow::Cow::Borrowed(params)
+    }
+}
+
 /// Scoped-hook variant of [`transcribe_samples`]
 /// (bd-rt-segment-hook-vo6p): `on_window` receives each finished long-form
 /// window's segments (slice-relative times, after timestamp rules, on the
@@ -3365,6 +3382,25 @@ pub fn transcribe_samples_with_window_hook(
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     on_window: Option<WindowHook<'_>>,
 ) -> FwResult<DecodeOutput> {
+    // Enter before cache lookup too: a cached result's hook and checkpoints
+    // inherit exactly the same permission as a physically decoded result.
+    super::with_compute_policy(
+        super::effective_compute_threads(Some(params.n_threads)),
+        super::ComputeDevicePolicy::from_no_gpu(params.no_gpu),
+        || transcribe_samples_cached(m, samples_16k_mono, params, checkpoint, on_window),
+    )?
+}
+
+fn transcribe_samples_cached(
+    m: &LoadedModel,
+    samples_16k_mono: &[f32],
+    params: &DecodeParams,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    on_window: Option<WindowHook<'_>>,
+) -> FwResult<DecodeOutput> {
+    let effective_params =
+        params_for_compute_policy(params, super::current_compute_device_policy());
+    let params = effective_params.as_ref();
     if params.bypass_transcript_cache {
         tracing::debug!("transcript cache bypassed (per-request)");
     }
@@ -3400,12 +3436,7 @@ pub fn transcribe_samples_with_window_hook(
         None
     };
 
-    // `params.n_threads` bounds every pool this decode reaches (inherited when
-    // the caller already runs inside a sized run, e.g. a backend stage).
-    let output = super::with_compute_threads(
-        super::effective_compute_threads(Some(params.n_threads)),
-        || transcribe_samples_uncached(m, samples_16k_mono, params, checkpoint, on_window),
-    )??;
+    let output = transcribe_samples_uncached(m, samples_16k_mono, params, checkpoint, on_window)?;
     if let Some(fingerprint) = fingerprint {
         m.transcription_cache
             .lock()
@@ -4579,6 +4610,40 @@ fn batch_coalesce_enabled() -> bool {
     })
 }
 
+/// A batch can share workers only when every job has the same effective
+/// permission. An enclosing CPU-only run makes every job CPU-only; otherwise
+/// a mixed batch is scheduled sequentially, without a second pool per lane.
+fn batch_compute_device_policy(
+    jobs: &[(&[f32], DecodeParams)],
+) -> Option<super::ComputeDevicePolicy> {
+    let enclosing = super::current_compute_device_policy();
+    let mut policies = jobs.iter().map(|(_, params)| {
+        super::ComputeDevicePolicy::from_no_gpu(params.no_gpu).inherit(enclosing)
+    });
+    let first = policies.next().unwrap_or(enclosing);
+    policies.all(|policy| policy == first).then_some(first)
+}
+
+/// Preserve the batch-wide worker budget while changing device permission
+/// between sequential jobs. In particular, a job with `n_threads == 0` must
+/// not expand to the host default when another job pinned the batch's width.
+fn run_mixed_policy_batch<R: Send>(
+    jobs: &[(&[f32], DecodeParams)],
+    width: usize,
+    mut operation: impl FnMut(&[f32], &DecodeParams) -> FwResult<R> + Send,
+) -> Vec<FwResult<R>> {
+    jobs.iter()
+        .map(|(samples, params)| {
+            super::with_compute_policy(
+                width,
+                super::ComputeDevicePolicy::from_no_gpu(params.no_gpu),
+                || operation(samples, params),
+            )
+            .and_then(std::convert::identity)
+        })
+        .collect()
+}
+
 /// Transcribe independent audio inputs concurrently through one loaded model.
 ///
 /// This is the multi-file counterpart to [`transcribe_samples`]. Model weights
@@ -4605,7 +4670,8 @@ fn batch_coalesce_enabled() -> bool {
 /// Each item carries its own [`DecodeParams`], allowing language and decode
 /// policy to vary across the batch. `checkpoint` is shared and may be called
 /// concurrently, so it retains the same `Sync` contract as the single-input
-/// entry point.
+/// entry point. Mixed automatic/CPU-only jobs execute sequentially so a
+/// CPU-only lane cannot create another full-width pool beside automatic lanes.
 #[must_use]
 pub fn transcribe_samples_batch(
     m: &LoadedModel,
@@ -4618,6 +4684,14 @@ pub fn transcribe_samples_batch(
     if jobs.len() == 1 {
         return vec![transcribe_samples(m, jobs[0].0, &jobs[0].1, checkpoint)];
     }
+    // The same batch-wide budget applies to shared-policy lanes and to the
+    // sequential mixed-policy path, including jobs requesting default width.
+    let width = super::effective_compute_threads(jobs.iter().map(|(_, p)| p.n_threads).max());
+    let Some(policy) = batch_compute_device_policy(jobs) else {
+        return run_mixed_policy_batch(jobs, width, |samples, params| {
+            transcribe_samples(m, samples, params, checkpoint)
+        });
+    };
 
     let groups = if batch_coalesce_enabled() {
         coalesce_batch_jobs(jobs)
@@ -4638,7 +4712,6 @@ pub fn transcribe_samples_batch(
     let next_group = std::sync::atomic::AtomicUsize::new(0);
     // One pool for the whole batch, as wide as the widest job's `n_threads`;
     // the per-file lanes and every nested decode share it.
-    let width = super::effective_compute_threads(jobs.iter().map(|(_, p)| p.n_threads).max());
     let run_lanes = || -> Vec<(usize, FwResult<DecodeOutput>)> {
         let lanes = groups
             .len()
@@ -4660,7 +4733,7 @@ pub fn transcribe_samples_batch(
             })
             .collect()
     };
-    let mut completed = match super::with_compute_threads(width, run_lanes) {
+    let mut completed = match super::with_compute_policy(width, policy, run_lanes) {
         Ok(completed) => completed,
         Err(error) => {
             return jobs
@@ -5388,6 +5461,141 @@ mod tests {
             .unwrap();
         assert_eq!(cached.speaker_turns_ms, [500, 1_500]);
         assert_eq!(cached.work, DecodeWorkStats::default());
+    }
+
+    #[test]
+    fn cpu_only_decode_policy_is_inherited_and_isolates_cached_results() {
+        use super::super::ComputeDevicePolicy;
+        let automatic = DecodeParams::default();
+        assert!(!automatic.no_gpu);
+        assert!(matches!(
+            params_for_compute_policy(&automatic, ComputeDevicePolicy::Auto),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let inherited = params_for_compute_policy(&automatic, ComputeDevicePolicy::CpuOnly);
+        let explicit = DecodeParams {
+            no_gpu: true,
+            ..DecodeParams::default()
+        };
+        assert_eq!(inherited.as_ref(), &explicit);
+        assert!(matches!(
+            params_for_compute_policy(&explicit, ComputeDevicePolicy::Auto),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let audio = [0.25, -0.5];
+        let output = DecodeOutput {
+            segments: Vec::new(),
+            language: Some("en".to_owned()),
+            windows: Vec::new(),
+            dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
+            work: DecodeWorkStats {
+                encoder_calls: 1,
+                ..DecodeWorkStats::default()
+            },
+            word_timings: None,
+        };
+        let mut cache = TranscriptionCache::default();
+        let auto_key = batch_job_fingerprint(&audio, &automatic);
+        cache.insert(auto_key, &audio, &automatic, &output);
+        // Even a forced hash collision cannot cross the permission boundary.
+        assert!(cache.lookup(auto_key, &audio, &inherited).is_none());
+        let cpu_key = batch_job_fingerprint(&audio, &explicit);
+        assert_eq!(cpu_key, batch_job_fingerprint(&audio, &inherited));
+        cache.insert(cpu_key, &audio, &explicit, &output);
+        let reused = cache.lookup(cpu_key, &audio, &inherited).unwrap();
+        assert_eq!(reused.language.as_deref(), Some("en"));
+        assert_eq!(reused.work, DecodeWorkStats::default());
+        let inherited = inherited.into_owned();
+        let jobs = [
+            (audio.as_slice(), automatic),
+            (audio.as_slice(), explicit),
+            (audio.as_slice(), inherited),
+        ];
+        let groups = coalesce_batch_jobs(&jobs);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].members, [0]);
+        assert_eq!(groups[1].members, [1, 2]);
+    }
+
+    #[test]
+    fn batch_compute_policy_shares_only_compatible_jobs() {
+        use super::super::{ComputeDevicePolicy, with_compute_policy};
+        let audio = [0.25];
+        let automatic = DecodeParams::default();
+        let cpu = DecodeParams {
+            no_gpu: true,
+            ..DecodeParams::default()
+        };
+        let automatic_jobs = [
+            (audio.as_slice(), automatic.clone()),
+            (audio.as_slice(), automatic.clone()),
+        ];
+        let cpu_jobs = [
+            (audio.as_slice(), cpu.clone()),
+            (audio.as_slice(), cpu.clone()),
+        ];
+        let mixed_jobs = [(audio.as_slice(), automatic), (audio.as_slice(), cpu)];
+        assert_eq!(
+            batch_compute_device_policy(&automatic_jobs),
+            Some(ComputeDevicePolicy::Auto)
+        );
+        assert_eq!(
+            batch_compute_device_policy(&cpu_jobs),
+            Some(ComputeDevicePolicy::CpuOnly)
+        );
+        assert_eq!(batch_compute_device_policy(&mixed_jobs), None);
+        let inherited = with_compute_policy(1, ComputeDevicePolicy::CpuOnly, || {
+            batch_compute_device_policy(&mixed_jobs)
+        })
+        .unwrap();
+        assert_eq!(inherited, Some(ComputeDevicePolicy::CpuOnly));
+    }
+
+    #[test]
+    fn mixed_policy_batch_preserves_order_worker_budget_and_each_permission() {
+        use super::super::{ComputeDevicePolicy, current_compute_device_policy};
+        let first = [1.0];
+        let second = [2.0];
+        let third = [3.0];
+        let jobs = [
+            (first.as_slice(), DecodeParams::default()),
+            (
+                second.as_slice(),
+                DecodeParams {
+                    no_gpu: true,
+                    ..DecodeParams::default()
+                },
+            ),
+            (
+                third.as_slice(),
+                DecodeParams {
+                    n_threads: 2,
+                    ..DecodeParams::default()
+                },
+            ),
+        ];
+        let width =
+            super::super::effective_compute_threads(jobs.iter().map(|(_, p)| p.n_threads).max());
+        let mut next = 1.0;
+        let results = run_mixed_policy_batch(&jobs, width, |samples, params| {
+            assert_eq!(samples, [next]);
+            next += 1.0;
+            assert_eq!(rayon::current_num_threads(), width);
+            let expected = ComputeDevicePolicy::from_no_gpu(params.no_gpu);
+            assert_eq!(current_compute_device_policy(), expected);
+            assert!(
+                rayon::broadcast(|_| current_compute_device_policy())
+                    .into_iter()
+                    .all(|policy| policy == expected)
+            );
+            Ok(samples[0])
+        });
+        assert_eq!(
+            results.into_iter().collect::<FwResult<Vec<_>>>().unwrap(),
+            [1.0, 2.0, 3.0]
+        );
+        assert_eq!(next, 4.0);
     }
 
     fn hp(n_vocab: i32) -> WhisperHParams {

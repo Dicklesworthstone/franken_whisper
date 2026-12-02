@@ -523,9 +523,9 @@ pub fn run(
     timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<TranscriptionResult> {
-    native_engine::with_compute_threads(total_threads_for(request), || {
+    super::with_native_compute(request, total_threads_for(request), || {
         run_in_compute_pool(request, normalized_wav, work_dir, timeout, token, None)
-    })?
+    })
 }
 
 /// Stream the completed source-ordered prefix while parallel ranges decode.
@@ -544,7 +544,7 @@ pub fn run_streaming(
     token: Option<&crate::orchestrator::CancellationToken>,
     on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
-    let mut result = native_engine::with_compute_threads(total_threads_for(request), || {
+    let mut result = super::with_native_compute(request, total_threads_for(request), || {
         run_in_compute_pool(
             request,
             normalized_wav,
@@ -553,7 +553,7 @@ pub fn run_streaming(
             token,
             Some(on_segment),
         )
-    })??;
+    })?;
     // Silence and language-only paths do not construct a range coordinator.
     if result
         .raw_output
@@ -1243,6 +1243,16 @@ mod tests {
             silence_result(&req, "small.en-tdrz", 5_000).raw_output["tiny_diarize"]["boundaries_ms"],
             json!([])
         );
+    }
+
+    #[test]
+    fn decode_params_preserve_cpu_only_permission_in_every_range() {
+        let mut req = request();
+        assert!(!decode_params(&req, 2).no_gpu);
+        req.backend_params.no_gpu = true;
+        let params = decode_params(&req, 2);
+        assert!(params.no_gpu);
+        assert!(first_range_params(&params, &req).no_gpu);
     }
 
     #[test]

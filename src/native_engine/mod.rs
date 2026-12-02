@@ -470,9 +470,9 @@ pub(crate) fn enc_free_f32() -> bool {
 /// Optional cap on how many model-weight tensors load+quantize concurrently
 /// across the whole (encoder ∥ decoder) weight build, below the run's own
 /// compute width. When set and smaller than the run's pool, the `rayon::join`
-/// in [`decode::LoadedModel::from_ggml`] runs in a transient pool of that many
-/// workers (both builds' layer `into_par_iter`s share it); otherwise the build
-/// runs in the run's pool.
+/// in [`decode::LoadedModel::from_ggml`] runs in a capped native pool of that
+/// many workers (both builds' layer `into_par_iter`s share it), inheriting the
+/// run's device permission; otherwise the build runs in the run's pool.
 ///
 /// **Default = none: the load uses the run's `--threads` pool**
 /// (bd-threads-flag-unbounded-f4pq). The old default built a fresh
@@ -489,8 +489,9 @@ pub(crate) fn enc_free_f32() -> bool {
 /// default on, each in-flight tensor holds a pooled read buffer, one of them
 /// sized for the ~133 MB token embedding — lower peak RSS, traded against a
 /// longer load).
-/// It is an explicit opt-in that adds those `N` threads for the duration of
-/// the load. `0` / non-numeric = no cap.
+/// It is an explicit opt-in that uses those `N` workers during the load, then
+/// returns them to the same bounded idle cache as other native pools.
+/// `0` / non-numeric = no cap.
 pub(crate) fn load_worker_cap() -> Option<usize> {
     static CAP: OnceLock<Option<usize>> = OnceLock::new();
     *CAP.get_or_init(|| {
@@ -1633,6 +1634,62 @@ fn bounded_compute_threads(requested: usize, usable: usize) -> usize {
     requested.max(1).min(usable.max(1))
 }
 
+/// Device permission for one native compute run. `Auto` preserves the
+/// existing platform and environment gates; `CpuOnly` declines every GPU
+/// route before probing a device or uploading weights for that run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ComputeDevicePolicy {
+    /// Permit the engine's existing automatic CPU/GPU dispatch.
+    #[default]
+    Auto,
+    /// Execute this run and its nested native work on the CPU.
+    CpuOnly,
+}
+
+impl ComputeDevicePolicy {
+    /// Map the CLI/library `no_gpu` flag without changing process state.
+    #[must_use]
+    pub const fn from_no_gpu(no_gpu: bool) -> Self {
+        if no_gpu { Self::CpuOnly } else { Self::Auto }
+    }
+
+    /// Whether this permission allows a GPU route to be considered.
+    #[must_use]
+    pub const fn allows_gpu(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// A nested run cannot relax its enclosing run's CPU-only permission.
+    const fn inherit(self, enclosing: Self) -> Self {
+        if self.allows_gpu() && enclosing.allows_gpu() {
+            Self::Auto
+        } else {
+            Self::CpuOnly
+        }
+    }
+}
+
+thread_local! {
+    /// Immutable for the lifetime of each native pool worker. A policy never
+    /// changes under work stealing or between simultaneous requests.
+    static COMPUTE_DEVICE_POLICY: std::cell::Cell<ComputeDevicePolicy> =
+        const { std::cell::Cell::new(ComputeDevicePolicy::Auto) };
+}
+
+/// Device permission of the current native run. Threads outside a run retain
+/// automatic dispatch; worker threads inherit the pool's immutable policy.
+#[must_use]
+pub fn current_compute_device_policy() -> ComputeDevicePolicy {
+    COMPUTE_DEVICE_POLICY.with(std::cell::Cell::get)
+}
+
+/// Apply the request permission before any device discovery or initialization.
+/// The probe may cache platform capability, but the permission is never cached.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn gpu_available_for_run(probe: impl FnOnce() -> bool) -> bool {
+    current_compute_device_policy().allows_gpu() && probe()
+}
+
 /// Worker stack size for the compute pools fw builds. A run's stage body
 /// (decode loop, model load) executes on a pool worker, and a waiting worker
 /// runs stolen jobs on top of its own frames, so workers get more than the
@@ -1666,6 +1723,7 @@ const MAX_LIVE_COMPUTE_POOL_WIDTHS: usize = 4;
 /// retained after a run. Concurrent runs of one width still get distinct
 /// workers, but a completed burst must not retain every peak-concurrency pool.
 /// The global limit also applies when an idle pool's width has other leases.
+/// Different device permissions do not multiply either idle limit.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_IDLE_COMPUTE_POOLS: usize = 4;
 
@@ -1673,8 +1731,9 @@ const MAX_IDLE_COMPUTE_POOLS: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct ComputePoolCache {
-    /// Every live pool, leased or idle, by id: its width and the pool.
-    pools: HashMap<usize, (usize, Arc<rayon::ThreadPool>)>,
+    /// Every live pool, leased or idle, by id: width, immutable device policy,
+    /// and the pool. Idle reuse must match both width and policy.
+    pools: HashMap<usize, (usize, ComputeDevicePolicy, Arc<rayon::ThreadPool>)>,
     /// Ids of the pools no run currently holds, by width.
     idle: HashMap<usize, Vec<usize>>,
     /// Each live width's last lease or release, in cache ticks.
@@ -1688,28 +1747,38 @@ struct ComputePoolCache {
 #[cfg(not(target_arch = "wasm32"))]
 impl ComputePoolCache {
     /// Hold an idle pool of `width` workers, or build one with
-    /// `build(id, width)` after retiring least-recently-used fully idle
+    /// `build(id, width, policy)` after retiring least-recently-used fully idle
     /// widths so that at most [`MAX_LIVE_COMPUTE_POOL_WIDTHS`] stay live.
     fn lease(
         &mut self,
         width: usize,
-        build: impl FnOnce(usize, usize) -> FwResult<rayon::ThreadPool>,
+        policy: ComputeDevicePolicy,
+        build: impl FnOnce(usize, usize, ComputeDevicePolicy) -> FwResult<rayon::ThreadPool>,
     ) -> FwResult<(usize, Arc<rayon::ThreadPool>)> {
         self.tick += 1;
-        if let Some(id) = self.idle.get_mut(&width).and_then(Vec::pop) {
+        let idle = self
+            .idle
+            .get(&width)
+            .and_then(|ids| ids.iter().rposition(|id| self.pools[id].1 == policy));
+        if let Some(index) = idle {
+            let id = self
+                .idle
+                .get_mut(&width)
+                .expect("idle width")
+                .swap_remove(index);
             if self.idle.get(&width).is_some_and(Vec::is_empty) {
                 self.idle.remove(&width);
             }
             self.last_used.insert(width, self.tick);
-            return Ok((id, Arc::clone(&self.pools[&id].1)));
+            return Ok((id, Arc::clone(&self.pools[&id].2)));
         }
         if !self.last_used.contains_key(&width) {
             self.retire_idle_widths_beyond(MAX_LIVE_COMPUTE_POOL_WIDTHS - 1);
         }
         let id = self.last_id + 1;
-        let pool = Arc::new(build(id, width)?);
+        let pool = Arc::new(build(id, width, policy)?);
         self.last_id = id;
-        self.pools.insert(id, (width, Arc::clone(&pool)));
+        self.pools.insert(id, (width, policy, Arc::clone(&pool)));
         self.last_used.insert(width, self.tick);
         Ok((id, pool))
     }
@@ -1742,7 +1811,7 @@ impl ComputePoolCache {
         if !self
             .pools
             .values()
-            .any(|(live_width, _)| *live_width == width)
+            .any(|(live_width, _, _)| *live_width == width)
         {
             self.last_used.remove(&width);
         }
@@ -1786,12 +1855,12 @@ impl ComputePoolCache {
 
     fn width_is_fully_idle(&self, width: usize) -> bool {
         let idle = self.idle.get(&width).map_or(0, Vec::len);
-        let live = self.pools.values().filter(|(w, _)| *w == width).count();
+        let live = self.pools.values().filter(|(w, _, _)| *w == width).count();
         idle == live
     }
 
     fn pool(&self, id: usize) -> Option<Arc<rayon::ThreadPool>> {
-        self.pools.get(&id).map(|(_, pool)| Arc::clone(pool))
+        self.pools.get(&id).map(|(_, _, pool)| Arc::clone(pool))
     }
 }
 
@@ -1829,12 +1898,19 @@ impl Drop for ComputePoolLease {
 
 /// Build compute pool `id` of `width` workers.
 #[cfg(not(target_arch = "wasm32"))]
-fn build_compute_pool(id: usize, width: usize) -> FwResult<rayon::ThreadPool> {
+fn build_compute_pool(
+    id: usize,
+    width: usize,
+    policy: ComputeDevicePolicy,
+) -> FwResult<rayon::ThreadPool> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(width)
         .stack_size(COMPUTE_WORKER_STACK_BYTES)
         .thread_name(|i| format!("fw-compute-{i}"))
-        .start_handler(move |_| COMPUTE_POOL_ID.with(|cell| cell.set(id)))
+        .start_handler(move |_| {
+            COMPUTE_POOL_ID.with(|cell| cell.set(id));
+            COMPUTE_DEVICE_POLICY.with(|cell| cell.set(policy));
+        })
         .build()
         .map_err(|e| FwError::Io(std::io::Error::other(format!("compute pool: {e}"))))
 }
@@ -1846,8 +1922,8 @@ fn build_compute_pool(id: usize, width: usize) -> FwResult<rayon::ThreadPool> {
 /// holds per-forward locks (the encoder's SDPA policy pin) that a different
 /// model's run on the same worker could never acquire.
 #[cfg(not(target_arch = "wasm32"))]
-fn lease_compute_pool(threads: usize) -> FwResult<ComputePoolLease> {
-    let (id, pool) = compute_pools().lease(threads, build_compute_pool)?;
+fn lease_compute_pool(threads: usize, policy: ComputeDevicePolicy) -> FwResult<ComputePoolLease> {
+    let (id, pool) = compute_pools().lease(threads, policy, build_compute_pool)?;
     Ok(ComputePoolLease {
         id,
         width: threads,
@@ -1901,22 +1977,94 @@ pub(crate) fn current_compute_pool() -> Option<Arc<rayon::ThreadPool>> {
 ///
 /// # Errors
 /// [`FwError::Io`] when a compute pool cannot be built.
+/// [`FwError::Unsupported`] if entering a different pool from a directly
+/// invoked encoder forward would lose its active SDPA policy pin.
 pub fn with_compute_threads<R, F>(threads: usize, f: F) -> FwResult<R>
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    with_compute_policy(threads, ComputeDevicePolicy::Auto, f)
+}
+
+/// Run native work with a per-request device permission and bounded workers.
+///
+/// Every pool worker receives the same immutable policy, including workers
+/// reached by nested Rayon kernels and the pipelined encoder. An idle pool is
+/// reused only for its policy; concurrent requests cannot change each other's
+/// dispatch. CPU-only calls never mutate process environment variables.
+///
+/// Nested calls inherit the enclosing width and cannot relax CPU-only mode.
+/// A stricter nested call uses a separate pool of that width, leaving siblings
+/// in the original pool unchanged. Batch callers with mixed device policies
+/// schedule those policies separately to keep their total worker budget.
+/// Switching pools while this run has an active encoder policy pin fails
+/// promptly; same-pool nesting keeps its existing reentrancy behavior.
+///
+/// # Errors
+/// [`FwError::Io`] when a compute pool cannot be built.
+/// [`FwError::Unsupported`] if a pool switch could deadlock an active encoder
+/// forward's process-wide SDPA policy pin.
+pub fn with_compute_policy<R, F>(threads: usize, policy: ComputeDevicePolicy, f: F) -> FwResult<R>
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    let enclosing = current_compute_device_policy();
+    let policy = policy.inherit(enclosing);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        struct RestorePolicy(ComputeDevicePolicy);
+        impl Drop for RestorePolicy {
+            fn drop(&mut self) {
+                COMPUTE_DEVICE_POLICY.with(|cell| cell.set(self.0));
+            }
+        }
+        let _restore = RestorePolicy(enclosing);
+        COMPUTE_DEVICE_POLICY.with(|cell| cell.set(policy));
+        Ok(f())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let nested = COMPUTE_POOL_ID.with(std::cell::Cell::get) != 0;
+        if nested && policy == enclosing {
+            return Ok(f());
+        }
+        let threads = if nested {
+            rayon::current_num_threads()
+        } else {
+            bounded_compute_threads(threads, usable_cpus())
+        };
+        encoder::ensure_compute_pool_switch_safe()?;
+        let lease = lease_compute_pool(threads, policy)?;
+        Ok(lease.pool.install(f))
+    }
+}
+
+/// Temporarily narrow a native run's workers, preserving its device permission
+/// and pool identity for nested work. Used by the opt-in model-load memory cap.
+/// Unlike a normal nested call, this deliberately allows a smaller width, but
+/// never expands the enclosing width or the process's usable CPU budget.
+pub(crate) fn with_compute_worker_cap<R, F>(cap: usize, f: F) -> FwResult<R>
 where
     F: FnOnce() -> R + Send,
     R: Send,
 {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = threads;
+        let _ = cap;
         Ok(f())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if COMPUTE_POOL_ID.with(std::cell::Cell::get) != 0 {
+        let width = bounded_compute_threads(cap, usable_cpus()).min(rayon::current_num_threads());
+        if COMPUTE_POOL_ID.with(std::cell::Cell::get) != 0 && width == rayon::current_num_threads()
+        {
             return Ok(f());
         }
-        let lease = lease_compute_pool(bounded_compute_threads(threads, usable_cpus()))?;
+        encoder::ensure_compute_pool_switch_safe()?;
+        let lease = lease_compute_pool(width, current_compute_device_policy())?;
         Ok(lease.pool.install(f))
     }
 }
@@ -3578,6 +3726,224 @@ mod tests {
         assert_eq!(inner, 2.min(usable_cpus()));
     }
 
+    #[test]
+    fn compute_device_policy_reaches_every_worker_and_pooled_band() {
+        let width = 3.min(usable_cpus());
+        let (workers, bands) = with_compute_policy(width, ComputeDevicePolicy::CpuOnly, || {
+            let workers = rayon::broadcast(|_| current_compute_device_policy());
+            let bands = plat::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(current_compute_device_policy))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            (workers, bands)
+        })
+        .unwrap();
+        assert_eq!(workers.len(), width);
+        assert_eq!(workers, vec![ComputeDevicePolicy::CpuOnly; width]);
+        assert_eq!(bands, vec![ComputeDevicePolicy::CpuOnly; 8]);
+        assert_eq!(current_compute_device_policy(), ComputeDevicePolicy::Auto);
+    }
+
+    #[test]
+    fn pipelined_helper_inherits_cpu_only_through_the_runs_pool() {
+        let observed = with_compute_policy(1, ComputeDevicePolicy::CpuOnly, || {
+            let pool = current_compute_pool().expect("current pool");
+            let (send, receive) = std::sync::mpsc::channel();
+            let helper = std::thread::spawn(move || {
+                send.send(pool.install(current_compute_device_policy))
+                    .unwrap();
+            });
+            let observed = recv_helping_pool(&receive).unwrap();
+            helper.join().unwrap();
+            observed
+        })
+        .unwrap();
+        assert_eq!(observed, ComputeDevicePolicy::CpuOnly);
+    }
+
+    #[test]
+    fn capped_load_pool_preserves_permission_and_nested_worker_budget() {
+        for policy in [ComputeDevicePolicy::Auto, ComputeDevicePolicy::CpuOnly] {
+            with_compute_policy(2, policy, || {
+                let outer_width = rayon::current_num_threads();
+                with_compute_worker_cap(1, || {
+                    assert!(current_compute_pool().is_some());
+                    assert_eq!(rayon::current_num_threads(), 1);
+                    assert_eq!(current_compute_device_policy(), policy);
+                    with_compute_threads(usize::MAX, || {
+                        assert_eq!(rayon::current_num_threads(), 1);
+                        assert_eq!(current_compute_device_policy(), policy);
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+                with_compute_worker_cap(usize::MAX, || {
+                    assert_eq!(rayon::current_num_threads(), outer_width);
+                    assert_eq!(current_compute_device_policy(), policy);
+                })
+                .unwrap();
+                assert_eq!(rayon::current_num_threads(), outer_width);
+                assert_eq!(current_compute_device_policy(), policy);
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn nested_compute_policy_can_tighten_without_relaxing_or_leaking() {
+        with_compute_policy(2, ComputeDevicePolicy::Auto, || {
+            let outer_id = COMPUTE_POOL_ID.with(std::cell::Cell::get);
+            let outer_width = rayon::current_num_threads();
+            with_compute_policy(usize::MAX, ComputeDevicePolicy::CpuOnly, || {
+                let inner_id = COMPUTE_POOL_ID.with(std::cell::Cell::get);
+                assert_ne!(inner_id, outer_id);
+                assert_eq!(rayon::current_num_threads(), outer_width);
+                assert_eq!(
+                    current_compute_device_policy(),
+                    ComputeDevicePolicy::CpuOnly
+                );
+                with_compute_threads(1, || {
+                    assert_eq!(COMPUTE_POOL_ID.with(std::cell::Cell::get), inner_id);
+                    assert_eq!(
+                        current_compute_device_policy(),
+                        ComputeDevicePolicy::CpuOnly
+                    );
+                    assert!(
+                        rayon::broadcast(|_| !current_compute_device_policy().allows_gpu())
+                            .into_iter()
+                            .all(|cpu_only| cpu_only)
+                    );
+                })
+                .unwrap();
+            })
+            .unwrap();
+            assert_eq!(COMPUTE_POOL_ID.with(std::cell::Cell::get), outer_id);
+            assert_eq!(current_compute_device_policy(), ComputeDevicePolicy::Auto);
+        })
+        .unwrap();
+        assert_eq!(current_compute_device_policy(), ComputeDevicePolicy::Auto);
+    }
+
+    #[test]
+    fn concurrent_device_policies_keep_disjoint_immutable_workers() {
+        let barrier = std::sync::Barrier::new(2);
+        let run = |policy| {
+            with_compute_policy(2, policy, || {
+                barrier.wait();
+                let workers = rayon::broadcast(|_| {
+                    (std::thread::current().id(), current_compute_device_policy())
+                });
+                barrier.wait();
+                workers
+            })
+            .unwrap()
+        };
+        let (auto, cpu) = std::thread::scope(|scope| {
+            let auto = scope.spawn(|| run(ComputeDevicePolicy::Auto));
+            let cpu = scope.spawn(|| run(ComputeDevicePolicy::CpuOnly));
+            (auto.join().unwrap(), cpu.join().unwrap())
+        });
+        assert!(
+            auto.iter()
+                .all(|(_, policy)| *policy == ComputeDevicePolicy::Auto)
+        );
+        assert!(
+            cpu.iter()
+                .all(|(_, policy)| *policy == ComputeDevicePolicy::CpuOnly)
+        );
+        assert!(
+            auto.iter()
+                .all(|(id, _)| cpu.iter().all(|(other, _)| id != other))
+        );
+    }
+
+    #[test]
+    fn cpu_only_declines_gpu_before_running_a_device_probe() {
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        };
+        let allowed = with_compute_policy(2, ComputeDevicePolicy::CpuOnly, || {
+            rayon::broadcast(|_| gpu_available_for_run(probe))
+        })
+        .unwrap();
+        assert!(allowed.into_iter().all(|allowed| !allowed));
+        assert_eq!(probes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(
+            with_compute_policy(1, ComputeDevicePolicy::Auto, || {
+                gpu_available_for_run(probe)
+            })
+            .unwrap()
+        );
+        assert_eq!(probes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn panicking_cpu_only_run_does_not_change_the_next_runs_policy() {
+        let failed = std::panic::catch_unwind(|| {
+            let _ = with_compute_policy(1, ComputeDevicePolicy::CpuOnly, || {
+                panic!("abort a CPU-only run")
+            });
+        });
+        assert!(failed.is_err());
+        assert_eq!(current_compute_device_policy(), ComputeDevicePolicy::Auto);
+        let next = with_compute_policy(1, ComputeDevicePolicy::Auto, current_compute_device_policy)
+            .unwrap();
+        assert_eq!(next, ComputeDevicePolicy::Auto);
+    }
+
+    #[test]
+    fn compute_pool_reuse_matches_policy_without_expanding_idle_retention() {
+        let mut cache = ComputePoolCache::default();
+        let (auto, pool) = cache
+            .lease(1, ComputeDevicePolicy::Auto, build_test_pool)
+            .unwrap();
+        assert_eq!(
+            pool.install(current_compute_device_policy),
+            ComputeDevicePolicy::Auto
+        );
+        drop(pool);
+        cache.release(auto, 1);
+        let (cpu, pool) = cache
+            .lease(1, ComputeDevicePolicy::CpuOnly, build_test_pool)
+            .unwrap();
+        assert_ne!(cpu, auto, "a pool cannot change its workers' policy");
+        assert_eq!(
+            pool.install(current_compute_device_policy),
+            ComputeDevicePolicy::CpuOnly
+        );
+        drop(pool);
+        cache.release(cpu, 1);
+        assert!(cache.pool(auto).is_none());
+        assert_eq!(cache.pools.len(), 1);
+        let (same_cpu, pool) = cache
+            .lease(1, ComputeDevicePolicy::CpuOnly, |_, _, _| {
+                panic!("matching policy must reuse its idle pool")
+            })
+            .unwrap();
+        assert_eq!(same_cpu, cpu);
+        drop(pool);
+        let (auto, pool) = cache
+            .lease(1, ComputeDevicePolicy::Auto, build_test_pool)
+            .unwrap();
+        assert_ne!(auto, cpu);
+        drop(pool);
+        cache.release(auto, 1);
+        assert!(
+            cache.pool(cpu).is_some(),
+            "the CPU-only pool is still leased"
+        );
+        cache.release(cpu, 1);
+        assert_eq!(cache.idle[&1], [cpu]);
+        assert_eq!(cache.pools.len(), 1);
+    }
+
     /// Repeated runs of one width (a batch's inputs) reuse the same workers
     /// rather than building a pool per run. A local cache makes the identity
     /// assertion independent of other tests' retirement and host CPU clamps.
@@ -3587,7 +3953,9 @@ mod tests {
         let mut all = std::collections::BTreeSet::new();
         let mut first_id = None;
         for _ in 0..4 {
-            let (id, pool) = cache.lease(2, build_test_pool).expect("compute pool");
+            let (id, pool) = cache
+                .lease(2, ComputeDevicePolicy::Auto, build_test_pool)
+                .expect("compute pool");
             assert_eq!(id, *first_id.get_or_insert(id));
             let threads = pool.install(worker_threads_of_a_parallel_loop);
             assert!(threads.len() <= 2);
@@ -3599,9 +3967,14 @@ mod tests {
         assert!(cache.retired.is_empty());
     }
 
-    fn build_test_pool(_id: usize, width: usize) -> FwResult<rayon::ThreadPool> {
+    fn build_test_pool(
+        _id: usize,
+        width: usize,
+        policy: ComputeDevicePolicy,
+    ) -> FwResult<rayon::ThreadPool> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(width)
+            .start_handler(move |_| COMPUTE_DEVICE_POLICY.with(|cell| cell.set(policy)))
             .build()
             .map_err(|e| FwError::Io(std::io::Error::other(e.to_string())))
     }
@@ -3613,10 +3986,14 @@ mod tests {
     #[test]
     fn compute_pool_cache_retires_least_recently_used_idle_widths_never_a_leased_pool() {
         let mut cache = ComputePoolCache::default();
-        let (held, held_pool) = cache.lease(1, build_test_pool).expect("lease width 1");
+        let (held, held_pool) = cache
+            .lease(1, ComputeDevicePolicy::Auto, build_test_pool)
+            .expect("lease width 1");
         let mut dropped = std::collections::BTreeMap::new();
         for width in 2..=7 {
-            let (id, pool) = cache.lease(width, build_test_pool).expect("lease");
+            let (id, pool) = cache
+                .lease(width, ComputeDevicePolicy::Auto, build_test_pool)
+                .expect("lease");
             dropped.insert(width, Arc::downgrade(&pool));
             drop(pool);
             cache.release(id, width);
@@ -3647,14 +4024,19 @@ mod tests {
         assert!(cache.pool(held).is_some());
         assert_eq!(held_pool.install(rayon::current_num_threads), 1);
         // A cached width is reused, not rebuilt.
-        let never_build = |_: usize, width: usize| -> FwResult<rayon::ThreadPool> {
-            panic!("width {width} must come from the cache")
-        };
-        let (six, _) = cache.lease(6, never_build).expect("cached width 6");
+        let never_build =
+            |_: usize, width: usize, _: ComputeDevicePolicy| -> FwResult<rayon::ThreadPool> {
+                panic!("width {width} must come from the cache")
+            };
+        let (six, _) = cache
+            .lease(6, ComputeDevicePolicy::Auto, never_build)
+            .expect("cached width 6");
         cache.release(six, 6);
         // Released, the held pool is idle and the next run of its width gets it.
         cache.release(held, 1);
-        let (again, _) = cache.lease(1, never_build).expect("cached width 1");
+        let (again, _) = cache
+            .lease(1, ComputeDevicePolicy::Auto, never_build)
+            .expect("cached width 1");
         assert_eq!(again, held);
     }
 
@@ -3662,7 +4044,11 @@ mod tests {
     fn compute_pool_cache_releases_a_same_width_burst_to_one_idle_pool() {
         let mut cache = ComputePoolCache::default();
         let burst: Vec<_> = (0..6)
-            .map(|_| cache.lease(2, build_test_pool).expect("concurrent lease"))
+            .map(|_| {
+                cache
+                    .lease(2, ComputeDevicePolicy::Auto, build_test_pool)
+                    .expect("concurrent lease")
+            })
             .collect();
         let weak: Vec<_> = burst.iter().map(|(_, pool)| Arc::downgrade(pool)).collect();
         let last_id = burst.last().unwrap().0;
@@ -3677,7 +4063,9 @@ mod tests {
         }
         assert_eq!(cache.retired.get(&2), Some(&5));
         let (reused, pool) = cache
-            .lease(2, |_, _| panic!("the retained pool must be reused"))
+            .lease(2, ComputeDevicePolicy::Auto, |_, _, _| {
+                panic!("the retained pool must be reused")
+            })
             .unwrap();
         assert_eq!(reused, last_id);
         assert_eq!(pool.install(|| 17), 17);
@@ -3688,7 +4076,9 @@ mod tests {
         let mut cache = ComputePoolCache::default();
         let leases: Vec<_> = (1..=6)
             .map(|width| {
-                let (id, pool) = cache.lease(width, build_test_pool).unwrap();
+                let (id, pool) = cache
+                    .lease(width, ComputeDevicePolicy::Auto, build_test_pool)
+                    .unwrap();
                 (width, id, pool)
             })
             .collect();
@@ -3717,8 +4107,12 @@ mod tests {
         let mut busy = Vec::new();
         let mut idle = Vec::new();
         for width in 1..=MAX_IDLE_COMPUTE_POOLS + 1 {
-            let (held, held_pool) = cache.lease(width, build_test_pool).unwrap();
-            let (released, released_pool) = cache.lease(width, build_test_pool).unwrap();
+            let (held, held_pool) = cache
+                .lease(width, ComputeDevicePolicy::Auto, build_test_pool)
+                .unwrap();
+            let (released, released_pool) = cache
+                .lease(width, ComputeDevicePolicy::Auto, build_test_pool)
+                .unwrap();
             idle.push(Arc::downgrade(&released_pool));
             drop(released_pool);
             cache.release(released, width);
@@ -3749,7 +4143,7 @@ mod tests {
     #[test]
     fn retiring_an_idle_compute_pool_stops_its_workers() {
         let (exited, exits) = std::sync::mpsc::channel();
-        let build = |id, width| {
+        let build = |id, width, _policy| {
             let exited = exited.clone();
             rayon::ThreadPoolBuilder::new()
                 .num_threads(width)
@@ -3760,8 +4154,8 @@ mod tests {
                 .map_err(|error| FwError::Io(std::io::Error::other(error.to_string())))
         };
         let mut cache = ComputePoolCache::default();
-        let (first, first_pool) = cache.lease(1, build).unwrap();
-        let (second, second_pool) = cache.lease(1, build).unwrap();
+        let (first, first_pool) = cache.lease(1, ComputeDevicePolicy::Auto, build).unwrap();
+        let (second, second_pool) = cache.lease(1, ComputeDevicePolicy::Auto, build).unwrap();
         assert_eq!(first_pool.install(|| 1), 1);
         assert_eq!(second_pool.install(|| 2), 2);
         drop(first_pool);

@@ -1603,13 +1603,14 @@ pub(crate) const fn stage_thread_stack_bytes() -> usize {
 
 /// [`run_stage_with_token_budget`] for a stage that runs native compute
 /// kernels (source separation and diarization): the operation computes on
-/// the run's `--threads` pool, the same pool the native backends use
-/// (bd-threads-flag-unbounded-f4pq).
+/// the run's `--threads` pool and honors its device policy, like the native
+/// backends (bd-threads-flag-unbounded-f4pq).
 fn run_compute_stage_with_token_budget<T, F>(
     stage: &'static str,
     budget_ms: u64,
     token: CancellationToken,
     compute_threads: usize,
+    compute_policy: crate::native_engine::ComputeDevicePolicy,
     operation: F,
 ) -> FwResult<T>
 where
@@ -1617,7 +1618,7 @@ where
     F: FnOnce() -> FwResult<T> + Send + 'static,
 {
     run_stage_with_token_budget(stage, budget_ms, token, move || {
-        crate::native_engine::with_compute_threads(compute_threads, operation)?
+        crate::native_engine::with_compute_policy(compute_threads, compute_policy, operation)?
     })
 }
 
@@ -5198,6 +5199,7 @@ async fn execute_separate(
         sep_budget_ms,
         sep_token,
         compute_threads,
+        crate::native_engine::ComputeDevicePolicy::from_no_gpu(request.backend_params.no_gpu),
         move || {
             let report = source_separate_stage(
                 &sep_wav,
@@ -6030,6 +6032,7 @@ async fn execute_diarize(
         diarize_budget_ms,
         diarize_token,
         compute_threads,
+        crate::native_engine::ComputeDevicePolicy::from_no_gpu(request.backend_params.no_gpu),
         move || {
             validate_diarization_execution_request(
                 engine,

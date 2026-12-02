@@ -266,10 +266,35 @@ fn sdpa_poly_exp_policy_state() -> &'static SdpaPolyExpPolicyState {
 }
 
 /// Identity of the fw compute pool the current thread is a worker of, i.e.
-/// of the run computing here (`None` off the pools). Pools are never dropped
-/// (`native_engine::with_compute_threads`), so the address is stable.
+/// of the run computing here (`None` off the pools). The run's active lease
+/// keeps this address stable while its forwards hold pins; only idle pools
+/// can be retired after the lease ends.
 fn compute_pool_key() -> Option<usize> {
     crate::native_engine::current_compute_pool().map(|pool| std::sync::Arc::as_ptr(&pool) as usize)
+}
+
+/// Crossing into another pool loses the SDPA gate's same-run reentrancy
+/// identity. Refuse such a switch while this thread or any worker in its
+/// enclosing pool pins an encoder policy: a nested forward could otherwise
+/// wait behind a writer that cannot proceed until its own caller returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ensure_compute_pool_switch_safe() -> FwResult<()> {
+    let thread_pins = HELD_SDPA_POLY_EXP.with(|held| held.get().0 > 0);
+    let pool_pins = compute_pool_key().is_some_and(|key| {
+        sdpa_poly_exp_policy_state()
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pool_pins
+            .contains_key(&key)
+    });
+    if thread_pins || pool_pins {
+        return Err(FwError::Unsupported(
+            "cannot change native compute pools while an encoder forward holds an SDPA policy pin; defer the nested CPU-only or capped request until that forward finishes"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Pin the SDPA policy `want` for one encoder forward.
@@ -1713,6 +1738,9 @@ fn add_pos_emb(x: &mut Mat, pos_emb: &Mat, n_ctx: usize) {
 /// `#![deny(unsafe_code)]`.
 #[cfg(target_os = "macos")]
 fn gpu_encode_stack(x: &mut Mat, w: &EncoderWeights) -> Result<EncoderExecution, &'static str> {
+    if !super::current_compute_device_policy().allows_gpu() {
+        return Err("cpu:disabled_by_request");
+    }
     // `FRANKEN_WHISPER_FUSED_ENC=0` disables just the fused encoder (the per-matmul
     // GEMM offload in `nn` still applies) — for A/B against the fused path.
     if matches!(
@@ -1854,6 +1882,9 @@ fn cached_encoder_gpu(
 /// applies) for A/B and rollback.
 #[cfg(target_os = "macos")]
 fn gpu_encode_full(mel: &Mat, w: &EncoderWeights) -> Option<Mat> {
+    if !super::current_compute_device_policy().allows_gpu() {
+        return None;
+    }
     if matches!(std::env::var("FW_GPU_STEM").ok().as_deref(), Some("0")) {
         return None;
     }
@@ -1885,7 +1916,11 @@ fn gpu_encode_full(mel: &Mat, w: &EncoderWeights) -> Option<Mat> {
 
 #[cfg(not(target_os = "macos"))]
 fn gpu_encode_stack(_x: &mut Mat, _w: &EncoderWeights) -> Result<EncoderExecution, &'static str> {
-    Err("cpu:no_gpu_backend")
+    Err(if super::current_compute_device_policy().allows_gpu() {
+        "cpu:no_gpu_backend"
+    } else {
+        "cpu:disabled_by_request"
+    })
 }
 
 /// Route of a forward whose conv stem and transformer stack both ran on the
@@ -2068,23 +2103,28 @@ impl EncoderExecutionTally {
 #[cfg(target_os = "macos")]
 const GPU_ENCODER_MIN_N_STATE: usize = 1024;
 
-/// Whether the GPU encoder is usable and enabled (probed once, cached).
+/// Whether this run permits the GPU encoder and the platform can provide it.
+/// Only platform availability is cached; CPU-only requests never run the probe.
 #[cfg(target_os = "macos")]
 fn gpu_encoder_enabled() -> bool {
     use std::sync::OnceLock;
     static EN: OnceLock<bool> = OnceLock::new();
-    *EN.get_or_init(|| {
-        let disabled = matches!(
-            std::env::var("FRANKEN_WHISPER_GPU").ok().as_deref(),
-            Some("0") | Some("off") | Some("false") | Some("no")
-        );
-        !disabled && ft_kernel_metal::fused::is_available()
+    super::gpu_available_for_run(|| {
+        *EN.get_or_init(|| {
+            let disabled = matches!(
+                std::env::var("FRANKEN_WHISPER_GPU").ok().as_deref(),
+                Some("0") | Some("off") | Some("false") | Some("no")
+            );
+            !disabled && ft_kernel_metal::fused::is_available()
+        })
     })
 }
 
 /// Whether a real GPU encoder path exists in this build, on this machine, right
 /// now: the Metal kernels are compiled in, the device reports a usable queue,
-/// and `FRANKEN_WHISPER_GPU=0` has not disabled it.
+/// and `FRANKEN_WHISPER_GPU=0` has not disabled it. Inside a CPU-only compute
+/// run this returns false without probing the device. A capability check
+/// outside any request remains a machine-level probe.
 ///
 /// Model-independent: the per-model [`GPU_ENCODER_MIN_N_STATE`] width gate is a
 /// performance policy applied inside [`gpu_encode_stack`], not a statement about
@@ -2895,6 +2935,65 @@ pub(super) mod tests {
         // Leave the process-global policy where this test found it.
         drop(enter_sdpa_poly_exp_policy(current));
         a_outcome.unwrap();
+    }
+
+    #[test]
+    fn cross_pool_device_and_load_cap_switches_fail_before_an_sdpa_deadlock() {
+        use crate::native_engine::{
+            ComputeDevicePolicy, with_compute_policy, with_compute_threads, with_compute_worker_cap,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        if crate::native_engine::usable_cpus() < 2 {
+            return;
+        }
+        let current = sdpa_poly_exp_gate_snapshot().0;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (writer, outcome) = with_compute_threads(2, move || {
+            let (held, ()) = rayon::join(
+                move || {
+                    let outer = enter_sdpa_poly_exp_policy(current);
+                    assert!(matches!(
+                        with_compute_policy(2, ComputeDevicePolicy::CpuOnly, || ()),
+                        Err(FwError::Unsupported(_))
+                    ));
+                    // Ordinary same-pool nesting remains valid with a pin held.
+                    with_compute_threads(1, || drop(enter_sdpa_poly_exp_policy(current))).unwrap();
+                    let writer =
+                        std::thread::spawn(move || drop(enter_sdpa_poly_exp_policy(!current)));
+                    wait_until_a_forward_waits_for(!current);
+                    ready_tx.send(()).unwrap();
+                    // Release the pin even on regression so the test reports a
+                    // bounded failure instead of leaving the suite hung forever.
+                    let outcome = done_rx.recv_timeout(Duration::from_secs(10));
+                    drop(outer);
+                    (writer, outcome)
+                },
+                move || {
+                    ready_rx.recv().unwrap();
+                    let device = with_compute_policy(2, ComputeDevicePolicy::CpuOnly, || {
+                        drop(enter_sdpa_poly_exp_policy(current));
+                    });
+                    let cap = with_compute_worker_cap(1, || {
+                        drop(enter_sdpa_poly_exp_policy(current));
+                    });
+                    let _ = done_tx.send((
+                        matches!(device, Err(FwError::Unsupported(_))),
+                        matches!(cap, Err(FwError::Unsupported(_))),
+                    ));
+                },
+            );
+            held
+        })
+        .unwrap();
+        writer.join().unwrap();
+        drop(enter_sdpa_poly_exp_policy(current));
+        assert_eq!(
+            outcome.expect("pool switch queued behind an SDPA writer"),
+            (true, true)
+        );
     }
 
     /// Block until some forward waits for a `policy` pin (the "other run"
