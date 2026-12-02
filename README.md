@@ -2565,6 +2565,13 @@ first-use ffmpeg provisioning. Named ingest and normalization deadlines report
 stage timeouts; an earlier pipeline deadline or explicit cancellation remains
 a cancellation error.
 
+Normalization keeps cancellation checkpoints through equal-rate copies,
+resampling, and WAV output, preserving the existing arithmetic and completed
+WAV bytes. Duration probing and the replay-envelope input hash finish within
+the same supervised normalization stage. Cancellation or timeout during those
+steps stops the stage before `normalize.ok`; ordinary unavailable metadata or
+hash I/O errors retain their existing best-effort behavior.
+
 ### Error Codes
 
 | Code | Meaning |

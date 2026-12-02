@@ -1317,6 +1317,7 @@ fn sha256_json_value(value: &Value) -> FwResult<String> {
     Ok(sha256_bytes_hex(&encoded))
 }
 
+#[cfg(test)]
 fn sha256_file(path: &Path) -> FwResult<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -2668,36 +2669,64 @@ async fn execute_normalize(
     let normalize_input = input_path.clone();
     let normalize_dir = run_tmp_dir.path().to_path_buf();
     let normalize_budget_ms = stage_budgets.normalize_ms;
+    let probe_budget_ms = stage_budgets.probe_ms;
     let normalize_token = pcx.named_stage_token("normalize", normalize_budget_ms); // ubs:ignore — cancellation token is not a secret
-    let normalized_wav = match run_stage_with_token_budget(
+    let normalized = run_stage_with_token_budget(
         "normalize",
         normalize_budget_ms,
         normalize_token,
         move || {
-            audio::normalize_to_wav_with_timeout(
+            let normalized_wav = audio::normalize_to_wav_with_timeout(
                 &normalize_input,
                 &normalize_dir,
                 budget_duration(normalize_budget_ms),
                 Some(&normalize_token),
-            )
+            )?;
+            let normalized_duration = audio::probe_duration_seconds_with_token(
+                &normalized_wav,
+                budget_duration(probe_budget_ms),
+                Some(&normalize_token),
+            )?;
+            let (normalized_input_sha256, hash_warning) = match sha256_file_with_checkpoint(
+                &normalized_wav,
+                &|| normalize_token.checkpoint(),
+            ) {
+                Ok(hash) => (Some(hash), None),
+                Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => {
+                    return Err(error);
+                }
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "replay envelope normalized-input hash unavailable: {error}"
+                    )),
+                ),
+            };
+            Ok((
+                normalized_wav,
+                normalized_duration,
+                normalized_input_sha256,
+                hash_warning,
+            ))
         },
-    ) {
-        Ok(path) => path,
-        Err(error) => {
-            let code = stage_failure_code("normalize", &error);
-            log.push(
-                "normalize",
-                &code,
-                stage_failure_message(&error, "audio normalization failed"),
-                json!({"error": error.to_string(), "budget_ms": stage_budgets.normalize_ms}),
-            );
-            return Err(error);
-        }
-    };
-    let normalized_duration = audio::probe_duration_seconds_with_timeout(
-        &normalized_wav,
-        budget_duration(stage_budgets.probe_ms),
     );
+    let (normalized_wav, normalized_duration, normalized_input_sha256, hash_warning) =
+        match normalized {
+            Ok(output) => output,
+            Err(error) => {
+                let code = stage_failure_code("normalize", &error);
+                log.push(
+                    "normalize",
+                    &code,
+                    stage_failure_message(&error, "audio normalization failed"),
+                    json!({"error": error.to_string(), "budget_ms": stage_budgets.normalize_ms}),
+                );
+                return Err(error);
+            }
+        };
+    if let Some(warning) = hash_warning {
+        inter.warnings.push(warning);
+    }
 
     tracing::debug!(stage = "normalize", "Pipeline stage complete");
     log.push(
@@ -2709,16 +2738,6 @@ async fn execute_normalize(
             "duration_seconds": normalized_duration,
         }),
     );
-
-    let normalized_input_sha256 = match sha256_file(&normalized_wav) {
-        Ok(hash) => Some(hash),
-        Err(error) => {
-            inter.warnings.push(format!(
-                "replay envelope normalized-input hash unavailable: {error}"
-            ));
-            None
-        }
-    };
 
     inter.normalized_wav = Some(normalized_wav);
     inter.normalized_duration = normalized_duration;

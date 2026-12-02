@@ -634,8 +634,11 @@ pub(crate) fn resolve_ffmpeg_program(work_dir: Option<&Path>) -> FwResult<String
     resolve_tool_program("ffmpeg", FFMPEG_BIN_ENV, work_dir, None)
 }
 
-fn resolve_ffprobe_program(work_dir: Option<&Path>) -> FwResult<String> {
-    resolve_tool_program("ffprobe", FFPROBE_BIN_ENV, work_dir, None)
+fn resolve_ffprobe_program(
+    work_dir: Option<&Path>,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<String> {
+    resolve_tool_program("ffprobe", FFPROBE_BIN_ENV, work_dir, token)
 }
 
 pub(crate) fn locate_ffmpeg_program(work_dir: Option<&Path>) -> Option<PathBuf> {
@@ -1176,8 +1179,22 @@ fn normalize_to_wav_with_builtin_decoder(
         tok.checkpoint()?;
     }
 
-    let normalized = resample_mono_linear(&mono_samples, sample_rate, 16_000);
-    write_mono_wav_i16(output, &normalized, 16_000)
+    normalize_decoded_mono_with_checkpoint(output, &mono_samples, sample_rate, &|| {
+        token.map_or(Ok(()), |token| token.checkpoint())
+    })
+}
+
+/// Complete the built-in decoder's PCM transform and output under the same
+/// cancellation contract as packet decoding.
+fn normalize_decoded_mono_with_checkpoint(
+    output: &Path,
+    mono_samples: &[f32],
+    sample_rate: u32,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<()> {
+    let normalized =
+        resample_mono_linear_with_checkpoint(mono_samples, sample_rate, 16_000, checkpoint)?;
+    write_mono_wav_i16_with_checkpoint(output, &normalized, 16_000, checkpoint)
 }
 
 fn append_decoded_audio_to_mono(
@@ -1306,17 +1323,38 @@ pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
 /// the clamp-on-every-load reference (perf ledger L16). Exposed so the benchmark
 /// harness can measure it directly; not part of the stable API.
 pub fn resample_mono_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    resample_mono_linear_with_checkpoint(input, src_rate, dst_rate, &|| Ok(()))
+        .expect("the infallible resampler checkpoint cannot fail")
+}
+
+const RESAMPLE_CHECKPOINT_SAMPLES: usize = 8_192;
+
+/// Preserve the public resampler's arithmetic and sample ordering while
+/// bounding computation and equal-rate copies between cancellation checks.
+fn resample_mono_linear_with_checkpoint(
+    input: &[f32],
+    src_rate: u32,
+    dst_rate: u32,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Vec<f32>> {
+    checkpoint()?;
     if input.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Guard divisors before any rate arithmetic: dst_rate==0 -> ratio=+Inf and
     // output_len=Inf.ceil() as usize (capacity-overflow panic); src_rate==0 ->
     // 0/0=NaN flowing into the clamp. Fail closed with an empty buffer.
     if src_rate == 0 || dst_rate == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if src_rate == dst_rate {
-        return input.to_vec();
+        let mut output = Vec::with_capacity(input.len());
+        for chunk in input.chunks(RESAMPLE_CHECKPOINT_SAMPLES) {
+            checkpoint()?;
+            output.extend_from_slice(chunk);
+        }
+        checkpoint()?;
+        return Ok(output);
     }
 
     let ratio = src_rate as f64 / dst_rate as f64;
@@ -1334,27 +1372,43 @@ pub fn resample_mono_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<
         0
     };
     let simd_end = (interior_end / L) * L;
-    let (blocks, _) = output[..simd_end].as_chunks_mut::<L>();
-    for (block, samples) in blocks.iter_mut().enumerate() {
-        let (left, right, frac) = resample_taps(input, block * L, ratio);
-        *samples = (left + (right - left) * frac).to_array();
+    for (chunk_index, chunk) in output[..simd_end]
+        .chunks_mut(RESAMPLE_CHECKPOINT_SAMPLES)
+        .enumerate()
+    {
+        checkpoint()?;
+        let start = chunk_index * RESAMPLE_CHECKPOINT_SAMPLES;
+        let (blocks, _) = chunk.as_chunks_mut::<L>();
+        for (block, samples) in blocks.iter_mut().enumerate() {
+            let (left, right, frac) = resample_taps(input, start + block * L, ratio);
+            *samples = (left + (right - left) * frac).to_array();
+        }
     }
     // Scalar boundary + tail (handles the last one/two taps' clamp).
-    for (idx, slot) in output.iter_mut().enumerate().skip(simd_end) {
-        let src_pos = idx as f64 * ratio;
-        let left_idx = src_pos.floor() as usize;
-        let frac = (src_pos - left_idx as f64) as f32;
-        let (left, right) = if left_idx < last {
-            (input[left_idx], input[left_idx + 1])
-        } else if left_idx <= last {
-            (input[left_idx], input[last])
-        } else {
-            (input[last], input[last])
-        };
-        *slot = left + (right - left) * frac;
+    for (chunk_index, chunk) in output[simd_end..]
+        .chunks_mut(RESAMPLE_CHECKPOINT_SAMPLES)
+        .enumerate()
+    {
+        checkpoint()?;
+        let start = simd_end + chunk_index * RESAMPLE_CHECKPOINT_SAMPLES;
+        for (offset, slot) in chunk.iter_mut().enumerate() {
+            let idx = start + offset;
+            let src_pos = idx as f64 * ratio;
+            let left_idx = src_pos.floor() as usize;
+            let frac = (src_pos - left_idx as f64) as f32;
+            let (left, right) = if left_idx < last {
+                (input[left_idx], input[left_idx + 1])
+            } else if left_idx <= last {
+                (input[left_idx], input[last])
+            } else {
+                (input[last], input[last])
+            };
+            *slot = left + (right - left) * frac;
+        }
     }
 
-    output
+    checkpoint()?;
+    Ok(output)
 }
 
 // Gather neighboring samples and their f32 interpolation weights. Both backends
@@ -1396,6 +1450,7 @@ pub(crate) fn write_normalized_wav_16k_mono_with_checkpoint(
     write_mono_wav_i16_with_checkpoint(path, samples, 16_000, checkpoint)
 }
 
+#[cfg(test)]
 fn write_mono_wav_i16(path: &Path, samples: &[f32], sample_rate: u32) -> FwResult<()> {
     write_mono_wav_i16_with_checkpoint(path, samples, sample_rate, &|| Ok(()))
 }
@@ -1624,6 +1679,21 @@ fn wav_duration_seconds(input: &Path) -> Option<f64> {
 }
 
 pub fn probe_duration_seconds_with_timeout(input: &Path, timeout: Duration) -> Option<f64> {
+    probe_duration_seconds_with_token(input, timeout, None)
+        .ok()
+        .flatten()
+}
+
+/// Optional metadata stays best-effort, but caller cancellation and stage
+/// deadlines must not be converted into an unavailable-duration result.
+pub(crate) fn probe_duration_seconds_with_token(
+    input: &Path,
+    timeout: Duration,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<Option<f64>> {
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
     // Fast path: a WAV carries its exact duration in the header, so shelling
     // `ffprobe` (a per-run subprocess) to recover it is pure overhead. `hound`
     // reads only the header here — `duration()` is frames-per-channel — and the
@@ -1634,10 +1704,17 @@ pub fn probe_duration_seconds_with_timeout(input: &Path, timeout: Duration) -> O
     // ffprobe spawn from the normalize stage on ffprobe-equipped hosts. Any
     // parse error / non-WAV falls through to the ffprobe path unchanged.
     if let Some(secs) = wav_duration_seconds(input) {
-        return Some(secs);
+        if let Some(token) = token {
+            token.checkpoint()?;
+        }
+        return Ok(Some(secs));
     }
 
-    let ffprobe_program = resolve_ffprobe_program(None).ok()?;
+    let ffprobe_program = match resolve_ffprobe_program(None, token) {
+        Ok(program) => program,
+        Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => return Err(error),
+        Err(_) => return Ok(None),
+    };
     let args = vec![
         "-v".to_owned(),
         "error".to_owned(),
@@ -1648,13 +1725,19 @@ pub fn probe_duration_seconds_with_timeout(input: &Path, timeout: Duration) -> O
         input.display().to_string(),
     ];
 
-    let output = run_command_with_timeout(&ffprobe_program, &args, None, Some(timeout)).ok()?;
+    let output = match run_audio_tool(&ffprobe_program, &args, timeout, token) {
+        Ok(output) => output,
+        Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => return Err(error),
+        Err(_) => return Ok(None),
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let secs = stdout.trim().parse::<f64>().ok()?;
+    let Ok(secs) = stdout.trim().parse::<f64>() else {
+        return Ok(None);
+    };
     if !secs.is_finite() || secs < 0.0 {
-        return None;
+        return Ok(None);
     }
-    Some(secs)
+    Ok(Some(secs))
 }
 
 fn capture_microphone(
@@ -2184,6 +2267,217 @@ mod tests {
                         "bit mismatch {src}->{dst} n={n} idx={i}: {g} vs {w}"
                     );
                 }
+            }
+        }
+    }
+
+    mod cancellable_normalize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::resample_reference;
+        use crate::audio::{
+            RESAMPLE_CHECKPOINT_SAMPLES, normalize_decoded_mono_with_checkpoint,
+            resample_mono_linear_with_checkpoint, write_mono_wav_i16,
+        };
+        use crate::error::FwError;
+
+        #[test]
+        fn checkpointed_resample_preserves_reference_bits_across_checkpoint_boundaries() {
+            for (src, dst) in [
+                (8_000, 16_000),
+                (16_000, 16_000),
+                (16_000, 44_100),
+                (22_050, 16_000),
+                (44_100, 16_000),
+                (48_000, 16_000),
+            ] {
+                for length in [0, 1, 7, 8_191, 8_192, 8_193, 32_779] {
+                    let input = (0..length)
+                        .map(|index| (index as f32 * 0.017).sin() * 0.9)
+                        .collect::<Vec<_>>();
+                    let expected = resample_reference(&input, src, dst);
+                    let actual = resample_mono_linear_with_checkpoint(&input, src, dst, &|| Ok(()))
+                        .expect("uncancelled resample");
+                    assert_eq!(
+                        actual
+                            .iter()
+                            .map(|sample| sample.to_bits())
+                            .collect::<Vec<_>>(),
+                        expected
+                            .iter()
+                            .map(|sample| sample.to_bits())
+                            .collect::<Vec<_>>(),
+                        "sample bits changed for {src}->{dst}, length {length}"
+                    );
+                }
+            }
+            // Tiny inputs can have a scalar interpolation tail longer than a
+            // checkpoint batch. Identity copies must also preserve NaN payloads.
+            let input = [0.25];
+            assert_eq!(
+                resample_mono_linear_with_checkpoint(&input, 1, 16_000, &|| Ok(())).unwrap(),
+                resample_reference(&input, 1, 16_000)
+            );
+            let identity = [f32::from_bits(0x7fc0_1234), -0.0, f32::NEG_INFINITY];
+            let copied =
+                resample_mono_linear_with_checkpoint(&identity, 16_000, 16_000, &|| Ok(()))
+                    .unwrap();
+            assert_eq!(
+                copied
+                    .iter()
+                    .map(|sample| sample.to_bits())
+                    .collect::<Vec<_>>(),
+                identity.map(f32::to_bits)
+            );
+        }
+
+        #[test]
+        fn normalization_tail_checks_cancellation_before_transform_or_output() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("cancelled.wav");
+            let checkpoint = || Err(FwError::Cancelled("before normalization tail".to_owned()));
+            assert!(matches!(
+                resample_mono_linear_with_checkpoint(&[], 0, 0, &checkpoint),
+                Err(FwError::Cancelled(_))
+            ));
+            assert!(matches!(
+                normalize_decoded_mono_with_checkpoint(&output, &[0.25], 16_000, &checkpoint),
+                Err(FwError::Cancelled(_))
+            ));
+            assert!(!output.exists());
+        }
+
+        #[test]
+        fn checkpointed_resample_cancels_within_copy_simd_and_scalar_work() {
+            for (src, dst, length) in [
+                (16_000, 16_000, 3 * RESAMPLE_CHECKPOINT_SAMPLES),
+                (48_000, 16_000, 9 * RESAMPLE_CHECKPOINT_SAMPLES),
+                (1, 16_000, 1),
+            ] {
+                let calls = AtomicUsize::new(0);
+                let result =
+                    resample_mono_linear_with_checkpoint(&vec![0.25; length], src, dst, &|| {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                            Err(FwError::Cancelled("between resample batches".to_owned()))
+                        } else {
+                            Ok(())
+                        }
+                    });
+                assert!(matches!(result, Err(FwError::Cancelled(_))), "{src}->{dst}");
+                assert_eq!(calls.load(Ordering::SeqCst), 3);
+            }
+        }
+
+        #[test]
+        fn checkpointed_resample_fences_completed_output_against_expiry() {
+            for (src, dst) in [(16_000, 16_000), (16_000, 8_000)] {
+                let calls = AtomicUsize::new(0);
+                let result = resample_mono_linear_with_checkpoint(&[0.25], src, dst, &|| {
+                    // Entry and the one work batch succeed; expiry at the
+                    // completion fence must prevent a successful result.
+                    if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                        Err(FwError::StageTimeout {
+                            stage: "normalize".to_owned(),
+                            budget_ms: 1,
+                        })
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(matches!(
+                    result,
+                    Err(FwError::StageTimeout { budget_ms: 1, .. })
+                ));
+                assert_eq!(calls.load(Ordering::SeqCst), 3);
+            }
+        }
+
+        #[test]
+        fn normalization_tail_does_not_create_output_after_mid_resample_cancellation() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("resample-cancelled.wav");
+            let calls = AtomicUsize::new(0);
+            let result = normalize_decoded_mono_with_checkpoint(
+                &output,
+                &vec![0.25; 9 * RESAMPLE_CHECKPOINT_SAMPLES],
+                48_000,
+                &|| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                        Err(FwError::Cancelled("during tail resampling".to_owned()))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(matches!(result, Err(FwError::Cancelled(_))));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert!(
+                !output.exists(),
+                "cancelled transform must not start WAV writing"
+            );
+        }
+
+        #[test]
+        fn normalization_tail_writer_honors_cancellation_after_pcm_reaches_disk() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("write-cancelled.wav");
+            let input = vec![0.25; 4 * RESAMPLE_CHECKPOINT_SAMPLES + 1];
+            let result = normalize_decoded_mono_with_checkpoint(&output, &input, 16_000, &|| {
+                if std::fs::metadata(&output).is_ok_and(|metadata| metadata.len() > 44) {
+                    Err(FwError::Cancelled("between WAV output batches".to_owned()))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(result, Err(FwError::Cancelled(_))));
+            let written = std::fs::metadata(&output).unwrap().len();
+            assert!(written > 44);
+            assert!(
+                written < 44 + input.len() as u64 * 2,
+                "writer ignored cancellation"
+            );
+        }
+
+        #[test]
+        fn normalization_tail_does_not_succeed_after_finalized_wav_expires() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("completed-but-expired.wav");
+            let result = normalize_decoded_mono_with_checkpoint(&output, &[0.25], 16_000, &|| {
+                if hound::WavReader::open(&output).is_ok_and(|reader| reader.duration() == 1) {
+                    Err(FwError::StageTimeout {
+                        stage: "normalize".to_owned(),
+                        budget_ms: 1,
+                    })
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(
+                result,
+                Err(FwError::StageTimeout { budget_ms: 1, .. })
+            ));
+            assert_eq!(hound::WavReader::open(&output).unwrap().duration(), 1);
+        }
+
+        #[test]
+        fn normalization_tail_keeps_complete_wav_bytes_identical() {
+            let directory = tempfile::tempdir().unwrap();
+            let input = (0..24_593)
+                .map(|index| (index as f32 * 0.017).sin() * 1.2)
+                .collect::<Vec<_>>();
+            for sample_rate in [8_000, 16_000, 44_100, 48_000] {
+                let output = directory.path().join(format!("actual-{sample_rate}.wav"));
+                let reference = directory
+                    .path()
+                    .join(format!("reference-{sample_rate}.wav"));
+                normalize_decoded_mono_with_checkpoint(&output, &input, sample_rate, &|| Ok(()))
+                    .unwrap();
+                let expected = resample_reference(&input, sample_rate, 16_000);
+                write_mono_wav_i16(&reference, &expected, 16_000).unwrap();
+                assert_eq!(
+                    std::fs::read(output).unwrap(),
+                    std::fs::read(reference).unwrap()
+                );
             }
         }
     }
@@ -3338,6 +3632,47 @@ mod tests {
     }
 
     // ── probe_duration_seconds: tests that exercise ffprobe ──
+
+    #[test]
+    fn probe_duration_token_cancellation_precedes_header_fast_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav = dir.path().join("cancelled_probe.wav");
+        super::write_mono_wav_i16(&wav, &[0.0; 160], 16_000).expect("write WAV");
+        let token = crate::orchestrator::CancellationToken::already_expired();
+
+        let result =
+            super::probe_duration_seconds_with_token(&wav, std::time::Duration::ZERO, Some(&token));
+        assert!(matches!(result, Err(FwError::Cancelled(_))));
+        let missing = super::probe_duration_seconds_with_token(
+            &dir.path().join("absent.mp3"),
+            std::time::Duration::ZERO,
+            Some(&token),
+        );
+        assert!(matches!(missing, Err(FwError::Cancelled(_))));
+    }
+
+    #[test]
+    fn probe_duration_token_preserves_exact_header_duration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav = dir.path().join("header_probe.wav");
+        super::write_mono_wav_i16(&wav, &vec![0.0; 12_345], 48_000).expect("write WAV");
+        let token = crate::orchestrator::CancellationToken::no_deadline();
+        let expected = Some(12_345.0 / 48_000.0);
+
+        assert_eq!(
+            super::probe_duration_seconds_with_token(
+                &wav,
+                std::time::Duration::ZERO,
+                Some(&token),
+            )
+            .expect("header probe"),
+            expected,
+        );
+        assert_eq!(
+            super::probe_duration_seconds_with_timeout(&wav, std::time::Duration::ZERO),
+            expected,
+        );
+    }
 
     #[test]
     fn probe_duration_of_generated_wav_returns_approximately_one_second() {
