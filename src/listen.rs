@@ -1520,6 +1520,70 @@ impl ListenDecodePhase {
     }
 }
 
+/// Maximum observations retained for live latency percentiles. Means, maxima,
+/// and sample counts remain cumulative across the entire session.
+pub(crate) const LISTEN_LATENCY_WINDOW: usize = 2_048;
+
+/// Fixed-memory latency history for indefinite microphone sessions. Rolling
+/// percentiles describe current load; lifetime aggregates never forget an
+/// earlier observation when the percentile window advances.
+#[derive(Default)]
+struct ListenLatencySummary {
+    recent_ms: std::collections::VecDeque<f64>,
+    count: u64,
+    total_ms: f64,
+    max_ms: f64,
+}
+
+impl ListenLatencySummary {
+    fn record(&mut self, elapsed_ms: f64) {
+        if self.recent_ms.len() == LISTEN_LATENCY_WINDOW {
+            self.recent_ms.pop_front();
+        }
+        self.recent_ms.push_back(elapsed_ms);
+        self.count += 1;
+        self.total_ms += elapsed_ms;
+        self.max_ms = self.max_ms.max(elapsed_ms);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn mean_ms(&self) -> f64 {
+        if self.is_empty() {
+            0.0
+        } else {
+            self.total_ms / self.count as f64
+        }
+    }
+
+    /// Upper median and p95 over the latest at most 2,048 observations.
+    fn rolling_percentiles_ms(&self) -> Option<(f64, f64)> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f64> = self.recent_ms.iter().copied().collect();
+        sorted.sort_unstable_by(f64::total_cmp);
+        Some((
+            sorted[sorted.len() / 2],
+            sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)],
+        ))
+    }
+
+    fn endpoint_budget_ms(&self) -> u64 {
+        // Read logical recency rather than the ring's physical storage order.
+        // The budget still uses exactly the last 31 steps, independently of
+        // the larger percentile window.
+        let mut recent = [0.0; 31];
+        let count = self.recent_ms.len().min(recent.len());
+        for (slot, value) in recent.iter_mut().zip(self.recent_ms.iter().rev()) {
+            *slot = *value;
+        }
+        endpoint_flush_budget_ms(&recent[..count])
+    }
+}
+
 /// Use recent step costs so a long-running session adapts to its current
 /// model and load. The median is robust to one anomalously slow step.
 fn endpoint_flush_budget_ms(step_latencies_ms: &[f64]) -> u64 {
@@ -3377,6 +3441,7 @@ fn record_and_emit_listen_value(
     })?;
     if event_name == "listen.warning"
         && let Some(reason) = value.get("reason").and_then(serde_json::Value::as_str)
+        && !persist_warnings.iter().any(|recorded| recorded == reason)
     {
         persist_warnings.push(reason.to_owned());
     }
@@ -3679,8 +3744,9 @@ pub fn run_listen_session(
     } else {
         None
     };
-    // Warning payloads collected for warnings_json at close (the persisted
-    // degradation trail, independent of stdout).
+    // Distinct warning reasons collected for warnings_json at close. Detailed
+    // occurrences remain in the event trail; repeated degradation cannot grow
+    // this summary for the lifetime of a microphone session.
     let mut persist_warnings: Vec<String> = Vec::new();
 
     // Every constructor expression is bound once before the same owned value
@@ -3793,8 +3859,8 @@ pub fn run_listen_session(
     let mut stats = ListenSessionStats::default();
     let mut pending_confirm_since: std::collections::HashMap<u32, std::time::Instant> =
         std::collections::HashMap::new();
-    let mut confirm_lag_ms: Vec<f64> = Vec::new();
-    let mut step_latencies_ms: Vec<f64> = Vec::new();
+    let mut confirm_lag_ms = ListenLatencySummary::default();
+    let mut step_latencies_ms = ListenLatencySummary::default();
     let mut last_stats_emit = std::time::Instant::now();
     let mut step_schedule = LiveStepSchedule::default();
     let mut raw = vec![0f32; 48_000];
@@ -3926,7 +3992,7 @@ pub fn run_listen_session(
             // Unpaced replay is an accuracy/evaluation path: host speed must
             // not decide which words make it into a clean replay transcript.
             let budget_ms = (!config.source.is_unpaced_replay() || cancelled || source_error.is_some() || config.max_seconds > 0.0)
-                .then(|| endpoint_flush_budget_ms(&step_latencies_ms));
+                .then(|| step_latencies_ms.endpoint_budget_ms());
             let started = std::time::Instant::now();
             let stop_check = || {
                 // Once interrupted, give the open utterance one bounded
@@ -4387,7 +4453,7 @@ pub fn run_listen_session(
                 ));
             }
             let elapsed_ms = step_started.elapsed().as_secs_f64() * 1000.0;
-            step_latencies_ms.push(elapsed_ms);
+            step_latencies_ms.record(elapsed_ms);
             if let Some(entry) = step_ctrl
                 .as_mut()
                 .and_then(|controller| controller.resolve_step(elapsed_ms))
@@ -4400,7 +4466,7 @@ pub fn run_listen_session(
                 ));
             }
             tracing::debug!(
-                step = step_latencies_ms.len(),
+                step = step_latencies_ms.count,
                 buffer_sec = buffer.buffer_sec(),
                 decoded_ms = elapsed_ms as u64,
                 partial_chars = decision.partial_tail.as_deref().map_or(0, str::len),
@@ -4461,7 +4527,13 @@ pub fn run_listen_session(
                     },
                 ),
             }));
-            fill_step_stats(&mut stats, &step_latencies_ms, session_started, &buffer);
+            fill_step_stats(
+                &mut stats,
+                &step_latencies_ms,
+                &confirm_lag_ms,
+                session_started,
+                &buffer,
+            );
             emit_seq!(robot::listen_session_stats_value(
                 &run_id,
                 seq,
@@ -4469,6 +4541,20 @@ pub fn run_listen_session(
                 &stats,
                 false
             ));
+            // Silence may last indefinitely. Persist the heartbeat and any open
+            // deltas now instead of retaining events until another utterance
+            // ends. Do not append committed_text here: the close path owns it.
+            let flush_result =
+                persist_sink.as_mut().map(|sink| sink.flush_utterance(&now_ts()));
+            if let Some(Err(error)) = flush_result {
+                emit_seq!(robot::listen_warning_value(
+                    &run_id,
+                    seq,
+                    &now_ts(),
+                    "persist_degraded",
+                    serde_json::json!({"detail": error.to_string()}),
+                ));
+            }
             last_stats_emit = std::time::Instant::now();
         }
     }
@@ -4542,14 +4628,13 @@ pub fn run_listen_session(
             ));
         }
     }
-    if !confirm_lag_ms.is_empty() {
-        let mut sorted = confirm_lag_ms.clone();
-        sorted.sort_by(f64::total_cmp);
-        stats.confirm_lag_p50_ms = Some(sorted[sorted.len() / 2]);
-        stats.confirm_lag_p95_ms = Some(sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)]);
-        stats.confirm_lag_max_ms = sorted.last().copied();
-    }
-    fill_step_stats(&mut stats, &step_latencies_ms, session_started, &buffer);
+    fill_step_stats(
+        &mut stats,
+        &step_latencies_ms,
+        &confirm_lag_ms,
+        session_started,
+        &buffer,
+    );
     // Final stats event is recorded into the sink BEFORE close so the
     // persisted event trail ends exactly like the stdout stream.
     let final_stats_value =
@@ -4588,18 +4673,21 @@ fn listen_diarization_event_value(
 
 fn fill_step_stats(
     stats: &mut ListenSessionStats,
-    step_latencies_ms: &[f64],
+    step_latencies_ms: &ListenLatencySummary,
+    confirm_lag_ms: &ListenLatencySummary,
     session_started: std::time::Instant,
     buffer: &SessionBuffer,
 ) {
     stats.wall_sec = session_started.elapsed().as_secs_f64();
     stats.audio_sec = buffer.session_duration_sec();
-    if !step_latencies_ms.is_empty() {
-        stats.mean_step_latency_ms =
-            step_latencies_ms.iter().sum::<f64>() / step_latencies_ms.len() as f64;
-        let mut sorted = step_latencies_ms.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        stats.p95_step_latency_ms = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+    stats.mean_step_latency_ms = step_latencies_ms.mean_ms();
+    if let Some((_, p95)) = step_latencies_ms.rolling_percentiles_ms() {
+        stats.p95_step_latency_ms = p95;
+    }
+    if let Some((p50, p95)) = confirm_lag_ms.rolling_percentiles_ms() {
+        stats.confirm_lag_p50_ms = Some(p50);
+        stats.confirm_lag_p95_ms = Some(p95);
+        stats.confirm_lag_max_ms = Some(confirm_lag_ms.max_ms);
     }
 }
 /// Map one confirm-lane event to its robot NDJSON emission + session-stat
@@ -4613,7 +4701,7 @@ fn handle_confirm_event(
     now_ts: &dyn Fn() -> String,
     emit: &mut dyn FnMut(serde_json::Value) -> FwResult<()>,
     stats: &mut ListenSessionStats,
-    lag_samples_ms: &mut Vec<f64>,
+    lag_samples_ms: &mut ListenLatencySummary,
     pending_since: &mut std::collections::HashMap<u32, std::time::Instant>,
     sink: &mut Option<ListenPersistSink>,
     persist_warnings: &mut Vec<String>,
@@ -4624,7 +4712,7 @@ fn handle_confirm_event(
             // Confirm lag = utterance_end -> verdict arrival (observation
             // for the latency harness; not a ledger claim).
             if let Some(started) = pending_since.remove(&verdict.utterance_id) {
-                lag_samples_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                lag_samples_ms.record(started.elapsed().as_secs_f64() * 1000.0);
             }
             if verdict.confirmed {
                 stats.confirmations_emitted += 1;
@@ -4970,7 +5058,7 @@ mod tests {
         };
         let mut seq = 0;
         let mut stats = ListenSessionStats::default();
-        let mut lag_samples = Vec::new();
+        let mut lag_samples = ListenLatencySummary::default();
         let mut pending_since = std::collections::HashMap::from([
             (1, std::time::Instant::now()),
             (2, std::time::Instant::now()),
@@ -5269,7 +5357,7 @@ mod tests {
                     Ok(())
                 },
                 &mut self.stats,
-                &mut Vec::new(),
+                &mut ListenLatencySummary::default(),
                 &mut std::collections::HashMap::new(),
                 &mut self.sink,
                 &mut self.warnings,
@@ -5364,6 +5452,49 @@ mod tests {
             speaker: speaker.map(str::to_owned),
             confidence,
         }
+    }
+
+    #[test]
+    fn live_heartbeats_flush_idle_events_and_open_deltas_without_duplicate_text() {
+        let mut fixture = QualityPersistenceFixture::new("heartbeat-durability");
+        // A quiet microphone has no utterance boundary to flush its heartbeats.
+        for _ in 0..12 {
+            fixture.emit(robot::listen_session_stats_value(
+                &fixture.run_id,
+                fixture.seq,
+                QualityPersistenceFixture::TS,
+                &fixture.stats,
+                false,
+            ));
+            fixture.flush();
+            assert!(fixture.sink.as_ref().unwrap().pending_events.is_empty());
+        }
+        fixture.assert_exact_events();
+
+        fixture.delta(1, 0.0, 1.0, "hello");
+        fixture.emit(robot::listen_session_stats_value(
+            &fixture.run_id,
+            fixture.seq,
+            QualityPersistenceFixture::TS,
+            &fixture.stats,
+            false,
+        ));
+        fixture.flush();
+        assert!(fixture.sink.as_ref().unwrap().pending_segments.is_empty());
+        assert!(fixture.sink.as_ref().unwrap().pending_transcript.is_empty());
+
+        // The heartbeat stores open deltas, but the utterance end remains the
+        // sole owner of the aggregate text append.
+        fixture.delta(1, 1.0, 2.0, " world");
+        fixture.end(1, "hello world", 2);
+        let expected = vec![
+            quality_history_segment(Some(0.0), Some(1.0), "hello", None, Some(0.75)),
+            quality_history_segment(Some(1.0), Some(2.0), " world", None, Some(0.75)),
+        ];
+        fixture.assert_history("hello world", &expected);
+        fixture.close();
+        fixture.assert_history("hello world", &expected);
+        fixture.assert_exact_events();
     }
 
     #[test]
@@ -6205,6 +6336,108 @@ mod tests {
     }
 
     #[test]
+    fn live_latency_history_stays_bounded_and_preserves_lifetime_aggregates() {
+        let mut history = ListenLatencySummary::default();
+        assert_eq!(history.mean_ms(), 0.0);
+        assert_eq!(history.rolling_percentiles_ms(), None);
+        history.record(1_000_000.0);
+        for elapsed in 1..=100_000 {
+            history.record(f64::from(elapsed));
+        }
+        assert_eq!(history.recent_ms.len(), 2_048);
+        assert_eq!(history.count, 100_001);
+        assert_eq!(history.max_ms, 1_000_000.0, "eviction must not erase the maximum");
+        assert_eq!(
+            history.mean_ms(),
+            (1_000_000.0 + 100_000.0 * 100_001.0 / 2.0) / 100_001.0
+        );
+        assert_eq!(history.recent_ms.front(), Some(&97_953.0));
+        assert_eq!(history.recent_ms.back(), Some(&100_000.0));
+        assert_eq!(
+            history.rolling_percentiles_ms(),
+            Some((98_977.0, 99_898.0))
+        );
+    }
+
+    #[test]
+    fn live_latency_endpoint_budget_uses_recent_steps_after_ring_wraparound() {
+        let mut history = ListenLatencySummary::default();
+        assert_eq!(history.endpoint_budget_ms(), 1_000);
+        for _ in 0..5_000 {
+            history.record(10_000.0);
+        }
+        for _ in 0..31 {
+            history.record(600.5);
+        }
+        assert_eq!(history.endpoint_budget_ms(), 1_201);
+        assert_eq!(history.rolling_percentiles_ms(), Some((10_000.0, 10_000.0)));
+    }
+
+    #[test]
+    fn live_latency_heartbeat_reports_rolling_quantiles_and_lifetime_mean_and_max() {
+        let mut steps = ListenLatencySummary::default();
+        let mut confirms = ListenLatencySummary::default();
+        steps.record(1_000_000.0);
+        confirms.record(500_000.0);
+        for _ in 0..2_048 {
+            steps.record(40.0);
+            confirms.record(75.0);
+        }
+        let mut stats = ListenSessionStats::default();
+        let buffer = SessionBuffer::new(cfg());
+        fill_step_stats(&mut stats, &steps, &confirms, Instant::now(), &buffer);
+        assert_eq!(stats.mean_step_latency_ms, (1_000_000.0 + 2_048.0 * 40.0) / 2_049.0);
+        assert_eq!(stats.p95_step_latency_ms, 40.0);
+        assert_eq!(stats.confirm_lag_p50_ms, Some(75.0));
+        assert_eq!(stats.confirm_lag_p95_ms, Some(75.0));
+        assert_eq!(stats.confirm_lag_max_ms, Some(500_000.0));
+
+        let event = robot::listen_session_stats_value(
+            "long-session",
+            1,
+            "2026-12-02T00:00:00Z",
+            &stats,
+            false,
+        );
+        assert_eq!(event["final"], false);
+        assert_eq!(event["p95_step_latency_ms"], 40.0);
+        assert_eq!(event["confirm_lag_p95_ms"], 75.0);
+        assert_eq!(event["confirm_lag_max_ms"], 500_000.0);
+    }
+
+    #[test]
+    fn live_repeated_warning_summary_deduplicates_without_dropping_events() {
+        let mut seq = 0;
+        let mut reasons = Vec::new();
+        let mut emitted = Vec::new();
+        let mut sink = None;
+        for count in 0..100 {
+            let reason = if count % 2 == 0 { "confirm_lag" } else { "forced_trim" };
+            record_and_emit_listen_value(
+                robot::listen_warning_value(
+                    "warning-session",
+                    seq,
+                    "2026-12-02T00:00:00Z",
+                    reason,
+                    serde_json::json!({"count": count}),
+                ),
+                &mut seq,
+                &mut |value| {
+                    emitted.push(value);
+                    Ok(())
+                },
+                &mut sink,
+                &mut reasons,
+            )
+            .unwrap();
+        }
+        assert_eq!(seq, 100);
+        assert_eq!(reasons, vec!["confirm_lag", "forced_trim"]);
+        assert_eq!(emitted.len(), 100);
+        assert_eq!(emitted[99]["detail"]["count"], 99);
+    }
+
+    #[test]
     fn endpoint_flush_budget_tracks_recent_step_costs_with_a_one_second_floor() {
         assert_eq!(endpoint_flush_budget_ms(&[]), 1_000);
         assert_eq!(endpoint_flush_budget_ms(&[100.0, 125.0, 12_000.0]), 1_000);
@@ -6446,7 +6679,7 @@ mod tests {
                 Ok(())
             },
             &mut stats,
-            &mut Vec::new(),
+            &mut ListenLatencySummary::default(),
             &mut std::collections::HashMap::new(),
             &mut None,
             &mut warnings,
@@ -7280,7 +7513,7 @@ mod tests {
         let mut seq = 0;
         let mut emitted = Vec::new();
         let mut stats = ListenSessionStats::default();
-        let mut lag = Vec::new();
+        let mut lag = ListenLatencySummary::default();
         let mut warnings = Vec::new();
         for (reason, detail, remaining) in [
             (

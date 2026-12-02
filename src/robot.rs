@@ -1239,7 +1239,9 @@ pub struct ListenSessionStats {
     pub deltas: u64,
     pub utterances: u64,
     pub capture_overruns: u64,
+    /// Arithmetic mean over every completed decode step in the session.
     pub mean_step_latency_ms: f64,
+    /// P95 over the latest at most 2,048 completed decode steps.
     pub p95_step_latency_ms: f64,
     /// Wall time from session start to the first `transcript.delta`;
     /// `None` until one is emitted.
@@ -1251,11 +1253,13 @@ pub struct ListenSessionStats {
     /// Confirm-lane verdicts that corrected the fast lane. Zero when the
     /// lane is disabled.
     pub corrections_emitted: u64,
-    /// Utterance_end -> verdict lag summary in ms (`None` mean = no verdicts
-    /// observed yet). Additive optional contract surface: agents must treat
-    /// absence/null as "lane disabled or nothing confirmed yet".
+    /// Utterance_end -> verdict lag percentiles over the latest at most
+    /// 2,048 verdicts, in ms. Absence/null means the lane is disabled or no
+    /// verdict has been observed yet.
     pub confirm_lag_p50_ms: Option<f64>,
     pub confirm_lag_p95_ms: Option<f64>,
+    /// Maximum verdict lag across the entire session, including observations
+    /// that have left the rolling percentile window.
     pub confirm_lag_max_ms: Option<f64>,
     /// bd-rt-adaptive-contract-yw68: live controller state snapshots
     /// (`step_ms` / `holdback_frames` objects, or `{"enabled": false}`).
@@ -1457,6 +1461,15 @@ pub fn listen_warning_value(
     })
 }
 
+fn listen_latency_contract_value() -> serde_json::Value {
+    json!({
+        "percentile_scope": "latest_observations_per_lane",
+        "percentile_window_observations": crate::listen::LISTEN_LATENCY_WINDOW,
+        "mean_step_latency_ms_scope": "entire_session",
+        "confirm_lag_max_ms_scope": "entire_session",
+    })
+}
+
 /// Construct a `listen.session_stats` NDJSON event value. Periodic emissions
 /// (`final: false`) double as a liveness heartbeat during long silence; the
 /// success terminal is the final emission (`final: true`).
@@ -1484,6 +1497,7 @@ pub fn listen_session_stats_value(
         "controllers": stats.controllers,
         "mean_step_latency_ms": stats.mean_step_latency_ms,
         "p95_step_latency_ms": stats.p95_step_latency_ms,
+        "latency_contract": listen_latency_contract_value(),
         "ttft_ms": stats.ttft_ms,
         "policy_holdbacks": stats.policy_holdbacks,
         "confirmations_emitted": stats.confirmations_emitted,
@@ -3219,6 +3233,7 @@ pub fn robot_schema_value() -> serde_json::Value {
             "listen.session_stats": {
                 "required": LISTEN_SESSION_STATS_REQUIRED_FIELDS,
                 "heartbeat_contract": "periodic emissions (final:false) double as a liveness heartbeat during silence; the success terminal is the final:true emission",
+                "latency_contract": listen_latency_contract_value(),
                 "example": listen_session_stats_value("run-123", 9, "2026-02-22T00:00:30Z", &ListenSessionStats {
                     audio_sec: 28.7,
                     wall_sec: 30.0,
@@ -9013,6 +9028,24 @@ mod tests {
             ),
             listen_session_stats_value("run-l", 6, "t6", &sample_stats(), true),
         ]
+    }
+
+    #[test]
+    fn listen_stats_expose_rolling_latency_scope_in_heartbeats_and_final_events() {
+        let expected = json!({
+            "percentile_scope": "latest_observations_per_lane",
+            "percentile_window_observations": 2048,
+            "mean_step_latency_ms_scope": "entire_session",
+            "confirm_lag_max_ms_scope": "entire_session",
+        });
+        for is_final in [false, true] {
+            let event = listen_session_stats_value("r", 1, "t", &sample_stats(), is_final);
+            assert_eq!(event["latency_contract"], expected);
+        }
+        assert_eq!(
+            robot_schema_value()["events"]["listen.session_stats"]["latency_contract"],
+            expected
+        );
     }
 
     #[test]
