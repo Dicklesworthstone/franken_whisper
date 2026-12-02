@@ -2609,10 +2609,15 @@ async fn execute_ingest(
 
     let ingest_input = request.input.clone();
     let ingest_dir = run_tmp_dir.path().to_path_buf();
-    let ingest_token = pcx.stage_token(stage_budgets.ingest_ms); // ubs:ignore — cancellation token is not a secret
-    let input_path = match run_stage_with_budget("ingest", stage_budgets.ingest_ms, move || {
-        audio::materialize_input_with_token(&ingest_input, &ingest_dir, Some(&ingest_token))
-    }) {
+    let ingest_token = pcx.named_stage_token("ingest", stage_budgets.ingest_ms); // ubs:ignore — cancellation token is not a secret
+    let input_path = match run_stage_with_token_budget(
+        "ingest",
+        stage_budgets.ingest_ms,
+        ingest_token,
+        move || {
+            audio::materialize_input_with_token(&ingest_input, &ingest_dir, Some(&ingest_token))
+        },
+    ) {
         Ok(path) => path,
         Err(error) => {
             let code = stage_failure_code("ingest", &error);
@@ -2662,15 +2667,20 @@ async fn execute_normalize(
     let normalize_input = input_path.clone();
     let normalize_dir = run_tmp_dir.path().to_path_buf();
     let normalize_budget_ms = stage_budgets.normalize_ms;
-    let normalize_token = pcx.stage_token(normalize_budget_ms); // ubs:ignore — cancellation token is not a secret
-    let normalized_wav = match run_stage_with_budget("normalize", normalize_budget_ms, move || {
-        audio::normalize_to_wav_with_timeout(
-            &normalize_input,
-            &normalize_dir,
-            budget_duration(normalize_budget_ms),
-            Some(&normalize_token),
-        )
-    }) {
+    let normalize_token = pcx.named_stage_token("normalize", normalize_budget_ms); // ubs:ignore — cancellation token is not a secret
+    let normalized_wav = match run_stage_with_token_budget(
+        "normalize",
+        normalize_budget_ms,
+        normalize_token,
+        move || {
+            audio::normalize_to_wav_with_timeout(
+                &normalize_input,
+                &normalize_dir,
+                budget_duration(normalize_budget_ms),
+                Some(&normalize_token),
+            )
+        },
+    ) {
         Ok(path) => path,
         Err(error) => {
             let code = stage_failure_code("normalize", &error);

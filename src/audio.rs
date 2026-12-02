@@ -82,19 +82,14 @@ pub(crate) fn materialize_input_with_token(
 
             let mut stdin = std::io::stdin().lock();
             let mut file = fs::File::create(&target)?;
-            let mut buf = [0u8; 8192];
-            let mut total = 0usize;
-            loop {
-                if let Some(tok) = token {
-                    tok.checkpoint()?;
-                }
-                let read = stdin.read(&mut buf)?;
-                if read == 0 {
-                    break;
-                }
-                file.write_all(&buf[..read])?;
-                total = total.saturating_add(read);
-            }
+            let checkpoint = || token.map_or(Ok(()), |token| token.checkpoint());
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            let total = copy_pollable_input_with_checkpoint(&mut stdin, &mut file, &checkpoint)?;
+            // Safe descriptor polling is currently available through rustix on
+            // Linux/Android/Apple. Other platforms retain their ordinary stdin
+            // reader; checkpoints there cannot interrupt an already blocked read.
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+            let total = copy_input_with_checkpoint(&mut stdin, &mut file, &checkpoint, None)?;
             if total == 0 {
                 return Err(FwError::InvalidRequest(
                     "stdin input is empty; provide bytes or use --input/--mic".to_owned(),
@@ -114,7 +109,141 @@ pub(crate) fn materialize_input_with_token(
             ffmpeg_source.as_deref(),
             microphone_timeout(*seconds),
             work_dir,
+            token,
         ),
+    }
+}
+
+/// Copy raw input bytes without interpreting frame or container boundaries.
+/// A readiness wait is used only after the reader reports WouldBlock, so bytes
+/// already buffered by StdinLock are consumed before consulting its descriptor.
+fn copy_input_with_checkpoint<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    checkpoint: &dyn Fn() -> FwResult<()>,
+    wait_readable: Option<&dyn Fn() -> FwResult<()>>,
+) -> FwResult<usize> {
+    let mut buf = [0_u8; 8192];
+    let mut total = 0usize;
+    loop {
+        checkpoint()?;
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                checkpoint()?;
+                return Ok(total);
+            }
+            Ok(read) => {
+                writer.write_all(&buf[..read])?;
+                total = total.saturating_add(read);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => match wait_readable {
+                Some(wait) => wait()?,
+                None => return Err(error.into()),
+            },
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+struct NonblockingInputGuard {
+    descriptor: std::os::fd::OwnedFd,
+    original_flags: rustix::fs::OFlags,
+    changed: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+impl NonblockingInputGuard {
+    fn new(reader: &impl std::os::fd::AsFd) -> std::io::Result<Self> {
+        // A CLOEXEC duplicate owns the restoration handle without borrowing
+        // the reader across mutable reads. File status flags are shared with
+        // the original open descriptor and must be restored before returning.
+        let descriptor =
+            rustix::io::fcntl_dupfd_cloexec(reader, 3).map_err(std::io::Error::from)?;
+        let original_flags = rustix::fs::fcntl_getfl(&descriptor).map_err(std::io::Error::from)?;
+        let changed = !original_flags.contains(rustix::fs::OFlags::NONBLOCK);
+        if changed {
+            rustix::fs::fcntl_setfl(&descriptor, original_flags | rustix::fs::OFlags::NONBLOCK)
+                .map_err(std::io::Error::from)?;
+        }
+        Ok(Self {
+            descriptor,
+            original_flags,
+            changed,
+        })
+    }
+
+    fn wait_readable(&self) -> FwResult<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let mut descriptors = [PollFd::new(&self.descriptor, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        match poll(&mut descriptors, Some(&timeout)) {
+            Ok(_) if descriptors[0].revents().contains(PollFlags::NVAL) => {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "stdin polling descriptor is invalid",
+                )
+                .into())
+            }
+            // HUP/ERR still permit a read: drain bytes before EOF and let the
+            // descriptor's read report its concrete error. A timeout or EINTR
+            // goes back through the caller's cancellation checkpoint.
+            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        if self.changed {
+            rustix::fs::fcntl_setfl(&self.descriptor, self.original_flags)
+                .map_err(std::io::Error::from)?;
+            self.changed = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+impl Drop for NonblockingInputGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            tracing::warn!(%error, "failed to restore input descriptor flags during cleanup");
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn copy_pollable_input_with_checkpoint<R: Read + std::os::fd::AsFd, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    checkpoint: &dyn Fn() -> FwResult<()>,
+) -> FwResult<usize> {
+    checkpoint()?;
+    let mut nonblocking = NonblockingInputGuard::new(reader)?;
+    let result = copy_input_with_checkpoint(
+        reader,
+        writer,
+        checkpoint,
+        Some(&|| nonblocking.wait_readable()),
+    );
+    match (result, nonblocking.restore()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(std::io::Error::new(
+            error.kind(),
+            format!("could not restore input descriptor flags: {error}"),
+        )
+        .into()),
+        (Err(error), Err(restore_error)) => {
+            // Preserve cancellation/timeout classification while still making
+            // a restoration failure visible. Drop retries restoration too.
+            tracing::warn!(%restore_error, "failed to restore input descriptor flags after ingest failure");
+            Err(error)
+        }
     }
 }
 
@@ -417,7 +546,7 @@ fn normalize_via_ffmpeg(
     timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<PathBuf> {
-    let ffmpeg_program = resolve_ffmpeg_program(Some(work_dir))?;
+    let ffmpeg_program = resolve_tool_program("ffmpeg", FFMPEG_BIN_ENV, Some(work_dir), token)?;
 
     let args = vec![
         "-hide_banner".to_owned(),
@@ -435,11 +564,7 @@ fn normalize_via_ffmpeg(
         "pcm_s16le".to_owned(),
         output.display().to_string(),
     ];
-    if let Some(tok) = token {
-        run_command_cancellable(&ffmpeg_program, &args, None, tok, Some(timeout))?;
-    } else {
-        run_command_with_timeout(&ffmpeg_program, &args, None, Some(timeout))?;
-    }
+    run_audio_tool(&ffmpeg_program, &args, timeout, token)?;
     Ok(output.to_path_buf())
 }
 
@@ -506,11 +631,11 @@ fn bool_env_enabled_from_raw(raw: Option<&str>, default_value: bool) -> bool {
 }
 
 pub(crate) fn resolve_ffmpeg_program(work_dir: Option<&Path>) -> FwResult<String> {
-    resolve_tool_program("ffmpeg", FFMPEG_BIN_ENV, work_dir)
+    resolve_tool_program("ffmpeg", FFMPEG_BIN_ENV, work_dir, None)
 }
 
 fn resolve_ffprobe_program(work_dir: Option<&Path>) -> FwResult<String> {
-    resolve_tool_program("ffprobe", FFPROBE_BIN_ENV, work_dir)
+    resolve_tool_program("ffprobe", FFPROBE_BIN_ENV, work_dir, None)
 }
 
 pub(crate) fn locate_ffmpeg_program(work_dir: Option<&Path>) -> Option<PathBuf> {
@@ -530,7 +655,15 @@ pub(crate) fn locate_ffmpeg_program(work_dir: Option<&Path>) -> Option<PathBuf> 
     None
 }
 
-fn resolve_tool_program(tool: &str, env_var: &str, work_dir: Option<&Path>) -> FwResult<String> {
+fn resolve_tool_program(
+    tool: &str,
+    env_var: &str,
+    work_dir: Option<&Path>,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<String> {
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
     if let Some(explicit) = explicit_tool_path(env_var) {
         return Ok(explicit.display().to_string());
     }
@@ -545,13 +678,19 @@ fn resolve_tool_program(tool: &str, env_var: &str, work_dir: Option<&Path>) -> F
     }
 
     if auto_provision_ffmpeg_enabled()
-        && let Err(error) = ensure_local_ffmpeg_bundle(work_dir)
+        && let Err(error) = ensure_local_ffmpeg_bundle(work_dir, token)
     {
+        if matches!(error, FwError::Cancelled(_) | FwError::StageTimeout { .. }) {
+            return Err(error);
+        }
         tracing::warn!(
             tool,
             reason = %error,
             "ffmpeg auto-provisioning failed; continuing with fallback behavior where possible"
         );
+    }
+    if let Some(token) = token {
+        token.checkpoint()?;
     }
 
     let provisioned = provisioned_tool_path(tool, work_dir);
@@ -609,7 +748,13 @@ fn platform_tool_name(tool: &str) -> String {
     }
 }
 
-fn ensure_local_ffmpeg_bundle(work_dir: Option<&Path>) -> FwResult<()> {
+fn ensure_local_ffmpeg_bundle(
+    work_dir: Option<&Path>,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<()> {
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
     let ffmpeg_path = provisioned_tool_path("ffmpeg", work_dir);
     let ffprobe_path = provisioned_tool_path("ffprobe", work_dir);
     if ffmpeg_path.is_file() && ffprobe_path.is_file() {
@@ -631,7 +776,7 @@ fn ensure_local_ffmpeg_bundle(work_dir: Option<&Path>) -> FwResult<()> {
 
     let archive_path = cache_dir.join(format!("ffmpeg_bundle{extension}"));
     if !archive_path.is_file() {
-        download_ffmpeg_bundle(bundle_url, &archive_path)?;
+        download_ffmpeg_bundle(bundle_url, &archive_path, token)?;
     }
 
     let extract_dir = Builder::new()
@@ -639,7 +784,7 @@ fn ensure_local_ffmpeg_bundle(work_dir: Option<&Path>) -> FwResult<()> {
         .tempdir()?;
     let extract_path = extract_dir.path().to_path_buf();
     tracing::debug!(extract_dir = %extract_path.display(), "extracting ffmpeg bundle");
-    extract_ffmpeg_bundle(&archive_path, &extract_path)?;
+    extract_ffmpeg_bundle(&archive_path, &extract_path, token)?;
 
     let extracted_ffmpeg = find_file_named(&extract_path, &platform_tool_name("ffmpeg"))
         .ok_or_else(|| FwError::Unsupported("ffmpeg bundle missing ffmpeg binary".to_owned()))?;
@@ -648,9 +793,15 @@ fn ensure_local_ffmpeg_bundle(work_dir: Option<&Path>) -> FwResult<()> {
         .ok_or_else(|| FwError::Unsupported("ffmpeg bundle missing ffprobe binary".to_owned()))?;
     validate_extracted_binary(&extracted_ffprobe, "ffprobe")?;
 
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
     fs::copy(&extracted_ffmpeg, &ffmpeg_path)?;
-    fs::copy(&extracted_ffprobe, &ffprobe_path)?;
     mark_executable_if_unix(&ffmpeg_path)?;
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
+    fs::copy(&extracted_ffprobe, &ffprobe_path)?;
     mark_executable_if_unix(&ffprobe_path)?;
     tracing::info!(
         ffmpeg = %ffmpeg_path.display(),
@@ -674,10 +825,30 @@ fn ffmpeg_bundle_source() -> FwResult<(&'static str, &'static str)> {
     }
 }
 
-fn download_ffmpeg_bundle(url: &str, destination: &Path) -> FwResult<()> {
+fn run_audio_tool(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<std::process::Output> {
+    match token {
+        Some(token) => {
+            let output = run_command_cancellable(program, args, None, token, Some(timeout))?;
+            token.checkpoint()?;
+            Ok(output)
+        }
+        None => run_command_with_timeout(program, args, None, Some(timeout)),
+    }
+}
+
+fn download_ffmpeg_bundle(
+    url: &str,
+    destination: &Path,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<()> {
     let has_curl = crate::process::command_exists("curl");
     let has_wget = crate::process::command_exists("wget");
-    download_ffmpeg_bundle_with_tools(url, destination, has_curl, has_wget)
+    download_ffmpeg_bundle_with_tools(url, destination, has_curl, has_wget, token)
 }
 
 fn download_ffmpeg_bundle_with_tools(
@@ -685,9 +856,30 @@ fn download_ffmpeg_bundle_with_tools(
     destination: &Path,
     has_curl: bool,
     has_wget: bool,
+    token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<()> {
-    let dest = destination.display().to_string();
-    if has_curl {
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
+    if !has_curl && !has_wget {
+        return Err(FwError::CommandMissing {
+            command: "curl or wget".to_owned(),
+        });
+    }
+
+    // Cancellation or a failed transfer must never leave a cache entry that
+    // the next attempt mistakes for a complete bundle. Publish only after the
+    // downloader and the final cancellation fence succeed.
+    let staging = Builder::new()
+        .prefix(".franken_whisper_ffmpeg_download_")
+        .tempfile_in(
+            destination
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?;
+    let dest = staging.path().display().to_string();
+    let (program, args) = if has_curl {
         let args = vec![
             "-fsSL".to_owned(),
             "--retry".to_owned(),
@@ -696,27 +888,29 @@ fn download_ffmpeg_bundle_with_tools(
             dest,
             url.to_owned(),
         ];
-        run_command_with_timeout("curl", &args, None, Some(DOWNLOAD_TIMEOUT))?;
-        return Ok(());
+        ("curl", args)
+    } else {
+        let args = vec!["-q".to_owned(), "-O".to_owned(), dest, url.to_owned()];
+        ("wget", args)
+    };
+    run_audio_tool(program, &args, DOWNLOAD_TIMEOUT, token)?;
+    staging.as_file().sync_all()?;
+    if let Some(token) = token {
+        token.checkpoint()?;
     }
-
-    if has_wget {
-        let args = vec![
-            "-q".to_owned(),
-            "-O".to_owned(),
-            destination.display().to_string(),
-            url.to_owned(),
-        ];
-        run_command_with_timeout("wget", &args, None, Some(DOWNLOAD_TIMEOUT))?;
-        return Ok(());
+    match staging.persist_noclobber(destination) {
+        Ok(_) => Ok(()),
+        // Another complete download may have won the publication race.
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error.into()),
     }
-
-    Err(FwError::CommandMissing {
-        command: "curl or wget".to_owned(),
-    })
 }
 
-fn extract_ffmpeg_bundle(archive_path: &Path, destination: &Path) -> FwResult<()> {
+fn extract_ffmpeg_bundle(
+    archive_path: &Path,
+    destination: &Path,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<()> {
     let archive = archive_path.display().to_string();
     let dest = destination.display().to_string();
     let mut args = vec!["-xf".to_owned(), archive, "-C".to_owned(), dest];
@@ -728,15 +922,18 @@ fn extract_ffmpeg_bundle(archive_path: &Path, destination: &Path) -> FwResult<()
         args[0] = "-xzf".to_owned();
     }
 
-    validate_tar_entries(archive_path)?;
-    run_command_with_timeout("tar", &args, None, Some(DOWNLOAD_TIMEOUT))?;
+    validate_tar_entries(archive_path, token)?;
+    run_audio_tool("tar", &args, DOWNLOAD_TIMEOUT, token)?;
     Ok(())
 }
 
-fn validate_tar_entries(archive_path: &Path) -> FwResult<()> {
+fn validate_tar_entries(
+    archive_path: &Path,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<()> {
     let archive = archive_path.display().to_string();
     let args = vec!["-tf".to_owned(), archive];
-    let output = run_command_with_timeout("tar", &args, None, Some(DOWNLOAD_TIMEOUT))?;
+    let output = run_audio_tool("tar", &args, DOWNLOAD_TIMEOUT, token)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -1467,13 +1664,19 @@ fn capture_microphone(
     ffmpeg_source: Option<&str>,
     timeout: Duration,
     work_dir: &Path,
+    token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<PathBuf> {
+    if let Some(token) = token {
+        token.checkpoint()?;
+    }
     let output = work_dir.join("microphone_capture.wav");
-    let ffmpeg_program = resolve_ffmpeg_program(Some(work_dir)).map_err(|error| {
-        FwError::Unsupported(format!(
-            "microphone capture requires ffmpeg (auto-provision attempted): {error}"
-        ))
-    })?;
+    let ffmpeg_program = resolve_tool_program("ffmpeg", FFMPEG_BIN_ENV, Some(work_dir), token)
+        .map_err(|error| match error {
+            error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. }) => error,
+            error => FwError::Unsupported(format!(
+                "microphone capture requires ffmpeg (auto-provision attempted): {error}"
+            )),
+        })?;
 
     let (format, source) = microphone_defaults(device, ffmpeg_format, ffmpeg_source)?;
     let args = vec![
@@ -1496,7 +1699,7 @@ fn capture_microphone(
         output.display().to_string(),
     ];
 
-    run_command_with_timeout(&ffmpeg_program, &args, None, Some(timeout))?;
+    run_audio_tool(&ffmpeg_program, &args, timeout, token)?;
     Ok(output)
 }
 
@@ -1575,6 +1778,353 @@ fn duration_from_env(key: &str, fallback: Duration) -> Duration {
 mod tests {
     use super::microphone_defaults;
     use crate::error::FwError;
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    mod cancellable_ingest {
+        use std::fs::File;
+        use std::io::{BufRead, Read, Write};
+        use std::os::fd::{AsFd, BorrowedFd};
+        use std::time::{Duration, Instant};
+
+        use crate::audio::{
+            NonblockingInputGuard, capture_microphone, copy_input_with_checkpoint,
+            copy_pollable_input_with_checkpoint, download_ffmpeg_bundle_with_tools, run_audio_tool,
+        };
+        use crate::error::{FwError, FwResult};
+        use crate::orchestrator::CancellationToken;
+
+        fn pipe() -> (File, File) {
+            let (reader, writer) = std::io::pipe().expect("create ingest pipe");
+            (
+                File::from(std::os::fd::OwnedFd::from(reader)),
+                File::from(std::os::fd::OwnedFd::from(writer)),
+            )
+        }
+
+        fn assert_idle_pipe_stops(deadline: bool) {
+            let (mut reader, writer) = pipe();
+            let original = rustix::fs::fcntl_getfl(&reader).unwrap();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            // Keep the writer open with no bytes. The watchdog also makes a
+            // regression fail after a bounded wait rather than hanging CI.
+            let writer_owner = std::thread::spawn(move || {
+                let _writer = writer;
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            });
+            let started = Instant::now();
+            let token = CancellationToken::with_deadline_from_now(Duration::from_millis(40));
+            let checkpoint = || {
+                if !deadline {
+                    return token.checkpoint();
+                }
+                if started.elapsed() < Duration::from_millis(40) {
+                    return Ok(());
+                }
+                Err(FwError::StageTimeout {
+                    stage: "ingest".to_owned(),
+                    budget_ms: 40,
+                })
+            };
+            let mut output = Vec::new();
+            let result = copy_pollable_input_with_checkpoint(&mut reader, &mut output, &checkpoint);
+            let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            writer_owner.join().unwrap();
+            if deadline {
+                assert!(matches!(
+                    result,
+                    Err(FwError::StageTimeout { budget_ms: 40, .. })
+                ));
+            } else {
+                assert!(matches!(result, Err(FwError::Cancelled(_))));
+            }
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "idle pipe waited for its writer"
+            );
+            assert!(output.is_empty());
+            assert_eq!(rustix::fs::fcntl_getfl(&reader).unwrap(), original);
+        }
+
+        #[test]
+        fn idle_stdin_pipe_honors_cancellation_and_restores_flags() {
+            assert_idle_pipe_stops(false);
+        }
+
+        #[test]
+        fn idle_stdin_pipe_honors_deadline_and_restores_flags() {
+            assert_idle_pipe_stops(true);
+        }
+
+        #[test]
+        fn stdin_pipe_copies_ragged_bytes_and_drains_hangup() {
+            let (mut reader, mut writer) = pipe();
+            let original = rustix::fs::fcntl_getfl(&reader).unwrap();
+            let input: Vec<u8> = (0..32_771).map(|index| (index % 251) as u8).collect();
+            let expected = input.clone();
+            let producer = std::thread::spawn(move || {
+                for chunk in input.chunks(997) {
+                    writer.write_all(chunk).unwrap();
+                }
+            });
+            let mut output = Vec::new();
+            let count =
+                copy_pollable_input_with_checkpoint(&mut reader, &mut output, &|| Ok(())).unwrap();
+            producer.join().unwrap();
+            assert_eq!(count, expected.len());
+            assert_eq!(output, expected);
+            assert_eq!(rustix::fs::fcntl_getfl(&reader).unwrap(), original);
+        }
+
+        #[test]
+        fn stdin_copy_consumes_buffered_bytes_before_waiting() {
+            let (reader, mut writer) = pipe();
+            let input = b"bytes already buffered by stdin";
+            writer.write_all(input).unwrap();
+            let mut reader = std::io::BufReader::new(reader);
+            assert_eq!(reader.fill_buf().unwrap(), input);
+            let checkpoints = std::cell::Cell::new(0);
+            let checkpoint = || {
+                let calls = checkpoints.get();
+                checkpoints.set(calls + 1);
+                if calls == 0 {
+                    Ok(())
+                } else {
+                    Err(FwError::Cancelled("stop after buffered input".to_owned()))
+                }
+            };
+            let mut output = Vec::new();
+            let result = copy_input_with_checkpoint(
+                &mut reader,
+                &mut output,
+                &checkpoint,
+                Some(&|| panic!("buffered bytes must be read before polling the empty pipe")),
+            );
+            assert!(matches!(result, Err(FwError::Cancelled(_))));
+            assert_eq!(output, input);
+            drop(writer);
+        }
+
+        #[test]
+        fn stdin_pipe_preserves_preexisting_nonblocking_flags() {
+            let (mut reader, writer) = pipe();
+            drop(writer);
+            let original = rustix::fs::fcntl_getfl(&reader).unwrap() | rustix::fs::OFlags::NONBLOCK;
+            rustix::fs::fcntl_setfl(&reader, original).unwrap();
+            let count =
+                copy_pollable_input_with_checkpoint(&mut reader, &mut Vec::new(), &|| Ok(()))
+                    .unwrap();
+            assert_eq!(count, 0);
+            assert_eq!(rustix::fs::fcntl_getfl(&reader).unwrap(), original);
+        }
+
+        #[test]
+        fn stdin_pipe_restores_flags_after_read_and_write_errors() {
+            let (_reader, mut write_only) = pipe();
+            let original = rustix::fs::fcntl_getfl(&write_only).unwrap();
+            let result =
+                copy_pollable_input_with_checkpoint(&mut write_only, &mut Vec::new(), &|| Ok(()));
+            assert!(matches!(result, Err(FwError::Io(_))));
+            assert_eq!(rustix::fs::fcntl_getfl(&write_only).unwrap(), original);
+
+            let (mut reader, mut writer) = pipe();
+            writer
+                .write_all(b"cannot write this to a read descriptor")
+                .unwrap();
+            drop(writer);
+            let original = rustix::fs::fcntl_getfl(&reader).unwrap();
+            let (mut read_only, _writer) = pipe();
+            let result =
+                copy_pollable_input_with_checkpoint(&mut reader, &mut read_only, &|| Ok(()));
+            assert!(matches!(result, Err(FwError::Io(_))));
+            assert_eq!(rustix::fs::fcntl_getfl(&reader).unwrap(), original);
+        }
+
+        #[test]
+        fn stdin_pipe_retries_interrupted_reads_without_losing_bytes() {
+            struct InterruptedOnce {
+                reader: File,
+                interrupted: bool,
+            }
+            impl AsFd for InterruptedOnce {
+                fn as_fd(&self) -> BorrowedFd<'_> {
+                    self.reader.as_fd()
+                }
+            }
+            impl Read for InterruptedOnce {
+                fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                    if !self.interrupted {
+                        self.interrupted = true;
+                        Err(std::io::ErrorKind::Interrupted.into())
+                    } else {
+                        self.reader.read(out)
+                    }
+                }
+            }
+            let (reader, mut writer) = pipe();
+            writer.write_all(b"input after interruption").unwrap();
+            drop(writer);
+            let mut reader = InterruptedOnce {
+                reader,
+                interrupted: false,
+            };
+            let original = rustix::fs::fcntl_getfl(&reader).unwrap();
+            let mut output = Vec::new();
+            copy_pollable_input_with_checkpoint(&mut reader, &mut output, &|| Ok(())).unwrap();
+            assert_eq!(output, b"input after interruption");
+            assert_eq!(rustix::fs::fcntl_getfl(&reader).unwrap(), original);
+        }
+
+        #[test]
+        fn stdin_guard_restores_flags_when_unwinding() {
+            let (reader, _writer) = pipe();
+            let original = rustix::fs::fcntl_getfl(&reader).unwrap();
+            let result = std::panic::catch_unwind(|| {
+                let _guard = NonblockingInputGuard::new(&reader).unwrap();
+                assert!(
+                    rustix::fs::fcntl_getfl(&reader)
+                        .unwrap()
+                        .contains(rustix::fs::OFlags::NONBLOCK)
+                );
+                panic!("injected ingest unwind");
+            });
+            assert!(result.is_err());
+            assert_eq!(rustix::fs::fcntl_getfl(&reader).unwrap(), original);
+        }
+
+        #[test]
+        fn stdin_copy_checks_cancellation_before_touching_descriptor() {
+            let (mut reader, _writer) = pipe();
+            let original = rustix::fs::fcntl_getfl(&reader).unwrap();
+            let checkpoint =
+                || -> FwResult<()> { Err(FwError::Cancelled("already cancelled".to_owned())) };
+            let result =
+                copy_pollable_input_with_checkpoint(&mut reader, &mut Vec::new(), &checkpoint);
+            assert!(matches!(result, Err(FwError::Cancelled(_))));
+            assert_eq!(rustix::fs::fcntl_getfl(&reader).unwrap(), original);
+
+            // Typecheck the production reader too, without consuming the test
+            // runner's stdin or changing its descriptor flags.
+            let mut stdin = std::io::stdin().lock();
+            let result =
+                copy_pollable_input_with_checkpoint(&mut stdin, &mut Vec::new(), &checkpoint);
+            assert!(matches!(result, Err(FwError::Cancelled(_))));
+        }
+
+        #[test]
+        fn microphone_checks_cancellation_before_resolving_tools() {
+            let work_dir = tempfile::tempdir().unwrap();
+            let token = CancellationToken::already_expired();
+            let result = capture_microphone(
+                30,
+                None,
+                None,
+                None,
+                Duration::from_secs(45),
+                work_dir.path(),
+                Some(&token),
+            );
+            assert!(matches!(result, Err(FwError::Cancelled(_))));
+            assert_eq!(std::fs::read_dir(work_dir.path()).unwrap().count(), 0);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn audio_tool_cancellation_stops_its_process_tree() {
+            let work_dir = tempfile::tempdir().unwrap();
+            let child_pid_file = work_dir.path().join("child.pid");
+            let args = vec![
+                "-c".to_owned(),
+                "sleep 5 & child=$!; printf '%s' \"$child\" > \"$1\"; wait".to_owned(),
+                "audio-cancellation-test".to_owned(),
+                child_pid_file.display().to_string(),
+            ];
+            let token = CancellationToken::with_deadline_from_now(Duration::from_millis(500));
+            let started = Instant::now();
+            let result = run_audio_tool("sh", &args, Duration::from_secs(5), Some(&token));
+            assert!(matches!(result, Err(FwError::Cancelled(_))), "{result:?}");
+            assert!(started.elapsed() < Duration::from_secs(3));
+            let child_pid: u32 = std::fs::read_to_string(child_pid_file)
+                .expect("owned child started before cancellation")
+                .trim()
+                .parse()
+                .unwrap();
+            // A reparented zombie may wait for init to reap it; it no longer
+            // executes or owns the capture stream and is a terminated child.
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{child_pid}/stat")) {
+                let state = stat.rsplit_once(") ").unwrap().1.chars().next().unwrap();
+                assert_eq!(state, 'Z', "audio subprocess survived cancellation: {stat}");
+            }
+        }
+
+        #[test]
+        fn cancelled_bundle_download_does_not_publish_partial_cache_and_retry_succeeds() {
+            if !crate::process::command_exists("curl") {
+                eprintln!("skipping actual download regression: curl is unavailable");
+                return;
+            }
+            let work_dir = tempfile::tempdir().unwrap();
+            let destination = work_dir.path().join("bundle.tar.xz");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/bundle.tar.xz", listener.local_addr().unwrap());
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (partial_tx, partial_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || -> std::io::Result<()> {
+                let started = Instant::now();
+                let mut connection = loop {
+                    match listener.accept() {
+                        Ok((connection, _)) => break connection,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && started.elapsed() < Duration::from_secs(3) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                connection.set_read_timeout(Some(Duration::from_secs(2)))?;
+                connection.set_write_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = [0_u8; 4096];
+                if connection.read(&mut request)? == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                connection.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\npartial",
+                )?;
+                connection.flush()?;
+                let _ = partial_tx.send(());
+                // Keep the response incomplete while the real downloader is
+                // cancelled; a watchdog bounds failures in the test itself.
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                Ok(())
+            });
+            let token = CancellationToken::with_deadline_from_now(Duration::from_millis(500));
+            let started = Instant::now();
+            let result =
+                download_ffmpeg_bundle_with_tools(&url, &destination, true, false, Some(&token));
+            let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            server.join().unwrap().unwrap();
+            assert!(partial_rx.try_recv().is_ok(), "download actually started");
+            assert!(matches!(result, Err(FwError::Cancelled(_))), "{result:?}");
+            assert!(elapsed < Duration::from_secs(3));
+            assert!(!destination.exists(), "partial cache entry was published");
+            assert_eq!(std::fs::read_dir(work_dir.path()).unwrap().count(), 0);
+
+            // Retry with the same cache destination and an actual local file
+            // transfer. Only the complete bytes may become visible there.
+            let source = work_dir.path().join("complete-bundle");
+            let expected = b"complete archive fixture";
+            std::fs::write(&source, expected).unwrap();
+            let url = format!("file://{}", source.display());
+            let token = CancellationToken::no_deadline();
+            download_ffmpeg_bundle_with_tools(&url, &destination, true, false, Some(&token))
+                .unwrap();
+            assert_eq!(std::fs::read(destination).unwrap(), expected);
+        }
+    }
 
     /// Byte-for-byte reference: the original clamp-on-every-load resampler. The
     /// optimized [`super::resample_mono_linear`] must reproduce this bit-for-bit
@@ -3388,7 +3938,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let dest = dir.path().join("bundle.tar.xz");
         let result =
-            download_ffmpeg_bundle_with_tools("http://192.0.2.1/fake", &dest, false, false);
+            download_ffmpeg_bundle_with_tools("http://192.0.2.1/fake", &dest, false, false, None);
         assert!(
             matches!(result, Err(FwError::CommandMissing { .. })),
             "missing tools should surface CommandMissing error"
@@ -3405,7 +3955,7 @@ mod tests {
         std::fs::write(&archive, b"not a real archive").expect("write");
         let dest = dir.path().join("out");
         std::fs::create_dir_all(&dest).expect("mkdir");
-        let result = extract_ffmpeg_bundle(&archive, &dest);
+        let result = extract_ffmpeg_bundle(&archive, &dest, None);
         assert!(result.is_err(), "corrupt archive should fail extraction");
     }
 
@@ -3417,7 +3967,7 @@ mod tests {
         std::fs::write(&archive, b"not a real archive").expect("write");
         let dest = dir.path().join("out");
         std::fs::create_dir_all(&dest).expect("mkdir");
-        let result = extract_ffmpeg_bundle(&archive, &dest);
+        let result = extract_ffmpeg_bundle(&archive, &dest, None);
         assert!(result.is_err(), "corrupt archive should fail extraction");
     }
 

@@ -2499,9 +2499,14 @@ When ffmpeg is needed but not installed, `franken_whisper` can automatically dow
 
 **Safeguards:**
 
-- 180-second download timeout
-- Atomic install: a tmpdir is used during extraction, then moved into place
-- Failure is non-fatal: log a warning and continue (the built-in Rust decoder handles most audio formats anyway)
+- 180-second download timeout, with the active ingest or normalization token
+  also able to interrupt download, archive inspection, and extraction
+- Downloads use a temporary file and enter the archive cache only after a
+  successful transfer and cancellation check; interrupted transfers can be
+  retried without treating a partial archive as complete
+- Extraction uses a temporary directory. Ordinary provisioning failures log a
+  warning and permit the built-in Rust decoder's fallback; cancellation and
+  stage timeouts retain their error classification and stop the operation
 - Honors `XDG_STATE_HOME` for the install root
 - Disable entirely with `FRANKEN_WHISPER_AUTO_PROVISION_FFMPEG=0`
 - Non-Linux / non-x86_64 platforms get an actionable error explaining how to install ffmpeg manually
@@ -2527,6 +2532,16 @@ CLI exits with code 130 (128 + SIGINT)
 ```
 
 The cancellation token is threaded through every pipeline stage, including the inner extraction loops in word-level timestamp processing, so an in-flight backend can be interrupted between checkpoints rather than after the entire backend invocation completes.
+
+Batch stdin ingestion on Linux, Android, and Apple targets also checks for
+cancellation while its upstream pipe remains open without sending bytes. It
+preserves raw input and buffered stdin bytes, drains the final bytes before EOF,
+and restores the descriptor's original blocking mode on completion or failure.
+Other targets retain checkpoints between ordinary reads. Microphone capture
+uses the same cancellable subprocess supervision as inference, including
+first-use ffmpeg provisioning. Named ingest and normalization deadlines report
+stage timeouts; an earlier pipeline deadline or explicit cancellation remains
+a cancellation error.
 
 ### Error Codes
 
