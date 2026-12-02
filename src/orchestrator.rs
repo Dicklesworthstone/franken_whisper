@@ -4418,8 +4418,6 @@ struct VadConfig {
     rms_threshold: f64,
     /// Legacy fallback frame size in samples (at 16 kHz, 160 samples = 10ms).
     frame_samples: usize,
-    /// Minimum ratio of voiced frames required to avoid silence short-circuit.
-    min_voice_ratio: f64,
     /// Minimum retained speech-region duration.
     min_speech_duration_ms: u32,
     /// Maximum silence gap to bridge across neighboring speech regions.
@@ -4435,7 +4433,6 @@ impl Default for VadConfig {
         Self {
             rms_threshold: 0.01,
             frame_samples: 160,
-            min_voice_ratio: 0.05,
             min_speech_duration_ms: 40,
             min_silence_duration_ms: 40,
             max_speech_duration_ms: None,
@@ -4481,7 +4478,6 @@ impl VadConfig {
         json!({
             "rms_threshold": self.rms_threshold,
             "frame_samples": self.frame_samples,
-            "min_voice_ratio": self.min_voice_ratio,
             "min_speech_duration_ms": self.min_speech_duration_ms,
             "min_silence_duration_ms": self.min_silence_duration_ms,
             "max_speech_duration_ms": self.max_speech_duration_ms,
@@ -4584,33 +4580,7 @@ fn vad_energy_detect_with_analysis(
         })
         .collect();
 
-    merge_regions_by_gap(&mut regions_ms, u64::from(config.min_silence_duration_ms));
-
-    if let Some(max_ms) = config.max_speech_duration_ms.filter(|value| *value > 0) {
-        regions_ms = split_long_regions(&regions_ms, max_ms);
-    }
-
-    let analysis_duration_ms = analysis.duration_ms.max(
-        regions_ms
-            .iter()
-            .map(|region| region.end_ms)
-            .max()
-            .unwrap_or(0),
-    );
-    if config.speech_pad_ms > 0 {
-        apply_padding(
-            &mut regions_ms,
-            u64::from(config.speech_pad_ms),
-            analysis_duration_ms,
-        );
-        merge_regions_by_gap(&mut regions_ms, 0);
-    }
-
-    let min_speech_duration_ms = u64::from(config.min_speech_duration_ms);
-    regions_ms.retain(|region| {
-        let duration = region.end_ms.saturating_sub(region.start_ms);
-        duration >= min_speech_duration_ms && region.end_ms > region.start_ms
-    });
+    postprocess_vad_regions(&mut regions_ms, analysis.duration_ms, config);
 
     let frame_ms = u64::from(analysis.frame_ms.max(1));
     let frames_total = analysis.frame_count;
@@ -4626,8 +4596,9 @@ fn vad_energy_detect_with_analysis(
         0.0
     };
 
-    let silence_only =
-        frames_total == 0 || regions_ms.is_empty() || voice_ratio < config.min_voice_ratio;
+    // Coverage is telemetry, not evidence that retained speech is absent.
+    // Even one short utterance in a long recording must reach transcription.
+    let silence_only = regions_ms.is_empty();
 
     let regions = regions_ms
         .iter()
@@ -4653,6 +4624,42 @@ fn vad_energy_detect_with_analysis(
         },
         Some(analysis),
     ))
+}
+
+/// Apply the same region policy to native analysis and the legacy scanner.
+/// Silence is decided from these retained regions, never a whole-file ratio.
+fn postprocess_vad_regions(
+    regions: &mut Vec<VadRegionMs>,
+    audio_duration_ms: u64,
+    config: &VadConfig,
+) {
+    merge_regions_by_gap(regions, u64::from(config.min_silence_duration_ms));
+
+    if let Some(max_ms) = config.max_speech_duration_ms.filter(|value| *value > 0) {
+        *regions = split_long_regions(regions, max_ms);
+    }
+
+    let audio_duration_ms = audio_duration_ms.max(
+        regions
+            .iter()
+            .map(|region| region.end_ms)
+            .max()
+            .unwrap_or(0),
+    );
+    if config.speech_pad_ms > 0 {
+        apply_padding(
+            regions,
+            u64::from(config.speech_pad_ms),
+            audio_duration_ms,
+        );
+        merge_regions_by_gap(regions, 0);
+    }
+
+    let min_speech_duration_ms = u64::from(config.min_speech_duration_ms);
+    regions.retain(|region| {
+        let duration = region.end_ms.saturating_sub(region.start_ms);
+        duration >= min_speech_duration_ms && region.end_ms > region.start_ms
+    });
 }
 
 fn merge_regions_by_gap(regions: &mut Vec<VadRegionMs>, max_gap_ms: u64) {
@@ -4759,10 +4766,11 @@ fn vad_energy_detect_legacy(
     let sample_rate = 16000.0_f64;
     let frame_samples = config.frame_samples.max(1);
     let mut frames_total = 0usize;
-    let mut frames_voiced = 0usize;
-    let mut regions: Vec<(f64, f64)> = Vec::new();
+    let mut regions_ms: Vec<VadRegionMs> = Vec::new();
     let mut in_voice_region = false;
     let mut region_start = 0.0f64;
+    let mut region_rms_sum = 0.0f64;
+    let mut region_frames = 0usize;
 
     for (frame_idx, frame) in samples.chunks(frame_samples).enumerate() {
         // Cancellation check every 1000 frames for responsive shutdown.
@@ -4779,14 +4787,21 @@ fn vad_energy_detect_legacy(
         let is_voiced = rms >= config.rms_threshold;
 
         if is_voiced {
-            frames_voiced += 1;
             if !in_voice_region {
                 region_start = frame_idx as f64 * frame_samples as f64 / sample_rate;
+                region_rms_sum = 0.0;
+                region_frames = 0;
                 in_voice_region = true;
             }
+            region_rms_sum += rms;
+            region_frames += 1;
         } else if in_voice_region {
             let region_end = frame_idx as f64 * frame_samples as f64 / sample_rate;
-            regions.push((region_start, region_end));
+            regions_ms.push(VadRegionMs {
+                start_ms: (region_start * 1_000.0).round() as u64,
+                end_ms: (region_end * 1_000.0).round() as u64,
+                avg_rms: (region_rms_sum / region_frames as f64) as f32,
+            });
             in_voice_region = false;
         }
     }
@@ -4794,16 +4809,42 @@ fn vad_energy_detect_legacy(
     // Close any open region.
     if in_voice_region {
         let region_end = samples.len() as f64 / sample_rate;
-        regions.push((region_start, region_end));
+        regions_ms.push(VadRegionMs {
+            start_ms: (region_start * 1_000.0).round() as u64,
+            end_ms: (region_end * 1_000.0).round() as u64,
+            avg_rms: (region_rms_sum / region_frames as f64) as f32,
+        });
     }
 
+    let duration_ms = (samples.len() as f64 / sample_rate * 1_000.0).round() as u64;
+    postprocess_vad_regions(&mut regions_ms, duration_ms, config);
+    // Report retained coverage, including the configured gap/padding policy,
+    // on the same basis as the native detector.
+    let frames_voiced = regions_ms
+        .iter()
+        .map(|region| {
+            (region.end_ms.saturating_sub(region.start_ms) as f64 * sample_rate
+                / (1_000.0 * frame_samples as f64))
+                .ceil() as usize
+        })
+        .sum::<usize>()
+        .min(frames_total);
     let voice_ratio = if frames_total > 0 {
         frames_voiced as f64 / frames_total as f64
     } else {
         0.0
     };
 
-    let silence_only = voice_ratio < config.min_voice_ratio;
+    let silence_only = regions_ms.is_empty();
+    let regions = regions_ms
+        .iter()
+        .map(|region| {
+            (
+                region.start_ms as f64 / 1_000.0,
+                region.end_ms as f64 / 1_000.0,
+            )
+        })
+        .collect();
 
     Ok(VadReport {
         frames_total,
@@ -15863,7 +15904,6 @@ mod tests {
         let config = VadConfig::default();
         assert!((config.rms_threshold - 0.01).abs() < f64::EPSILON);
         assert_eq!(config.frame_samples, 160);
-        assert!((config.min_voice_ratio - 0.05).abs() < f64::EPSILON);
         assert_eq!(config.min_speech_duration_ms, 40);
         assert_eq!(config.min_silence_duration_ms, 40);
         assert_eq!(config.max_speech_duration_ms, None);
@@ -19052,44 +19092,91 @@ mod tests {
     }
 
     #[test]
-    fn vad_energy_detect_below_min_voice_ratio_is_silence_only() {
-        // Voice frames exist but their ratio is below min_voice_ratio → silence_only = true.
+    fn vad_sparse_speech_survives_low_whole_file_coverage() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("low_voice.wav");
-
-        // 44-byte header + PCM data:
-        // 10 frames of silence (0) then 1 frame of loud audio → 1/11 ≈ 0.09
-        // With min_voice_ratio = 0.50, this should be classified as silence_only.
-        let frame_samples = 160;
-        let mut data = vec![0u8; 44]; // header
-        // 10 silent frames (160 samples each, all zeros)
-        data.extend(vec![0u8; 10 * frame_samples * 2]);
-        // 1 loud frame (160 samples of max amplitude)
-        for _ in 0..frame_samples {
-            data.extend(16000_i16.to_le_bytes());
-        }
-        std::fs::write(&path, &data).unwrap();
-
         let token = CancellationToken::no_deadline(); // ubs:ignore — cancellation token is not a secret
-        let config = VadConfig {
-            rms_threshold: 0.01,
-            frame_samples,
-            min_voice_ratio: 0.50, // well above 1/11 ≈ 0.09
-            ..VadConfig::default()
-        };
-        let report = vad_energy_detect(&path, &config, &token).unwrap();
+        let mut request = vad_test_request();
+        request.backend_params.vad = Some(VadParams::default());
+        request.backend_params.offset_ms = Some(4_000);
+        request.backend_params.duration_ms = Some(200);
+        let config = VadConfig::from_request(&request);
 
-        assert_eq!(report.frames_total, 11);
-        assert_eq!(report.frames_voiced, 1);
-        assert!(
-            report.silence_only,
-            "voice_ratio {:.3} should be below min_voice_ratio 0.50",
-            report.voice_ratio
-        );
-        assert!(
-            !report.regions.is_empty(),
-            "should still have a voiced region"
-        );
+        for legacy in [false, true] {
+            let path = dir.path().join(format!("sparse-{legacy}.wav"));
+            // A 200 ms voiced burst in ten seconds: 2% coverage, but 100%
+            // speech in the selected interval. Keep source-time boundaries.
+            let mut samples = vec![0i16; 160_000];
+            samples[64_000..67_200].fill(10_000);
+            write_pcm16_mono_wav_for_vad(&path, 16_000, &samples);
+            if legacy {
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[..4].copy_from_slice(b"NOPE");
+                std::fs::write(&path, bytes).unwrap();
+            }
+
+            let (report, analysis) =
+                vad_energy_detect_with_analysis(&path, &config, &token).unwrap();
+            assert_eq!(
+                report.detector,
+                if legacy {
+                    "legacy_energy"
+                } else {
+                    "native_audio_waveform"
+                }
+            );
+            assert_eq!(report.fallback_triggered, legacy);
+            assert!(report.frames_voiced > 0);
+            assert!(report.voice_ratio > 0.0 && report.voice_ratio < 0.05);
+            assert_eq!(report.regions, vec![(4.0, 4.2)]);
+            assert!(!report.silence_only, "retained speech must reach the backend");
+
+            let mut inter = super::PipelineIntermediate::new();
+            super::apply_vad_state(&mut inter, &report, analysis);
+            assert!(!inter.vad_silence_only);
+            assert_eq!(inter.vad_regions, Some(vec![(4.0, 4.2)]));
+            assert!(
+                inter.result.is_none(),
+                "sparse speech must not create a synthetic empty transcript"
+            );
+        }
+    }
+
+    #[test]
+    fn vad_retained_region_gate_still_rejects_silence_and_short_clicks() {
+        let dir = tempdir().unwrap();
+        let token = CancellationToken::no_deadline(); // ubs:ignore — cancellation token is not a secret
+        for legacy in [false, true] {
+            for (click_samples, min_speech_duration_ms) in [(0, 40), (160, 40), (960, 120)] {
+                let config = VadConfig {
+                    min_speech_duration_ms,
+                    ..VadConfig::default()
+                };
+                let path = dir
+                    .path()
+                    .join(format!("no-speech-{legacy}-{click_samples}.wav"));
+                let mut samples = vec![0i16; 16_000];
+                // Reject ten milliseconds at the default minimum and
+                // sixty milliseconds when the caller requires 120 ms.
+                samples[8_000..8_000 + click_samples].fill(10_000);
+                write_pcm16_mono_wav_for_vad(&path, 16_000, &samples);
+                if legacy {
+                    let mut bytes = std::fs::read(&path).unwrap();
+                    bytes[..4].copy_from_slice(b"NOPE");
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                let (report, analysis) =
+                    vad_energy_detect_with_analysis(&path, &config, &token).unwrap();
+                assert_eq!(report.fallback_triggered, legacy);
+                assert!(report.regions.is_empty());
+                assert_eq!(report.frames_voiced, 0);
+                assert_eq!(report.voice_ratio, 0.0);
+                assert!(report.silence_only);
+                let mut inter = super::PipelineIntermediate::new();
+                super::apply_vad_state(&mut inter, &report, analysis);
+                assert!(inter.vad_silence_only);
+                assert!(inter.result.unwrap().transcript.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -19913,7 +20000,6 @@ mod tests {
         let json = config.as_json();
         assert!(json.get("rms_threshold").is_some());
         assert!(json.get("frame_samples").is_some());
-        assert!(json.get("min_voice_ratio").is_some());
         assert!(json.get("min_speech_duration_ms").is_some());
         assert!(json.get("min_silence_duration_ms").is_some());
         assert!(json.get("max_speech_duration_ms").is_some());
