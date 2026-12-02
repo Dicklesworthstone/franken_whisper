@@ -2654,8 +2654,9 @@ impl ConfirmLane {
                 .spawn(move || {
                     let _exit = ConfirmWorkerExit(std::sync::Arc::clone(&worker_shared));
                     let (queue_mtx, queue_cv) = &*worker_shared;
-                    let mut tracker = crate::speculation::CorrectionTracker::new(
+                    let mut tracker = crate::speculation::CorrectionTracker::with_history(
                         crate::speculation::CorrectionTolerance::default(),
+                        crate::speculation::CorrectionHistory::PendingOnly,
                     );
                     let mut prev_confirmed_text = String::new();
                     // window_id/seq namespace: the utterance id itself (unique

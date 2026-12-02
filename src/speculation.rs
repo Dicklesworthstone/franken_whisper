@@ -801,11 +801,23 @@ pub enum CorrectionDecision {
     Correct { correction: CorrectionEvent },
 }
 
+/// Ownership of transcript history after a quality decision is returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorrectionHistory {
+    /// Retain resolved partials and corrections for batch result inspection.
+    Full,
+    /// Retain only unresolved partials. The caller owns returned decisions;
+    /// cumulative statistics and correction IDs still span the whole session.
+    /// Memory then follows the caller's pending-window bound, not session age.
+    PendingOnly,
+}
+
 /// Tracks the lifecycle of partials through the correction pipeline,
 /// deciding whether each partial should be confirmed or corrected based
 /// on configurable tolerance thresholds.
 pub struct CorrectionTracker {
     tolerance: CorrectionTolerance,
+    history: CorrectionHistory,
     partials: HashMap<u64, PartialTranscript>,
     window_to_seq: HashMap<u64, u64>,
     corrections: Vec<CorrectionEvent>,
@@ -817,8 +829,17 @@ impl CorrectionTracker {
     /// Create a new `CorrectionTracker` with the given tolerance thresholds.
     #[must_use]
     pub fn new(tolerance: CorrectionTolerance) -> Self {
+        Self::with_history(tolerance, CorrectionHistory::Full)
+    }
+
+    /// Select whether resolved transcript payloads remain available for
+    /// inspection. Live consumers that publish each returned decision should
+    /// use [`CorrectionHistory::PendingOnly`] and bound their pending work.
+    #[must_use]
+    pub fn with_history(tolerance: CorrectionTolerance, history: CorrectionHistory) -> Self {
         Self {
             tolerance,
+            history,
             partials: HashMap::new(),
             window_to_seq: HashMap::new(),
             corrections: Vec::new(),
@@ -841,6 +862,18 @@ impl CorrectionTracker {
     pub fn register_partial(&mut self, partial: PartialTranscript) -> u64 {
         let seq = partial.seq;
         self.stats.total_fast_latency_ms += partial.latency_ms;
+        if self.history == CorrectionHistory::PendingOnly {
+            // A reused sequence moves its ownership to the new window. The
+            // former window must not resolve against the replacement text.
+            if let Some(previous) = self.partials.remove(&seq) {
+                self.window_to_seq.remove(&previous.window_id);
+            }
+            // A newer sequence supersedes the former partial for this window;
+            // otherwise that payload would have no remaining resolution path.
+            if let Some(previous_seq) = self.window_to_seq.get(&partial.window_id) {
+                self.partials.remove(previous_seq);
+            }
+        }
         self.window_to_seq.insert(partial.window_id, seq);
         self.partials.insert(seq, partial);
         seq
@@ -887,7 +920,7 @@ impl CorrectionTracker {
             || drift.confidence_delta > self.tolerance.max_confidence_delta
             || drift.text_edit_distance > self.tolerance.max_edit_distance;
 
-        if needs_correction {
+        let decision = if needs_correction {
             // Retract the partial.
             let partial = self.partials.get_mut(&seq).ok_or_else(|| {
                 FwError::Unsupported(format!(
@@ -916,11 +949,12 @@ impl CorrectionTracker {
                 corrected_at_rfc3339,
             );
 
-            self.corrections.push(correction.clone());
+            if self.history == CorrectionHistory::Full {
+                self.corrections.push(correction.clone());
+            }
             self.stats.corrections_emitted += 1;
-            self.window_to_seq.remove(&window_id);
 
-            Ok(CorrectionDecision::Correct { correction })
+            CorrectionDecision::Correct { correction }
         } else {
             // Confirm the partial.
             let partial = self.partials.get_mut(&seq).ok_or_else(|| {
@@ -930,10 +964,14 @@ impl CorrectionTracker {
             })?;
             partial.confirm();
             self.stats.confirmations_emitted += 1;
-            self.window_to_seq.remove(&window_id);
 
-            Ok(CorrectionDecision::Confirm { seq, drift })
+            CorrectionDecision::Confirm { seq, drift }
+        };
+        self.window_to_seq.remove(&window_id);
+        if self.history == CorrectionHistory::PendingOnly {
+            self.partials.remove(&seq);
         }
+        Ok(decision)
     }
 
     /// Reference to aggregate statistics.
@@ -963,13 +1001,15 @@ impl CorrectionTracker {
         }
     }
 
-    /// All correction events emitted so far.
+    /// Retained correction events. Empty in pending-only mode; returned
+    /// decisions and cumulative statistics still include every correction.
     #[must_use]
     pub fn corrections(&self) -> &[CorrectionEvent] {
         &self.corrections
     }
 
-    /// Look up a registered partial by sequence number.
+    /// Look up a retained partial by sequence number. Pending-only mode drops
+    /// each partial after its quality decision has been constructed.
     #[must_use]
     pub fn get_partial(&self, seq: u64) -> Option<&PartialTranscript> {
         self.partials.get(&seq)
@@ -3314,6 +3354,329 @@ mod tests {
                 .contains("no partial registered for window_id 11"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn correction_tracker_pending_only_preserves_decisions_without_session_history() {
+        let tolerance = CorrectionTolerance {
+            max_wer: 0.0,
+            ..CorrectionTolerance::default()
+        };
+        let mut retained = CorrectionTracker::new(tolerance.clone());
+        let mut streaming =
+            CorrectionTracker::with_history(tolerance, CorrectionHistory::PendingOnly);
+        let padding = "synthetic ".repeat(64);
+        for window_id in 0..256 {
+            let fast_text = format!("window {window_id} original {padding}");
+            let quality_text = if window_id % 2 == 0 {
+                fast_text.clone()
+            } else {
+                format!("window {window_id} corrected {padding}")
+            };
+            let partial = PartialTranscript::new(
+                window_id,
+                window_id,
+                "fast".to_owned(),
+                vec![seg(&fast_text, Some(0.9))],
+                7,
+                "2026-01-01T00:00:00Z".to_owned(),
+            );
+            retained.register_partial(partial.clone());
+            streaming.register_partial(partial);
+            let quality = vec![seg(&quality_text, Some(0.9))];
+            let archived = retained
+                .submit_quality_result(window_id, "quality", quality.clone(), 13)
+                .unwrap();
+            let emitted = streaming
+                .submit_quality_result(window_id, "quality", quality, 13)
+                .unwrap();
+            match (archived, emitted) {
+                (
+                    CorrectionDecision::Confirm { seq: a, drift: ad },
+                    CorrectionDecision::Confirm { seq: b, drift: bd },
+                ) => {
+                    assert_eq!(a, b);
+                    assert_eq!(
+                        serde_json::to_value(ad).unwrap(),
+                        serde_json::to_value(bd).unwrap()
+                    );
+                }
+                (
+                    CorrectionDecision::Correct { correction: a },
+                    CorrectionDecision::Correct { correction: b },
+                ) => {
+                    assert_eq!(b.correction_id, window_id / 2);
+                    assert_eq!(a.correction_id, b.correction_id);
+                    assert_eq!(a.retracted_seq, b.retracted_seq);
+                    assert_eq!(a.window_id, b.window_id);
+                    assert_eq!(a.quality_model_id, b.quality_model_id);
+                    assert_eq!(a.quality_latency_ms, b.quality_latency_ms);
+                    assert_eq!(a.quality_confidence_mean, b.quality_confidence_mean);
+                    assert_eq!(
+                        serde_json::to_value(a.corrected_segments).unwrap(),
+                        serde_json::to_value(b.corrected_segments).unwrap()
+                    );
+                    assert_eq!(
+                        serde_json::to_value(a.drift).unwrap(),
+                        serde_json::to_value(b.drift).unwrap()
+                    );
+                    // Independently submitted decisions have independent wall clocks.
+                    assert!(!a.corrected_at_rfc3339.is_empty());
+                    assert!(!b.corrected_at_rfc3339.is_empty());
+                }
+                (archived, emitted) => {
+                    panic!("retention changed the decision: {archived:?} vs {emitted:?}")
+                }
+            }
+            assert!(streaming.all_resolved());
+            assert!(streaming.get_partial(window_id).is_none());
+            assert!(streaming.partials.is_empty());
+            assert!(streaming.window_to_seq.is_empty());
+            assert!(streaming.corrections().is_empty());
+        }
+        assert_eq!(retained.partials.len(), 256);
+        assert_eq!(retained.corrections().len(), 128);
+        assert_eq!(streaming.stats().windows_processed, 256);
+        assert_eq!(streaming.stats().corrections_emitted, 128);
+        assert_eq!(streaming.stats().confirmations_emitted, 128);
+        assert_eq!(streaming.stats().total_fast_latency_ms, 256 * 7);
+        assert_eq!(streaming.stats().total_quality_latency_ms, 256 * 13);
+        assert_eq!(
+            streaming.stats().cumulative_wer,
+            retained.stats().cumulative_wer
+        );
+        assert_eq!(
+            streaming.stats().max_observed_wer,
+            retained.stats().max_observed_wer
+        );
+        assert_eq!(streaming.mean_wer(), retained.mean_wer());
+        assert_eq!(streaming.correction_rate(), retained.correction_rate());
+        assert!(streaming.partials.capacity() < 16);
+        assert!(streaming.window_to_seq.capacity() < 16);
+        assert_eq!(streaming.corrections.capacity(), 0);
+    }
+
+    #[test]
+    fn correction_tracker_pending_only_keeps_unresolved_work_through_failure() {
+        let mut tracker = CorrectionTracker::with_history(
+            CorrectionTolerance {
+                max_wer: f64::NAN,
+                ..CorrectionTolerance::default()
+            },
+            CorrectionHistory::PendingOnly,
+        );
+        for (seq, window_id) in [(11, 101), (22, 202)] {
+            tracker.register_partial(PartialTranscript::new(
+                seq,
+                window_id,
+                "fast".to_owned(),
+                vec![seg("original", Some(0.9))],
+                5,
+                "2026-01-01T00:00:00Z".to_owned(),
+            ));
+        }
+        tracker
+            .submit_quality_result(202, "quality", vec![seg("original", Some(0.9))], 10)
+            .expect_err("invalid tolerance must not consume pending work");
+        assert_eq!(tracker.partials.len(), 2);
+        assert_eq!(tracker.window_to_seq.len(), 2);
+        assert_eq!(tracker.stats().windows_processed, 0);
+        assert!(!tracker.all_resolved());
+
+        tracker.tolerance = CorrectionTolerance::default();
+        assert!(matches!(
+            tracker
+                .submit_quality_result(202, "quality", vec![seg("original", Some(0.9))], 10)
+                .unwrap(),
+            CorrectionDecision::Confirm { seq: 22, .. }
+        ));
+        assert!(tracker.get_partial(22).is_none());
+        assert_eq!(
+            tracker.get_partial(11).unwrap().status,
+            PartialStatus::Pending
+        );
+        assert!(!tracker.all_resolved());
+        tracker
+            .submit_quality_result(202, "quality", vec![seg("original", Some(0.9))], 10)
+            .expect_err("a resolved window cannot be counted twice");
+        assert_eq!(tracker.stats().windows_processed, 1);
+
+        let CorrectionDecision::Correct { correction } = tracker
+            .submit_quality_result(101, "quality", vec![seg("replacement", Some(0.9))], 15)
+            .unwrap()
+        else {
+            panic!("changed text must still produce a complete correction");
+        };
+        assert_eq!(correction.correction_id, 0);
+        assert_eq!(correction.retracted_seq, 11);
+        assert_eq!(correction.corrected_segments[0].text, "replacement");
+        assert!(tracker.all_resolved());
+        assert!(tracker.partials.is_empty());
+        assert!(tracker.corrections().is_empty());
+        assert_eq!(tracker.stats().windows_processed, 2);
+    }
+
+    #[test]
+    fn correction_tracker_pending_only_retires_superseded_window_partials() {
+        let mut tracker = CorrectionTracker::with_history(
+            CorrectionTolerance::default(),
+            CorrectionHistory::PendingOnly,
+        );
+        tracker.register_partial(PartialTranscript::new(
+            5_000,
+            20,
+            "fast".to_owned(),
+            vec![seg("unrelated pending text", Some(0.9))],
+            3,
+            "2026-01-01T00:00:00Z".to_owned(),
+        ));
+        for seq in 0..256 {
+            tracker.register_partial(PartialTranscript::new(
+                seq,
+                10,
+                "fast".to_owned(),
+                vec![seg(&format!("window version {seq}"), Some(0.9))],
+                5,
+                "2026-01-01T00:00:00Z".to_owned(),
+            ));
+            assert_eq!(tracker.partials.len(), 2);
+            assert_eq!(tracker.window_to_seq.len(), 2);
+            assert_eq!(tracker.window_to_seq.get(&10), Some(&seq));
+            if seq > 0 {
+                assert!(tracker.get_partial(seq - 1).is_none());
+            }
+            assert_eq!(
+                tracker.get_partial(5_000).unwrap().segments[0].text,
+                "unrelated pending text"
+            );
+        }
+        assert_eq!(tracker.stats().windows_processed, 0);
+        assert_eq!(tracker.stats().total_fast_latency_ms, 256 * 5 + 3);
+        assert!(tracker.partials.capacity() < 16);
+        assert!(tracker.window_to_seq.capacity() < 16);
+        assert!(matches!(
+            tracker
+                .submit_quality_result(
+                    10,
+                    "quality",
+                    vec![seg("window version 255", Some(0.9))],
+                    10,
+                )
+                .unwrap(),
+            CorrectionDecision::Confirm { seq: 255, .. }
+        ));
+        assert!(!tracker.all_resolved(), "unrelated work remains pending");
+        tracker
+            .submit_quality_result(
+                20,
+                "quality",
+                vec![seg("unrelated pending text", Some(0.9))],
+                10,
+            )
+            .unwrap();
+        assert!(tracker.all_resolved());
+        assert!(tracker.partials.is_empty());
+        assert!(tracker.window_to_seq.is_empty());
+        assert_eq!(tracker.stats().windows_processed, 2);
+        assert_eq!(tracker.stats().confirmations_emitted, 2);
+    }
+
+    #[test]
+    fn correction_tracker_pending_only_reused_sequence_retires_former_window() {
+        let mut tracker = CorrectionTracker::with_history(
+            CorrectionTolerance::default(),
+            CorrectionHistory::PendingOnly,
+        );
+        for (window_id, text) in [(10, "old window"), (20, "replacement window")] {
+            tracker.register_partial(PartialTranscript::new(
+                7,
+                window_id,
+                "fast".to_owned(),
+                vec![seg(text, Some(0.9))],
+                5,
+                "2026-01-01T00:00:00Z".to_owned(),
+            ));
+        }
+        assert_eq!(tracker.partials.len(), 1);
+        assert_eq!(tracker.window_to_seq.len(), 1);
+        assert_eq!(tracker.get_partial(7).unwrap().window_id, 20);
+        assert!(matches!(
+            tracker.submit_quality_result(10, "quality", vec![seg("old window", Some(0.9))], 10),
+            Err(FwError::InvalidRequest(_))
+        ));
+        assert_eq!(tracker.stats().windows_processed, 0);
+        assert!(tracker.get_partial(7).is_some());
+
+        let CorrectionDecision::Correct { correction } = tracker
+            .submit_quality_result(20, "quality", vec![seg("corrected text", Some(0.9))], 15)
+            .unwrap()
+        else {
+            panic!("replacement window must resolve against its own text");
+        };
+        assert_eq!(correction.correction_id, 0);
+        assert_eq!(correction.retracted_seq, 7);
+        assert_eq!(correction.window_id, 20);
+        assert_eq!(correction.corrected_segments[0].text, "corrected text");
+        assert!(tracker.all_resolved());
+        assert!(tracker.partials.is_empty());
+        assert!(tracker.window_to_seq.is_empty());
+        assert_eq!(tracker.stats().total_fast_latency_ms, 10);
+        assert_eq!(tracker.stats().total_quality_latency_ms, 15);
+        assert_eq!(tracker.stats().windows_processed, 1);
+    }
+
+    #[test]
+    fn correction_tracker_pending_only_replacement_can_retire_both_old_owners() {
+        let mut tracker = CorrectionTracker::with_history(
+            CorrectionTolerance::default(),
+            CorrectionHistory::PendingOnly,
+        );
+        for (seq, window_id, text) in [
+            (11, 101, "first"),
+            (22, 202, "second"),
+            (33, 303, "unrelated"),
+            (11, 202, "supersedes both"),
+            (11, 202, "latest same pair"),
+        ] {
+            tracker.register_partial(PartialTranscript::new(
+                seq,
+                window_id,
+                "fast".to_owned(),
+                vec![seg(text, Some(0.9))],
+                5,
+                "2026-01-01T00:00:00Z".to_owned(),
+            ));
+        }
+        assert_eq!(tracker.partials.len(), 2);
+        assert_eq!(tracker.window_to_seq.len(), 2);
+        assert!(tracker.get_partial(22).is_none());
+        assert!(!tracker.window_to_seq.contains_key(&101));
+        assert_eq!(tracker.window_to_seq.get(&202), Some(&11));
+        assert_eq!(tracker.window_to_seq.get(&303), Some(&33));
+        assert!(matches!(
+            tracker
+                .submit_quality_result(
+                    202,
+                    "quality",
+                    vec![seg("latest same pair", Some(0.9))],
+                    10,
+                )
+                .unwrap(),
+            CorrectionDecision::Confirm { seq: 11, .. }
+        ));
+        assert!(tracker.get_partial(33).is_some());
+        assert!(!tracker.all_resolved());
+        assert!(matches!(
+            tracker
+                .submit_quality_result(303, "quality", vec![seg("unrelated", Some(0.9))], 10)
+                .unwrap(),
+            CorrectionDecision::Confirm { seq: 33, .. }
+        ));
+        assert!(tracker.all_resolved());
+        assert!(tracker.partials.is_empty());
+        assert!(tracker.window_to_seq.is_empty());
+        assert_eq!(tracker.stats().total_fast_latency_ms, 25);
+        assert_eq!(tracker.stats().windows_processed, 2);
     }
 
     #[test]

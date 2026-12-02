@@ -233,6 +233,15 @@ session timebase as fast-lane warnings, including utterances after a trim.
 These warnings carry metadata only, with no transcript text or PCM, and
 follow the existing durable-event persistence path.
 
+The live quality tracker releases each resolved fast transcript and correction
+payload as soon as it returns the verdict. It retains unresolved comparisons,
+monotonic correction IDs, and cumulative drift/latency statistics; the worker
+separately keeps the preceding trusted utterance as its optional prompt. It
+does not keep a second transcript history for the entire session. Library
+consumers can select `CorrectionHistory::PendingOnly` when they own published
+verdicts, while the batch tracker's default retains resolved history for
+inspection.
+
 Enablement matrix (resolved up front so `session_start` is truthful):
 `auto` ⇒ ON iff the turbo package is installed AND the fast lane did not fall
 back to turbo (self-confirmation is meaningless); `none` ⇒ off; explicit spec
