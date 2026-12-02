@@ -3175,6 +3175,8 @@ pub(crate) fn live_lane_compute_threads(
 /// - `Auto` => ON iff the turbo package is installed AND the fast lane did
 ///   NOT fall back to turbo (self-confirmation is meaningless).
 /// - `Explicit(spec)` => honored unless `spec` IS the effective fast model.
+///   Missing or invalid explicit models reach the lazy worker, which emits
+///   `quality_model_unavailable` once before continuing fast-only.
 pub(crate) fn resolve_confirm_lane(
     setting: &QualityModelSetting,
     effective_fast_label: &str,
@@ -3193,9 +3195,10 @@ pub(crate) fn resolve_confirm_lane(
             if spec == effective_fast_label {
                 return None;
             }
-            crate::native_engine::resolve_model(spec)
-                .ok()
-                .map(|_| spec.clone())
+            // Do not erase an explicit request with a best-effort existence
+            // probe. Authentication and loading belong to the lazy worker,
+            // whose unavailable outcome is observable and disables the lane.
+            Some(spec.clone())
         }
     }
 }
@@ -3625,7 +3628,6 @@ pub fn run_listen_session(
                 Some(pair) => pair.clone(),
                 None => {
                     let resolved = resolve_listen_model_source(&spec_owned, is_abort)
-                        .map_err(|e| e.to_string())
                         .and_then(|source| {
                             let checkpoint = || {
                                 if is_abort() {
@@ -3643,14 +3645,14 @@ pub fn run_listen_session(
                             })
                             .and_then(std::convert::identity)
                             .map(|m| (m, spec_owned.clone()))
-                            .map_err(|e| e.to_string())
                         });
                     match resolved {
                         Ok(pair) => {
                             loaded = Some(pair.clone());
                             pair
                         }
-                        Err(detail) => return DecodeOutcome::Unavailable(detail),
+                        Err(FwError::Cancelled(_)) => return DecodeOutcome::Aborted,
+                        Err(error) => return DecodeOutcome::Unavailable(error.to_string()),
                     }
                 }
             };
@@ -7591,6 +7593,54 @@ mod tests {
     }
 
     #[test]
+    fn explicit_missing_quality_model_warns_once_and_keeps_fast_transcript() {
+        let missing = std::env::temp_dir().join(format!(
+            "fw-missing-confirm-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        let spec = missing.to_string_lossy().into_owned();
+        assert!(!missing.exists());
+        for backpressure in [ConfirmBackpressure::DropOldest, ConfirmBackpressure::Block] {
+            let selected = resolve_confirm_lane(
+                &QualityModelSetting::Explicit(spec.clone()),
+                "tiny.en",
+            )
+            .expect("an explicit missing model must reach the lazy-load warning path");
+            assert_eq!(selected, spec);
+            let decoder: QualityDecoder = Box::new(move |_job, _previous, is_abort| {
+                match resolve_listen_model_source(&selected, is_abort) {
+                    Err(FwError::Cancelled(_)) => DecodeOutcome::Aborted,
+                    Err(error) => DecodeOutcome::Unavailable(error.to_string()),
+                    Ok(_) => panic!("a nonexistent explicit path must not resolve"),
+                }
+            });
+            let lane = ConfirmLane::spawn(2, backpressure, decoder);
+            assert!(lane.submit(fake_job(1, "fast words remain"), &|| false));
+            let events = collect(&lane, 1, 5);
+            assert_eq!(events.len(), 1, "one warning, no verdict or retraction");
+            assert!(matches!(
+                &events[0],
+                ConfirmLaneEvent::Warning { reason, detail }
+                    if reason == "quality_model_unavailable"
+                        && detail["detail"].as_str().is_some_and(|message| !message.is_empty())
+            ));
+            // Observe the worker's idle publication before testing refusal:
+            // drain() itself shuts a lane down and would mask this guarantee.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lane.depth.load(std::sync::atomic::Ordering::Acquire) != 0
+                && Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            assert_eq!(lane.depth.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert!(!lane.submit(fake_job(2, "later fast words"), &|| false));
+            let (extra, abandoned) = lane.drain(0.05, &|| false);
+            assert_eq!(abandoned, 0, "a disabled lane must not leave phantom jobs");
+            assert!(extra.is_empty(), "disabled lane must not emit later verdicts");
+        }
+    }
+
+    #[test]
     fn quality_model_unavailable_disables_lane_without_killing_it() {
         let decoder: QualityDecoder = Box::new(move |_job, _prev, _abort| {
             DecodeOutcome::Unavailable("package not installed".to_owned())
@@ -7705,10 +7755,11 @@ mod tests {
             resolve_confirm_lane(&Explicit("tiny.en".to_owned()), "tiny.en"),
             None
         );
-        // Explicit spec that cannot resolve anywhere: off (never downloads).
+        // Missing explicit specs are selected for lazy loading, so their
+        // failure is reported rather than silently disabling confirmation.
         assert_eq!(
             resolve_confirm_lane(&Explicit("no-such-model-anywhere".to_owned()), "tiny.en"),
-            None
+            Some("no-such-model-anywhere".to_owned())
         );
         // NOTE: the `Auto` + turbo-installed branch is intentionally NOT
         // asserted here — it depends on whether the release package is
