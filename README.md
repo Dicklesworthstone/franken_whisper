@@ -1245,13 +1245,17 @@ separately. Speaker events are retained in the session event log; the ordinary
 saved transcript segment rows remain unlabeled.
 
 The speaker lane keeps at most 60 seconds of queued PCM and eight queued result
-messages. Capture gaps, a full input queue, worker failure, or a drain timeout
-produce explicit warnings with the last completed coverage boundary. It stops
-attributing new audio instead of silently dropping context and reusing speaker
-labels. Unpaced file replay uses the same bounded queue: use `--realtime-pace`
-when replay would outrun speaker inference. Plan memory for this additional
-model; `--quality-model none` keeps a separate quality ASR model out of that
-session when it is not needed.
+messages. Unlimited unpaced WAV replay waits for queue space, publishes results
+while submitting audio, and drains all accepted speaker work at normal EOF.
+This preserves the speaker timeline when file reading outruns inference while
+keeping both queues bounded. Microphone, stdin, paced replay, and sessions with
+an explicit `--max-seconds` retain nonblocking submission and a bounded final
+drain. Capture gaps, queue overrun in those sessions, worker failure, or a drain
+timeout produce explicit warnings with the last completed coverage boundary.
+The lane stops attributing new audio instead of silently dropping context and
+reusing speaker labels. Plan memory for this additional model;
+`--quality-model none` keeps a separate quality ASR model out of that session
+when it is not needed.
 
 ### Persistence
 

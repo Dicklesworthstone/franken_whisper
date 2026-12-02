@@ -29,6 +29,27 @@ const MAX_UPDATE_SAMPLES: u64 = 30 * SORTFORMER_SAMPLE_RATE_HZ as u64;
 pub(crate) const MAX_TURNS_PER_UPDATE: usize = 4 * 376;
 const WAIT_SLICE: Duration = Duration::from_millis(25);
 
+/// Live capture cannot wait for inference. Unpaced recordings can slow their
+/// producer instead, preserving every sample without growing either queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenDiarizationMode {
+    Live,
+    Replay,
+}
+
+impl ListenDiarizationMode {
+    /// Only an unlimited replay may wait for speaker inference. A session
+    /// with an explicit wall-clock budget must keep admission nonblocking so
+    /// its driver can reach the next deadline check.
+    pub(crate) fn for_session(unpaced_replay: bool, max_seconds: f64) -> Self {
+        if unpaced_replay && max_seconds == 0.0 {
+            Self::Replay
+        } else {
+            Self::Live
+        }
+    }
+}
+
 /// Explicit opt-in live speaker settings. The default source is the verified
 /// package provisioned by `fw pull sortformer`; explicit files must be paired.
 #[derive(Clone)]
@@ -191,6 +212,7 @@ struct Shared {
     state: Mutex<QueueState>,
     changed: Condvar,
     abort: AtomicBool,
+    mode: ListenDiarizationMode,
 }
 
 impl Shared {
@@ -252,6 +274,7 @@ impl ListenDiarizationLane {
     pub(crate) fn open(
         config: &ListenDiarizationConfig,
         compute_threads: usize,
+        mode: ListenDiarizationMode,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
         config.validate()?;
@@ -289,14 +312,24 @@ impl ListenDiarizationLane {
                 DecoderInput::Finish => session.finish_with_checkpoint(checkpoint),
             })?
         });
-        Self::spawn(Duration::from_secs_f64(config.drain_sec), decoder)
+        Self::spawn_with_mode(Duration::from_secs_f64(config.drain_sec), mode, decoder)
     }
 
-    fn spawn(drain: Duration, mut decoder: SpeakerDecoder) -> FwResult<Self> {
+    #[cfg(test)]
+    fn spawn(drain: Duration, decoder: SpeakerDecoder) -> FwResult<Self> {
+        Self::spawn_with_mode(drain, ListenDiarizationMode::Live, decoder)
+    }
+
+    fn spawn_with_mode(
+        drain: Duration,
+        mode: ListenDiarizationMode,
+        mut decoder: SpeakerDecoder,
+    ) -> FwResult<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(QueueState::default()),
             changed: Condvar::new(),
             abort: AtomicBool::new(false),
+            mode,
         });
         let worker_shared = Arc::clone(&shared);
         let caller_cx = asupersync::Cx::current();
@@ -337,20 +370,24 @@ impl ListenDiarizationLane {
         ListenDiarizationInfo::default()
     }
 
-    /// Nonblocking admission of contiguous raw 16 kHz mono PCM. Packets are
+    /// Admission of contiguous raw 16 kHz mono PCM. Live capture never waits;
+    /// replay backpressures its producer and emits pending results while it
+    /// waits, so a full result queue cannot deadlock a full input queue.
+    /// Packets are
     /// coalesced up to one second so tiny capture reads cannot grow metadata
     /// independently of the fixed sample budget. Finite resampler overshoot is
     /// clamped only in this lane's copy, without changing source PCM or its
     /// sample clock. False means the lane stopped.
-    pub(crate) fn submit(
+    pub(crate) fn submit_with_events(
         &self,
         start_sample: u64,
         pcm: &[f32],
         is_cancelled: &dyn Fn() -> bool,
-    ) -> bool {
+        emit: &mut dyn FnMut(ListenDiarizationEvent) -> FwResult<()>,
+    ) -> FwResult<bool> {
         if is_cancelled() {
             self.shared.stop(Some(("diarization_cancelled", json!({}))));
-            return false;
+            return Ok(false);
         }
         let mut state = self
             .shared
@@ -358,7 +395,7 @@ impl ListenDiarizationLane {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.stopped || state.finishing || state.worker_exited {
-            return false;
+            return Ok(false);
         }
         if start_sample != state.submitted_end {
             self.shared.stop_locked(
@@ -368,7 +405,7 @@ impl ListenDiarizationLane {
                     json!({"received_start_sample": start_sample}),
                 )),
             );
-            return false;
+            return Ok(false);
         }
         let Some(end) = u64::try_from(pcm.len())
             .ok()
@@ -381,9 +418,11 @@ impl ListenDiarizationLane {
                     json!({"cause": "sample_clock_overflow"}),
                 )),
             );
-            return false;
+            return Ok(false);
         };
-        if pcm.len() > INPUT_QUEUE_SAMPLES.saturating_sub(state.queued_samples) {
+        if self.shared.mode == ListenDiarizationMode::Live
+            && pcm.len() > INPUT_QUEUE_SAMPLES.saturating_sub(state.queued_samples)
+        {
             self.shared.stop_locked(
                 &mut state,
                 Some((
@@ -391,7 +430,7 @@ impl ListenDiarizationLane {
                     json!({"queued_sample_bound": INPUT_QUEUE_SAMPLES}),
                 )),
             );
-            return false;
+            return Ok(false);
         }
         if pcm.iter().any(|sample| !sample.is_finite()) {
             self.shared.stop_locked(
@@ -401,14 +440,41 @@ impl ListenDiarizationLane {
                     json!({"cause": "nonfinite_pcm"}),
                 )),
             );
-            return false;
+            return Ok(false);
         }
         let mut remaining = pcm;
         while !remaining.is_empty() {
+            if state.stopped || state.finishing || state.worker_exited {
+                return Ok(false);
+            }
             if is_cancelled() {
                 self.shared
                     .stop_locked(&mut state, Some(("diarization_cancelled", json!({}))));
-                return false;
+                return Ok(false);
+            }
+            if self.shared.mode == ListenDiarizationMode::Replay {
+                if let Some(event) = take_event(&mut state) {
+                    self.shared.changed.notify_all();
+                    drop(state);
+                    if let Err(error) = emit(event) {
+                        self.shared.stop(None);
+                        return Err(error);
+                    }
+                    state = self
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                if state.queued_samples == INPUT_QUEUE_SAMPLES {
+                    (state, _) = self
+                        .shared
+                        .changed
+                        .wait_timeout(state, WAIT_SLICE)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
             }
             if state
                 .packets
@@ -426,23 +492,36 @@ impl ListenDiarizationLane {
                             json!({"cause": "input_allocation"}),
                         )),
                     );
-                    return false;
+                    return Ok(false);
                 }
                 state.packets.push_back(AudioPacket { samples });
             }
+            let available = INPUT_QUEUE_SAMPLES - state.queued_samples;
             let packet = state.packets.back_mut().expect("an input packet exists");
-            let count = remaining.len().min(PACKET_SAMPLES - packet.samples.len());
+            let count = remaining
+                .len()
+                .min(PACKET_SAMPLES - packet.samples.len())
+                .min(available);
             packet.samples.extend(
                 remaining[..count]
                     .iter()
                     .map(|&sample| sample.clamp(-1.0, 1.0)),
             );
             remaining = &remaining[count..];
+            state.queued_samples += count;
+            // The complete end was checked before admission. Updating the
+            // watermark per packet preserves its exact prefix on cancellation.
+            state.submitted_end += count as u64;
+            self.shared.changed.notify_all();
         }
-        state.queued_samples += pcm.len();
-        state.submitted_end = end;
-        self.shared.changed.notify_one();
-        true
+        debug_assert_eq!(state.submitted_end, end);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    fn submit(&self, start_sample: u64, pcm: &[f32], is_cancelled: &dyn Fn() -> bool) -> bool {
+        self.submit_with_events(start_sample, pcm, is_cancelled, &mut |_| Ok(()))
+            .expect("infallible test event sink")
     }
 
     /// Capture reports dropped frames in its native clock. Their exact position
@@ -461,18 +540,25 @@ impl ListenDiarizationLane {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        take_event(&mut state)
+        let event = take_event(&mut state);
+        if event.is_some() {
+            self.shared.changed.notify_all();
+        }
+        event
     }
 
     /// Finish the frontend tail and drain before final session stats. No new
-    /// submissions are accepted. The collected events are bounded by the
-    /// already bounded PCM backlog, result queue, and one frontend tail.
-    pub(crate) fn finish_and_drain(
+    /// submissions are accepted. Emit each event before waiting for more so
+    /// the drain never accumulates a second result queue. A normal unpaced
+    /// replay EOF waits until idle; live/error shutdown retains its deadline.
+    pub(crate) fn finish_and_drain_with_events(
         &self,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Vec<ListenDiarizationEvent> {
-        let deadline = Instant::now() + self.drain;
-        let mut events = Vec::new();
+        drain_until_idle: bool,
+        emit: &mut dyn FnMut(ListenDiarizationEvent) -> FwResult<()>,
+    ) -> FwResult<()> {
+        let deadline = (!(drain_until_idle && self.shared.mode == ListenDiarizationMode::Replay))
+            .then(|| Instant::now() + self.drain);
         let mut state = self
             .shared
             .state
@@ -481,8 +567,19 @@ impl ListenDiarizationLane {
         state.finishing = true;
         self.shared.changed.notify_all();
         loop {
-            while let Some(event) = take_event(&mut state) {
-                events.push(event);
+            if let Some(event) = take_event(&mut state) {
+                self.shared.changed.notify_all();
+                drop(state);
+                if let Err(error) = emit(event) {
+                    self.shared.stop(None);
+                    return Err(error);
+                }
+                state = self
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
             }
             if state.stopped || state.worker_exited {
                 break;
@@ -493,7 +590,7 @@ impl ListenDiarizationLane {
                 continue;
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 self.shared.stop_locked(
                     &mut state,
                     Some((
@@ -508,11 +605,24 @@ impl ListenDiarizationLane {
                 .changed
                 .wait_timeout(
                     state,
-                    WAIT_SLICE.min(deadline.saturating_duration_since(now)),
+                    deadline.map_or(WAIT_SLICE, |deadline| {
+                        WAIT_SLICE.min(deadline.saturating_duration_since(now))
+                    }),
                 )
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn finish_and_drain(&self, is_cancelled: &dyn Fn() -> bool) -> Vec<ListenDiarizationEvent> {
+        let mut events = Vec::new();
+        self.finish_and_drain_with_events(is_cancelled, false, &mut |event| {
+            events.push(event);
+            Ok(())
+        })
+        .expect("infallible test event sink");
         events
     }
 }
@@ -554,6 +664,7 @@ fn run_worker(shared: &Shared, decoder: &mut SpeakerDecoder) -> FwResult<()> {
                 }
                 if let Some(packet) = state.packets.pop_front() {
                     state.queued_samples -= packet.samples.len();
+                    shared.changed.notify_all();
                     break Some(packet);
                 }
                 if state.finishing {
@@ -591,18 +702,27 @@ fn run_worker(shared: &Shared, decoder: &mut SpeakerDecoder) -> FwResult<()> {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.stopped {
-                return Ok(());
-            }
-            if state.results.len() == RESULT_QUEUE_BOUND {
-                shared.stop_locked(
-                    &mut state,
-                    Some((
-                        "diarization_result_overrun",
-                        json!({"result_queue_bound": RESULT_QUEUE_BOUND}),
-                    )),
-                );
-                return Ok(());
+            loop {
+                if state.stopped {
+                    return Ok(());
+                }
+                if state.results.len() < RESULT_QUEUE_BOUND {
+                    break;
+                }
+                if shared.mode == ListenDiarizationMode::Live {
+                    shared.stop_locked(
+                        &mut state,
+                        Some((
+                            "diarization_result_overrun",
+                            json!({"result_queue_bound": RESULT_QUEUE_BOUND}),
+                        )),
+                    );
+                    return Ok(());
+                }
+                state = shared
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             let coverage =
                 checked_coverage(update, state.covered_end, processed_end, state.revision)?;
@@ -727,6 +847,467 @@ mod tests {
 
     fn drain_events(lane: &ListenDiarizationLane) -> Vec<ListenDiarizationEvent> {
         std::iter::from_fn(|| lane.try_recv()).collect()
+    }
+
+    fn assert_complete_coverage(events: &[ListenDiarizationEvent], end_sample: u64) {
+        let mut expected_start = 0;
+        let mut previous_revision = 0;
+        for event in events {
+            let ListenDiarizationEvent::Coverage(coverage) = event else {
+                panic!("lossless replay must not degrade: {event:?}");
+            };
+            coverage
+                .validate_after(expected_start, previous_revision)
+                .expect("contiguous, consecutive coverage");
+            expected_start = coverage.end_sample;
+            previous_revision = coverage.revision;
+        }
+        assert_eq!(expected_start, end_sample, "every input sample is covered");
+    }
+
+    #[test]
+    fn listen_diarization_lossless_mode_requires_unlimited_unpaced_replay() {
+        assert_eq!(
+            ListenDiarizationMode::for_session(true, 0.0),
+            ListenDiarizationMode::Replay
+        );
+        for max_seconds in [0.001, 1.0, 3_600.0] {
+            assert_eq!(
+                ListenDiarizationMode::for_session(true, max_seconds),
+                ListenDiarizationMode::Live,
+                "explicit time budgets must keep input admission nonblocking"
+            );
+        }
+        for max_seconds in [0.0, 1.0] {
+            assert_eq!(
+                ListenDiarizationMode::for_session(false, max_seconds),
+                ListenDiarizationMode::Live,
+                "microphone, stdin and paced replay remain live"
+            );
+        }
+    }
+
+    #[test]
+    fn listen_diarization_replay_backpressures_input_without_losing_audio() {
+        let (blocked, entered, release) = blocked_decoder();
+        let mut blocked = blocked;
+        let mut received = 0_usize;
+        let sample_at = |index: usize| (index % 257) as f32 / 128.0 - 1.0;
+        let decoder: SpeakerDecoder = Box::new(move |input, checkpoint| {
+            if let DecoderInput::Pcm(samples) = &input {
+                for (offset, &sample) in samples.iter().enumerate() {
+                    assert_eq!(sample, sample_at(received + offset));
+                }
+                received += samples.len();
+            }
+            blocked(input, checkpoint)
+        });
+        let lane = Arc::new(
+            ListenDiarizationLane::spawn_with_mode(
+                Duration::ZERO,
+                ListenDiarizationMode::Replay,
+                decoder,
+            )
+            .expect("worker"),
+        );
+        let first = (0..PACKET_SAMPLES).map(sample_at).collect::<Vec<_>>();
+        assert!(lane.submit(0, &first, &|| false));
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first packet is decoding");
+
+        let end = PACKET_SAMPLES + 2 * INPUT_QUEUE_SAMPLES + 137;
+        let producer_lane = Arc::clone(&lane);
+        let (done_tx, done_rx) = mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let source = (PACKET_SAMPLES..end).map(sample_at).collect::<Vec<_>>();
+            let mut events = Vec::new();
+            let mut emit = |event| {
+                events.push(event);
+                Ok(())
+            };
+            assert!(
+                producer_lane
+                    .submit_with_events(PACKET_SAMPLES as u64, &source, &|| false, &mut emit)
+                    .expect("lossless admission")
+            );
+            producer_lane
+                .finish_and_drain_with_events(&|| false, true, &mut emit)
+                .expect("complete replay drain");
+            done_tx.send(events).expect("return replay events");
+        });
+        wait_for(&lane, |state| state.queued_samples == INPUT_QUEUE_SAMPLES);
+        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        {
+            let state = lane.shared.state.lock().expect("queue lock");
+            assert!(!state.stopped);
+            assert_eq!(
+                state.submitted_end,
+                (PACKET_SAMPLES + INPUT_QUEUE_SAMPLES) as u64
+            );
+            assert!(state.packets.len() <= INPUT_QUEUE_SAMPLES / PACKET_SAMPLES);
+        }
+        release.send(()).expect("release decoder");
+        let events = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replay completes after producer resumes");
+        producer.join().expect("producer thread");
+        assert_complete_coverage(&events, end as u64);
+        assert!(events.len() > RESULT_QUEUE_BOUND);
+        wait_for(&lane, |state| state.worker_exited);
+        assert_eq!(
+            lane.shared.state.lock().expect("queue lock").queued_samples,
+            0
+        );
+    }
+
+    #[test]
+    fn listen_diarization_replay_result_queue_waits_until_consumer_frees_capacity() {
+        let lane = ListenDiarizationLane::spawn_with_mode(
+            Duration::ZERO,
+            ListenDiarizationMode::Replay,
+            immediate_decoder(),
+        )
+        .expect("worker");
+        let end = (RESULT_QUEUE_BOUND + 2) * PACKET_SAMPLES;
+        assert!(lane.submit(0, &vec![0.0; end], &|| false));
+        wait_for(&lane, |state| state.results.len() == RESULT_QUEUE_BOUND);
+        {
+            let state = lane.shared.state.lock().expect("queue lock");
+            assert!(!state.stopped && !state.worker_exited);
+            assert_eq!(
+                state.covered_end,
+                (RESULT_QUEUE_BOUND * PACKET_SAMPLES) as u64
+            );
+        }
+        let mut events = vec![lane.try_recv().expect("first queued coverage")];
+        wait_for(&lane, |state| {
+            state.covered_end > (RESULT_QUEUE_BOUND * PACKET_SAMPLES) as u64
+        });
+        lane.finish_and_drain_with_events(&|| false, true, &mut |event| {
+            events.push(event);
+            Ok(())
+        })
+        .expect("replay output resumes");
+        assert_complete_coverage(&events, end as u64);
+    }
+
+    #[test]
+    fn listen_diarization_replay_input_wait_observes_cancellation() {
+        let (decoder, entered, _release) = blocked_decoder();
+        let lane = Arc::new(
+            ListenDiarizationLane::spawn_with_mode(
+                Duration::ZERO,
+                ListenDiarizationMode::Replay,
+                decoder,
+            )
+            .expect("worker"),
+        );
+        assert!(lane.submit(0, &vec![0.0; PACKET_SAMPLES], &|| false));
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("in-flight packet");
+        assert!(lane.submit(
+            PACKET_SAMPLES as u64,
+            &vec![0.0; INPUT_QUEUE_SAMPLES],
+            &|| false,
+        ));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let producer_cancelled = Arc::clone(&cancelled);
+        let producer_lane = Arc::clone(&lane);
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let is_cancelled = || {
+                if polls.fetch_add(1, Ordering::Relaxed) == 1 {
+                    waiting_tx
+                        .send(())
+                        .expect("admission entered its wait loop");
+                }
+                producer_cancelled.load(Ordering::Acquire)
+            };
+            let result = producer_lane.submit_with_events(
+                (PACKET_SAMPLES + INPUT_QUEUE_SAMPLES) as u64,
+                &[0.0],
+                &is_cancelled,
+                &mut |_| Ok(()),
+            );
+            done_tx.send(result).expect("return cancelled admission");
+        });
+        waiting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("producer is waiting for full input queue");
+        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        cancelled.store(true, Ordering::Release);
+        assert!(
+            !done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cancelled producer wakes")
+                .expect("cancellation disables the lane")
+        );
+        producer.join().expect("producer thread");
+        wait_for(&lane, |state| state.worker_exited);
+        let events = drain_events(&lane);
+        assert!(matches!(
+            &events[..],
+            [ListenDiarizationEvent::Warning {
+                reason: "diarization_cancelled",
+                ..
+            }]
+        ));
+        assert_eq!(
+            lane.shared.state.lock().expect("queue lock").queued_samples,
+            0
+        );
+    }
+
+    #[test]
+    fn listen_diarization_replay_input_wait_wakes_on_worker_failure() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let decoder: SpeakerDecoder = Box::new(move |_, checkpoint| {
+            entered_tx.send(()).expect("decode entered");
+            loop {
+                checkpoint()?;
+                match release_rx.recv_timeout(WAIT_SLICE) {
+                    Ok(()) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            Err(FwError::InvalidRequest(
+                "synthetic decoder failure".to_owned(),
+            ))
+        });
+        let lane = Arc::new(
+            ListenDiarizationLane::spawn_with_mode(
+                Duration::ZERO,
+                ListenDiarizationMode::Replay,
+                decoder,
+            )
+            .expect("worker"),
+        );
+        assert!(lane.submit(0, &[0.0], &|| false));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("decoder entered");
+        let producer_lane = Arc::clone(&lane);
+        let (done_tx, done_rx) = mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let result = producer_lane.submit_with_events(
+                1,
+                &vec![0.0; INPUT_QUEUE_SAMPLES + 1],
+                &|| false,
+                &mut |_| Ok(()),
+            );
+            done_tx.send(result).expect("return worker failure");
+        });
+        wait_for(&lane, |state| state.queued_samples == INPUT_QUEUE_SAMPLES);
+        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release_tx.send(()).expect("fail the decoder");
+        assert!(
+            !done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("producer observes worker failure")
+                .expect("worker failure degrades the lane")
+        );
+        producer.join().expect("producer thread");
+        let events = lane.finish_and_drain(&|| false);
+        assert!(matches!(
+            &events[..],
+            [ListenDiarizationEvent::Warning {
+                reason: "diarization_decode_failed",
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn listen_diarization_replay_eof_waits_for_tail_despite_zero_live_drain_budget() {
+        let (decoder, entered, release) = blocked_decoder();
+        let lane = Arc::new(
+            ListenDiarizationLane::spawn_with_mode(
+                Duration::ZERO,
+                ListenDiarizationMode::Replay,
+                decoder,
+            )
+            .expect("worker"),
+        );
+        assert!(lane.submit(0, &[0.0; 159], &|| false));
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tail decode entered");
+        let drainer_lane = Arc::clone(&lane);
+        let (done_tx, done_rx) = mpsc::channel();
+        let drainer = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            drainer_lane
+                .finish_and_drain_with_events(&|| false, true, &mut |event| {
+                    events.push(event);
+                    Ok(())
+                })
+                .expect("lossless EOF drain");
+            done_tx.send(events).expect("return tail events");
+        });
+        wait_for(&lane, |state| state.finishing);
+        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).expect("release EOF tail");
+        let events = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("EOF completes");
+        drainer.join().expect("drain thread");
+        assert_complete_coverage(&events, 159);
+    }
+
+    #[test]
+    fn listen_diarization_replay_eof_wait_observes_cancellation() {
+        let (decoder, entered, _release) = blocked_decoder();
+        let lane = Arc::new(
+            ListenDiarizationLane::spawn_with_mode(
+                Duration::ZERO,
+                ListenDiarizationMode::Replay,
+                decoder,
+            )
+            .expect("worker"),
+        );
+        assert!(lane.submit(0, &[0.0; 159], &|| false));
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tail decode entered");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let drainer_cancelled = Arc::clone(&cancelled);
+        let drainer_lane = Arc::clone(&lane);
+        let (done_tx, done_rx) = mpsc::channel();
+        let drainer = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            drainer_lane
+                .finish_and_drain_with_events(
+                    &|| drainer_cancelled.load(Ordering::Acquire),
+                    true,
+                    &mut |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .expect("cancellable EOF drain");
+            done_tx.send(events).expect("return cancelled drain");
+        });
+        wait_for(&lane, |state| state.finishing);
+        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        cancelled.store(true, Ordering::Release);
+        let events = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelled EOF wakes");
+        drainer.join().expect("drain thread");
+        wait_for(&lane, |state| state.worker_exited);
+        assert!(matches!(
+            &events[..],
+            [ListenDiarizationEvent::Warning {
+                reason: "diarization_cancelled",
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn listen_diarization_replay_coverage_is_independent_of_input_chunks() {
+        fn replay(chunks: &[usize]) -> Vec<ListenDiarizationCoverage> {
+            let interval = 2 * PACKET_SAMPLES as u64;
+            let mut received = 0_u64;
+            let mut covered = 0_u64;
+            let decoder: SpeakerDecoder = Box::new(move |input, checkpoint| {
+                checkpoint()?;
+                let finishing = match input {
+                    DecoderInput::Pcm(samples) => {
+                        received += samples.len() as u64;
+                        false
+                    }
+                    DecoderInput::Finish => true,
+                };
+                if received - covered >= interval || (finishing && received > covered) {
+                    let start_sample = covered;
+                    covered = (covered + interval).min(received);
+                    return Ok(vec![SortformerStreamingUpdate {
+                        start_sample,
+                        end_sample: covered,
+                        turns: vec![SortformerStreamingTurn {
+                            start_sample,
+                            end_sample: covered,
+                            speaker: (start_sample / interval) as usize % SORTFORMER_SPEAKER_LANES,
+                        }],
+                    }]);
+                }
+                Ok(Vec::new())
+            });
+            let lane = ListenDiarizationLane::spawn_with_mode(
+                Duration::ZERO,
+                ListenDiarizationMode::Replay,
+                decoder,
+            )
+            .expect("worker");
+            let source = vec![0.25; 2 * INPUT_QUEUE_SAMPLES + 159];
+            let mut events = Vec::new();
+            let mut emit = |event| {
+                events.push(event);
+                Ok(())
+            };
+            let mut offset = 0;
+            let mut chunk = 0;
+            while offset < source.len() {
+                let end = source.len().min(offset + chunks[chunk % chunks.len()]);
+                assert!(
+                    lane.submit_with_events(
+                        offset as u64,
+                        &source[offset..end],
+                        &|| false,
+                        &mut emit,
+                    )
+                    .expect("chunk admission")
+                );
+                offset = end;
+                chunk += 1;
+            }
+            lane.finish_and_drain_with_events(&|| false, true, &mut emit)
+                .expect("chunk-independent EOF");
+            assert_complete_coverage(&events, source.len() as u64);
+            events
+                .into_iter()
+                .map(|event| match event {
+                    ListenDiarizationEvent::Coverage(coverage) => coverage,
+                    ListenDiarizationEvent::Warning { .. } => unreachable!("coverage was checked"),
+                })
+                .collect()
+        }
+        let bulk = replay(&[2 * INPUT_QUEUE_SAMPLES + 159]);
+        let fragmented = replay(&[113, 4_097, 16_000, 29]);
+        assert_eq!(bulk, fragmented);
+    }
+
+    #[test]
+    fn listen_diarization_replay_emitter_failure_stops_queued_work() {
+        let lane = ListenDiarizationLane::spawn_with_mode(
+            Duration::ZERO,
+            ListenDiarizationMode::Replay,
+            immediate_decoder(),
+        )
+        .expect("worker");
+        let end = (RESULT_QUEUE_BOUND + 2) * PACKET_SAMPLES;
+        assert!(lane.submit(0, &vec![0.0; end], &|| false));
+        wait_for(&lane, |state| state.results.len() == RESULT_QUEUE_BOUND);
+        let result = lane.submit_with_events(end as u64, &[0.0], &|| false, &mut |_| {
+            Err(FwError::InvalidRequest(
+                "synthetic output failure".to_owned(),
+            ))
+        });
+        assert!(
+            matches!(result, Err(FwError::InvalidRequest(detail)) if detail == "synthetic output failure")
+        );
+        wait_for(&lane, |state| state.worker_exited);
+        let state = lane.shared.state.lock().expect("queue lock");
+        assert!(state.stopped && state.packets.is_empty());
+        assert_eq!(state.queued_samples, 0);
+        assert_eq!(state.submitted_end, end as u64);
     }
 
     #[test]

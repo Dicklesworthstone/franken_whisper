@@ -3495,6 +3495,10 @@ pub fn run_listen_session(
     // A requested speaker model must be ready before opening capture: its
     // authentication/load must not consume the input ring or create a hole at
     // the beginning of the session's speaker state.
+    let diarization_mode = crate::listen_diarization::ListenDiarizationMode::for_session(
+        config.source.is_unpaced_replay(),
+        config.max_seconds,
+    );
     let diarization_lane = config
         .diarization
         .as_ref()
@@ -3502,6 +3506,7 @@ pub fn run_listen_session(
             crate::listen_diarization::ListenDiarizationLane::open(
                 settings,
                 speaker_threads,
+                diarization_mode,
                 &checkpoint,
             )
         })
@@ -4101,7 +4106,15 @@ pub fn run_listen_session(
             if let Some(lane) = &diarization_lane {
                 // Use the same received-audio sample clock as the ASR buffer,
                 // before pushing this block. Feed all audio, including silence.
-                lane.submit(buffer.end_sample(), fresh_16k, is_cancelled);
+                lane.submit_with_events(
+                    buffer.end_sample(),
+                    fresh_16k,
+                    is_cancelled,
+                    &mut |event| {
+                        emit_speaker_event!(event);
+                        Ok(())
+                    },
+                )?;
             }
             if watchdog.observe(fresh_16k) {
                 emit_seq!(robot::listen_warning_value(
@@ -4464,9 +4477,15 @@ pub fn run_listen_session(
     // potentially long quality drain. Already finalized speaker coverage is
     // still published when the input ends with an error or cancellation.
     if let Some(lane) = &diarization_lane {
-        for event in lane.finish_and_drain(is_cancelled) {
+        let drain_until_idle = diarization_mode
+            == crate::listen_diarization::ListenDiarizationMode::Replay
+            && source_ended
+            && source_error.is_none()
+            && !cancelled;
+        lane.finish_and_drain_with_events(is_cancelled, drain_until_idle, &mut |event| {
             emit_speaker_event!(event);
-        }
+            Ok(())
+        })?;
         cancelled |= is_cancelled();
     }
 

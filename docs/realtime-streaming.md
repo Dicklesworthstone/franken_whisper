@@ -319,24 +319,34 @@ times and anonymous lanes, not audio, embeddings, or inferred personal names.
 
 The speaker lane admits at most 60 seconds of queued PCM in packets of at most
 one second, retains at most eight result batches, and reserves a separate
-warning slot. Submission never waits for speaker inference. At the first input
-or output overrun, capture loss, discontinuous sample clock, inference failure,
-or worker failure, it releases queued audio and disables itself for the rest of
-the session. Already published coverage remains valid. A `listen.warning`
-reports `action: "disabled_for_session"`, the covered and submitted sample
-watermarks, and a stable cause. It never skips hidden context and resumes under
-the same speaker identities. The same overflow policy currently applies to
-unpaced file replay; use `--realtime-pace` when replay would outrun the speaker
-worker. Unlike the quality lane's lossless evaluation mode, speaker replay
-does not backpressure the fast transcript.
+warning slot. Microphone, stdin, paced replay, and explicitly time-limited
+sessions never wait for speaker inference during submission. At the first
+input or output overrun, capture loss, discontinuous sample clock, inference
+failure, or worker failure, the lane releases queued audio and disables itself
+for the rest of the session. Already published coverage remains valid. A
+`listen.warning` reports `action: "disabled_for_session"`, the covered and
+submitted sample watermarks, and a stable cause. It never skips hidden context
+and resumes under the same speaker identities.
 
-On session end, `--diarization-drain-sec` bounds queue and frontend-tail drain
-(default ten seconds, zero permits no additional wait). Cancellation or a drain
-timeout stops outstanding work at inference checkpoints and leaves the suffix
-unattributed; `diarization_drain_timeout` identifies this explicitly. Dropping
-the lane signals cancellation without joining a busy inference thread. These
-bounds cover the speaker lane; they are not a claim that every existing listen
-metric or transcript accumulator has constant memory usage.
+Unlimited unpaced WAV replay instead waits for space in the same bounded
+queues. While submitting audio it publishes ready speaker results, allowing
+both queues to make progress even when inference or event output is slower
+than file reading. At normal EOF it drains all accepted audio and frontend
+tail work. Replay therefore retains the complete speaker timeline without
+requiring `--realtime-pace`; this can slow transcript processing to the speaker
+worker's speed. Cancellation and model failures still stop outstanding work.
+An explicit `--max-seconds` selects the nonblocking policy above, including
+when the last read reaches EOF, so replay cannot defeat the session time limit.
+
+For other sessions, `--diarization-drain-sec` bounds queue and frontend-tail
+drain (default ten seconds, zero permits no additional wait). Cancellation or
+a drain timeout stops outstanding work at inference checkpoints and leaves the
+suffix unattributed; `diarization_drain_timeout` identifies this explicitly.
+Results are published as they drain rather than accumulated in a second
+session-sized batch. Dropping the lane signals cancellation without joining a
+busy inference thread. These bounds cover the speaker lane; they are not a
+claim that every existing listen metric or transcript accumulator has constant
+memory usage.
 
 ## 3. Pipeline stages in detail
 
@@ -395,7 +405,7 @@ with `fw pull tiny` / `fw pull tiny-en`.
 | `--confirm-queue-bound` | 4 | max unconfirmed utterances before oldest-drop |
 | `--diarize` | off | enable the authenticated session Sortformer speaker timeline |
 | `--diarization-receipt` / `--diarization-package` | verified cache | paired explicit authenticated model files; require `--diarize` |
-| `--diarization-drain-sec` | 10 | finite session-end speaker drain budget in `[0, 3600]` when `--diarize` is enabled |
+| `--diarization-drain-sec` | 10 | finite session-end speaker drain budget in `[0, 3600]`; unlimited unpaced WAV replay drains to idle at normal EOF |
 | `--db` | `.franken_whisper/storage.sqlite3` | run-history store |
 | `--no-persist` | off | disable SQLite persistence |
 
@@ -452,7 +462,7 @@ never stderr prose. Taxonomy:
 | `confirm_decode_incomplete` | quality inference omitted one or more audio windows | keep the fast text; inspect `detail.dropped_windows` for session-time loss intervals |
 | `fast_decode_incomplete` | fast inference omitted one or more audio windows | step text stays mutable for retry; `phase: final` marks unresolved loss alongside surviving final text |
 | `confirm_lag` | queue exceeded bound; oldest unconfirmed utterance dropped | raise `--confirm-queue-bound`; faster host; smaller `--max-utterance-sec` |
-| `diarization_input_overrun` / `diarization_result_overrun` | bounded speaker queue filled | retain the finalized prefix; the remaining speaker timeline is unavailable for this session; pace file replay and check compute/output pressure |
+| `diarization_input_overrun` / `diarization_result_overrun` | bounded speaker queue filled during live, paced, or explicitly time-limited capture | retain the finalized prefix; the remaining speaker timeline is unavailable for this session; check compute/output pressure; unlimited unpaced WAV replay waits for queue space |
 | `diarization_capture_overrun` / `diarization_audio_gap` | source continuity cannot be established | speaker lane stays disabled; inspect sample watermarks instead of reusing identities across missing audio |
 | `diarization_audio_invalid` / `diarization_resource_limit` | invalid PCM/clock or allocation failure | retain the transcript and finalized speaker prefix; inspect the stable cause |
 | `diarization_decode_failed` / `diarization_worker_failed` | speaker inference returned an error or the worker panicked | lane stays disabled; the warning contains an error code or stable cause, without model paths or raw inference text |
