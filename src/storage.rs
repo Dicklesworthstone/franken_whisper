@@ -245,7 +245,9 @@ pub(crate) struct ListenCloseRow<'a> {
     pub result_json: &'a str,
     pub warnings_json: &'a str,
     pub replay_json: &'a str,
-    pub transcript: &'a str,
+    /// Closed utterance text not yet committed to the durable transcript.
+    /// This is a suffix, not a replacement for the complete session text.
+    pub pending_transcript: &'a str,
     pub finished_at_rfc3339: &'a str,
 }
 
@@ -2935,13 +2937,15 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
     /// Append one closed utterance's delta segments plus every stream event
     /// buffered since the previous flush, inside ONE savepoint transaction;
     /// advance `finished_at` to the last-known-alive time and refresh the
-    /// running transcript. Utterances are the atomic durability unit.
+    /// running transcript by appending only newly closed utterance text.
+    /// Utterances are the atomic durability unit. A failed transaction leaves
+    /// both the durable prefix and the caller's retryable suffix unchanged.
     pub(crate) fn listen_flush_utterance(
         &self,
         run_id: &str,
         segments: &[ListenSegmentRow],
         events: &[ListenEventRow],
-        transcript_so_far: &str,
+        pending_transcript: &str,
         finished_at_rfc3339: &str,
     ) -> FwResult<Option<ListenProjectionSummary>> {
         let reproject = events
@@ -2963,18 +2967,30 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                 } else {
                     None
                 };
-                let transcript = projection.as_ref().map_or(transcript_so_far, |projection| {
-                    projection.transcript.as_str()
-                });
-                if !segments.is_empty() || !events.is_empty() {
+                if !segments.is_empty() || !events.is_empty() || !pending_transcript.is_empty() {
+                    let (sql, text) = match projection.as_ref() {
+                        // Events already contain every new utterance. Do not
+                        // append their fast text after applying a correction.
+                        Some(projection) => (
+                            "UPDATE runs SET finished_at = ?2, transcript = ?3 WHERE id = ?1",
+                            projection.transcript.as_str(),
+                        ),
+                        None => (
+                            "UPDATE runs SET finished_at = ?2, transcript = \
+                             CASE WHEN ?3 = '' THEN transcript \
+                                  WHEN transcript = '' THEN ?3 \
+                                  ELSE transcript || ' ' || ?3 END WHERE id = ?1",
+                            pending_transcript,
+                        ),
+                    };
                     store
                         .connection
                         .execute_with_params(
-                            "UPDATE runs SET finished_at = ?2, transcript = ?3 WHERE id = ?1",
+                            sql,
                             &[
                                 SqliteValue::Text(run_id.to_owned().into()),
                                 SqliteValue::Text(finished_at_rfc3339.to_owned().into()),
-                                SqliteValue::Text(transcript.to_owned().into()),
+                                SqliteValue::Text(text.to_owned().into()),
                             ],
                         )
                         .map_err(|error| FwError::Storage(error.to_string()))?;
@@ -3013,7 +3029,7 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
         let result_json = close.result_json;
         let warnings_json = close.warnings_json;
         let replay_json = close.replay_json;
-        let transcript = close.transcript;
+        let pending_transcript = close.pending_transcript;
         let finished_at_rfc3339 = close.finished_at_rfc3339;
         validate_run_backend_json(run_id, "native-listen", result_json)?;
         self.retry_busy(|store| {
@@ -3036,18 +3052,43 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                 } else {
                     None
                 };
-                let transcript = projection
-                    .as_ref()
-                    .map_or(transcript, |projection| projection.transcript.as_str());
+                let transcript = match projection {
+                    Some(projection) => projection.transcript,
+                    None => {
+                        // Load the full text only at the terminal boundary,
+                        // inside the same savepoint as the retained events
+                        // and segments. The live sink never owns this prefix.
+                        let rows = store
+                            .connection
+                            .query_with_params(
+                                "SELECT transcript FROM runs WHERE id = ?1",
+                                &[SqliteValue::Text(run_id.to_owned().into())],
+                            )
+                            .map_err(|error| FwError::Storage(error.to_string()))?;
+                        let mut transcript = rows
+                            .first()
+                            .and_then(|row| row.get(0))
+                            .and_then(SqliteValue::as_text)
+                            .ok_or_else(|| {
+                                FwError::Storage(
+                                    "live run transcript is missing on close".to_owned(),
+                                )
+                            })?
+                            .to_owned();
+                        if !pending_transcript.is_empty() {
+                            if !transcript.is_empty() {
+                                transcript.push(' ');
+                            }
+                            transcript.push_str(pending_transcript);
+                        }
+                        transcript
+                    }
+                };
                 // Terminal summaries must not resurrect a fast-lane version
                 // after a correction, including a retained failed flush.
-                let result_json = if projection.is_some() {
-                    let mut result: serde_json::Value = serde_json::from_str(result_json)?;
-                    result["transcript"] = serde_json::Value::String(transcript.to_owned());
-                    serde_json::to_string(&result)?
-                } else {
-                    result_json.to_owned()
-                };
+                let mut result: serde_json::Value = serde_json::from_str(result_json)?;
+                result["transcript"] = serde_json::Value::String(transcript.clone());
+                let result_json = serde_json::to_string(&result)?;
 
                 store
                     .connection
@@ -3060,7 +3101,7 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                             SqliteValue::Text(result_json.into()),
                             SqliteValue::Text(warnings_json.to_owned().into()),
                             SqliteValue::Text(replay_json.to_owned().into()),
-                            SqliteValue::Text(transcript.to_owned().into()),
+                            SqliteValue::Text(transcript.into()),
                         ],
                     )
                     .map_err(|error| FwError::Storage(error.to_string()))?;
@@ -4256,7 +4297,7 @@ mod tests {
                     code: "listen.snapshot.after".to_owned(),
                     payload_json: "{}".to_owned(),
                 }],
-                "before after",
+                "after",
                 "2026-08-27T12:00:02Z",
             )
             .map(|_| ())

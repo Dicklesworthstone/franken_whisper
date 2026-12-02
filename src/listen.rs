@@ -3152,7 +3152,10 @@ pub(crate) struct ListenPersistSink {
     run_id: String,
     pending_segments: Vec<crate::storage::ListenSegmentRow>,
     pending_events: Vec<crate::storage::ListenEventRow>,
-    transcript_so_far: String,
+    /// Closed utterance text since the last successful transaction. Durable
+    /// history lives in SQLite; retaining its full prefix here would grow
+    /// memory for the lifetime of a microphone session.
+    pending_transcript: String,
     /// Streamed SHA-256 over the concatenated session PCM (16 kHz mono f32,
     /// little-endian), fed as audio arrives. Schema-coherent integrity
     /// metadata ONLY: the audio itself is not retained, so nothing can
@@ -3183,7 +3186,7 @@ impl ListenPersistSink {
             run_id: run_id.to_owned(),
             pending_segments: Vec::new(),
             pending_events: Vec::new(),
-            transcript_so_far: String::new(),
+            pending_transcript: String::new(),
             pcm_hasher: sha2::Digest::new(),
             next_segment_idx: 0,
         })
@@ -3236,35 +3239,41 @@ impl ListenPersistSink {
             });
     }
 
-    /// Append closed-utterance text to the running persisted transcript.
+    /// Buffer closed-utterance text for the next atomic append to SQLite.
     pub(crate) fn append_transcript(&mut self, utterance_text: &str) {
         if utterance_text.is_empty() {
             return;
         }
-        if !self.transcript_so_far.is_empty() {
-            self.transcript_so_far.push(' ');
+        if !self.pending_transcript.is_empty() {
+            self.pending_transcript.push(' ');
         }
-        self.transcript_so_far.push_str(utterance_text);
+        self.pending_transcript.push_str(utterance_text);
     }
 
     /// Durability point: append the closed utterance's segments + buffered
     /// events atomically and advance the last-known-alive timestamp.
     pub(crate) fn flush_utterance(&mut self, now_rfc3339: &str) -> FwResult<()> {
-        if self.pending_segments.is_empty() && self.pending_events.is_empty() {
+        if self.pending_segments.is_empty()
+            && self.pending_events.is_empty()
+            && self.pending_transcript.is_empty()
+        {
             return Ok(());
         }
         if let Some(projection) = self.store.listen_flush_utterance(
             &self.run_id,
             &self.pending_segments,
             &self.pending_events,
-            &self.transcript_so_far,
+            &self.pending_transcript,
             now_rfc3339,
         )? {
-            self.transcript_so_far = projection.transcript;
             self.next_segment_idx = projection.next_segment_idx;
         }
         self.pending_segments.clear();
         self.pending_events.clear();
+        // A recovered backlog can be much larger than one utterance. Release
+        // its allocation too, instead of retaining its high-water capacity
+        // for the rest of a long session.
+        self.pending_transcript = String::new();
         Ok(())
     }
 
@@ -3286,11 +3295,13 @@ impl ListenPersistSink {
         })
         .to_string();
         // Batch-shaped summary so the EXISTING loaders (`fw runs show`,
-        // load_run_details) consume listen rows unchanged. Segments stay
-        // empty here: the segments table is the authoritative store.
+        // load_run_details) consume listen rows unchanged. The closing
+        // transaction supplies the complete authoritative transcript from
+        // SQLite, including any retained suffix or quality corrections.
+        // Segments stay empty: their table is the authoritative store.
         let result_json = serde_json::json!({
             "backend": "native_listen",
-            "transcript": self.transcript_so_far,
+            "transcript": "",
             "language": language,
             "segments": [],
             "acceleration": null,
@@ -3308,7 +3319,7 @@ impl ListenPersistSink {
                 result_json: &result_json,
                 warnings_json,
                 replay_json: &replay_json,
-                transcript: &self.transcript_so_far,
+                pending_transcript: &self.pending_transcript,
                 finished_at_rfc3339,
             })?;
         Ok(pcm_sha256)
@@ -5334,6 +5345,156 @@ mod tests {
     }
 
     #[test]
+    fn live_persistence_releases_durable_text_after_each_flush() {
+        let mut fixture = QualityPersistenceFixture::new("bounded-durable-transcript");
+        let text = "synthetic-word ".repeat(128);
+        let mut transcript = String::new();
+        let mut expected = Vec::new();
+        for utterance in 1..=12 {
+            let start = f64::from(utterance);
+            fixture.delta(utterance, start, start + 0.5, &text);
+            fixture.end(utterance, &text, 1);
+            if !transcript.is_empty() {
+                transcript.push(' ');
+            }
+            transcript.push_str(&text);
+            expected.push(quality_history_segment(
+                Some(start),
+                Some(start + 0.5),
+                &text,
+                None,
+                Some(0.75),
+            ));
+            let sink = fixture.sink.as_ref().unwrap();
+            assert!(
+                sink.pending_transcript.is_empty(),
+                "committed text must no longer be retained by the sink"
+            );
+            assert!(
+                sink.pending_transcript.capacity() <= text.len() * 2,
+                "buffer capacity must track one pending utterance, not session history"
+            );
+            assert!(sink.pending_segments.is_empty());
+            assert!(sink.pending_events.is_empty());
+        }
+        fixture.assert_history(&transcript, &expected);
+        fixture.flush(); // A drained flush must not append a duplicate suffix.
+        fixture.assert_history(&transcript, &expected);
+        fixture.close();
+        fixture.assert_history(&transcript, &expected);
+        fixture.assert_exact_events();
+    }
+
+    #[test]
+    fn live_pending_text_append_rolls_back_retries_and_closes_exactly_once() {
+        let mut fixture = QualityPersistenceFixture::new("pending-transcript-retry");
+        fixture.delta(1, 0.0, 1.0, "durable prefix");
+        fixture.end(1, "durable prefix", 1);
+        let mut expected = vec![quality_history_segment(
+            Some(0.0),
+            Some(1.0),
+            "durable prefix",
+            None,
+            Some(0.75),
+        )];
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_live_transcript_append BEFORE UPDATE ON runs \
+                 WHEN NEW.id = 'pending-transcript-retry' \
+                 BEGIN SELECT RAISE(ABORT, 'injected transcript append failure'); END;",
+            )
+            .unwrap();
+
+        fixture.delta(2, 1.0, 2.0, "retry suffix");
+        fixture.emit(robot::utterance_end_value(
+            &fixture.run_id,
+            fixture.seq,
+            QualityPersistenceFixture::TS,
+            2,
+            UtteranceEndReason::Endpoint,
+            1.0,
+            2.0,
+            "retry suffix",
+            1,
+        ));
+        let sink = fixture.sink.as_mut().unwrap();
+        sink.append_transcript("retry suffix");
+        sink.flush_utterance(QualityPersistenceFixture::TS)
+            .expect_err("failure after segment/event inserts must roll back the entire append");
+        assert_eq!(sink.pending_transcript, "retry suffix");
+        assert_eq!(sink.pending_segments.len(), 1);
+        assert_eq!(sink.pending_events.len(), 2);
+        fixture.assert_history("durable prefix", &expected);
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute("DROP TRIGGER fail_live_transcript_append;")
+            .unwrap();
+        fixture.flush();
+        expected.push(quality_history_segment(
+            Some(1.0),
+            Some(2.0),
+            "retry suffix",
+            None,
+            Some(0.75),
+        ));
+        fixture.assert_history("durable prefix retry suffix", &expected);
+        assert!(fixture.sink.as_ref().unwrap().pending_transcript.is_empty());
+
+        // Leave the last suffix unflushed. The terminal transaction must join
+        // it to SQLite's authoritative prefix in both persisted summaries.
+        fixture.delta(3, 2.0, 3.0, "terminal suffix");
+        fixture.emit(robot::utterance_end_value(
+            &fixture.run_id,
+            fixture.seq,
+            QualityPersistenceFixture::TS,
+            3,
+            UtteranceEndReason::SessionEnd,
+            2.0,
+            3.0,
+            "terminal suffix",
+            1,
+        ));
+        fixture
+            .sink
+            .as_mut()
+            .unwrap()
+            .append_transcript("terminal suffix");
+        expected.push(quality_history_segment(
+            Some(2.0),
+            Some(3.0),
+            "terminal suffix",
+            None,
+            Some(0.75),
+        ));
+        fixture.close();
+        let transcript = "durable prefix retry suffix terminal suffix";
+        fixture.assert_history(transcript, &expected);
+        fixture.assert_exact_events();
+        let store = crate::storage::RunStore::open(&fixture.db_path).unwrap();
+        let rows = store
+            .connection()
+            .query("SELECT transcript, result_json FROM runs WHERE id = 'pending-transcript-retry'")
+            .unwrap();
+        assert_eq!(
+            rows[0].get(0).and_then(|value| value.as_text()),
+            Some(transcript)
+        );
+        let summary: serde_json::Value =
+            serde_json::from_str(rows[0].get(1).and_then(|value| value.as_text()).unwrap())
+                .unwrap();
+        assert_eq!(summary["transcript"], transcript);
+    }
+
+    #[test]
     fn quality_corrections_replace_saved_utterances_without_losing_pending_deltas() {
         let mut fixture = QualityPersistenceFixture::new("quality-out-of-order");
         fixture.delta(1, 1.0, 1.5, "first");
@@ -5481,7 +5642,7 @@ mod tests {
             fixture.emitted[original_events].to_string()
         );
         assert_eq!(retained.next_segment_idx, 2);
-        assert_eq!(retained.transcript_so_far, "first wrong second wrong");
+        assert!(retained.pending_transcript.is_empty());
         retained
             .store
             .connection()
