@@ -711,6 +711,241 @@ impl CaptureSource for FixtureCaptureSource {
     }
 }
 
+/// File replay backed by a WAV reader rather than a recording-sized PCM
+/// allocation. Reads decode only the frames requested by the live driver;
+/// stopping drops the reader immediately, including during an unpaced replay.
+/// Integer PCM is scaled by its declared bit depth, and float PCM must be
+/// finite before it reaches the VAD, resampler, or transcription model.
+pub struct WavCaptureSource<R: std::io::Read + Send> {
+    reader: Option<hound::WavReader<R>>,
+    spec: hound::WavSpec,
+    integer_scale: f64,
+    remaining_frames: u64,
+    delivered_frames: u64,
+    chunk_frames: usize,
+    pace_start: Option<Instant>,
+    paced: bool,
+    pending_error: Option<FwError>,
+}
+
+impl WavCaptureSource<std::io::BufReader<std::fs::File>> {
+    /// Open a regular WAV file for paced or deterministic unpaced replay.
+    /// Symlinks to regular audio files remain supported. On Linux, Android,
+    /// and Apple targets the open is nonblocking so replacing the path with
+    /// a FIFO cannot wedge startup.
+    pub fn open(
+        path: &std::path::Path,
+        realtime_pace: bool,
+        chunk_duration: Duration,
+    ) -> FwResult<Self> {
+        let invalid_open = |error: std::io::Error| {
+            FwError::InvalidRequest(format!(
+                "file-replay could not open `{}`: {error}",
+                path.display()
+            ))
+        };
+        if !std::fs::metadata(path).map_err(invalid_open)?.is_file() {
+            return Err(FwError::InvalidRequest(
+                "file-replay requires a regular WAV file".to_owned(),
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        let file = {
+            use rustix::fs::{Mode, OFlags, open};
+
+            let descriptor = open(
+                path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)
+            .map_err(invalid_open)?;
+            std::fs::File::from(descriptor)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        let file = std::fs::File::open(path).map_err(invalid_open)?;
+        if !file.metadata().map_err(invalid_open)?.is_file() {
+            return Err(FwError::InvalidRequest(
+                "file-replay input must remain a regular WAV file while opening".to_owned(),
+            ));
+        }
+        Self::from_reader(std::io::BufReader::new(file), realtime_pace, chunk_duration)
+    }
+}
+
+impl<R: std::io::Read + Send> WavCaptureSource<R> {
+    /// Parse the WAV header without consuming its audio payload. The reader
+    /// must provide bounded reads; use [`WavCaptureSource::open`] for filesystem inputs.
+    pub fn from_reader(reader: R, realtime_pace: bool, chunk_duration: Duration) -> FwResult<Self> {
+        let reader = hound::WavReader::new(reader).map_err(|error| {
+            FwError::InvalidRequest(format!(
+                "file-replay could not read WAV header: {error}; for other formats pipe PCM: \
+                 ffmpeg -i INPUT -f s16le -ar 16000 -ac 1 - | fw robot listen --source stdin-pcm"
+            ))
+        })?;
+        let spec = reader.spec();
+        StreamingResampler::validate_config(spec.sample_rate, spec.channels, 16_000).map_err(
+            |error| {
+                FwError::InvalidRequest(format!(
+                    "file-replay WAV has an unsafe sample-rate/channel layout: {error}"
+                ))
+            },
+        )?;
+        match (spec.sample_format, spec.bits_per_sample) {
+            (hound::SampleFormat::Int, 8 | 16 | 24 | 32) | (hound::SampleFormat::Float, 32) => {}
+            _ => {
+                return Err(FwError::InvalidRequest(
+                    "file-replay accepts 8/16/24/32-bit integer or 32-bit float WAV audio"
+                        .to_owned(),
+                ));
+            }
+        }
+        if !reader.len().is_multiple_of(u32::from(spec.channels)) {
+            return Err(FwError::InvalidRequest(
+                "file-replay WAV ends with an incomplete interleaved frame".to_owned(),
+            ));
+        }
+        let remaining_frames = u64::from(reader.duration());
+        let chunk_frames = if realtime_pace {
+            usize::MAX
+        } else {
+            (u128::from(spec.sample_rate) * chunk_duration.as_nanos() / 1_000_000_000)
+                .clamp(1, usize::MAX as u128) as usize
+        };
+        Ok(Self {
+            reader: Some(reader),
+            spec,
+            integer_scale: 2.0_f64.powi(1 - i32::from(spec.bits_per_sample)),
+            remaining_frames,
+            delivered_frames: 0,
+            chunk_frames,
+            pace_start: None,
+            paced: realtime_pace,
+            pending_error: None,
+        })
+    }
+
+    fn next_sample(&mut self) -> FwResult<f32> {
+        let reader = self.reader.as_mut().ok_or_else(|| {
+            FwError::ContractViolation("file-replay WAV reader is closed".to_owned())
+        })?;
+        let sample = match self.spec.sample_format {
+            hound::SampleFormat::Float => reader.samples::<f32>().next(),
+            hound::SampleFormat::Int => reader
+                .samples::<i32>()
+                .next()
+                .map(|sample| sample.map(|value| (f64::from(value) * self.integer_scale) as f32)),
+        }
+        .ok_or_else(|| {
+            FwError::InvalidRequest(
+                "file-replay WAV ended before its declared audio length".to_owned(),
+            )
+        })?
+        .map_err(|error| {
+            FwError::InvalidRequest(format!("bad file-replay WAV samples: {error}"))
+        })?;
+        if !sample.is_finite() {
+            return Err(FwError::InvalidRequest(
+                "file-replay WAV contains a non-finite audio sample".to_owned(),
+            ));
+        }
+        Ok(sample)
+    }
+}
+
+impl<R: std::io::Read + Send> CaptureSource for WavCaptureSource<R> {
+    fn sample_rate(&self) -> u32 {
+        self.spec.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.spec.channels
+    }
+
+    fn read(&mut self, out: &mut [f32], max_wait: Duration) -> FwResult<CaptureRead> {
+        let channels = usize::from(self.spec.channels);
+        if out.len() < channels {
+            return Err(FwError::InvalidRequest(format!(
+                "capture read buffer holds {} samples; need at least one frame ({channels})",
+                out.len()
+            )));
+        }
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        if self.reader.is_none() || self.remaining_frames == 0 {
+            return Ok(CaptureRead {
+                frames: 0,
+                ended: true,
+                overrun_frames_dropped: 0,
+            });
+        }
+        let mut allowed = (out.len() / channels)
+            .min(self.chunk_frames)
+            .min(self.remaining_frames as usize);
+        if self.paced {
+            let start = *self.pace_start.get_or_insert_with(Instant::now);
+            let deadline = Instant::now() + max_wait;
+            loop {
+                let due = (start.elapsed().as_secs_f64() * f64::from(self.spec.sample_rate)) as u64;
+                let available = due.saturating_sub(self.delivered_frames);
+                if available > 0 {
+                    allowed = allowed.min(available.min(usize::MAX as u64) as usize);
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(CaptureRead {
+                        frames: 0,
+                        ended: false,
+                        overrun_frames_dropped: 0,
+                    });
+                }
+                std::thread::sleep(READ_POLL.min(deadline - now));
+            }
+        }
+
+        for (written_frames, frame) in out[..allowed * channels]
+            .chunks_exact_mut(channels)
+            .enumerate()
+        {
+            for slot in frame {
+                match self.next_sample() {
+                    Ok(sample) => *slot = sample,
+                    Err(error) => {
+                        // A malformed/truncated frame is never delivered.
+                        // Preserve the complete prefix before reporting the
+                        // error, matching the other CaptureSource producers.
+                        self.reader = None;
+                        if written_frames == 0 {
+                            return Err(error);
+                        }
+                        self.pending_error = Some(error);
+                        return Ok(CaptureRead {
+                            frames: written_frames,
+                            ended: false,
+                            overrun_frames_dropped: 0,
+                        });
+                    }
+                }
+            }
+            self.delivered_frames += 1;
+            self.remaining_frames -= 1;
+        }
+        Ok(CaptureRead {
+            frames: allowed,
+            ended: self.remaining_frames == 0,
+            overrun_frames_dropped: 0,
+        })
+    }
+
+    fn stop(&mut self) -> FwResult<()> {
+        self.reader = None;
+        self.pending_error = None;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // bd-rt-device-probe-wh02: input-device discovery + failure taxonomy
 //
@@ -1834,6 +2069,230 @@ mod tests {
         let r = src.read(&mut out, Duration::from_millis(5)).unwrap();
         assert_eq!(r.frames, 0);
         assert!(!r.ended);
+    }
+
+    // ---- WavCaptureSource: bounded decoding and frame/error semantics ----
+
+    fn wav_bytes<T: hound::Sample + Copy>(
+        samples: &[T],
+        channels: u16,
+        bits_per_sample: u16,
+        sample_format: hound::SampleFormat,
+    ) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: 16_000,
+            bits_per_sample,
+            sample_format,
+        };
+        {
+            let mut writer = hound::WavWriter::new(&mut bytes, spec).unwrap();
+            for &sample in samples {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        bytes.into_inner()
+    }
+
+    fn unpaced_wav(bytes: Vec<u8>) -> WavCaptureSource<std::io::Cursor<Vec<u8>>> {
+        WavCaptureSource::from_reader(std::io::Cursor::new(bytes), false, Duration::from_millis(1))
+            .unwrap()
+    }
+
+    #[test]
+    fn wav_replay_decodes_each_integer_depth_with_exact_channel_order() {
+        for bits in [8, 16, 24, 32] {
+            let half_range = 1_i64 << (bits - 1);
+            let samples = [
+                -half_range as i32,
+                (half_range - 1) as i32,
+                -(half_range / 2) as i32,
+                (half_range / 2) as i32,
+                0,
+                1,
+            ];
+            let expected = [
+                -1.0,
+                (1.0 - 1.0 / half_range as f64) as f32,
+                -0.5,
+                0.5,
+                0.0,
+                (1.0 / half_range as f64) as f32,
+            ];
+            let mut source = unpaced_wav(wav_bytes(&samples, 2, bits, hound::SampleFormat::Int));
+            assert_eq!((source.sample_rate(), source.channels()), (16_000, 2));
+            // Odd output capacity must not split a stereo frame.
+            let mut out = [9.0; 3];
+            for (index, expected_frame) in expected.chunks_exact(2).enumerate() {
+                let read = source.read(&mut out, Duration::ZERO).unwrap();
+                assert_eq!(read.frames, 1, "{bits}-bit WAV");
+                assert_eq!(read.ended, index == 2);
+                assert_eq!(read.overrun_frames_dropped, 0);
+                assert_eq!(&out[..2], expected_frame, "{bits}-bit WAV");
+                assert_eq!(out[2], 9.0);
+            }
+            assert!(source.read(&mut out, Duration::ZERO).unwrap().ended);
+        }
+    }
+
+    #[test]
+    fn wav_replay_preserves_float_pcm_and_applies_unpaced_chunk_duration() {
+        let samples: Vec<f32> = (0..79).map(|index| (index as f32 - 39.0) / 64.0).collect();
+        let mut source = unpaced_wav(wav_bytes(&samples, 1, 32, hound::SampleFormat::Float));
+        let mut out = [0.0; 64];
+        let mut decoded = Vec::new();
+        loop {
+            let read = source.read(&mut out, Duration::ZERO).unwrap();
+            assert!(
+                read.frames <= 16,
+                "1 ms at 16 kHz caps each read at 16 frames"
+            );
+            decoded.extend_from_slice(&out[..read.frames]);
+            if read.ended {
+                break;
+            }
+        }
+        assert_eq!(decoded, samples);
+    }
+
+    #[test]
+    fn wav_replay_returns_complete_prefix_before_a_truncated_frame_error() {
+        let mut bytes = wav_bytes(
+            &[0_i16, 16_384, -16_384, 0, 1, 2],
+            2,
+            16,
+            hound::SampleFormat::Int,
+        );
+        bytes.truncate(bytes.len() - 1);
+        let mut source = unpaced_wav(bytes);
+        let mut out = [0.0; 16];
+        let prefix = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!(prefix.frames, 2);
+        assert!(!prefix.ended);
+        assert_eq!(&out[..4], &[0.0, 0.5, -0.5, 0.0]);
+        let error = source.read(&mut out, Duration::ZERO).unwrap_err();
+        assert_eq!(error.error_code(), "FW-INVALID-REQUEST");
+        assert!(error.to_string().contains("WAV samples"));
+        let ended = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!((ended.frames, ended.ended), (0, true));
+    }
+
+    #[test]
+    fn wav_replay_rejects_nonfinite_floats_without_publishing_the_bad_frame() {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bytes = wav_bytes(
+                &[0.25_f32, -0.25, 0.5, invalid],
+                2,
+                32,
+                hound::SampleFormat::Float,
+            );
+            let mut source = unpaced_wav(bytes);
+            let mut out = [0.0; 16];
+            let prefix = source.read(&mut out, Duration::ZERO).unwrap();
+            assert_eq!(prefix.frames, 1);
+            assert!(!prefix.ended);
+            assert_eq!(&out[..2], &[0.25, -0.25]);
+            let error = source.read(&mut out, Duration::ZERO).unwrap_err();
+            assert!(error.to_string().contains("non-finite"));
+            assert!(source.read(&mut out, Duration::ZERO).unwrap().ended);
+        }
+    }
+
+    struct ObservedWavReader {
+        bytes: std::io::Cursor<Vec<u8>>,
+        read_bytes: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::io::Read for ObservedWavReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let count = std::io::Read::read(&mut self.bytes, out)?;
+            self.read_bytes.fetch_add(count, Ordering::Relaxed);
+            Ok(count)
+        }
+    }
+
+    impl Drop for ObservedWavReader {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn wav_replay_opens_long_audio_lazily_and_stop_releases_the_reader() {
+        let mut bytes = wav_bytes(&[0_i16; 64], 1, 16, hound::SampleFormat::Int);
+        let data_offset = bytes.windows(4).position(|tag| tag == b"data").unwrap();
+        let header_len = data_offset + 8;
+        // Advertise over eight hours without allocating its payload. A
+        // recording-sized read/allocation would either fail or consume the
+        // actual data, while a streaming source needs only the header.
+        let declared_data_bytes = 1_000_000_000_u32;
+        bytes[data_offset + 4..header_len].copy_from_slice(&declared_data_bytes.to_le_bytes());
+        let read_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = ObservedWavReader {
+            bytes: std::io::Cursor::new(bytes),
+            read_bytes: Arc::clone(&read_bytes),
+            dropped: Arc::clone(&dropped),
+        };
+        let mut source =
+            WavCaptureSource::from_reader(reader, false, Duration::from_millis(1)).unwrap();
+        assert_eq!(read_bytes.load(Ordering::Relaxed), header_len);
+        assert_eq!(source.remaining_frames, 500_000_000);
+        let mut out = [0.0; 16];
+        let first = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!((first.frames, first.ended), (16, false));
+        assert_eq!(read_bytes.load(Ordering::Relaxed), header_len + 32);
+        source.stop().unwrap();
+        source.stop().unwrap();
+        assert!(dropped.load(Ordering::Relaxed));
+        let stopped = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!((stopped.frames, stopped.ended), (0, true));
+        assert_eq!(read_bytes.load(Ordering::Relaxed), header_len + 32);
+    }
+
+    #[test]
+    fn wav_replay_pacing_waits_before_reading_audio_and_empty_files_end_immediately() {
+        let bytes = wav_bytes(&[8_192_i16; 32], 1, 16, hound::SampleFormat::Int);
+        let mut source = WavCaptureSource::from_reader(
+            std::io::Cursor::new(bytes),
+            true,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        // Use explicit anchors so the assertion does not depend on host load.
+        source.pace_start = Some(Instant::now() + Duration::from_secs(60));
+        let mut out = [0.0; 64];
+        let waiting = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!((waiting.frames, waiting.ended), (0, false));
+        assert_eq!(source.delivered_frames, 0);
+        source.pace_start = Some(Instant::now() - Duration::from_secs(1));
+        let ready = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!((ready.frames, ready.ended), (32, true));
+        assert_eq!(&out[..32], &[0.25; 32]);
+
+        let mut empty = unpaced_wav(wav_bytes(&[] as &[i16], 1, 16, hound::SampleFormat::Int));
+        assert!(empty.read(&mut out, Duration::ZERO).unwrap().ended);
+    }
+
+    #[test]
+    fn wav_replay_rejects_partial_channel_frames_and_undersized_output() {
+        let mut bytes = wav_bytes(&[0_i16; 4], 2, 16, hound::SampleFormat::Int);
+        let data_offset = bytes.windows(4).position(|tag| tag == b"data").unwrap();
+        bytes[data_offset + 4..data_offset + 8].copy_from_slice(&6_u32.to_le_bytes());
+        assert!(
+            WavCaptureSource::from_reader(std::io::Cursor::new(bytes), false, Duration::ZERO)
+                .is_err()
+        );
+        let mut source = unpaced_wav(wav_bytes(&[0_i16; 4], 2, 16, hound::SampleFormat::Int));
+        assert!(source.read(&mut [0.0], Duration::ZERO).is_err());
+        // A caller buffer mistake does not consume any audio.
+        assert_eq!(
+            source.read(&mut [0.0; 4], Duration::ZERO).unwrap().frames,
+            2
+        );
     }
 
     // ---- CaptureRead buffer contract ----

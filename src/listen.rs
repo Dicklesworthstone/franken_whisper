@@ -2281,45 +2281,6 @@ fn resolve_fast_model(
     Ok((model, label, warning))
 }
 
-/// Load a WAV file for `--source file-replay` (bounded rate/channels; the
-/// resampler chain normalizes). v1 accepts WAV via hound; other containers go
-/// through `fw transcribe`'s batch path or stdin-pcm piping.
-fn load_replay_wav(path: &std::path::Path) -> FwResult<(Vec<f32>, u32, u16)> {
-    let mut reader = hound::WavReader::open(path).map_err(|error| {
-        FwError::InvalidRequest(format!(
-            "file-replay could not open `{}`: {error} (v1 accepts WAV; for other formats pipe \
-             PCM: ffmpeg -i INPUT -f s16le - | fw robot listen --source stdin-pcm)",
-            path.display()
-        ))
-    })?;
-    let spec = reader.spec();
-    crate::capture::StreamingResampler::validate_config(
-        spec.sample_rate,
-        spec.channels,
-        SAMPLE_RATE as u32,
-    )
-    .map_err(|error| {
-        FwError::InvalidRequest(format!(
-            "file-replay WAV has an unsafe sample-rate/channel layout: {error}"
-        ))
-    })?;
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .collect::<Result<_, _>>()
-            .map_err(|error| FwError::InvalidRequest(format!("bad WAV samples: {error}")))?,
-        hound::SampleFormat::Int => {
-            let denom = f32::from(i16::MAX) + 1.0;
-            reader
-                .samples::<i16>()
-                .map(|s| s.map(|v| f32::from(v) / denom))
-                .collect::<Result<_, _>>()
-                .map_err(|error| FwError::InvalidRequest(format!("bad WAV samples: {error}")))?
-        }
-    };
-    Ok((samples, spec.sample_rate, spec.channels))
-}
-
 /// (source, capture-backend label, device label, optional fallback warning).
 type OpenedCapture = (
     Box<dyn crate::capture::CaptureSource>,
@@ -2334,17 +2295,11 @@ fn open_capture_source(config: &ListenConfig) -> FwResult<OpenedCapture> {
             path,
             realtime_pace,
         } => {
-            let (samples, rate, channels) = load_replay_wav(path)?;
-            let source = if *realtime_pace {
-                crate::capture::FixtureCaptureSource::new_paced(samples, rate, channels)?
-            } else {
-                crate::capture::FixtureCaptureSource::new_unpaced(
-                    samples,
-                    rate,
-                    channels,
-                    (u64::from(rate) * config.step_ms / 1000).max(1) as usize,
-                )?
-            };
+            let source = crate::capture::WavCaptureSource::open(
+                path,
+                *realtime_pace,
+                std::time::Duration::from_millis(config.step_ms),
+            )?;
             Ok((Box::new(source), "none", path.display().to_string(), None))
         }
         ListenSource::StdinPcm {
@@ -4740,6 +4695,47 @@ mod tests {
 
     fn secs(buffer: &SessionBuffer) -> (f64, f64) {
         (buffer.session_offset_sec(), buffer.buffer_sec())
+    }
+
+    #[test]
+    fn file_replay_opens_24_bit_stereo_as_a_bounded_capture_source() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        {
+            let mut writer = hound::WavWriter::new(
+                file.as_file_mut(),
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bits_per_sample: 24,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for _ in 0..100 {
+                writer.write_sample(-4_194_304_i32).unwrap();
+                writer.write_sample(4_194_304_i32).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let config = ListenConfig {
+            source: ListenSource::FileReplay {
+                path: file.path().to_owned(),
+                realtime_pace: false,
+            },
+            step_ms: 1,
+            ..ListenConfig::default()
+        };
+        let (mut source, backend, _, warning) = open_capture_source(&config).unwrap();
+        assert_eq!(backend, "none");
+        assert!(warning.is_none());
+        assert_eq!((source.sample_rate(), source.channels()), (48_000, 2));
+        let mut out = [0.0; 256];
+        let first = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!((first.frames, first.ended), (48, false));
+        assert!(out[..96].chunks_exact(2).all(|frame| frame == [-0.5, 0.5]));
+        source.stop().unwrap();
+        let stopped = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!((stopped.frames, stopped.ended), (0, true));
     }
 
     fn live_decode_output(
