@@ -434,3 +434,24 @@
 - **Related work:** Supplies the native TinyDiarize input for
   `bd-odj7.13.10`; its calibrated fusion and public-corpus gates remain open.
 - **Review date:** 2026-12-02
+
+## DISC-017: Native compute pools retire excess idle workers after bursts
+
+- **Previous behavior:** Concurrent runs could leave every pool for a shared
+  width resident after completion. A burst spanning several widths only
+  retired old widths when another request needed a new one. Environment and
+  direct-library thread requests could also exceed the process CPU allowance.
+- **Corrected behavior:** Requested, environment, and default widths are
+  bounded to `1..=usable_cpus()`. Each completed run retains at most one idle
+  pool for its width, with at most four idle pools across the process. Release
+  immediately retires excess idle workers, including an idle pool whose width
+  also has an active lease. Active runs remain isolated and keep their workers;
+  nested calls keep the enclosing pool, and sequential runs can reuse it.
+- **Evidence scope:** Exact-source tests using real Rayon cover width limits,
+  same-width and mixed-width bursts, active-lease preservation, nested scopes,
+  repeated reuse, and worker termination after retirement. They do not measure
+  inference throughput, end-to-end memory, or Apple/WebAssembly runtime behavior.
+- **Related work:** Closes the idle-retention and environment-width gaps in
+  `bd-threads-unclamped-pools-never-retired-7kuk`; no performance improvement is
+  claimed without the separate incumbent comparison.
+- **Review date:** 2026-12-02

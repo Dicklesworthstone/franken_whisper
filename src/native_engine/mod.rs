@@ -1495,7 +1495,8 @@ fn header_ftype_ok(path: &Path) -> bool {
 /// concurrent_pipeline_probe confirms ~54% reclaim of the smaller phase. SMT
 /// siblings only add bandwidth/scheduling contention on this memory-bound work,
 /// so we count physical cores, not logical. Hosts ≤32 logical are unchanged;
-/// `RAYON_NUM_THREADS` / `BackendParams.threads` still override entirely.
+/// `RAYON_NUM_THREADS` / `BackendParams.threads` still choose the width, bounded
+/// by the CPUs available to this process.
 #[must_use]
 pub fn default_threads() -> usize {
     default_threads_for(host_parallelism(), physical_cores)
@@ -1505,10 +1506,11 @@ pub fn default_threads() -> usize {
 /// and its physical core count (`None` when undetectable), queried only when
 /// the host has more than 32 logical CPUs.
 fn default_threads_for(host: usize, physical_cores: impl FnOnce() -> Option<usize>) -> usize {
+    let host = host.max(1);
     if host <= 32 {
         return host;
     }
-    physical_cores().unwrap_or(host).max(32)
+    physical_cores().unwrap_or(host).max(32).min(host)
 }
 
 /// Physical core count (SMT-aware), or `None` if it can't be determined.
@@ -1597,20 +1599,38 @@ impl ComputeThreadsClamp {
 /// clamped to [`usable_cpus`] (a pool wider than the CPUs the process may run
 /// on only oversubscribes them and reserves a worker stack per thread);
 /// otherwise `RAYON_NUM_THREADS` when it parses to at least 1 (the
-/// long-standing environment override of the engine's pool, kept so
-/// existing deployments that bound fw that way keep the same width);
-/// otherwise [`default_threads`].
+/// long-standing environment override of the engine's pool);
+/// otherwise [`default_threads`]. Every source is bounded to the CPUs this
+/// process may use, including the environment override.
 #[must_use]
 pub fn effective_compute_threads(requested: Option<usize>) -> usize {
-    match requested.filter(|&n| n >= 1) {
-        Some(requested) => ComputeThreadsClamp::for_request(requested, usable_cpus())
-            .map_or(requested, |clamp| clamp.effective),
-        None => std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or_else(default_threads),
-    }
+    resolve_compute_threads(
+        requested,
+        std::env::var("RAYON_NUM_THREADS").ok().as_deref(),
+        usable_cpus(),
+        default_threads,
+    )
+}
+
+fn resolve_compute_threads(
+    requested: Option<usize>,
+    environment: Option<&str>,
+    usable: usize,
+    default: impl FnOnce() -> usize,
+) -> usize {
+    let width = requested
+        .filter(|&n| n >= 1)
+        .or_else(|| {
+            environment
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+        })
+        .unwrap_or_else(default);
+    bounded_compute_threads(width, usable)
+}
+
+fn bounded_compute_threads(requested: usize, usable: usize) -> usize {
+    requested.max(1).min(usable.max(1))
 }
 
 /// Worker stack size for the compute pools fw builds. A run's stage body
@@ -1636,11 +1656,18 @@ const COMPUTE_WORKER_STACK_BYTES: usize = if cfg!(debug_assertions) {
 /// concurrently live run of it, for its lifetime. When a run needs a width no
 /// live pool has and this many widths are live, the least recently used width
 /// whose pools are all idle is retired (its pools dropped, so their workers
-/// exit). A leased pool is never retired: runs in flight can still hold more
-/// widths than this until they end. A process normally holds one or two
-/// widths (a run's `--threads`, the two live-listen lanes).
+/// exit). Releases also enforce this limit so a burst of concurrent widths
+/// shrinks without needing another request. A leased pool is never retired:
+/// runs in flight can still hold more widths than this until they end.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_LIVE_COMPUTE_POOL_WIDTHS: usize = 4;
+
+/// At most one idle pool per width, and this many idle pools in total, are
+/// retained after a run. Concurrent runs of one width still get distinct
+/// workers, but a completed burst must not retain every peak-concurrency pool.
+/// The global limit also applies when an idle pool's width has other leases.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_IDLE_COMPUTE_POOLS: usize = 4;
 
 /// The compute pools fw has built and not retired.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1670,6 +1697,9 @@ impl ComputePoolCache {
     ) -> FwResult<(usize, Arc<rayon::ThreadPool>)> {
         self.tick += 1;
         if let Some(id) = self.idle.get_mut(&width).and_then(Vec::pop) {
+            if self.idle.get(&width).is_some_and(Vec::is_empty) {
+                self.idle.remove(&width);
+            }
             self.last_used.insert(width, self.tick);
             return Ok((id, Arc::clone(&self.pools[&id].1)));
         }
@@ -1684,12 +1714,37 @@ impl ComputePoolCache {
         Ok((id, pool))
     }
 
-    /// Return a leased pool to the idle list.
+    /// Return a leased pool, keeping only its width's most recently released
+    /// pool and enforcing both global idle bounds immediately.
     fn release(&mut self, id: usize, width: usize) {
         self.tick += 1;
         if self.pools.contains_key(&id) {
+            while self.idle.get(&width).is_some_and(|ids| !ids.is_empty()) {
+                self.retire_idle_pool(width);
+            }
             self.idle.entry(width).or_default().push(id);
             self.last_used.insert(width, self.tick);
+            self.retire_idle_widths_beyond(MAX_LIVE_COMPUTE_POOL_WIDTHS);
+            self.retire_idle_pools_beyond(MAX_IDLE_COMPUTE_POOLS);
+        }
+    }
+
+    /// Drop one idle pool without affecting another lease of the same width.
+    fn retire_idle_pool(&mut self, width: usize) {
+        let Some(id) = self.idle.get_mut(&width).and_then(Vec::pop) else {
+            return;
+        };
+        if self.idle.get(&width).is_some_and(Vec::is_empty) {
+            self.idle.remove(&width);
+        }
+        self.pools.remove(&id);
+        *self.retired.entry(width).or_default() += 1;
+        if !self
+            .pools
+            .values()
+            .any(|(live_width, _)| *live_width == width)
+        {
+            self.last_used.remove(&width);
         }
     }
 
@@ -1701,16 +1756,31 @@ impl ComputePoolCache {
                 .last_used
                 .iter()
                 .filter(|&(&width, _)| self.width_is_fully_idle(width))
-                .min_by_key(|&(_, &tick)| tick)
+                .min_by_key(|&(&width, &tick)| (tick, width))
                 .map(|(&width, _)| width)
             else {
                 return;
             };
-            for id in self.idle.remove(&width).unwrap_or_default() {
-                self.pools.remove(&id);
-                *self.retired.entry(width).or_default() += 1;
+            while self.idle.get(&width).is_some_and(|ids| !ids.is_empty()) {
+                self.retire_idle_pool(width);
             }
-            self.last_used.remove(&width);
+        }
+    }
+
+    /// Retire the least recently used idle pools even if their width also
+    /// has an in-flight run; only the idle pool is removed in that case.
+    fn retire_idle_pools_beyond(&mut self, keep: usize) {
+        while self.idle.values().map(Vec::len).sum::<usize>() > keep {
+            let Some(width) = self
+                .idle
+                .iter()
+                .filter(|(_, ids)| !ids.is_empty())
+                .min_by_key(|&(&width, _)| (self.last_used[&width], width))
+                .map(|(&width, _)| width)
+            else {
+                return;
+            };
+            self.retire_idle_pool(width);
         }
     }
 
@@ -1815,7 +1885,8 @@ pub(crate) fn current_compute_pool() -> Option<Arc<rayon::ThreadPool>> {
 ///   enclosing pool already is the run's pool (a nested engine call such as
 ///   the model load inside a backend run, or a parallel range/lane), so its
 ///   width is not second-guessed.
-/// - Otherwise the run leases a pool of exactly `threads` workers for its
+/// - Otherwise `threads` is bounded to `1..=usable_cpus()` and the run leases
+///   a pool of that many workers for its
 ///   duration (an idle one of that width, or a new one) and executes `f` on
 ///   it, so every rayon call `f` makes — FrankenTorch's kernels, the pooled
 ///   [`plat::scope`] band splits, the weight build — lands on those workers.
@@ -1845,7 +1916,7 @@ where
         if COMPUTE_POOL_ID.with(std::cell::Cell::get) != 0 {
             return Ok(f());
         }
-        let lease = lease_compute_pool(threads.max(1))?;
+        let lease = lease_compute_pool(bounded_compute_threads(threads, usable_cpus()))?;
         Ok(lease.pool.install(f))
     }
 }
@@ -3330,7 +3401,8 @@ mod tests {
     fn default_threads_follow_the_documented_host_shapes() {
         // (logical CPUs, physical cores, pool width). Pure function of the
         // shape, so every host checks the high-core rows, not just big ones.
-        let shapes: [(usize, Option<usize>, usize); 10] = [
+        let shapes: [(usize, Option<usize>, usize); 12] = [
+            (0, None, 1),
             (1, Some(1), 1),
             (8, Some(4), 8),
             (32, Some(16), 32),
@@ -3343,6 +3415,8 @@ mod tests {
             (256, Some(128), 128),
             // SMT layout unreadable: logical parallelism.
             (128, None, 128),
+            // A stale physical-core count cannot exceed current capacity.
+            (48, Some(128), 48),
         ];
         for (host, physical, want) in shapes {
             assert_eq!(
@@ -3401,6 +3475,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compute_width_resolution_bounds_environment_and_default_sources() {
+        let largest = usize::MAX.to_string();
+        for (requested, environment, default, expected) in [
+            (Some(2), Some("99"), 5, 2),
+            (Some(usize::MAX), Some("1"), 5, 8),
+            (None, Some(largest.as_str()), 5, 8),
+            (None, Some(" 12 "), 5, 8),
+            (Some(0), Some("3"), 5, 3),
+            (None, Some("0"), 5, 5),
+            (None, Some("invalid"), 5, 5),
+            (None, None, usize::MAX, 8),
+            (None, None, 0, 1),
+        ] {
+            assert_eq!(
+                resolve_compute_threads(requested, environment, 8, || default),
+                expected,
+                "request={requested:?}, environment={environment:?}, default={default}",
+            );
+        }
+        assert_eq!(bounded_compute_threads(usize::MAX, 0), 1);
+        assert_eq!(bounded_compute_threads(0, 8), 1);
+        assert_eq!(
+            resolve_compute_threads(Some(3), Some("4"), 8, || {
+                panic!("an explicit width must not probe the default")
+            }),
+            3,
+        );
+    }
+
+    #[test]
+    fn direct_compute_pool_entry_clamps_before_building_workers() {
+        let width = with_compute_threads(usize::MAX, rayon::current_num_threads)
+            .expect("an oversized direct request must use available CPUs");
+        assert_eq!(width, usable_cpus());
+        let width = with_compute_threads(0, rayon::current_num_threads)
+            .expect("zero keeps the direct entry's single-worker behavior");
+        assert_eq!(width, 1);
+    }
+
     /// Distinct OS threads that ran the items of a parallel loop.
     fn worker_threads_of_a_parallel_loop() -> std::collections::BTreeSet<String> {
         use rayon::prelude::*;
@@ -3420,6 +3534,7 @@ mod tests {
     /// the pooled band splits — is exactly `threads` wide.
     #[test]
     fn with_compute_threads_sizes_every_pool_the_run_reaches() {
+        let expected = 3.min(usable_cpus());
         let (width, loop_threads, band_threads) = with_compute_threads(3, || {
             let band_threads: std::collections::BTreeSet<String> = plat::scope(|s| {
                 let handles: Vec<_> = (0..12)
@@ -3439,14 +3554,14 @@ mod tests {
             )
         })
         .expect("compute pool");
-        assert_eq!(width, 3);
+        assert_eq!(width, expected);
         assert!(
-            loop_threads.len() <= 3,
+            loop_threads.len() <= expected,
             "loop ran on {} threads",
             loop_threads.len()
         );
         assert!(
-            band_threads.len() <= 3,
+            band_threads.len() <= expected,
             "bands ran on {} threads",
             band_threads.len()
         );
@@ -3460,33 +3575,28 @@ mod tests {
             with_compute_threads(7, rayon::current_num_threads).expect("nested")
         })
         .expect("outer");
-        assert_eq!(inner, 2);
+        assert_eq!(inner, 2.min(usable_cpus()));
     }
 
     /// Repeated runs of one width (a batch's inputs) reuse the same workers
-    /// rather than building a pool per run. Width 5 is used by no other test
-    /// in this binary, so no concurrent test can hold the leased pool. Other
-    /// tests lease more widths than `MAX_LIVE_COMPUTE_POOL_WIDTHS`, so the
-    /// idle width-5 pool may be retired between two runs; each retirement
-    /// allows one more pool, and nothing else does.
+    /// rather than building a pool per run. A local cache makes the identity
+    /// assertion independent of other tests' retirement and host CPU clamps.
     #[test]
     fn repeated_runs_of_one_width_reuse_the_same_workers() {
-        let retired = || compute_pools().retired.get(&5).copied().unwrap_or(0);
-        let retired_before = retired();
+        let mut cache = ComputePoolCache::default();
         let mut all = std::collections::BTreeSet::new();
+        let mut first_id = None;
         for _ in 0..4 {
-            let threads =
-                with_compute_threads(5, worker_threads_of_a_parallel_loop).expect("compute pool");
-            assert!(threads.len() <= 5);
+            let (id, pool) = cache.lease(2, build_test_pool).expect("compute pool");
+            assert_eq!(id, *first_id.get_or_insert(id));
+            let threads = pool.install(worker_threads_of_a_parallel_loop);
+            assert!(threads.len() <= 2);
             all.extend(threads);
+            drop(pool);
+            cache.release(id, 2);
         }
-        let pools_allowed = 1 + usize::try_from(retired() - retired_before).expect("small count");
-        assert!(
-            all.len() <= 5 * pools_allowed,
-            "4 runs at --threads 5 used {} distinct worker threads ({} width-5 retirements)",
-            all.len(),
-            pools_allowed - 1
-        );
+        assert!(all.len() <= 2, "four runs used {} workers", all.len());
+        assert!(cache.retired.is_empty());
     }
 
     fn build_test_pool(_id: usize, width: usize) -> FwResult<rayon::ThreadPool> {
@@ -3548,10 +3658,130 @@ mod tests {
         assert_eq!(again, held);
     }
 
+    #[test]
+    fn compute_pool_cache_releases_a_same_width_burst_to_one_idle_pool() {
+        let mut cache = ComputePoolCache::default();
+        let burst: Vec<_> = (0..6)
+            .map(|_| cache.lease(2, build_test_pool).expect("concurrent lease"))
+            .collect();
+        let weak: Vec<_> = burst.iter().map(|(_, pool)| Arc::downgrade(pool)).collect();
+        let last_id = burst.last().unwrap().0;
+        for (index, (id, pool)) in burst.into_iter().enumerate() {
+            assert_eq!(pool.install(rayon::current_num_threads), 2);
+            drop(pool);
+            cache.release(id, 2);
+            assert_eq!(cache.idle[&2], [id]);
+            assert_eq!(cache.pools.len(), 6 - index);
+            assert!(weak[..index].iter().all(|pool| pool.upgrade().is_none()));
+            assert!(weak[index..].iter().all(|pool| pool.upgrade().is_some()));
+        }
+        assert_eq!(cache.retired.get(&2), Some(&5));
+        let (reused, pool) = cache
+            .lease(2, |_, _| panic!("the retained pool must be reused"))
+            .unwrap();
+        assert_eq!(reused, last_id);
+        assert_eq!(pool.install(|| 17), 17);
+    }
+
+    #[test]
+    fn compute_pool_cache_contracts_after_concurrent_widths_finish() {
+        let mut cache = ComputePoolCache::default();
+        let leases: Vec<_> = (1..=6)
+            .map(|width| {
+                let (id, pool) = cache.lease(width, build_test_pool).unwrap();
+                (width, id, pool)
+            })
+            .collect();
+        assert_eq!(cache.last_used.len(), 6, "leased widths cannot be evicted");
+        for (width, id, pool) in leases {
+            assert_eq!(pool.install(rayon::current_num_threads), width);
+            drop(pool);
+            cache.release(id, width);
+        }
+        assert_eq!(cache.last_used.len(), MAX_LIVE_COMPUTE_POOL_WIDTHS);
+        assert_eq!(cache.pools.len(), MAX_IDLE_COMPUTE_POOLS);
+        assert_eq!(
+            cache
+                .last_used
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [3, 4, 5, 6].into_iter().collect(),
+            "finished bursts shrink without waiting for another request",
+        );
+    }
+
+    #[test]
+    fn compute_pool_cache_bounds_idle_pools_even_while_each_width_is_busy() {
+        let mut cache = ComputePoolCache::default();
+        let mut busy = Vec::new();
+        let mut idle = Vec::new();
+        for width in 1..=MAX_IDLE_COMPUTE_POOLS + 1 {
+            let (held, held_pool) = cache.lease(width, build_test_pool).unwrap();
+            let (released, released_pool) = cache.lease(width, build_test_pool).unwrap();
+            idle.push(Arc::downgrade(&released_pool));
+            drop(released_pool);
+            cache.release(released, width);
+            busy.push((width, held, held_pool));
+        }
+        assert_eq!(
+            cache.idle.values().map(Vec::len).sum::<usize>(),
+            MAX_IDLE_COMPUTE_POOLS
+        );
+        assert!(
+            idle[0].upgrade().is_none(),
+            "the oldest idle sibling is retired"
+        );
+        assert!(idle[1..].iter().all(|pool| pool.upgrade().is_some()));
+        for (width, id, pool) in busy {
+            assert!(
+                cache.pool(id).is_some(),
+                "a busy width-{width} lease was evicted"
+            );
+            assert_eq!(pool.install(rayon::current_num_threads), width);
+            drop(pool);
+            cache.release(id, width);
+        }
+        assert!(cache.pools.len() <= MAX_IDLE_COMPUTE_POOLS);
+        assert!(cache.last_used.len() <= MAX_LIVE_COMPUTE_POOL_WIDTHS);
+    }
+
+    #[test]
+    fn retiring_an_idle_compute_pool_stops_its_workers() {
+        let (exited, exits) = std::sync::mpsc::channel();
+        let build = |id, width| {
+            let exited = exited.clone();
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .exit_handler(move |_| {
+                    let _ = exited.send(id);
+                })
+                .build()
+                .map_err(|error| FwError::Io(std::io::Error::other(error.to_string())))
+        };
+        let mut cache = ComputePoolCache::default();
+        let (first, first_pool) = cache.lease(1, build).unwrap();
+        let (second, second_pool) = cache.lease(1, build).unwrap();
+        assert_eq!(first_pool.install(|| 1), 1);
+        assert_eq!(second_pool.install(|| 2), 2);
+        drop(first_pool);
+        cache.release(first, 1);
+        drop(second_pool);
+        cache.release(second, 1);
+        assert_eq!(
+            exits
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+            first,
+            "retirement must stop the old worker, not just hide its cache entry",
+        );
+        assert_eq!(cache.pool(second).unwrap().install(|| 3), 3);
+    }
+
     /// Two runs in flight at once never share workers, so neither can steal
     /// the other's job onto its stack (where a per-forward lock such as the
     /// encoder's SDPA policy pin, held by the outer frame for a different
-    /// model, could never be acquired). Width 6 is used by no other test.
+    /// model, could never be acquired).
     #[test]
     fn concurrent_runs_of_one_width_get_disjoint_workers() {
         let both_inside = std::sync::Barrier::new(2);
