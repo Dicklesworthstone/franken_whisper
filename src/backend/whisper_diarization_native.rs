@@ -331,8 +331,7 @@ fn run_in_compute_pool(
     let Some((samples, window_offset_ms)) = super::windowed_samples(
         crate::audio::read_native_transcription_wav_with_checkpoint(normalized_wav, &checkpoint)?,
         audio_window,
-    )
-    else {
+    ) else {
         let mut result = silence_result(request, &spec, 0);
         super::tag_audio_window(&mut result.raw_output, audio_window, true);
         return Ok(result);
@@ -451,6 +450,7 @@ fn run_in_compute_pool(
         ));
     }
     projected.annotate_raw_output(&mut raw_output);
+    super::annotate_native_tiny_diarize(request, &mut raw_output, &output.speaker_turns_ms);
     super::tag_audio_window(&mut raw_output, audio_window, false);
     if let Some(emitted) = preview_segments {
         raw_output["streaming_preview_segments"] = json!(emitted);
@@ -560,7 +560,7 @@ fn silence_result(
     spec: &str,
     duration_ms: u64,
 ) -> TranscriptionResult {
-    TranscriptionResult {
+    let mut result = TranscriptionResult {
         backend: BackendKind::WhisperDiarization,
         transcript: String::new(),
         language: request.language.clone(),
@@ -585,7 +585,9 @@ fn silence_result(
             "segments_labeled": 0,
         }),
         artifact_paths: Vec::new(),
-    }
+    };
+    super::annotate_native_tiny_diarize(request, &mut result.raw_output, &[]);
+    result
 }
 
 #[cfg(test)]
@@ -660,6 +662,24 @@ mod tests {
         req.backend_params.no_timestamps = true;
         assert!(!decode_params(&req).word_timestamps);
         assert!(decode_params(&req).model_hint.is_none());
+    }
+
+    #[test]
+    fn tiny_diarize_is_explicit_for_native_diarization() {
+        let mut req = request();
+        assert!(!decode_params(&req).tiny_diarize);
+        assert!(
+            silence_result(&req, "small.en-tdrz", 5_000)
+                .raw_output
+                .get("tiny_diarize")
+                .is_none()
+        );
+        req.backend_params.tiny_diarize = true;
+        assert!(decode_params(&req).tiny_diarize);
+        assert_eq!(
+            silence_result(&req, "small.en-tdrz", 5_000).raw_output["tiny_diarize"]["boundaries_ms"],
+            json!([])
+        );
     }
 
     #[test]
@@ -1116,6 +1136,7 @@ mod tests {
             language: Some("en".to_owned()),
             windows: vec![],
             dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
             work: decode::DecodeWorkStats::default(),
             word_timings: None,
         };
@@ -1129,6 +1150,7 @@ mod tests {
             language: None,
             windows: vec![],
             dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
             work: decode::DecodeWorkStats::default(),
             word_timings: None,
         };

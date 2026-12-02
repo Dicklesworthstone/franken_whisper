@@ -158,7 +158,9 @@ pub fn alignatt_step(
         return held;
     }
 
-    let Some(safe) = visit_safe_attention(out, holdback_limit_sec(slice_sec, holdback_frames), |_| {}) else {
+    let Some(safe) =
+        visit_safe_attention(out, holdback_limit_sec(slice_sec, holdback_frames), |_| {})
+    else {
         return decision(out, 0);
     };
     let committable = out
@@ -426,6 +428,7 @@ mod tests {
                 })
                 .collect(),
             dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
             work: DecodeWorkStats::default(),
             word_timings: None,
         }

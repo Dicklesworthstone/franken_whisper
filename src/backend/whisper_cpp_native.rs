@@ -800,8 +800,7 @@ fn run_in_compute_pool(
     let Some((samples, window_offset_ms)) = windowed_samples(
         crate::audio::read_native_transcription_wav_with_checkpoint(normalized_wav, &checkpoint)?,
         audio_window,
-    )
-    else {
+    ) else {
         // Offset at/past EOF: an empty-but-valid result, honestly tagged with
         // the requested (empty) window, beats a decode error for a region probe.
         let mut result = silence_result(request, &spec, 0);
@@ -891,6 +890,7 @@ fn run_in_compute_pool(
         false,
         projected.dtw_projection.as_ref(),
     );
+    super::annotate_native_tiny_diarize(request, &mut raw_output, &output.speaker_turns_ms);
     tag_audio_window(&mut raw_output, audio_window, false);
     projected.annotate_raw_output(&mut raw_output);
     if let Some(stream) = stream {
@@ -1566,7 +1566,7 @@ fn silence_result(
     spec: &str,
     duration_ms: u64,
 ) -> TranscriptionResult {
-    TranscriptionResult {
+    let mut result = TranscriptionResult {
         backend: BackendKind::WhisperCpp,
         transcript: String::new(),
         language: request.language.clone(),
@@ -1586,7 +1586,9 @@ fn silence_result(
             "word_timestamps": "none",
         }),
         artifact_paths: Vec::new(),
-    }
+    };
+    super::annotate_native_tiny_diarize(request, &mut result.raw_output, &[]);
+    result
 }
 
 #[cfg(test)]
@@ -1774,6 +1776,7 @@ mod tests {
                 avg_logprob: -0.1,
                 retried: true,
             }],
+            speaker_turns_ms: vec![1_500, 31_250],
             work: decode::DecodeWorkStats::default(),
             word_timings: Some(vec![vec![WordTiming {
                 text: "hello".to_owned(),
@@ -1790,6 +1793,7 @@ mod tests {
         assert!((output.windows[0].window_offset_sec - 60.0).abs() < 1e-9);
         assert!((output.dropped_windows[0].start_sec - 90.0).abs() < 1e-9);
         assert!((output.dropped_windows[0].end_sec - 120.0).abs() < 1e-9);
+        assert_eq!(output.speaker_turns_ms, [61_500, 91_250]);
     }
 
     #[test]
@@ -1886,6 +1890,40 @@ mod tests {
         // A --suppress-nst request reaches the engine's logit filter.
         request.backend_params.suppress_nst = true;
         assert!(decode_params(&request, false, "tiny.en").suppress_nst);
+    }
+
+    #[test]
+    fn tiny_diarize_request_reaches_native_decode_and_timestamp_only_metadata() {
+        let mut request = native_request();
+        assert!(!decode_params(&request, false, "tiny.en").tiny_diarize);
+        let baseline = silence_result(&request, "small.en-tdrz", 5_000);
+        assert!(baseline.raw_output.get("tiny_diarize").is_none());
+        request.backend_params.tiny_diarize = true;
+        assert!(decode_params(&request, false, "small.en-tdrz").tiny_diarize);
+        let mut result = silence_result(&request, "small.en-tdrz", 5_000);
+        assert_eq!(
+            result.raw_output["tiny_diarize"]["boundaries_ms"],
+            json!([])
+        );
+        super::super::annotate_native_tiny_diarize(
+            &request,
+            &mut result.raw_output,
+            &[1_250, 4_000],
+        );
+        assert_eq!(
+            result.raw_output["tiny_diarize"],
+            json!({
+                "schema_version": "1",
+                "source": "native_whisper.token_solm",
+                "boundaries_ms": [1_250, 4_000],
+            })
+        );
+        assert!(
+            result
+                .segments
+                .iter()
+                .all(|segment| segment.speaker.is_none())
+        );
     }
 
     #[test]
@@ -1991,6 +2029,7 @@ mod tests {
             language: None,
             windows: Vec::new(),
             dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
             work: decode::DecodeWorkStats::default(),
             word_timings: Some(timings),
         };

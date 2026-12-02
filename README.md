@@ -148,8 +148,8 @@ franken_whisper transcribe --input meeting.mp3 \
 franken_whisper transcribe --input meeting.mp3 \
   --diarization-engine ecapa-fused --json
 
-# TinyDiarize: whisper.cpp's built-in speaker-turn detection (no HF token needed)
-franken_whisper transcribe --input meeting.mp3 --tiny-diarize --json
+# TinyDiarize: speaker-turn hints from a TinyDiarize-trained model (no HF token needed)
+franken_whisper transcribe --input meeting.mp3 --model ./ggml-small.en-tdrz.bin --tiny-diarize --json
 
 # Discover available backends and their capabilities
 franken_whisper robot backends
@@ -1123,6 +1123,21 @@ fw robot listen --source file-replay --input meeting.wav --realtime-pace
 fw pull sortformer
 fw robot listen --diarize --quality-model none
 ```
+
+WAV replay reads frames on demand, so opening a long recording does not load
+the whole waveform into memory. It accepts 8-, 16-, 24-, and 32-bit integer
+PCM and finite 32-bit float PCM, preserving channel order for the shared
+resampler/downmixer. Truncated frames and non-finite samples produce explicit
+input errors after any complete preceding frames have been delivered. Stopping
+replay closes the reader immediately. Other containers can use the PCM pipe
+shown above.
+
+With live persistence enabled, the session retains only newly closed utterance
+text awaiting a successful transaction; the durable transcript stays in SQLite.
+A failed flush retains its pending text, segments, and events for an atomic
+retry. Quality corrections rebuild the authoritative history, and closing the
+session combines the stored prefix with any remaining suffix. Those correction
+and terminal operations still temporarily materialize the full transcript.
 
 ### The event contract (schema `1.1.0`)
 
@@ -4056,7 +4071,18 @@ failure is surfaced as an error.
 Two models run simultaneously: a fast model produces low-latency partial transcripts while a quality model runs in parallel. When the quality model finishes each window, it either confirms or corrects the fast model's output. Use `--speculative` when you need both low latency and high accuracy.
 
 **Q: What's TinyDiarize?**
-whisper.cpp's built-in speaker-turn detection via `--tiny-diarize`. It injects speaker-turn tokens during inference without requiring a separate diarization pipeline or HuggingFace token. Less accurate than full diarization but zero additional dependencies.
+`--tiny-diarize` enables speaker-turn tokens in a TinyDiarize-trained Whisper
+checkpoint. Native inference and the whisper.cpp bridge both support it; use
+an appropriate model such as a local `ggml-small.en-tdrz.bin`, rather than
+expecting an ordinary Whisper checkpoint to acquire this capability.
+
+The native result exposes ordered, source-relative turn hints in
+`raw_output.tiny_diarize.boundaries_ms`. Only accepted text spans with an
+actual closing timestamp supply a boundary. Untimed output, unfinished spans,
+silence, and rejected decoding attempts cannot invent a turn time. The hints
+can support the acoustic diarization stage when it runs, but they do not assign
+speaker identities or replace the full diarization pipeline. Real-model turn
+accuracy and calibration remain separate from this option's implementation.
 
 **Q: Why SQLite instead of Postgres / Redis / files?**
 SQLite fits a single-machine CLI tool: zero configuration, no daemon, ACID transactions, concurrent reads via WAL mode. The `fsqlite` crate provides a Rust-native interface without depending on system `libsqlite3`. JSONL export / import covers portability.

@@ -409,3 +409,28 @@
 - **Tracked by:** GitHub issue #21 (custom-vocabulary request); its stable
   toolchain and real-model acceptance work remain separate.
 - **Review date:** 2026-11-30
+
+## DISC-016: Native TinyDiarize uses accepted timestamp-token evidence
+
+- **Previous behavior:** Native adapters accepted `--tiny-diarize` but the
+  decoder always suppressed the speaker-turn token. Only the whisper.cpp bridge
+  could supply its turn metadata to acoustic boundary fusion.
+- **Opt-in behavior:** A TinyDiarize-trained checkpoint can emit its speaker-turn
+  token when the option is enabled. The native decoder records only accepted,
+  nonempty text spans with a real closing timestamp, and emits strictly ordered
+  interior boundaries in source-relative milliseconds. Untimed output and
+  unfinished text spans never use a synthetic window endpoint as evidence.
+- **Integration:** All three native adapters preserve these boundaries through
+  audio offsets, batched range merges, and cached results. The option is part
+  of decode-cache identity. The orchestrator validates native provenance, the
+  versioned metadata shape, ordering, and recording bounds before admitting any
+  hint. Audit events retain aggregate counts and validation reasons only.
+- **Evidence scope:** Model-free regressions cover token masking, accepted-span
+  extraction, absent timing, invalid/duplicate/terminal boundaries, cache
+  separation, adapter forwarding, source offsets, and parser rejection. They
+  do not establish real-model turn accuracy, calibrated speaker-change
+  probabilities, or a performance improvement. Ordinary decoding defaults are
+  unchanged; speaker identities are never inferred from these tokens.
+- **Related work:** Supplies the native TinyDiarize input for
+  `bd-odj7.13.10`; its calibrated fusion and public-corpus gates remain open.
+- **Review date:** 2026-12-02

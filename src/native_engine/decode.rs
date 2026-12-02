@@ -321,6 +321,12 @@ pub struct DecodeParams {
     /// during decoding for cleaner text. `false` = whisper.cpp default
     /// (byte-identical). Applied by the logit filter (`ProcessLogitsConfig`).
     pub suppress_nst: bool,
+    /// Admit the `[TDRZ]` speaker-turn token used by TinyDiarize-trained
+    /// checkpoints. Accepted turn boundaries are reported separately from
+    /// transcript text and never assign a speaker identity. Boundaries require
+    /// an accepted closing timestamp; untimed or unclosed spans provide none.
+    /// Disabled by default, preserving ordinary Whisper token selection.
+    pub tiny_diarize: bool,
     /// Full-token Rust regular expression applied to text-token bytes before
     /// sampling. The expression cannot suppress control or timestamp tokens.
     pub suppress_regex: Option<String>,
@@ -606,6 +612,12 @@ pub struct DecodeOutput {
     /// Long-form windows discarded without any transcript output. Empty on
     /// healthy runs; every entry is a real content gap the caller must see.
     pub dropped_windows: Vec<DroppedWindow>,
+    /// Timestamp-only TinyDiarize speaker-turn hints, in this input slice's
+    /// millisecond timebase. Strictly increasing and interior to the audio;
+    /// empty unless [`DecodeParams::tiny_diarize`] was requested. These are
+    /// model-predicted change hints, not known-speaker labels or calibrated
+    /// diarization probabilities.
+    pub speaker_turns_ms: Vec<u64>,
     /// Aggregate work counters for performance provenance.
     pub work: DecodeWorkStats,
     /// Per-segment word timings, aligned 1:1 with `segments`, populated only
@@ -725,6 +737,8 @@ struct FilterConfig<'a> {
     /// Suppress non-speech tokens (whisper.cpp 6279-6296). Off by default, like
     /// whisper.cpp (`suppress_nst = false`, line 5970).
     suppress_nst: bool,
+    /// Permit the TinyDiarize `[TDRZ]` token without changing other masks.
+    tiny_diarize: bool,
     /// `no_timestamps` mode masks every timestamp token (whisper.cpp 6227-6231).
     no_timestamps: bool,
     /// `tid0` for the `max_initial_ts` clamp: the maximum number of timestamp
@@ -860,10 +874,12 @@ fn process_logits(
         }
     }
 
-    // suppress sot, nosp, solm, task tokens, prev (whisper.cpp 6241-6260).
+    // suppress sot, nosp, task tokens, prev (whisper.cpp 6241-6260).
     set(&mut logits, tk.sot);
     set(&mut logits, tk.no_speech);
-    set(&mut logits, tk.solm);
+    if !cfg.tiny_diarize {
+        set(&mut logits, tk.solm);
+    }
     set(&mut logits, tk.translate);
     set(&mut logits, tk.transcribe);
     set(&mut logits, tk.sot_prev);
@@ -2162,6 +2178,7 @@ fn sample_token_at_temperature(
 /// (worst on a hard-cut last clip), which would otherwise yield an `end_sec`
 /// past the real clip duration. `seek_end_cs` is the real (unpadded) audio
 /// length in centiseconds — whisper.cpp's `n_len_org` (6859-6860).
+#[allow(clippy::too_many_arguments)]
 fn build_segments(
     tk: &Tokenizer,
     tokens: &[i32],
@@ -2170,6 +2187,7 @@ fn build_segments(
     seek_delta_cs: i64,
     seek_end_cs: i64,
     split: bool,
+    mut speaker_turns_ms: Option<&mut Vec<u64>>,
 ) -> Vec<TranscriptionSegment> {
     let beg = tk.timestamp_begin;
     let mut segments = Vec::new();
@@ -2182,6 +2200,8 @@ fn build_segments(
         // Single segment spanning the whole window (whisper.cpp 7402-7405).
         let text = tk.decode(tokens).trim().to_string();
         if !text.is_empty() {
+            // The synthetic window end cannot locate a speaker-turn token.
+            // Untimed text remains visible without inventing an acoustic hint.
             segments.push(make_segment(
                 clamp(seek_cs),
                 clamp(seek_cs + seek_delta_cs),
@@ -2207,6 +2227,13 @@ fn build_segments(
             let t1 = clamp(seek_cs + 2 * i64::from(tok - beg));
             let text = tk.decode(&tokens[i0..=i]).trim().to_string();
             if !text.is_empty() {
+                record_speaker_turn(
+                    speaker_turns_ms.as_deref_mut(),
+                    tk,
+                    &tokens[i0..=i],
+                    t1,
+                    seek_end_cs,
+                );
                 let conf = text_confidence(
                     tk,
                     tokens.get(i0..=i).unwrap_or(&[]),
@@ -2238,6 +2265,8 @@ fn build_segments(
         let text = tk.decode(&tokens[i0..]).trim().to_string();
         if !text.is_empty() {
             let t1 = clamp(seek_cs + seek_delta_cs);
+            // This text endpoint comes from the seek policy, not an accepted
+            // timestamp token. Do not promote it to speaker-boundary evidence.
             let conf = text_confidence(
                 tk,
                 tokens.get(i0..).unwrap_or(&[]),
@@ -2248,6 +2277,33 @@ fn build_segments(
     }
 
     segments
+}
+
+/// A TinyDiarize token marks a change after its containing text segment, as
+/// in whisper.cpp. Keep it out of transcript text and reject unusable terminal
+/// or repeated positions before downstream diarization sees the hint.
+fn record_speaker_turn(
+    boundaries: Option<&mut Vec<u64>>,
+    tk: &Tokenizer,
+    segment_tokens: &[i32],
+    end_cs: i64,
+    audio_end_cs: i64,
+) {
+    let Some(boundaries) = boundaries else {
+        return;
+    };
+    if end_cs <= 0 || end_cs >= audio_end_cs || !segment_tokens.contains(&tk.solm) {
+        return;
+    }
+    let Some(end_ms) = u64::try_from(end_cs)
+        .ok()
+        .and_then(|end| end.checked_mul(10))
+    else {
+        return;
+    };
+    if boundaries.last().is_none_or(|&previous| end_ms > previous) {
+        boundaries.push(end_ms);
+    }
 }
 
 /// Whether the prompt context should be cleared before decoding a window with a
@@ -2785,8 +2841,8 @@ fn unclosed_result_span(
         && *last == tk.eot
         && remaining_cs <= window_cs
         && ts_offset_cs(Some(*opening), tk.timestamp_begin) < remaining_cs
-        && !text.is_empty()
-        && text.iter().all(|&id| !tk.is_special(id))
+        && text.iter().any(|&id| !tk.is_special(id))
+        && text.iter().all(|&id| !tk.is_special(id) || id == tk.solm)
     {
         Some(remaining_cs)
     } else {
@@ -2984,6 +3040,7 @@ fn decode_independent_no_timestamp_window(
             seek_delta_cs,
             seek_end_cs,
             false,
+            None,
         )
     } else {
         Vec::new()
@@ -3202,6 +3259,7 @@ fn decode_independent_no_timestamp_windows(
         language: Some(language.to_owned()),
         windows,
         dropped_windows: Vec::new(),
+        speaker_turns_ms: Vec::new(),
         work,
         word_timings: None,
     })
@@ -3447,6 +3505,7 @@ fn transcribe_samples_uncached(
         window_cs: CHUNK_CS,
         space_token,
         suppress_nst: params.suppress_nst, // whisper.cpp default false (5970); honor --suppress-nst.
+        tiny_diarize: params.tiny_diarize,
         no_timestamps: !params.timestamps,
         max_initial_tid,
         // EOT-forcing budget (fix #6): the user budget, off when unset —
@@ -3472,6 +3531,7 @@ fn transcribe_samples_uncached(
     let mut segments: Vec<TranscriptionSegment> = Vec::new();
     let mut windows: Vec<WindowStats> = Vec::new();
     let mut dropped_windows: Vec<DroppedWindow> = Vec::new();
+    let mut speaker_turns_ms = Vec::new();
     let mut work = DecodeWorkStats::default();
     // Per-segment DTW word timings, accumulated 1:1 with `segments` when
     // `params.word_timestamps` is set (bd-rjsx).
@@ -4295,6 +4355,7 @@ fn transcribe_samples_uncached(
                     seek_delta_cs,
                     seek_end_cs,
                     params.timestamps,
+                    (params.tiny_diarize && params.timestamps).then_some(&mut speaker_turns_ms),
                 );
 
                 // DTW word timestamps (bd-rjsx): record cross-attention over this
@@ -4396,6 +4457,7 @@ fn transcribe_samples_uncached(
         language: used_language,
         windows,
         dropped_windows,
+        speaker_turns_ms,
         work,
         word_timings: if params.word_timestamps {
             Some(word_timings)
@@ -5281,6 +5343,7 @@ mod tests {
             language: Some("en".to_owned()),
             windows: Vec::new(),
             dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
             work: DecodeWorkStats {
                 encoder_calls: 1,
                 decoder_prefill_calls: 1,
@@ -5312,6 +5375,19 @@ mod tests {
                 .lookup(fingerprint, &audio_copy, &translated)
                 .is_none()
         );
+
+        let mut diarized = params.clone();
+        diarized.tiny_diarize = true;
+        assert!(cache.lookup(fingerprint, &audio_copy, &diarized).is_none());
+        let mut with_turns = output.clone();
+        with_turns.speaker_turns_ms = vec![500, 1_500];
+        let diarized_fingerprint = batch_job_fingerprint(&audio, &diarized);
+        cache.insert(diarized_fingerprint, &audio, &diarized, &with_turns);
+        let cached = cache
+            .lookup(diarized_fingerprint, &audio, &diarized)
+            .unwrap();
+        assert_eq!(cached.speaker_turns_ms, [500, 1_500]);
+        assert_eq!(cached.work, DecodeWorkStats::default());
     }
 
     fn hp(n_vocab: i32) -> WhisperHParams {
@@ -5396,7 +5472,7 @@ mod tests {
     fn word_commits_survive_a_nonzero_opening_timestamp() {
         let tk = synth_tokenizer();
         let tokens = [tk.timestamp_begin + 21, 2, 3, tk.timestamp_begin + 95];
-        let segments = build_segments(&tk, &tokens, &[-0.1; 4], 0, 200, 200, true);
+        let segments = build_segments(&tk, &tokens, &[-0.1; 4], 0, 200, 200, true, None);
         assert_eq!(segments[0].start_sec, Some(0.42));
         let mut timings = Vec::new();
         let mut segment_index = 0;
@@ -5440,6 +5516,7 @@ mod tests {
                 token_attn,
             }],
             dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
             work: DecodeWorkStats::default(),
             word_timings: Some(timings),
         };
@@ -5461,7 +5538,7 @@ mod tests {
             let tokens = [tk.timestamp_begin + tick, 2, 3, tk.eot];
             let span = unclosed_result_span(&tokens, tracked, &tk, 3000, 200, CHUNK_CS, false)
                 .expect("end-covering speech with no previous output");
-            let segments = build_segments(&tk, &tokens, &[-0.2; 4], 3000, span, 3200, true);
+            let segments = build_segments(&tk, &tokens, &[-0.2; 4], 3000, span, 3200, true, None);
             assert_eq!(segments.len(), 1);
             assert_eq!(segments[0].text, "hello world");
             assert_eq!(
@@ -5568,11 +5645,188 @@ mod tests {
             suppress_blank: true,
             space_token: space,
             suppress_nst: false,
+            tiny_diarize: false,
             no_timestamps: false,
             max_initial_tid: None,
             window_cs: CHUNK_CS,
             max_tokens: None,
         }
+    }
+
+    #[test]
+    fn tiny_diarize_only_unmasks_the_requested_speaker_turn_token() {
+        let tk = synth_tokenizer();
+        let mut cfg = base_cfg(&tk);
+        cfg.no_timestamps = true;
+        let mut raw = vec![-100.0; tk.vocab_size() as usize];
+        raw[tk.solm as usize] = 10.0;
+        raw[2] = 0.0;
+        let (disabled, disabled_plogs) =
+            process_logits(&tk, &cfg, raw.clone(), &[2], false, CHUNK_CS, 1);
+        assert_eq!(disabled[tk.solm as usize], f32::NEG_INFINITY);
+        assert_eq!(argmax(&disabled, &disabled_plogs).0, 2);
+
+        cfg.tiny_diarize = true;
+        let (enabled, enabled_plogs) = process_logits(&tk, &cfg, raw, &[2], false, CHUNK_CS, 1);
+        assert_eq!(argmax(&enabled, &enabled_plogs).0, tk.solm);
+        assert_eq!(top_k_logprob_indices(&enabled_plogs, 1), [tk.solm as usize]);
+        assert_eq!(
+            sample_token_at_temperature(&enabled, &enabled_plogs, 0.1, &mut 7).0,
+            tk.solm
+        );
+        for token in [tk.sot, tk.eot, tk.no_speech, tk.sot_prev, tk.no_timestamps] {
+            assert_eq!(enabled[token as usize], disabled[token as usize]);
+        }
+        assert_eq!(tk.decode(&[2, tk.solm, 3]), "hello world");
+    }
+
+    #[test]
+    fn tiny_diarize_boundaries_follow_text_segment_ends_without_speaker_identity() {
+        let tk = synth_tokenizer();
+        let beg = tk.timestamp_begin;
+        let tokens = [
+            beg,
+            2,
+            tk.solm,
+            beg + 50,
+            beg + 60,
+            3,
+            beg + 100,
+            2,
+            tk.solm,
+        ];
+        let plogs = vec![-0.1; tokens.len()];
+        let baseline = build_segments(&tk, &tokens, &plogs, 3_000, 300, 4_000, true, None);
+        let mut boundaries = Vec::new();
+        let observed = build_segments(
+            &tk,
+            &tokens,
+            &plogs,
+            3_000,
+            300,
+            4_000,
+            true,
+            Some(&mut boundaries),
+        );
+        assert_eq!(
+            boundaries,
+            [31_000],
+            "the unclosed tail has no predicted boundary"
+        );
+        assert_eq!(
+            serde_json::to_value(&observed).unwrap(),
+            serde_json::to_value(&baseline).unwrap()
+        );
+        assert_eq!(
+            observed.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["hello", "world", "hello"]
+        );
+        assert!(observed.iter().all(|segment| segment.speaker.is_none()));
+    }
+
+    #[test]
+    fn tiny_diarize_discards_empty_terminal_and_repeated_turns() {
+        let tk = synth_tokenizer();
+        let beg = tk.timestamp_begin;
+        let tokens = [
+            beg,
+            tk.solm,
+            beg + 25,
+            2,
+            tk.solm,
+            tk.solm,
+            beg + 50,
+            3,
+            tk.solm,
+            beg + 50,
+            2,
+            tk.solm,
+            beg + 500,
+        ];
+        let mut boundaries = Vec::new();
+        let segments = build_segments(
+            &tk,
+            &tokens,
+            &vec![-0.1; tokens.len()],
+            0,
+            1_000,
+            600,
+            true,
+            Some(&mut boundaries),
+        );
+        // The empty span has no evidence, repeated SOLM and duplicate ends
+        // denote one change, and a timestamp in padding clamps to EOF.
+        assert_eq!(boundaries, [1_000]);
+        assert_eq!(segments.last().unwrap().end_sec, Some(6.0));
+
+        let mut untimed_boundaries = Vec::new();
+        build_segments(
+            &tk,
+            &[2, tk.solm, 3],
+            &[-0.1; 3],
+            0,
+            3_000,
+            6_000,
+            false,
+            Some(&mut untimed_boundaries),
+        );
+        assert!(
+            untimed_boundaries.is_empty(),
+            "no invented 30-second change in untimed output"
+        );
+        build_segments(
+            &tk,
+            &[2, tk.solm],
+            &[-0.1; 2],
+            3_000,
+            3_000,
+            6_000,
+            false,
+            Some(&mut untimed_boundaries),
+        );
+        assert!(
+            untimed_boundaries.is_empty(),
+            "no turn after the final audio sample"
+        );
+
+        let mut unclosed_boundaries = Vec::new();
+        build_segments(
+            &tk,
+            &[beg, 2, tk.solm],
+            &[-0.1; 3],
+            0,
+            3_000,
+            6_000,
+            true,
+            Some(&mut unclosed_boundaries),
+        );
+        assert!(
+            unclosed_boundaries.is_empty(),
+            "an unterminated timestamp-mode tail has no timing authority"
+        );
+    }
+
+    #[test]
+    fn tiny_diarize_marker_does_not_discard_an_unclosed_speech_tail() {
+        let tk = synth_tokenizer();
+        let opening = tk.timestamp_begin + 25;
+        assert_eq!(
+            unclosed_result_span(
+                &[opening, 2, tk.solm, tk.eot],
+                1,
+                &tk,
+                0,
+                200,
+                CHUNK_CS,
+                false
+            ),
+            Some(200)
+        );
+        assert_eq!(
+            unclosed_result_span(&[opening, tk.solm, tk.eot], 1, &tk, 0, 200, CHUNK_CS, false),
+            None,
+            "a speaker marker without text is not a speech tail"
+        );
     }
 
     #[test]
@@ -6871,6 +7125,7 @@ mod tests {
             suppress_blank: false,
             space_token: None,
             suppress_nst: false,
+            tiny_diarize: false,
             no_timestamps: false,
             max_initial_tid: None,
             window_cs: CHUNK_CS,
@@ -6947,7 +7202,7 @@ mod tests {
         // 3.00s = 150 steps.
         let tokens = vec![beg, 2, 3, beg + 150];
         let plogs = vec![-0.1f32; tokens.len()];
-        let segs = build_segments(&tk, &tokens, &plogs, 0, 3000, i64::MAX, true);
+        let segs = build_segments(&tk, &tokens, &plogs, 0, 3000, i64::MAX, true, None);
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "hello world");
         assert!((segs[0].start_sec.unwrap() - 0.0).abs() < 1e-9);
@@ -6969,7 +7224,7 @@ mod tests {
         let tokens = vec![beg, 2, 3, beg + 150];
         // ts plogs very negative, text plogs perfect (0.0).
         let plogs = vec![-5.0f32, 0.0, 0.0, -5.0f32];
-        let segs = build_segments(&tk, &tokens, &plogs, 0, 3000, i64::MAX, true);
+        let segs = build_segments(&tk, &tokens, &plogs, 0, 3000, i64::MAX, true, None);
         assert_eq!(segs.len(), 1);
         let conf = segs[0].confidence.unwrap();
         assert!(
@@ -7045,7 +7300,7 @@ mod tests {
         // <|0|> hello <|1|> world <|2|>
         let tokens = vec![beg, 2, beg + 50, 3, beg + 100];
         let plogs = vec![-0.2f32; tokens.len()];
-        let segs = build_segments(&tk, &tokens, &plogs, 0, 2000, i64::MAX, true);
+        let segs = build_segments(&tk, &tokens, &plogs, 0, 2000, i64::MAX, true, None);
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].text, "hello");
         assert!((segs[0].end_sec.unwrap() - 1.0).abs() < 1e-9);
@@ -7062,7 +7317,7 @@ mod tests {
         // seek + seek_delta.
         let tokens = vec![beg, 2, beg + 50, 3];
         let plogs = vec![-0.2f32; tokens.len()];
-        let segs = build_segments(&tk, &tokens, &plogs, 0, 1500, i64::MAX, true);
+        let segs = build_segments(&tk, &tokens, &plogs, 0, 1500, i64::MAX, true, None);
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[1].text, "world");
         // open tail end = seek_cs(0) + seek_delta(1500cs) = 15.0s.
@@ -7075,7 +7330,7 @@ mod tests {
         // No-timestamps mode: text tokens only, one segment spanning the window.
         let tokens = vec![2i32, 3];
         let plogs = vec![-0.3f32; 2];
-        let segs = build_segments(&tk, &tokens, &plogs, 500, 3000, i64::MAX, false);
+        let segs = build_segments(&tk, &tokens, &plogs, 500, 3000, i64::MAX, false, None);
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "hello world");
         assert!((segs[0].start_sec.unwrap() - 5.0).abs() < 1e-9);
@@ -7089,7 +7344,7 @@ mod tests {
         // Window starting at 30s (seek_cs=3000): <|0|> hello <|1|>.
         let tokens = vec![beg, 2, beg + 50];
         let plogs = vec![-0.1f32; tokens.len()];
-        let segs = build_segments(&tk, &tokens, &plogs, 3000, 3000, i64::MAX, true);
+        let segs = build_segments(&tk, &tokens, &plogs, 3000, 3000, i64::MAX, true, None);
         assert_eq!(segs.len(), 1);
         assert!((segs[0].start_sec.unwrap() - 30.0).abs() < 1e-9);
         assert!((segs[0].end_sec.unwrap() - 31.0).abs() < 1e-9);
@@ -7108,7 +7363,7 @@ mod tests {
         let tokens = vec![beg, 2, 3, beg + 500];
         let plogs = vec![-0.1f32; tokens.len()];
         // Window at seek 0, full 30 s delta, but real audio only 6.00 s.
-        let segs = build_segments(&tk, &tokens, &plogs, 0, 3000, 600, true);
+        let segs = build_segments(&tk, &tokens, &plogs, 0, 3000, 600, true, None);
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "hello world");
         assert!((segs[0].start_sec.unwrap() - 0.0).abs() < 1e-9);
@@ -7123,7 +7378,7 @@ mod tests {
         // real length, must also clamp.
         let tokens2 = vec![beg, 2, beg + 200, 3]; // <|0|> hello <|4|> world (open)
         let plogs2 = vec![-0.1f32; tokens2.len()];
-        let segs2 = build_segments(&tk, &tokens2, &plogs2, 0, 3000, 600, true);
+        let segs2 = build_segments(&tk, &tokens2, &plogs2, 0, 3000, 600, true, None);
         assert_eq!(segs2.len(), 2);
         // open tail would close at seek_delta=30 s, clamped to 6.0 s.
         assert!((segs2[1].end_sec.unwrap() - 6.0).abs() < 1e-9);

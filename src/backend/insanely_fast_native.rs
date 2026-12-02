@@ -625,8 +625,7 @@ fn run_in_compute_pool(
     let Some((samples, window_offset_ms)) = super::windowed_samples(
         crate::audio::read_native_transcription_wav_with_checkpoint(normalized_wav, &checkpoint)?,
         audio_window,
-    )
-    else {
+    ) else {
         let mut result = silence_result(request, &spec, 0);
         super::tag_audio_window(&mut result.raw_output, audio_window, true);
         return Ok(result);
@@ -724,6 +723,7 @@ fn run_in_compute_pool(
         ));
     }
     projected.annotate_raw_output(&mut raw_output);
+    super::annotate_native_tiny_diarize(request, &mut raw_output, &merged.speaker_turns_ms);
     super::tag_audio_window(&mut raw_output, audio_window, false);
     if let Some(stream) = stream {
         let emitted = stream
@@ -934,6 +934,7 @@ struct MergedOutput {
     word_timings: Option<Vec<Vec<WordTiming>>>,
     windows: Vec<decode::WindowStats>,
     dropped_windows: Vec<decode::DroppedWindow>,
+    speaker_turns_ms: Vec<u64>,
     prompt_reset_retries: usize,
     temperature_fallback_retries: usize,
     language: Option<String>,
@@ -964,6 +965,7 @@ fn merge_ranges(results: &[RangeResult]) -> FwResult<MergedOutput> {
         .then(Vec::new);
     let mut windows = Vec::new();
     let mut dropped_windows = Vec::new();
+    let mut speaker_turns_ms = Vec::new();
     let mut prompt_reset_retries = 0;
     let mut temperature_fallback_retries = 0;
     let mut language = None;
@@ -1034,6 +1036,14 @@ fn merge_ranges(results: &[RangeResult]) -> FwResult<MergedOutput> {
                 ..window.clone()
             }
         }));
+        let offset_ms = (result.start_window as u64).saturating_mul(30_000);
+        speaker_turns_ms.extend(
+            result
+                .output
+                .speaker_turns_ms
+                .iter()
+                .map(|boundary| boundary.saturating_add(offset_ms)),
+        );
     }
 
     Ok(MergedOutput {
@@ -1041,6 +1051,7 @@ fn merge_ranges(results: &[RangeResult]) -> FwResult<MergedOutput> {
         word_timings,
         windows,
         dropped_windows,
+        speaker_turns_ms,
         prompt_reset_retries,
         temperature_fallback_retries,
         language,
@@ -1071,6 +1082,10 @@ fn shift_merged_output(merged: &mut MergedOutput, offset_sec: f64) {
     for dropped in &mut merged.dropped_windows {
         dropped.start_sec += offset_sec;
         dropped.end_sec += offset_sec;
+    }
+    let offset_ms = (offset_sec * 1000.0).round() as u64;
+    for boundary in &mut merged.speaker_turns_ms {
+        *boundary = boundary.saturating_add(offset_ms);
     }
 }
 
@@ -1150,7 +1165,7 @@ fn silence_result(
     spec: &str,
     duration_ms: u64,
 ) -> TranscriptionResult {
-    TranscriptionResult {
+    let mut result = TranscriptionResult {
         backend: BackendKind::InsanelyFast,
         transcript: String::new(),
         language: request.language.clone(),
@@ -1175,7 +1190,9 @@ fn silence_result(
             "word_timestamps": "none",
         }),
         artifact_paths: Vec::new(),
-    }
+    };
+    super::annotate_native_tiny_diarize(request, &mut result.raw_output, &[]);
+    result
 }
 
 #[cfg(test)]
@@ -1207,6 +1224,25 @@ mod tests {
             timeout_ms: None,
             backend_params: BackendParams::default(),
         }
+    }
+
+    #[test]
+    fn tiny_diarize_is_explicit_for_native_ranges() {
+        let mut req = request();
+        assert!(!decode_params(&req, 2).tiny_diarize);
+        assert!(
+            silence_result(&req, "small.en-tdrz", 5_000)
+                .raw_output
+                .get("tiny_diarize")
+                .is_none()
+        );
+        req.backend_params.tiny_diarize = true;
+        assert!(decode_params(&req, 2).tiny_diarize);
+        assert!(first_range_params(&decode_params(&req, 2), &req).tiny_diarize);
+        assert_eq!(
+            silence_result(&req, "small.en-tdrz", 5_000).raw_output["tiny_diarize"]["boundaries_ms"],
+            json!([])
+        );
     }
 
     #[test]
@@ -1475,6 +1511,7 @@ mod tests {
                 token_attn: Vec::new(),
             }],
             dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
             work: decode::DecodeWorkStats::default(),
             word_timings: None,
         }
@@ -1844,6 +1881,36 @@ mod tests {
         // Window stats offset too.
         assert_eq!(merged.windows[1].window_offset_sec, 60.0);
         assert_eq!(merged.language, Some("en".to_owned()));
+    }
+
+    #[test]
+    fn tiny_diarize_range_merge_preserves_source_time_and_avoids_seam_invention() {
+        let mut first = out_with_segment(0.0, 10.0, "first", 0.0);
+        first.speaker_turns_ms = vec![1_020, 8_100];
+        let mut second = out_with_segment(1.0, 20.0, "second", 0.0);
+        second.speaker_turns_ms = vec![1_500, 12_340];
+        let results = [
+            RangeResult {
+                start_window: 0,
+                output: first,
+            },
+            RangeResult {
+                start_window: 2,
+                output: second,
+            },
+        ];
+        let mut merged = merge_ranges(&results).unwrap();
+        assert_eq!(merged.speaker_turns_ms, [1_020, 8_100, 61_500, 72_340]);
+        shift_merged_output(&mut merged, 10.123);
+        assert_eq!(merged.speaker_turns_ms, [11_143, 18_223, 71_623, 82_463]);
+        let mut req = request();
+        req.backend_params.tiny_diarize = true;
+        let mut raw = json!({});
+        super::super::annotate_native_tiny_diarize(&req, &mut raw, &merged.speaker_turns_ms);
+        assert_eq!(
+            raw["tiny_diarize"]["boundaries_ms"],
+            json!([11_143, 18_223, 71_623, 82_463])
+        );
     }
 
     /// bd-nt0d: the run's encoder record is every range's forwards, merged;

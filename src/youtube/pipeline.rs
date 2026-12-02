@@ -645,7 +645,8 @@ fn lock_output_directory(output_dir: &Path) -> FwResult<std::fs::File> {
         use std::os::windows::fs::MetadataExt as _;
 
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (opened.file_attributes() | named.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if (opened.file_attributes() | named.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
             return Err(FwError::Storage(
                 "YouTube output lock must not be a reparse point".to_owned(),
             ));

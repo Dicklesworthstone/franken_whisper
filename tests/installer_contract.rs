@@ -1326,7 +1326,10 @@ printf 'verified\n'
             if custom_model_dir {
                 fs::write(
                     bin_dir.join("fake_fw_doctor_model_dir"),
-                    format!("{}\n", root.path().join("model cache with spaces").display()),
+                    format!(
+                        "{}\n",
+                        root.path().join("model cache with spaces").display()
+                    ),
                 )
                 .expect("bind doctor to the explicit model directory");
             }

@@ -1521,6 +1521,7 @@ pub(crate) fn apply_native_decode_controls(
     let backend_params = &request.backend_params;
     params.custom_vocab = backend_params.custom_vocab.clone();
     params.suppress_regex = backend_params.suppress_regex.clone();
+    params.tiny_diarize = backend_params.tiny_diarize;
     if let Some(decoding) = backend_params.decoding.as_ref() {
         params.initial_temperature = decoding.temperature.unwrap_or_default().into();
         params.best_of = decoding.best_of.map(|n| n as usize);
@@ -1621,6 +1622,23 @@ pub(crate) fn native_ignored_option_warnings(
         .into_iter()
         .map(|option| format!("native engine ignored unsupported option {option}"))
         .collect()
+}
+
+/// Add the native TinyDiarize observation contract only when requested.
+/// Predictions describe speaker changes, never speaker identities. Source
+/// timestamps survive word grouping, window offsets, and range batching.
+pub(crate) fn annotate_native_tiny_diarize(
+    request: &TranscribeRequest,
+    raw_output: &mut Value,
+    boundaries_ms: &[u64],
+) {
+    if request.backend_params.tiny_diarize {
+        raw_output["tiny_diarize"] = serde_json::json!({
+            "schema_version": "1",
+            "source": "native_whisper.token_solm",
+            "boundaries_ms": boundaries_ms,
+        });
+    }
 }
 
 /// Common recovery provenance for every native route. A parallel-range merge
@@ -1841,6 +1859,10 @@ pub(crate) fn shift_decode_output(
     for dropped in &mut output.dropped_windows {
         dropped.start_sec += offset_sec;
         dropped.end_sec += offset_sec;
+    }
+    let offset_ms = (offset_sec * 1000.0).round() as u64;
+    for boundary in &mut output.speaker_turns_ms {
+        *boundary = boundary.saturating_add(offset_ms);
     }
 }
 

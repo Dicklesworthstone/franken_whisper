@@ -144,8 +144,7 @@ pub(crate) fn analyze_wav_with_checkpoint(
 
     let frame_rms = compute_frame_rms_with_checkpoint(&wav.samples, frame_samples, checkpoint)?;
     let frame_count = frame_rms.len();
-    let (avg_rms, max_rms) =
-        summarize_frame_rms_with_checkpoint(&frame_rms, |_| checkpoint())?;
+    let (avg_rms, max_rms) = summarize_frame_rms_with_checkpoint(&frame_rms, |_| checkpoint())?;
 
     // Deterministic adaptive threshold: scales with corpus energy while
     // preserving a conservative floor for quiet speech.
@@ -153,9 +152,9 @@ pub(crate) fn analyze_wav_with_checkpoint(
         ((avg_rms * 1.5).max(MIN_THRESHOLD)).min((max_rms * 0.8).max(MIN_THRESHOLD));
 
     let mut active = Vec::new();
-    active.try_reserve_exact(frame_count).map_err(|_| {
-        FwError::InvalidRequest("wav activity buffer allocation failed".to_owned())
-    })?;
+    active
+        .try_reserve_exact(frame_count)
+        .map_err(|_| FwError::InvalidRequest("wav activity buffer allocation failed".to_owned()))?;
     for (index, rms) in frame_rms.iter().enumerate() {
         if index % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
             checkpoint()?;
@@ -744,8 +743,8 @@ mod tests {
             .collect::<Vec<_>>();
         let mean = rms.iter().copied().sum::<f32>() / rms.len() as f32;
         let max = rms.iter().copied().fold(0.0_f32, f32::max);
-        let threshold = ((mean * 1.5).max(super::MIN_THRESHOLD))
-            .min((max * 0.8).max(super::MIN_THRESHOLD));
+        let threshold =
+            ((mean * 1.5).max(super::MIN_THRESHOLD)).min((max * 0.8).max(super::MIN_THRESHOLD));
         assert_eq!(analysis.avg_rms.to_bits(), mean.to_bits());
         assert_eq!(analysis.max_rms.to_bits(), max.to_bits());
         assert_eq!(analysis.activity_threshold.to_bits(), threshold.to_bits());
@@ -814,9 +813,7 @@ mod tests {
             }
         })
         .expect_err("one long silent span must not hide cancellation");
-        assert!(
-            matches!(error, FwError::Cancelled(message) if message == "gap scan cancelled")
-        );
+        assert!(matches!(error, FwError::Cancelled(message) if message == "gap scan cancelled"));
         assert_eq!(checkpoints, 4);
 
         active.fill(true);
@@ -838,9 +835,7 @@ mod tests {
             },
         )
         .expect_err("one long speech span must not hide cancellation");
-        assert!(
-            matches!(error, FwError::Cancelled(message) if message == "region scan cancelled")
-        );
+        assert!(matches!(error, FwError::Cancelled(message) if message == "region scan cancelled"));
         assert_eq!(checkpoints, 3);
     }
 

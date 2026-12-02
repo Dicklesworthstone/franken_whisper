@@ -341,7 +341,9 @@ mod tests {
             });
         }
         assert_eq!(
-            document.compile_intervals().expect("repeated answers at cap"),
+            document
+                .compile_intervals()
+                .expect("repeated answers at cap"),
             document.known_intervals
         );
         document.answers[0].speaker_ref = "new-reference".to_owned();

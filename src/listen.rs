@@ -1717,6 +1717,7 @@ fn decode_listen_window(
             windows: Vec::new(),
             dropped_windows: Vec::new(),
             work: crate::native_engine::decode::DecodeWorkStats::default(),
+            speaker_turns_ms: Vec::new(),
             word_timings: None,
         }
     } else {
@@ -4784,6 +4785,7 @@ mod tests {
             }],
             dropped_windows: Vec::new(),
             work: crate::native_engine::decode::DecodeWorkStats::default(),
+            speaker_turns_ms: Vec::new(),
             word_timings: None,
         }
     }
@@ -8175,6 +8177,7 @@ mod alignatt_tests {
             }],
             dropped_windows: Vec::new(),
             work: crate::native_engine::decode::DecodeWorkStats::default(),
+            speaker_turns_ms: Vec::new(),
             word_timings: None,
         }
     }
@@ -8346,6 +8349,7 @@ mod localagreement_tests {
             }],
             dropped_windows: Vec::new(),
             work: crate::native_engine::decode::DecodeWorkStats::default(),
+            speaker_turns_ms: Vec::new(),
             word_timings: None,
         }
     }
@@ -8632,6 +8636,7 @@ mod adaptive_contract_tests {
             }],
             dropped_windows: Vec::new(),
             work: crate::native_engine::decode::DecodeWorkStats::default(),
+            speaker_turns_ms: Vec::new(),
             word_timings: None,
         };
         // Attention at frame 492 of a 500-frame slice: the default 200 ms

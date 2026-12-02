@@ -3039,7 +3039,10 @@ fn surface_dropped_window_diagnostics(
         .map(|window| {
             format!(
                 "{:.1}-{:.1}s",
-                window.get("start_sec").and_then(Value::as_f64).unwrap_or(0.0),
+                window
+                    .get("start_sec")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
                 window.get("end_sec").and_then(Value::as_f64).unwrap_or(0.0)
             )
         })
@@ -4522,22 +4525,23 @@ fn vad_energy_detect_with_analysis(
 )> {
     token.checkpoint()?;
 
-    let analysis = match backend::native_audio::analyze_wav_with_checkpoint(
-        normalized_wav,
-        None,
-        &mut || token.checkpoint(),
-    ) {
-        Ok(analysis) => analysis,
-        Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => return Err(error),
-        Err(error) => {
-            let mut fallback_report = vad_energy_detect_legacy(normalized_wav, config, token)?;
-            fallback_report.fallback_triggered = true;
-            fallback_report.notes.push(format!(
-                "native_audio parse failed; deterministic legacy fallback activated: {error}"
-            ));
-            return Ok((fallback_report, None));
-        }
-    };
+    let analysis =
+        match backend::native_audio::analyze_wav_with_checkpoint(normalized_wav, None, &mut || {
+            token.checkpoint()
+        }) {
+            Ok(analysis) => analysis,
+            Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => {
+                return Err(error);
+            }
+            Err(error) => {
+                let mut fallback_report = vad_energy_detect_legacy(normalized_wav, config, token)?;
+                fallback_report.fallback_triggered = true;
+                fallback_report.notes.push(format!(
+                    "native_audio parse failed; deterministic legacy fallback activated: {error}"
+                ));
+                return Ok((fallback_report, None));
+            }
+        };
 
     let mut regions_ms: Vec<VadRegionMs> = analysis
         .active_regions
@@ -4972,7 +4976,9 @@ fn source_separate_with_analysis(
             &mut || token.checkpoint(),
         ) {
             Ok(analysis) => analysis,
-            Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => return Err(error),
+            Err(error @ (FwError::Cancelled(_) | FwError::StageTimeout { .. })) => {
+                return Err(error);
+            }
             Err(reason) => {
                 return Ok(SeparateReport {
                     vocal_isolated: false,
@@ -7287,6 +7293,9 @@ fn tiny_diarize_boundary_hints(
             tiny_diarize_hint_evidence(false, 0, "not_requested"),
         );
     }
+    if is_native_in_process_result(raw_output) || raw_output.get("tiny_diarize").is_some() {
+        return native_tiny_diarize_boundary_hints(raw_output, normalized_duration_ms);
+    }
     if !supported_backend {
         return (
             Vec::new(),
@@ -7380,6 +7389,63 @@ fn tiny_diarize_boundary_hints(
         boundaries_ms,
         tiny_diarize_hint_evidence(true, accepted_count, "accepted"),
     )
+}
+
+/// Native Whisper exposes accepted speaker-turn tokens independently of its
+/// backend adapter name. These are boundary hints, never speaker identities.
+/// Validate the complete payload before admitting any timing evidence.
+fn native_tiny_diarize_boundary_hints(
+    raw_output: &Value,
+    normalized_duration_ms: Option<u64>,
+) -> (Vec<u64>, TinyDiarizeHintEvidence) {
+    const SOURCE: &str = "native_whisper.token_solm";
+    let evidence = |accepted_count, validation| TinyDiarizeHintEvidence {
+        source: SOURCE,
+        requested: true,
+        accepted_count,
+        validation,
+    };
+    if !is_native_in_process_result(raw_output) {
+        return (Vec::new(), evidence(0, "invalid_native_provenance"));
+    }
+    let Some(duration_ms) = normalized_duration_ms else {
+        return (Vec::new(), evidence(0, "missing_normalized_duration"));
+    };
+    let Some(payload) = raw_output.get("tiny_diarize").and_then(Value::as_object) else {
+        return (Vec::new(), evidence(0, "missing_native_tiny_diarize"));
+    };
+    if payload.get("schema_version").and_then(Value::as_str) != Some("1")
+        || payload.get("source").and_then(Value::as_str) != Some(SOURCE)
+    {
+        return (
+            Vec::new(),
+            evidence(0, "invalid_native_tiny_diarize_schema"),
+        );
+    }
+    let Some(entries) = payload.get("boundaries_ms").and_then(Value::as_array) else {
+        return (Vec::new(), evidence(0, "invalid_native_boundaries"));
+    };
+    let mut boundaries_ms = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(offset_ms) = entry.as_u64() else {
+            return (Vec::new(), evidence(0, "invalid_native_boundary"));
+        };
+        if offset_ms == 0 || offset_ms >= duration_ms {
+            return (Vec::new(), evidence(0, "boundary_not_strictly_interior"));
+        }
+        if boundaries_ms
+            .last()
+            .is_some_and(|previous| offset_ms <= *previous)
+        {
+            return (
+                Vec::new(),
+                evidence(0, "selected_boundaries_not_increasing"),
+            );
+        }
+        boundaries_ms.push(offset_ms);
+    }
+    let accepted_count = boundaries_ms.len();
+    (boundaries_ms, evidence(accepted_count, "accepted"))
 }
 
 /// Whether a backend result came from the in-process native engine, whose
@@ -11144,13 +11210,25 @@ mod tests {
         ];
         let mut telemetry = SpeculativeLaneTelemetry::default();
         telemetry
-            .record_window(super::SpeculativeLane::Fast, &execution, windows[0], 200, 750)
+            .record_window(
+                super::SpeculativeLane::Fast,
+                &execution,
+                windows[0],
+                200,
+                750,
+            )
             .expect("fast diagnostics are provisional");
         assert!(telemetry.quality_dropped_windows.is_empty());
         assert_eq!(telemetry.quality_prompt_reset_retries, 0);
         for window in windows {
             telemetry
-                .record_window(super::SpeculativeLane::Quality, &execution, window, 200, 750)
+                .record_window(
+                    super::SpeculativeLane::Quality,
+                    &execution,
+                    window,
+                    200,
+                    750,
+                )
                 .expect("project quality diagnostics");
         }
         let mut raw = json!({"speculative": true, "windows_processed": 3});
@@ -11181,8 +11259,15 @@ mod tests {
         // window fails; completed quality gaps must remain observable.
         log.push("backend", "backend.error", "later window failed", json!({}));
         assert_eq!(
-            log.events.iter().map(|event| event.code.as_str()).collect::<Vec<_>>(),
-            ["transcript.partial", "backend.dropped_windows", "backend.error"]
+            log.events
+                .iter()
+                .map(|event| event.code.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "transcript.partial",
+                "backend.dropped_windows",
+                "backend.error"
+            ]
         );
         assert!(log.events.windows(2).all(|pair| pair[0].seq < pair[1].seq));
         assert_eq!(inter.warnings.len(), 1);
@@ -11191,8 +11276,7 @@ mod tests {
         assert_eq!(pcx.evidence()[0]["windows"], raw["dropped_windows"]);
         assert_eq!(log.events[1].payload["windows"], raw["dropped_windows"]);
         assert!(
-            (log.events[1].payload["total_dropped_sec"].as_f64().unwrap() - 2.5).abs()
-                < 1e-9,
+            (log.events[1].payload["total_dropped_sec"].as_f64().unwrap() - 2.5).abs() < 1e-9,
             "overlapping slices must not double-count missing audio"
         );
     }
@@ -14539,6 +14623,101 @@ mod tests {
         assert_eq!(evidence.source, "whisper_cpp.transcription");
         assert!(evidence.requested);
         assert_eq!(evidence.accepted_count, 2);
+        assert_eq!(evidence.validation, "accepted");
+    }
+
+    #[test]
+    fn native_tiny_diarize_hints_work_across_native_adapter_names() {
+        let raw_output = json!({
+            "in_process": true,
+            "implementation": "real-inference",
+            "tiny_diarize": {
+                "schema_version": "1",
+                "source": "native_whisper.token_solm",
+                "boundaries_ms": [1_000, 2_000],
+            },
+        });
+        // The boolean identifies the external whisper.cpp JSON format. A
+        // native batched/diarization adapter carries the same token evidence.
+        let (boundaries, evidence) =
+            tiny_diarize_boundary_hints(true, false, &raw_output, Some(3_000));
+        assert_eq!(boundaries, vec![1_000, 2_000]);
+        assert_eq!(
+            tiny_diarize_hint_evidence_payload(evidence),
+            json!({
+                "source": "native_whisper.token_solm",
+                "requested": true,
+                "accepted_count": 2,
+                "validation": "accepted",
+            }),
+        );
+        let (boundaries, evidence) =
+            tiny_diarize_boundary_hints(false, false, &raw_output, Some(3_000));
+        assert!(boundaries.is_empty());
+        assert_eq!(evidence.validation, "not_requested");
+    }
+
+    #[test]
+    fn native_tiny_diarize_hints_reject_the_entire_invalid_payload() {
+        let base = json!({
+            "in_process": true,
+            "implementation": "real-inference",
+            "tiny_diarize": {
+                "schema_version": "1",
+                "source": "native_whisper.token_solm",
+                "boundaries_ms": [1_000],
+            },
+        });
+        for boundaries in [
+            json!([1_000, 0]),
+            json!([1_000, 3_000]),
+            json!([1_000, 4_000]),
+            json!([1_000, 1_000]),
+            json!([1_000, 500]),
+            json!([1_000, 1.5]),
+            json!([1_000, -1]),
+            json!([1_000, "2000"]),
+            json!(null),
+        ] {
+            let mut raw_output = base.clone();
+            raw_output["tiny_diarize"]["boundaries_ms"] = boundaries;
+            let (accepted, evidence) =
+                tiny_diarize_boundary_hints(true, true, &raw_output, Some(3_000));
+            assert!(accepted.is_empty(), "must not retain even a valid prefix");
+            assert_eq!(evidence.accepted_count, 0);
+            assert_ne!(evidence.validation, "accepted");
+        }
+        for (field, value, validation) in [
+            ("in_process", json!(false), "invalid_native_provenance"),
+            (
+                "implementation",
+                json!("bridge"),
+                "invalid_native_provenance",
+            ),
+            ("tiny_diarize", json!(null), "missing_native_tiny_diarize"),
+        ] {
+            let mut raw_output = base.clone();
+            raw_output[field] = value;
+            let (accepted, evidence) =
+                tiny_diarize_boundary_hints(true, true, &raw_output, Some(3_000));
+            assert!(accepted.is_empty());
+            assert_eq!(evidence.validation, validation);
+        }
+        for field in ["schema_version", "source"] {
+            let mut raw_output = base.clone();
+            raw_output["tiny_diarize"][field] = json!("unrecognized");
+            let (accepted, evidence) =
+                tiny_diarize_boundary_hints(true, true, &raw_output, Some(3_000));
+            assert!(accepted.is_empty());
+            assert_eq!(evidence.validation, "invalid_native_tiny_diarize_schema");
+        }
+        let (accepted, evidence) = tiny_diarize_boundary_hints(true, true, &base, None);
+        assert!(accepted.is_empty());
+        assert_eq!(evidence.validation, "missing_normalized_duration");
+        let mut empty = base;
+        empty["tiny_diarize"]["boundaries_ms"] = json!([]);
+        let (accepted, evidence) = tiny_diarize_boundary_hints(true, false, &empty, Some(3_000));
+        assert!(accepted.is_empty());
         assert_eq!(evidence.validation, "accepted");
     }
 
