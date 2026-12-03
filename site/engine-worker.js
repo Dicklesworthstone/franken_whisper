@@ -27,11 +27,32 @@ function describeError(err) {
 
 self.onmessage = (e) => {
   if (!ready) pending.push(e);
-  else route(e).catch((err) => post("error", { message: describeError(err) }));
+  else enqueue(e);
 };
 
+let commandQueue = Promise.resolve();
+let activeOperationId = null;
+
 function post(type, data) {
-  self.postMessage({ type, ...(data ?? {}) });
+  const scope = activeOperationId == null ? {} : { operationId: activeOperationId };
+  self.postMessage({ type, ...(data ?? {}), ...scope });
+}
+
+function enqueue(e) {
+  // Loading crosses async OPFS/download boundaries. Serialize it with cache
+  // operations and transcription so a later command cannot change models or
+  // attach its ID to callbacks from an earlier command.
+  commandQueue = commandQueue.then(async () => {
+    const message = e.data ?? {};
+    activeOperationId = message.type === "transcribe" ? message.operationId : null;
+    try {
+      await route(e);
+    } catch (err) {
+      post("error", { message: describeError(err), command: message.type });
+    } finally {
+      activeOperationId = null;
+    }
+  });
 }
 
 let wasm = null;
@@ -155,6 +176,9 @@ async function route(e) {
       break;
     }
     case "transcribe": {
+      if (!Number.isSafeInteger(m.operationId) || m.operationId <= 0) {
+        throw new Error("transcription requires a positive operationId");
+      }
       if (!whisperReady || !sortformerReady) {
         throw new Error("models not loaded yet");
       }
@@ -288,7 +312,7 @@ async function armThreadPool() {
     ready = true;
     post("booted", { version: wasm.version(), lane });
     for (const queued of pending.splice(0)) {
-      route(queued).catch((err) => post("error", { message: describeError(err) }));
+      enqueue(queued);
     }
   } catch (err) {
     post("error", { message: `engine failed to boot: ${String(err?.message ?? err)}` });

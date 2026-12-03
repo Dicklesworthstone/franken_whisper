@@ -72,6 +72,38 @@ the pinned PyTorch CPU top-k parity contract.
 > | tiny.en, 124.5 s / 5 windows | transcribe only, no timestamps | **1.52× faster** |
 > | tiny.en, 300 s / 10 windows | transcribe only, no timestamps | **1.51× faster** |
 
+## Browser playground
+
+The browser application in [`site/`](site/) runs the WebAssembly transcription
+and speaker-attribution pipeline locally. Each run keeps the recording,
+language, audio clean-up setting, and speaker names selected when it starts.
+Selecting another file or editing those settings prepares the next run and
+does not rename or relabel the current result.
+
+**Stop** cancels a pending file read or stops processing once the engine has
+started. Text already received remains available as an **incomplete** Markdown
+or HTML download, with timestamps relative to the original recording. These
+exports contain only received transcript windows and omit speaker attribution;
+they do not claim the recording was fully processed. File-read and engine
+failures also preserve received text. If no new text arrived, an earlier result
+remains available.
+
+Stopping an active engine requires **Reload cached models** before another run.
+Verified files stay in browser storage and are rechecked on reload; only missing
+files need downloading. A stopped file read leaves already-loaded models ready
+to use. Late messages from an old worker or run cannot overwrite a newer result.
+
+The browser lifecycle regression suite runs the actual application and worker
+JavaScript with controlled DOM, worker, WASM, and loader boundaries:
+
+```bash
+node --experimental-vm-modules --test site/harness/app-lifecycle.test.mjs
+```
+
+It checks cancellation, partial exports, run ownership, recovery, and message
+ordering without downloading models or running inference. It does not replace
+real-browser rendering or model-runtime validation.
+
 ---
 
 ## The Problem

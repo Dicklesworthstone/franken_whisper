@@ -114,12 +114,12 @@
               <button id="clear-cache" class="btn danger" title="Remove the downloaded models from this browser's cache">Clear cache</button>
             </div>
             <div id="consent" class="consent" hidden>
-              <p id="consent-text">This downloads 1.3 GB of model weights (Whisper large-v3-turbo
-                q8_0 + Sortformer) into this browser's storage, once. They are fetched from
-                this site's own origin, verified against SHA-256 pins, and cached for next
-                time. Desktop recommended: the engine needs roughly 1.5 GB of tab memory.</p>
+              <p id="consent-text">The models use about 1.3 GB of browser storage (Whisper
+                large-v3-turbo q8_0 + Sortformer). Cached files are verified and reused;
+                missing files download from this site's own origin and are checked against
+                SHA-256 pins. Desktop recommended: the engine needs roughly 1.5 GB of tab memory.</p>
               <div class="row">
-                <button id="consent-yes" class="btn primary">Download</button>
+                <button id="consent-yes" class="btn primary">Load models</button>
                 <button id="consent-no" class="btn">Not now</button>
               </div>
             </div>
@@ -185,16 +185,21 @@
               mechanism as the CLI's <code>--prompt</code>, so names and titles come out
               spelled right. They also replace the anonymous <code>SPEAKER_00…03</code> labels,
               assigned in order of first appearance. The voices themselves are matched by
-              sound alone, so if the first person to talk is not the first name you listed,
-              swap the order and export again.</p>
+              sound alone, so check the speaking order before starting. Each run uses the
+              recording, language, clean-up setting, and names selected when you start it.
+              Changes made while it runs apply to your next transcription.</p>
           </div>
 
           <div class="pg-step">
             <p class="label">04 · Run</p>
             <div class="row">
               <button id="run" class="btn primary" disabled>Transcribe + diarize</button>
+              <button id="stop" class="btn danger" hidden disabled>Stop</button>
             </div>
             <p class="kv" id="stage-line" hidden></p>
+            <p class="micro">Stop keeps any text already received as an incomplete transcript
+              you can download. If processing had started, reload the verified models from
+              your browser cache before running again.</p>
           </div>
         </div>
 
@@ -221,6 +226,7 @@
               Running locally in this tab; leaving it in the background is fine.</p>
           </div>
           <div id="result-wrap" hidden>
+            <p id="result-notice" class="status warn" role="status" hidden></p>
             <div class="row">
               <div id="result-meta" class="kv"></div>
             </div>

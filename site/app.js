@@ -9,17 +9,23 @@ const DENOISER_STALL_MS = 180_000;
 
 const state = {
   worker: null,
+  workerGeneration: 0,
+  nextOperationId: 1,
   booted: false,
   modelsReady: false,
+  loadingModels: false,
   busy: false,
   file: null,
+  activeRun: null,
   result: null,
+  resultContext: null,
   wallMs: 0,
   nameMap: new Map(),
   lane: "serial",
   activeStage: "idle",
   lastWorkerMessageAt: 0,
   recoveryNotice: null,
+  recoveryKind: "err",
   // Live-run progress model (see the "run progress" section below).
   run: null,
   // Download-rate estimator (EMA of bytes/second).
@@ -73,7 +79,8 @@ const STAGE_LABELS = {
 
 function setStatus(text, kind = "") {
   const el = $("status");
-  el.textContent = text;
+  // Preserve the failure prefix consumed by the production click-path harness.
+  el.textContent = kind === "err" && !text.startsWith("error:") ? `error: ${text}` : text;
   el.className = `status ${kind}`;
 }
 
@@ -185,23 +192,38 @@ function appendListeningCue() {
 }
 
 function appendLiveSegments(segments) {
+  const active = state.activeRun;
+  if (!active || !Array.isArray(segments)) return;
   const live = $("live-transcript");
-  if (live.hidden) return;
   document.getElementById("live-cue")?.remove();
-  const offset = state.run?.offsetSec ?? 0;
+  const offset = active.offsetSec;
   for (const seg of segments) {
+    if (!seg || typeof seg.text !== "string") continue;
+    // The worker emits decoder windows before speaker attribution. Retain
+    // only that received text, in source time, so stopping never invents a
+    // complete transcript or a speaker assignment.
+    const received = {
+      start_sec: Number.isFinite(seg.start_sec) ? seg.start_sec + offset : null,
+      end_sec: Number.isFinite(seg.end_sec) ? seg.end_sec + offset : null,
+      text: seg.text,
+      speaker: null,
+    };
+    active.segments.push(received);
+    if (live.hidden) continue;
     const row = document.createElement("div");
     row.className = "seg";
     const t = document.createElement("span");
     t.className = "t";
-    t.textContent = `${fmtTime((seg.start_sec ?? 0) + offset)}–${fmtTime((seg.end_sec ?? 0) + offset)}`;
+    t.textContent = `${fmtTime(received.start_sec)}–${fmtTime(received.end_sec)}`;
     const txt = document.createElement("span");
     txt.textContent = seg.text;
     row.append(t, txt);
     live.appendChild(row);
   }
-  appendListeningCue();
-  live.scrollTop = live.scrollHeight;
+  if (!live.hidden) {
+    appendListeningCue();
+    live.scrollTop = live.scrollHeight;
+  }
 }
 
 const PHASE_LABELS = {
@@ -297,60 +319,164 @@ function finishRunCalibration() {
 // ---- worker wiring ---------------------------------------------------------
 
 function bootWorker() {
-  const worker = new Worker("./engine-worker.js?v=@SITEV@", { type: "module" });
+  const generation = ++state.workerGeneration;
+  let worker;
+  try {
+    worker = new Worker("./engine-worker.js?v=@SITEV@", { type: "module" });
+  } catch (error) {
+    state.worker = null;
+    state.booted = false;
+    state.modelsReady = false;
+    state.loadingModels = false;
+    state.recoveryNotice = `Could not start the engine: ${error.message ?? error}`;
+    state.recoveryKind = "err";
+    setLoadButton("Retry starting engine", false);
+    setStatus(state.recoveryNotice, "err");
+    maybeEnableRun();
+    return;
+  }
   state.worker = worker;
   state.lastWorkerMessageAt = performance.now();
   worker.onmessage = (e) => {
-    state.lastWorkerMessageAt = performance.now();
+    if (state.worker !== worker || state.workerGeneration !== generation) return;
     handle(e.data);
   };
   worker.onerror = (e) => {
-    state.busy = false;
-    state.modelsReady = false;
-    state.run = null;
-    state.activeStage = "idle";
-    $("run-panel").hidden = true;
-    $("stage-line").hidden = true;
-    setStatus(`worker error: ${e.message}`, "err");
-    maybeEnableRun();
+    if (state.worker !== worker || state.workerGeneration !== generation) return;
+    workerFailed(e.message || "The engine worker stopped unexpectedly.");
+  };
+  worker.onmessageerror = () => {
+    if (state.worker !== worker || state.workerGeneration !== generation) return;
+    workerFailed("The engine returned an unreadable message.");
   };
 }
 
-function stopUnresponsiveDenoiser() {
-  state.worker?.terminate();
+function setLoadButton(label, disabled) {
+  const button = $("load-models");
+  button.querySelector("span").textContent = label;
+  button.disabled = disabled;
+}
+
+function hideRunProgress() {
+  $("run-panel").hidden = true;
+  $("stage-line").hidden = true;
+  document.getElementById("live-cue")?.remove();
+}
+
+function resetWorker(notice, kind, restart = true) {
+  // Fence the old worker before termination: even a previously queued event
+  // or a delayed file read must not belong to the next run.
+  const retired = state.worker;
   state.worker = null;
+  state.workerGeneration += 1;
+  retired?.terminate();
   state.booted = false;
   state.modelsReady = false;
+  state.loadingModels = false;
+  state.activeStage = "idle";
+  state.recoveryNotice = notice;
+  state.recoveryKind = kind;
+  $("consent").hidden = true;
+  $("progress-wrap").hidden = true;
+  setLoadButton(restart ? "Reload cached models" : "Retry starting engine", restart);
+  setStatus(notice, kind);
+  maybeEnableRun();
+  if (restart) bootWorker();
+}
+
+function resultContext(active, complete, reason = "") {
+  return {
+    fileName: active.fileName,
+    names: [...active.names],
+    language: active.language ?? "auto",
+    denoise: active.denoise,
+    complete,
+    reason,
+  };
+}
+
+function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
+  const active = state.activeRun;
+  if (!active) return;
+  state.activeRun = null;
   state.busy = false;
   state.run = null;
   state.activeStage = "idle";
-  $("run-panel").hidden = true;
-  $("progress-wrap").hidden = true;
-  $("stage-line").hidden = true;
-  const button = $("load-models");
-  button.disabled = true;
-  button.querySelector("span").textContent = "Reload cached models";
-  state.recoveryNotice =
-    "The FastEnhancer denoiser stopped responding, so its worker was reset. " +
-    "Reload the cached models and retry with audio clean-up turned off.";
-  setStatus(`error: ${state.recoveryNotice}`, "err");
+  hideRunProgress();
+
+  if (active.segments.length > 0) {
+    state.result = {
+      audio_sec: active.audioSec == null ? null : active.audioSec + active.offsetSec,
+      skipped_leading_sec: active.offsetSec,
+      speaker_segments: active.segments,
+      turns: [],
+    };
+    state.resultContext = resultContext(active, false, reason);
+    state.wallMs = Math.max(0, performance.now() - active.startedAt);
+    state.nameMap = new Map();
+    renderResult();
+  } else if (state.result) {
+    // A failed new attempt must not erase a previous successful transcript.
+    renderResult();
+  } else {
+    $("result-placeholder").hidden = false;
+    $("result-wrap").hidden = true;
+  }
+
+  const retained = active.segments.length > 0
+    ? " Received transcript is available below as an incomplete download; speakers were not assigned."
+    : " No transcript was received from this attempt.";
+  const recovery = restartEngine ? " Reload the cached models to transcribe again." : "";
+  const notice = `${reason}${retained}${recovery}`;
+  if (restartEngine) resetWorker(notice, kind);
+  else setStatus(notice, kind);
   maybeEnableRun();
-  bootWorker();
+}
+
+function workerFailed(message) {
+  if (state.activeRun) {
+    interruptRun(`Processing failed: ${message}`, { restartEngine: true });
+  } else {
+    resetWorker(`Engine error: ${message}. Restart the engine and reload its cached models.`, "err", false);
+  }
+}
+
+function stopRun() {
+  const active = state.activeRun;
+  if (!active) return;
+  // Synchronous WASM cannot service a queued cancel message. Terminating its
+  // worker stops it immediately; verified model files remain in the cache.
+  interruptRun("Stopped by you.", { restartEngine: active.submitted, kind: "warn" });
+}
+
+function stopUnresponsiveDenoiser() {
+  interruptRun(
+    "The FastEnhancer denoiser stopped responding. Retry with audio clean-up turned off.",
+    { restartEngine: true },
+  );
 }
 
 function handle(m) {
+  if (!m || typeof m.type !== "string") return;
+  const runMessage = ["audio-meta", "partial-segments", "span", "result"].includes(m.type);
+  if (m.operationId != null || runMessage) {
+    const active = state.activeRun;
+    if (!active || !active.submitted || m.operationId !== active.operationId) return;
+  }
+  state.lastWorkerMessageAt = performance.now();
   switch (m.type) {
     case "booted": {
       state.booted = true;
       state.lane = m.lane ?? "serial";
       if (state.recoveryNotice) {
-        setStatus(`error: ${state.recoveryNotice}`, "err");
+        setStatus(state.recoveryNotice, state.recoveryKind);
       } else {
         setStatus(
           `engine booted (fw-wasm ${m.version}, ${state.lane} lane). Load the models to begin.`,
         );
       }
       $("load-models").disabled = false;
+      maybeEnableRun();
       break;
     }
     case "model-progress": {
@@ -418,9 +544,17 @@ function handle(m) {
       break;
     }
     case "audio-meta": {
+      if (!Number.isFinite(m.audio_sec) || m.audio_sec < 0) {
+        interruptRun("The engine returned an invalid audio duration.", { restartEngine: true });
+        break;
+      }
+      state.activeRun.audioSec = m.audio_sec;
+      state.activeRun.offsetSec = Number.isFinite(m.skipped_leading_sec)
+        ? Math.max(0, m.skipped_leading_sec)
+        : 0;
       state.activeStage = "whisper:decode";
       beginRun(m.audio_sec);
-      state.run.offsetSec = m.skipped_leading_sec ?? 0;
+      state.run.offsetSec = state.activeRun.offsetSec;
       state.run.denoised = m.denoised === true;
       const skipped =
         state.run.offsetSec > 0.5
@@ -460,6 +594,8 @@ function handle(m) {
     }
     case "ready": {
       state.modelsReady = true;
+      state.loadingModels = false;
+      state.recoveryNotice = null;
       state.lane = m.lane ?? "serial";
       $("progress-wrap").hidden = true;
       $("load-models").disabled = true;
@@ -473,22 +609,32 @@ function handle(m) {
       break;
     }
     case "result": {
+      const active = state.activeRun;
+      if (!m.result || !Number.isFinite(m.result.audio_sec) || m.result.audio_sec < 0 ||
+          !Array.isArray(m.result.speaker_segments) || !Array.isArray(m.result.turns) ||
+          m.result.speaker_segments.some((segment) => !segment || typeof segment.text !== "string")) {
+        interruptRun("The engine returned an invalid transcript result.", { restartEngine: true });
+        break;
+      }
       state.busy = false;
       state.result = m.result;
-      state.wallMs = m.wall_ms;
-      state.nameMap = buildSpeakerNameMap(m.result, parseSpeakerNames($("speaker-names").value));
+      state.resultContext = resultContext(active, true);
+      state.wallMs = Number.isFinite(m.wall_ms) ? Math.max(0, m.wall_ms) : performance.now() - active.startedAt;
+      state.nameMap = buildSpeakerNameMap(m.result, active.names);
       finishRunCalibration();
+      state.activeRun = null;
       state.run = null;
       state.activeStage = "idle";
-      $("run-panel").hidden = true;
+      hideRunProgress();
       $("progress-wrap").hidden = true;
-      $("stage-line").hidden = true;
       renderResult();
+      setStatus("Done.", "ok");
       maybeEnableRun();
       break;
     }
     case "cache-cleared": {
       state.modelsReady = false;
+      state.loadingModels = false;
       $("load-models").disabled = false;
       $("load-models").querySelector("span").textContent = "Load both models (1.3 GB)";
       setStatus("Cache cleared. Models will re-download on next load.");
@@ -496,12 +642,17 @@ function handle(m) {
       break;
     }
     case "error": {
-      state.busy = false;
-      state.run = null;
+      if (state.activeRun) {
+        interruptRun(`Processing failed: ${m.message}`, { restartEngine: true });
+        break;
+      }
+      if (!state.booted) {
+        resetWorker(String(m.message ?? "The engine could not boot."), "err", false);
+        break;
+      }
+      state.loadingModels = false;
       state.activeStage = "idle";
-      $("run-panel").hidden = true;
       $("progress-wrap").hidden = true;
-      $("stage-line").hidden = true;
       setStatus(`error: ${m.message}`, "err");
       // A failed model load must leave a way forward: re-enable the load
       // button as a retry (already-verified files are skipped, a partial
@@ -523,20 +674,29 @@ function handle(m) {
 
 function renderResult() {
   const r = state.result;
+  const context = state.resultContext;
+  if (!r || !context) return;
   const rt = r.audio_sec > 0 ? (state.wallMs / 1000 / r.audio_sec).toFixed(2) : "?";
   const speakers = new Set(r.speaker_segments.map((s) => s.speaker).filter((s) => s != null));
   $("result-placeholder").hidden = true;
   $("result-wrap").hidden = false;
   const named = state.nameMap.size > 0;
-  $("result-meta").textContent =
-    `${fmtTime(r.audio_sec)} of audio · ${(state.wallMs / 1000).toFixed(1)} s wall ` +
-    `(${rt}× realtime on this machine) · ${speakers.size} speaker(s) · ` +
-    `${r.turns.length} turns` +
-    (named ? " · names assigned by first appearance" : "") +
-    ((r.skipped_leading_sec ?? 0) > 0.5
-      ? ` · skipped ${fmtDur(r.skipped_leading_sec)} of leading silence`
-      : "") +
-    (r.dropped_windows > 0 ? ` · ⚠ ${r.dropped_windows} dropped window(s)` : "");
+  const notice = $("result-notice");
+  notice.hidden = context.complete;
+  notice.textContent = context.complete ? "" :
+    `Incomplete transcript. ${context.reason} Only received transcript windows are included; ` +
+    "the recording was not fully processed and speaker attribution is unavailable.";
+  $("result-meta").textContent = context.complete
+    ? `${context.fileName} · ${fmtTime(r.audio_sec)} of audio · ${(state.wallMs / 1000).toFixed(1)} s wall ` +
+      `(${rt}× realtime on this machine) · ${speakers.size} speaker(s) · ` +
+      `${r.turns.length} turns` +
+      (named ? " · names assigned by first appearance" : "") +
+      ((r.skipped_leading_sec ?? 0) > 0.5
+        ? ` · skipped ${fmtDur(r.skipped_leading_sec)} of leading silence`
+        : "") +
+      (r.dropped_windows > 0 ? ` · ⚠ ${r.dropped_windows} dropped window(s)` : "")
+    : `${context.fileName} · incomplete · ${r.speaker_segments.length} received segment(s) · ` +
+      `${(state.wallMs / 1000).toFixed(1)} s elapsed`;
 
   const box = $("output");
   box.textContent = "";
@@ -546,33 +706,45 @@ function renderResult() {
     const t = document.createElement("span");
     t.className = "t";
     t.textContent = `${fmtTime(seg.start_sec)}–${fmtTime(seg.end_sec)}`;
-    const spk = document.createElement("span");
-    spk.className = `spk ${speakerClass(seg.speaker)}`;
-    spk.textContent = displaySpeaker(seg.speaker, state.nameMap);
-    if (seg.speaker != null && state.nameMap.has(seg.speaker)) {
-      spk.title = `detected as ${seg.speaker}`;
+    row.appendChild(t);
+    if (context.complete) {
+      const spk = document.createElement("span");
+      spk.className = `spk ${speakerClass(seg.speaker)}`;
+      spk.textContent = displaySpeaker(seg.speaker, state.nameMap);
+      if (seg.speaker != null && state.nameMap.has(seg.speaker)) {
+        spk.title = `detected as ${seg.speaker}`;
+      }
+      row.appendChild(spk);
     }
     const txt = document.createElement("span");
     txt.textContent = seg.text;
-    row.append(t, spk, txt);
+    row.appendChild(txt);
     box.appendChild(row);
   }
   if (!r.speaker_segments.length) box.textContent = "(no speech detected)";
   $("download-md").hidden = false;
   $("download-html").hidden = false;
-  setStatus("Done.", "ok");
 }
 
 // ---- exports ---------------------------------------------------------------
 
 function exportMd() {
   const r = state.result;
+  const context = state.resultContext;
+  if (!r || !context) return;
   const lines = [
-    `# Transcript — ${state.file.name}`,
+    `# ${context.complete ? "Transcript" : "Incomplete transcript"} — ${context.fileName}`,
     "",
-    `- Engine: franken_whisper wasm (Whisper large-v3-turbo + Sortformer diarization)`,
-    `- Audio: ${r.audio_sec.toFixed(1)} s · transcribed + diarized in ${(state.wallMs / 1000).toFixed(1)} s in this browser`,
-    state.nameMap.size > 0
+    context.complete
+      ? "- Status: complete"
+      : `- **Status: incomplete.** ${context.reason}`,
+    context.complete
+      ? "- Engine: franken_whisper wasm (Whisper large-v3-turbo + Sortformer diarization)"
+      : "- Engine: franken_whisper wasm (received Whisper large-v3-turbo transcript windows)",
+    context.complete
+      ? `- Audio: ${r.audio_sec.toFixed(1)} s · transcribed + diarized in ${(state.wallMs / 1000).toFixed(1)} s in this browser`
+      : `- Stopped after ${(state.wallMs / 1000).toFixed(1)} s; only received text is included. The recording was not fully processed and speaker attribution is unavailable.`,
+    context.complete && state.nameMap.size > 0
       ? `- Speaker names were assigned to detected voices in order of first appearance (${[...state.nameMap.entries()].map(([k, v]) => `${k} = ${v}`).join(", ")})`
       : null,
     r.dropped_windows > 0
@@ -581,47 +753,58 @@ function exportMd() {
     "",
   ].filter((l) => l !== null);
   for (const seg of r.speaker_segments) {
+    const attribution = context.complete ? ` ${displaySpeaker(seg.speaker, state.nameMap)}` : "";
     lines.push(
-      `**[${fmtTime(seg.start_sec)}–${fmtTime(seg.end_sec)}] ${displaySpeaker(seg.speaker, state.nameMap)}:** ${seg.text.trim()}`,
+      `**[${fmtTime(seg.start_sec)}–${fmtTime(seg.end_sec)}]${attribution}:** ${seg.text.trim()}`,
     );
     lines.push("");
   }
-  download(`${state.file.name}.transcript.md`, lines.join("\n"), "text/markdown");
+  download(`${context.fileName}${context.complete ? "" : ".incomplete"}.transcript.md`, lines.join("\n"), "text/markdown");
 }
 
 function esc(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 const SPK_COLORS = ["#34d399", "#fbbf24", "#93c5fd", "#f9a8d4"];
 
 function exportHtml() {
   const r = state.result;
+  const context = state.resultContext;
+  if (!r || !context) return;
+  const title = `${context.complete ? "Transcript" : "Incomplete transcript"} — ${context.fileName}`;
   const rows = r.speaker_segments
     .map((seg) => {
       const m = /^SPEAKER_(\d+)$/.exec(seg.speaker ?? "");
       const color = m ? SPK_COLORS[Number(m[1]) % 4] : "#94a3b8";
-      return `      <div class="seg"><span class="t">${fmtTime(seg.start_sec)}–${fmtTime(seg.end_sec)}</span> <span class="spk" style="color:${color};border-color:${color}66">${esc(displaySpeaker(seg.speaker, state.nameMap))}</span> ${esc(seg.text.trim())}</div>`;
+      const attribution = context.complete
+        ? ` <span class="spk" style="color:${color};border-color:${color}66">${esc(displaySpeaker(seg.speaker, state.nameMap))}</span>`
+        : "";
+      return `      <div class="seg"><span class="t">${fmtTime(seg.start_sec)}–${fmtTime(seg.end_sec)}</span>${attribution} ${esc(seg.text.trim())}</div>`;
     })
     .join("\n");
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Transcript — ${esc(state.file.name)}</title>
+<title>${esc(title)}</title>
 <style>
   body{margin:0;background:#060b09;color:#d6e5dd;font:16px/1.75 ui-sans-serif,system-ui,sans-serif;padding:3rem 1.5rem}
   main{max-width:46rem;margin:0 auto}
   h1{font-size:1.3rem;color:#a7f3d0}
   .meta{color:#7d8f86;font-size:.85rem;margin-bottom:2rem}
+  .notice{color:#fbbf24;border-left:2px solid;padding-left:.8rem}
   .seg{margin:.6rem 0}
   .t{color:#5f7a6e;font-family:ui-monospace,monospace;font-size:.75rem;margin-right:.5rem}
   .spk{font-family:ui-monospace,monospace;font-size:.72rem;font-weight:800;border:1px solid;border-radius:999px;padding:.08rem .5rem;margin-right:.5rem}
 </style></head><body><main>
-  <h1>Transcript — ${esc(state.file.name)}</h1>
-  <div class="meta">franken_whisper wasm (large-v3-turbo + Sortformer) · ${r.audio_sec.toFixed(1)} s of audio · processed in ${(state.wallMs / 1000).toFixed(1)} s in the browser</div>
+  <h1>${esc(title)}</h1>
+  <div class="meta">${context.complete
+    ? `franken_whisper wasm (large-v3-turbo + Sortformer) · ${r.audio_sec.toFixed(1)} s of audio · processed in ${(state.wallMs / 1000).toFixed(1)} s in the browser`
+    : `franken_whisper wasm · received transcript windows · ${(state.wallMs / 1000).toFixed(1)} s elapsed`}</div>
+${context.complete ? "" : `  <p class="notice"><strong>Incomplete transcript.</strong> ${esc(context.reason)} Only received text is included. The recording was not fully processed and speaker attribution is unavailable.</p>`}
 ${rows}
 </main></body></html>
 `;
-  download(`${state.file.name}.transcript.html`, html, "text/html");
+  download(`${context.fileName}${context.complete ? "" : ".incomplete"}.transcript.html`, html, "text/html");
 }
 
 function download(name, text, mime) {
@@ -636,7 +819,10 @@ function download(name, text, mime) {
 // ---- input wiring ----------------------------------------------------------
 
 function maybeEnableRun() {
-  $("run").disabled = !(state.modelsReady && state.file && !state.busy);
+  $("run").disabled = !(state.modelsReady && state.file && !state.busy && !state.loadingModels);
+  $("stop").hidden = !state.busy;
+  $("stop").disabled = !state.busy;
+  $("clear-cache").disabled = !state.booted || state.busy || state.loadingModels;
 }
 
 function acceptFile(file) {
@@ -646,26 +832,112 @@ function acceptFile(file) {
   maybeEnableRun();
 }
 
+async function startRun() {
+  if (!state.file || state.busy || state.loadingModels || !state.modelsReady || !state.worker) return;
+  const file = state.file;
+  const worker = state.worker;
+  const names = parseSpeakerNames($("speaker-names").value);
+  const active = {
+    operationId: state.nextOperationId++,
+    workerGeneration: state.workerGeneration,
+    fileName: file.name,
+    names,
+    prompt: names.length ? `Speakers: ${names.join(", ")}.` : undefined,
+    language: $("language").value === "auto" ? undefined : $("language").value,
+    denoise: $("denoise").checked,
+    startedAt: performance.now(),
+    submitted: false,
+    audioSec: null,
+    offsetSec: 0,
+    segments: [],
+  };
+  state.activeRun = active;
+  state.busy = true;
+  state.run = null;
+  state.activeStage = "audio:read";
+  state.lastWorkerMessageAt = performance.now();
+  state.recoveryNotice = null;
+  $("load-models").disabled = true;
+  $("download-md").hidden = true;
+  $("download-html").hidden = true;
+  $("result-wrap").hidden = true;
+  $("result-placeholder").hidden = false;
+  hideRunProgress();
+  $("stage-line").hidden = false;
+  $("stage-line").textContent = `Reading ${active.fileName}…`;
+  setStatus(`Reading ${active.fileName}…`);
+  maybeEnableRun();
+  try {
+    const buf = await file.arrayBuffer();
+    if (state.activeRun !== active || state.worker !== worker ||
+        state.workerGeneration !== active.workerGeneration) return;
+    const ext = (active.fileName.split(".").pop() || "").toLowerCase();
+    active.submitted = true;
+    state.activeStage = "audio:decode";
+    setStatus(`Processing ${active.fileName}…`);
+    try {
+      worker.postMessage({
+        type: "transcribe",
+        operationId: active.operationId,
+        audio: buf,
+        ext,
+        prompt: active.prompt,
+        language: active.language,
+        denoise: active.denoise,
+      }, [buf]);
+    } catch (error) {
+      active.submitted = false;
+      throw error;
+    }
+  } catch (error) {
+    // A stopped file read may settle after a different run has already
+    // started. Its failure belongs only to the retired attempt.
+    if (state.activeRun !== active) return;
+    interruptRun(`Could not read or send ${active.fileName}: ${error.message ?? error}`);
+  }
+}
+
 function init() {
   $("license").textContent =
     `${MODELS.whisper.label}: ${MODELS.whisper.license} · ${MODELS.sortformer.label}: ${MODELS.sortformer.license}`;
 
   $("load-models").addEventListener("click", () => {
+    if (state.busy || state.loadingModels) return;
+    if (!state.booted || !state.worker) {
+      resetWorker("Reload the cached models once the engine is ready.", "warn");
+      return;
+    }
     $("consent").hidden = false;
     $("load-models").disabled = true;
   });
   $("consent-yes").addEventListener("click", () => {
+    if (state.busy || state.loadingModels || !state.booted || !state.worker) return;
     $("consent").hidden = true;
     state.recoveryNotice = null;
-    setStatus("downloading models (verified and resumable; a reload picks up where it left off)…");
-    state.worker.postMessage({ type: "load-models" });
+    state.loadingModels = true;
+    setLoadButton("Loading models…", true);
+    setStatus("loading models (verified cache first; missing downloads resume where they left off)…");
+    maybeEnableRun();
+    try {
+      state.worker.postMessage({ type: "load-models" });
+    } catch (error) {
+      workerFailed(error.message ?? String(error));
+    }
   });
   $("consent-no").addEventListener("click", () => {
     $("consent").hidden = true;
-    $("load-models").disabled = false;
+    $("load-models").disabled = !state.booted || state.modelsReady || state.busy || state.loadingModels;
   });
   $("clear-cache").addEventListener("click", () => {
-    state.worker.postMessage({ type: "clear-cache" });
+    if (state.busy || state.loadingModels || !state.booted || !state.worker) return;
+    state.loadingModels = true;
+    $("load-models").disabled = true;
+    maybeEnableRun();
+    try {
+      state.worker.postMessage({ type: "clear-cache" });
+    } catch (error) {
+      workerFailed(error.message ?? String(error));
+    }
   });
 
   const drop = $("drop");
@@ -698,32 +970,13 @@ function init() {
     }
   });
 
-  $("run").addEventListener("click", async () => {
-    if (!state.file || state.busy) return;
-    state.busy = true;
-    state.activeStage = "audio:decode";
-    state.lastWorkerMessageAt = performance.now();
-    maybeEnableRun();
-    $("download-md").hidden = true;
-    $("download-html").hidden = true;
-    setStatus("running…");
-    const ext = (state.file.name.split(".").pop() || "").toLowerCase();
-    // The names field feeds Whisper's decoding prompt (the CLI's --prompt)
-    // so names and titles come out spelled right; the same list later maps
-    // onto detected speakers in order of first appearance.
-    const names = parseSpeakerNames($("speaker-names").value);
-    const prompt = names.length ? `Speakers: ${names.join(", ")}.` : undefined;
-    const language = $("language").value === "auto" ? undefined : $("language").value;
-    const denoise = $("denoise").checked;
-    const buf = await state.file.arrayBuffer();
-    state.worker.postMessage({ type: "transcribe", audio: buf, ext, prompt, language, denoise }, [
-      buf,
-    ]);
-  });
+  $("run").addEventListener("click", startRun);
+  $("stop").addEventListener("click", stopRun);
 
   $("download-md").addEventListener("click", exportMd);
   $("download-html").addEventListener("click", exportHtml);
 
+  maybeEnableRun();
   bootWorker();
 }
 
