@@ -65,6 +65,18 @@ pub(crate) struct NativeAudioAnalysis {
 }
 
 impl NativeAudioAnalysis {
+    /// Whether every decoded PCM16 sample is exactly zero (including empty
+    /// audio). A nonzero integer sample always contributes positive energy to
+    /// its frame, so this test does not impose a gain or duration threshold.
+    ///
+    /// An empty `active_regions` list is only an energy-VAD estimate: quiet
+    /// speech can fall below its floor, and brief speech can fail its minimum
+    /// region length. Backends may skip ASR only for digital silence; the
+    /// caller's explicit VAD and the model's no-speech policy decide the rest.
+    pub(crate) fn is_digital_silence(&self) -> bool {
+        self.max_rms == 0.0
+    }
+
     pub(crate) fn as_json(&self) -> Value {
         json!({
             "sample_rate_hz": self.sample_rate_hz,
@@ -849,6 +861,50 @@ mod tests {
         let analysis = analyze_wav(&wav, None).expect("analysis should succeed");
         assert!(analysis.active_regions.is_empty());
         assert_eq!(analysis.duration_ms, 1_000);
+    }
+
+    #[test]
+    fn native_silence_admission_preserves_quiet_and_brief_nonzero_pcm() {
+        let directory = tempdir().expect("temporary directory");
+        let wav = directory.path().join("silence-admission.wav");
+        let quiet = (0..16_000)
+            .map(|index| if index % 2 == 0 { 1_i16 } else { -1_i16 })
+            .collect::<Vec<_>>();
+        let mut brief = vec![0_i16; 16_000];
+        // Ten milliseconds of full-scale bipolar audio occupies only one
+        // 20 ms activity frame, below the two-frame minimum region length.
+        for (index, sample) in brief[8_000..8_160].iter_mut().enumerate() {
+            *sample = if index % 2 == 0 { i16::MAX } else { i16::MIN };
+        }
+        let mut final_sample = vec![0_i16; 16_001];
+        final_sample[16_000] = -1;
+
+        for samples in [quiet, brief, final_sample] {
+            write_pcm16_mono_wav(&wav, 16_000, &samples);
+            let analysis = analyze_wav(&wav, None).expect("valid PCM analysis");
+            assert!(
+                analysis.active_regions.is_empty(),
+                "the fixture must exercise the previous false-silence decision"
+            );
+            assert!(analysis.max_rms > 0.0);
+            assert!(
+                !analysis.is_digital_silence(),
+                "nonzero PCM must reach the ASR model despite energy-VAD filtering"
+            );
+        }
+    }
+
+    #[test]
+    fn native_silence_admission_accepts_empty_and_exact_zero_pcm() {
+        let directory = tempdir().expect("temporary directory");
+        let wav = directory.path().join("digital-silence.wav");
+        for samples in [Vec::new(), vec![0_i16], vec![0_i16; 16_001]] {
+            write_pcm16_mono_wav(&wav, 16_000, &samples);
+            let analysis = analyze_wav(&wav, None).expect("valid PCM analysis");
+            assert!(analysis.is_digital_silence());
+            assert_eq!(analysis.max_rms, 0.0);
+            assert!(analysis.active_regions.is_empty());
+        }
     }
 
     #[test]

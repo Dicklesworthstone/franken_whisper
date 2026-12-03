@@ -23,8 +23,8 @@
 //! ## Silence pre-gate
 //!
 //! Before loading the model (a multi-GB cost for large models), [`run`] runs
-//! the cheap energy analyzer ([`analyze_wav_with_token`]). If the clip is pure silence
-//! (zero active regions) it returns an empty-but-valid result tagged
+//! the cheap energy analyzer ([`analyze_wav_with_token`]). If every decoded PCM
+//! sample is exactly zero, it returns an empty-but-valid result tagged
 //! `"silence": true` **without loading any weights**. Otherwise the energy
 //! analysis is ignored for segmentation: the real engine, not waveform energy,
 //! decides segment boundaries.
@@ -770,14 +770,15 @@ fn run_in_compute_pool(
     let audio_window = requested_audio_window(request);
 
     // Silence pre-gate: the energy analyzer is cheap; loading a (potentially
-    // multi-GB) model is not. Pure-silence clips skip the load entirely.
+    // multi-GB) model is not. Only exactly zero PCM skips the load; an empty
+    // energy-VAD region list can also describe quiet or brief speech.
     // A windowed request skips the whole-file pre-gate: the analyzer scans
     // the full clip, so its verdict would not describe the requested slice.
     if audio_window.is_none() {
         let analysis =
             analyze_wav_with_token(normalized_wav, request.backend_params.duration_ms, token)?;
         if let Some(analysis) = analysis.as_ref()
-            && analysis.active_regions.is_empty()
+            && analysis.is_digital_silence()
         {
             return Ok(silence_result(request, &spec, analysis.duration_ms));
         }
@@ -1572,9 +1573,9 @@ pub(crate) fn encoder_provenance_fields(
     fields
 }
 
-/// Build the empty-but-valid result for a pure-silence clip, taken **without
-/// loading the model** (the energy pre-gate already proved there is nothing to
-/// transcribe — saves a potentially multi-GB model load).
+/// Build the empty-but-valid result for digital silence or an empty selected
+/// window. The pre-gate admits only exactly zero PCM, saving a potentially
+/// multi-GB model load without classifying quiet or brief audio as silence.
 fn silence_result(
     request: &TranscribeRequest,
     spec: &str,
@@ -2270,6 +2271,110 @@ mod tests {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         std::fs::write(path, bytes).expect("write wav");
+    }
+
+    #[test]
+    fn native_silence_admission_is_conservative_at_every_engine_entry() {
+        let engines: [&dyn crate::backend::StreamingEngine; 3] = [
+            &crate::backend::WhisperCppNativeEngine,
+            &crate::backend::InsanelyFastNativeEngine,
+            &crate::backend::WhisperDiarizationNativeEngine,
+        ];
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let wav = directory.path().join("admission.wav");
+        let mut request = native_request();
+        // An explicit absent path makes reaching model resolution observable
+        // without needing weights, inference, or process-global env mutation.
+        request.model = Some(
+            directory
+                .path()
+                .join("missing-model.bin")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        request.backend_params.threads = Some(1);
+        request.backend_params.no_gpu = true;
+        request.backend_params.no_fallback = true;
+        request.backend_params.decoding = Some(crate::model::DecodingParams {
+            no_speech_threshold: Some(1.0),
+            ..crate::model::DecodingParams::default()
+        });
+        let quiet = (0..1_600)
+            .map(|index| if index % 2 == 0 { 1_i16 } else { -1_i16 })
+            .collect::<Vec<_>>();
+        let brief = (0..160)
+            .map(|index| {
+                if index % 2 == 0 {
+                    8_000_i16
+                } else {
+                    -8_000_i16
+                }
+            })
+            .collect::<Vec<_>>();
+        for (name, samples, digital_silence) in [
+            ("quiet", quiet, false),
+            ("brief", brief, false),
+            ("exact-zero", vec![0_i16; 1_600], true),
+            ("empty", Vec::new(), true),
+        ] {
+            write_pcm16_mono_wav(&wav, 16_000, &samples);
+            for engine in engines {
+                request.backend = engine.kind();
+                let mut outcomes = vec![
+                    (
+                        "batch",
+                        engine.run(
+                            &request,
+                            &wav,
+                            directory.path(),
+                            Duration::from_secs(60),
+                            None,
+                        ),
+                    ),
+                    (
+                        "streaming",
+                        engine.run_streaming(
+                            &request,
+                            &wav,
+                            directory.path(),
+                            Duration::from_secs(60),
+                            None,
+                            Box::new(|_| panic!("no model can publish a transcript")),
+                        ),
+                    ),
+                ];
+                if engine.kind() == BackendKind::WhisperDiarization {
+                    outcomes.push((
+                        "progress",
+                        super::super::whisper_diarization_native::run_with_progress(
+                            &request,
+                            &wav,
+                            directory.path(),
+                            Duration::from_secs(60),
+                            None,
+                            &|_| panic!("no model can publish an ASR preview"),
+                        ),
+                    ));
+                }
+                for (entry, outcome) in outcomes {
+                    if digital_silence {
+                        let result = outcome.unwrap_or_else(|error| {
+                            panic!("{} {entry} {name}: {error}", engine.name())
+                        });
+                        assert!(result.transcript.is_empty());
+                        assert!(result.segments.is_empty());
+                        assert_eq!(result.raw_output["silence"], true);
+                        assert_eq!(result.raw_output["model_loaded"], false);
+                    } else {
+                        assert!(
+                            matches!(outcome, Err(FwError::BackendUnavailable(_))),
+                            "{} {entry} {name} must reach model resolution, got {outcome:?}",
+                            engine.name()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // ── Engine-trait shape ────────────────────────────────────────────────

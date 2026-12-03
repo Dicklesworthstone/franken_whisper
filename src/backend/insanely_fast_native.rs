@@ -602,12 +602,13 @@ fn run_in_compute_pool(
     let audio_window = super::requested_audio_window(request);
 
     // Silence pre-gate: cheap energy analysis avoids a multi-GB model load on a
-    // pure-silence clip (shared policy with whisper.cpp native). The analyzer
-    // scans the whole clip, so a windowed request skips it.
+    // digital-silence clip (shared policy with whisper.cpp native). Quiet or
+    // brief nonzero audio still reaches ASR. The analyzer scans the whole clip,
+    // so a windowed request skips it.
     if audio_window.is_none() {
         let analysis = analyze_wav_with_token(normalized_wav, None, token)?;
         if let Some(analysis) = analysis.as_ref()
-            && analysis.active_regions.is_empty()
+            && analysis.is_digital_silence()
         {
             return Ok(silence_result(request, &spec, analysis.duration_ms));
         }

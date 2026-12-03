@@ -306,15 +306,16 @@ fn run_in_compute_pool(
     let audio_window = super::requested_audio_window(request);
 
     // Silence pre-gate: cheap energy analysis avoids a multi-GB model load on a
-    // pure-silence clip (shared policy with the sibling native engines). The
-    // analyzer scans the whole clip, so a windowed request skips it.
+    // digital-silence clip (shared policy with the sibling native engines).
+    // Quiet or brief nonzero audio still reaches ASR. The analyzer scans the
+    // whole clip, so a windowed request skips it.
     let analysis = if audio_window.is_none() {
         analyze_wav_with_token(normalized_wav, None, token)?
     } else {
         None
     };
     if let Some(analysis) = analysis.as_ref()
-        && analysis.active_regions.is_empty()
+        && analysis.is_digital_silence()
     {
         return Ok(silence_result(request, &spec, analysis.duration_ms));
     }
