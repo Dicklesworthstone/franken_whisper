@@ -9126,7 +9126,12 @@ mod tests {
                     .load_run_details(&runs[0].run_id)
                     .expect("load saved failure evidence")
                     .expect("saved result");
-                assert!(saved.events.iter().any(|event| event.code == "export.error"));
+                assert!(
+                    saved
+                        .events
+                        .iter()
+                        .any(|event| event.code == "export.error")
+                );
                 assert!(
                     saved
                         .warnings

@@ -388,10 +388,40 @@ memory usage.
 | VAD | `StreamingVad`, `src/listen.rs` | causal: running noise-floor energy pre-gate (`--vad-gate-db`, default 9 dB above floor) + state machine (`--vad-min-speech-ms` 250, `--vad-endpoint-ms` 600). A neural second tier seam exists (`VoiceClassifier`); the evaluated earshot classifier was REJECTED (passes loud harmonic music at every usable threshold — see ignored `earshot_eval_*` tests). 20 ms frames = 320 samples @16 kHz = one encoder frame; single authority for the grid shared by AlignAtt and mel framing. `--no-vad` disables gating entirely (one continuous utterance split only by `--max-utterance-sec`) |
 | Step decode | native engine, greedy | every `--step-ms` (default 300): decode the un-committed slice with timestamps ON, transcript cache bypassed (rolling audio can never hit), language pinned to the fast lane's choice, previous confirmed utterance as prompt, `suppress_nst` ON (bracket-noise markers like `[MUSIC]` are chatter on live caption streams), `record_token_attn` ON for AlignAtt |
 | Policy | `EmissionPolicy` trait | §2.1; quality gate holds all commits on steps with `no_speech_prob > 0.6` or `mean logprob < −1.0` (counted as `policy_holdbacks`) after alignatt hallucinated confident text on a music-only fixture |
-| Endpoint | utterance lifecycle (`bd-rt-endpoint-i3k2`) | every `speech_started` matched by exactly one `utterance_end` (same id, ids from 1, never nested); empty-text closes are normal (breath/cough); reaching `--max-utterance-sec` (90 seconds of source audio) emits `timeout`, and a close triggered by the rolling buffer limit emits `max_len`. Ctrl+C closes open utterances with reason `session_end` and maps to exit code 130 |
+| Endpoint | utterance lifecycle (`bd-rt-endpoint-i3k2`) | every `speech_started` matched by exactly one `utterance_end` (same id, ids from 1, never nested); empty-text closes are normal (breath/cough); reaching `--max-utterance-sec` (90 seconds of source audio) emits `timeout`, and a close triggered by the rolling buffer limit emits `max_len`. Missing capture audio closes the current utterance with `capture_gap`. Ctrl+C closes open utterances with reason `session_end` and maps to exit code 130 |
 | Confirm | `ConfirmLane`, `src/listen.rs` | §2.5 |
 | Speakers (opt-in) | `ListenDiarizationLane`, `src/listen_diarization.rs` + `SortformerStreamingSession`, `src/sortformer_inference.rs` | §2.7; continuous session PCM independent of VAD/utterance boundaries, bounded asynchronous inference, finalized coverage with overlap |
 | Persist | `ListenPersistSink`, `src/listen.rs` + `src/storage.rs` | §2.6 |
+
+### Capture continuity
+
+Capture loss has an ordered position on the source clock. The ring delivers
+accepted audio before a loss, then its missing native-frame interval, then any
+accepted audio after it. A cumulative overrun counter can rise while older
+audio is still queued; that counter alone does not move the decoder clock.
+
+The `capture_overrun` warning distinguishes two phases. A bounded `detected`
+notice reports `cumulative_frames_dropped` and the native sample rate while
+the driver waits for the boundary. A `boundary` warning records the exact
+`start_frame`/`end_frame`, `dropped_frames`, native rate, absolute 16 kHz
+`start_sample`/`end_sample`, and `t0_sec`/`t1_sec`. The interval is half-open.
+Sample boundaries use the ceiling of the absolute native-frame conversion,
+including at fractional rates such as 44.1 kHz.
+
+At that boundary, the driver finalizes the open utterance over retained audio,
+emits `utterance_end` with reason `capture_gap`, and clears the rolling audio,
+VAD partial frame/onset, emission policy, and carried decoder context. Quality
+jobs for earlier utterances can finish, but prompt context does not cross the
+new continuity epoch. Later speech opens a new utterance at its original source
+time. The resampler discards its old history without flushing a padded tail
+across the loss, then resumes on the same absolute output-sample grid.
+
+Missing audio is never replaced with synthetic PCM. `session_stats.audio_sec`
+counts received output audio, while transcript timestamps include missing time.
+The streamed PCM hash likewise covers received samples only; persisted boundary
+warnings identify the missing intervals. A gap followed immediately by EOF
+does not manufacture another utterance or resampler output. The speaker lane
+retains its existing conservative policy of disabling itself after capture loss.
 
 Fast-lane model resolution (`bd-rt-model-provision-ffki`): explicit
 `--language en` ⇒ pinned `tiny.en` package; unset/non-en ⇒ multilingual `tiny`
@@ -482,7 +512,7 @@ never stderr prose. Taxonomy:
 | Warning | Cause | Consumer action |
 |---------|-------|-----------------|
 | `silent_input` | first seconds pure digital zeros — macOS TCC denial signature (denial delivers zeros, not errors) | remediation text names System Settings → Privacy & Security → Microphone; pre-authorize before headless/SSH use, or pipe `--source stdin-pcm` |
-| `capture_overrun` | consumer slower than capture; ring dropped frames | raise `--capture-buffer-sec`; check downstream backpressure; consider `--no-partials` |
+| `capture_overrun` | consumer slower than capture; ring dropped frames | `detail.phase` distinguishes early detection from an ordered loss boundary; retain the exact missing interval and treat `capture_gap` as an utterance/context boundary; raise `--capture-buffer-sec` or reduce downstream backpressure |
 | `fallback_capture_backend` | cpal could not open device; ffmpeg took over | expect higher latency; fix host audio for cpal if possible |
 | `fast_model_fallback` | tiny package missing; turbo loaded instead | `fw pull tiny` / `fw pull tiny-en`; confirm lane disabled itself |
 | `quality_model_unavailable` | turbo package missing for confirm lane | `fw pull whisper` (or accept fast-lane-only output) |

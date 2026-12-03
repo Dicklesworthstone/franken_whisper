@@ -629,6 +629,7 @@
       "additionalProperties": true
     },
     "utterance_end": {
+      "description": "Closes one utterance. A capture_gap reason means missing source audio ended continuity; later speech opens a new utterance on the original source timeline.",
       "type": "object",
       "required": [
         "event",

@@ -1201,6 +1201,9 @@ pub enum UtteranceEndReason {
     MaxLen,
     /// Source EOF / Ctrl-C / `--max-seconds` while speech was open.
     SessionEnd,
+    /// Missing captured audio interrupts the current utterance. Later audio
+    /// starts a new utterance with no decoder context carried across the gap.
+    CaptureGap,
 }
 
 impl UtteranceEndReason {
@@ -1211,6 +1214,7 @@ impl UtteranceEndReason {
             Self::Timeout => "timeout",
             Self::MaxLen => "max_len",
             Self::SessionEnd => "session_end",
+            Self::CaptureGap => "capture_gap",
         }
     }
 }
@@ -3240,7 +3244,7 @@ pub fn robot_schema_value() -> serde_json::Value {
             },
             "utterance_end": {
                 "required": UTTERANCE_END_REQUIRED_FIELDS,
-                "reasons": ["endpoint", "timeout", "max_len", "session_end"],
+                "reasons": ["endpoint", "timeout", "max_len", "session_end", "capture_gap"],
                 "text_cap_bytes": UTTERANCE_END_TEXT_CAP_BYTES,
                 "example": utterance_end_value("run-123", 6, "2026-02-22T00:00:03Z", 1, UtteranceEndReason::Endpoint, 1.24, 2.80, "hello world again", 2),
             },
@@ -9249,6 +9253,7 @@ mod tests {
         assert_eq!(UtteranceEndReason::Timeout.as_str(), "timeout");
         assert_eq!(UtteranceEndReason::MaxLen.as_str(), "max_len");
         assert_eq!(UtteranceEndReason::SessionEnd.as_str(), "session_end");
+        assert_eq!(UtteranceEndReason::CaptureGap.as_str(), "capture_gap");
     }
 
     #[test]

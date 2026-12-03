@@ -713,8 +713,7 @@ impl RunStore {
                 serde_json::from_str(&result_json).map_err(|error| {
                     FwError::Storage(format!("invalid result_json for run {run_id}: {error}"))
                 })?;
-            let backend =
-                validate_stored_backend_coherence(run_id, &backend_text, result.backend)?;
+            let backend = validate_stored_backend_coherence(run_id, &backend_text, result.backend)?;
             result.acceleration = parse_optional_acceleration_json(run_id, &acceleration_json)?
                 .or(result.acceleration);
 

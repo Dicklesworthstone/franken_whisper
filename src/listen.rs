@@ -93,9 +93,13 @@ pub struct SessionBuffer {
     cfg: SessionBufferConfig,
     /// Buffered samples (16 kHz mono f32).
     samples: Vec<f32>,
-    /// Samples dropped from the front since session start. Buffer index i
-    /// corresponds to absolute session sample `trimmed + i`.
+    /// Absolute sample origin, including trimmed audio and skipped capture
+    /// gaps. Buffer index i corresponds to session sample `trimmed + i`.
     trimmed: u64,
+    /// Actual samples received after resampling, excluding capture gaps.
+    received_samples: u64,
+    /// Prompt continuity changes only at an admitted capture discontinuity.
+    context_epoch: u64,
     /// Absolute session sample up to which text is committed.
     committed_through: u64,
     /// Committed text of the CURRENT utterance (grows by deltas).
@@ -137,6 +141,8 @@ impl SessionBuffer {
             // performs no allocations on the audio path.
             samples: Vec::with_capacity(cap_samples + SAMPLE_RATE),
             trimmed: 0,
+            received_samples: 0,
+            context_epoch: 0,
             committed_through: 0,
             current_utterance_text: String::new(),
             prev_utterance_tail: None,
@@ -150,7 +156,28 @@ impl SessionBuffer {
     /// Append capture audio (post-resample, 16 kHz mono).
     pub fn push(&mut self, chunk: &[f32]) {
         self.samples.extend_from_slice(chunk);
+        self.received_samples = self.received_samples.saturating_add(chunk.len() as u64);
         self.high_water_samples = self.high_water_samples.max(self.samples.len());
+    }
+
+    /// Start a new contiguous island without inserting synthetic PCM. Call
+    /// after closing the previous utterance over its retained audio only.
+    fn reset_after_capture_gap(&mut self, start_sample: u64) -> FwResult<()> {
+        if start_sample < self.end_sample() {
+            return Err(FwError::ContractViolation(
+                "capture discontinuity moved the session clock backwards".to_owned(),
+            ));
+        }
+        let next_epoch = self.context_epoch.checked_add(1).ok_or_else(|| {
+            FwError::ContractViolation("capture continuity epoch overflow".to_owned())
+        })?;
+        self.samples.clear();
+        self.trimmed = start_sample;
+        self.committed_through = start_sample;
+        self.current_utterance_text.clear();
+        self.prev_utterance_tail = None;
+        self.context_epoch = next_epoch;
+        Ok(())
     }
 
     /// The current decode window (the whole buffer).
@@ -203,10 +230,14 @@ impl SessionBuffer {
         samples_to_seconds(self.trimmed)
     }
 
-    /// Total audio pushed since session start, in seconds.
+    /// Absolute session timeline end, including skipped capture intervals.
     #[must_use]
     pub fn session_duration_sec(&self) -> f64 {
         samples_to_seconds(self.end_sample())
+    }
+
+    fn received_audio_sec(&self) -> f64 {
+        samples_to_seconds(self.received_samples)
     }
 
     fn end_sample(&self) -> u64 {
@@ -513,7 +544,10 @@ pub struct StreamingVad {
     classifier: Option<Box<dyn VoiceClassifier>>,
     /// Partial frame carried across pushes.
     partial: Vec<f32>,
-    /// Frames consumed since session start.
+    /// Absolute origin of this contiguous island; it need not align to the
+    /// 320-sample VAD grid of the preceding island.
+    origin_sample: u64,
+    /// Complete frames consumed within this contiguous island.
     frames: u64,
     state: VadState,
     /// Running noise floor estimate, dBFS.
@@ -555,6 +589,7 @@ impl StreamingVad {
             cfg,
             classifier: None,
             partial: Vec::with_capacity(VAD_FRAME_SAMPLES),
+            origin_sample: 0,
             frames: 0,
             state: VadState::Silence,
             noise_floor_db: -70.0,
@@ -570,6 +605,22 @@ impl StreamingVad {
     pub fn with_classifier(mut self, classifier: Box<dyn VoiceClassifier>) -> Self {
         self.classifier = Some(classifier);
         self
+    }
+
+    fn reset_at_sample(&mut self, origin_sample: u64) {
+        self.partial.clear();
+        self.origin_sample = origin_sample;
+        self.frames = 0;
+        self.state = VadState::Silence;
+        self.noise_floor_db = -70.0;
+        self.onset_window.clear();
+        self.unvoiced_run = 0;
+        self.last_voiced_end = 0;
+        self.floor_time_sec = samples_to_seconds(origin_sample);
+    }
+
+    fn frame_time_sec(&self, frame: u64) -> f64 {
+        samples_to_seconds(self.origin_sample + frame * VAD_FRAME_SAMPLES as u64)
     }
 
     /// Whether the machine currently considers speech open.
@@ -666,7 +717,7 @@ impl StreamingVad {
                     self.state = VadState::Speech;
                     self.unvoiced_run = 0;
                     let pre_pad_sec = self.cfg.pre_pad_ms as f64 / 1000.0;
-                    let t = (vad_frame_to_sec(start) - pre_pad_sec).max(self.floor_time_sec);
+                    let t = (self.frame_time_sec(start) - pre_pad_sec).max(self.floor_time_sec);
                     edges.push(VadEdge::SpeechStarted { t_sec: t });
                     self.onset_window.clear();
                 }
@@ -678,7 +729,7 @@ impl StreamingVad {
                     self.unvoiced_run += 1;
                     if u64::from(self.unvoiced_run) * 20 >= self.cfg.endpoint_ms {
                         self.state = VadState::Silence;
-                        let t = vad_frame_to_sec(self.last_voiced_end);
+                        let t = self.frame_time_sec(self.last_voiced_end);
                         self.floor_time_sec = t;
                         edges.push(VadEdge::Endpoint { t_sec: t });
                         self.onset_window.clear();
@@ -808,6 +859,39 @@ impl LiveStepSchedule {
         self.last_audio_end = audio_end;
         self.deadline = now + std::time::Duration::from_millis(step_ms);
     }
+}
+
+/// Validate the ordered native-frame clock before admitting PCM or a loss
+/// marker. Capture telemetry alone cannot move this cursor.
+fn capture_read_end(
+    read: &crate::capture::CaptureRead,
+    native_cursor: u64,
+    capacity_frames: usize,
+) -> FwResult<u64> {
+    if read.frames > capacity_frames {
+        return Err(FwError::ContractViolation(
+            "capture source returned more frames than the supplied buffer".to_owned(),
+        ));
+    }
+    if let Some(gap) = read.discontinuity {
+        if read.frames != 0 || read.ended {
+            return Err(FwError::ContractViolation(
+                "capture discontinuity must be a separate nonterminal read".to_owned(),
+            ));
+        }
+        if gap.start_frame != native_cursor || gap.end_frame <= gap.start_frame {
+            return Err(FwError::ContractViolation(
+                "capture discontinuity does not follow the admitted native-frame cursor".to_owned(),
+            ));
+        }
+        return Ok(gap.end_frame);
+    }
+    let frames = u64::try_from(read.frames).map_err(|_| {
+        FwError::ContractViolation("capture frame count exceeds the session clock".to_owned())
+    })?;
+    native_cursor
+        .checked_add(frames)
+        .ok_or_else(|| FwError::ContractViolation("capture native-frame clock overflow".to_owned()))
 }
 
 /// Full session configuration (CLI flags marshal into this).
@@ -1503,6 +1587,7 @@ enum ListenDecodePhase {
     Step,
     Endpoint,
     SessionEnd,
+    CaptureGap,
 }
 
 impl ListenDecodePhase {
@@ -2481,6 +2566,9 @@ impl ConfirmBackpressure {
 /// One closed utterance awaiting quality-lane re-transcription.
 pub(crate) struct ConfirmJob {
     pub utterance_id: u32,
+    /// Quality prompt carry must never cross a known capture discontinuity,
+    /// even when older jobs finish after the fast lane has admitted the gap.
+    pub context_epoch: u64,
     /// Session origin of the complete utterance PCM, used for loss reporting
     /// and converting quality-decoder timestamps into session coordinates.
     pub start_sec: f64,
@@ -2525,6 +2613,7 @@ impl ConfirmJob {
         }
         Ok(Self {
             utterance_id,
+            context_epoch: buffer.context_epoch,
             start_sec: window.start_sec(),
             pcm: window.samples.to_vec(),
             committed_text: committed_text.to_owned(),
@@ -2723,6 +2812,7 @@ impl ConfirmLane {
                         crate::speculation::CorrectionHistory::PendingOnly,
                     );
                     let mut prev_confirmed_text = String::new();
+                    let mut previous_context_epoch = None;
                     // window_id/seq namespace: the utterance id itself (unique
                     // per session; the tracker instance is per-worker).
                     loop {
@@ -2742,6 +2832,10 @@ impl ConfirmLane {
                             }
                         };
                         let Some(job) = job else { break };
+                        if previous_context_epoch != Some(job.context_epoch) {
+                            prev_confirmed_text.clear();
+                            previous_context_epoch = Some(job.context_epoch);
+                        }
                         let queue_depth = worker_depth.load(std::sync::atomic::Ordering::Relaxed);
                         let is_abort = || worker_abort.load(std::sync::atomic::Ordering::Acquire);
                         let decode_started = std::time::Instant::now();
@@ -3883,6 +3977,29 @@ fn finish_listen_session_outcome(
     Err(original)
 }
 
+/// Resources prepared before the ready event. Keeping acquisition outside the
+/// driver also lets deterministic capture/decoder fixtures exercise the exact
+/// production lifecycle, persistence, and failure-recovery paths.
+struct PreparedListenSession {
+    capture: OpenedCapture,
+    resampler: Option<crate::capture::StreamingResampler>,
+    fast_model_label: String,
+    fallback_warning: Option<String>,
+    confirm_label: Option<String>,
+    confirm_lane: Option<ConfirmLane>,
+    diarization_lane: Option<crate::listen_diarization::ListenDiarizationLane>,
+    diarization_mode: crate::listen_diarization::ListenDiarizationMode,
+    fast_lane_threads: usize,
+    session_started: std::time::Instant,
+}
+
+type ListenFastDecoder<'a> = dyn FnMut(
+        &[f32],
+        &crate::native_engine::decode::DecodeParams,
+        &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<crate::native_engine::decode::DecodeOutput>
+    + 'a;
+
 /// Run one live session, emitting NDJSON event values through `emit`.
 /// Returns `Ok(cancelled)` — `true` when the session ended on Ctrl-C (the
 /// caller maps that to exit code 130). Fatal errors propagate; the CLI
@@ -3903,19 +4020,8 @@ pub fn run_listen_session(
     emit: &mut dyn FnMut(serde_json::Value) -> FwResult<()>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> FwResult<bool> {
-    use crate::native_engine::decode::{AudioCtxPolicy, DecodeParams};
     config.validate()?;
-    let mut step_ctrl = config
-        .adaptive_controllers
-        .then(|| AdaptiveStepController::new(config.step_ms));
-    let mut hold_ctrl = config
-        .adaptive_controllers
-        .then(|| AdaptiveHoldbackController::new(config.alignatt_holdback_ms));
-
     let session_started = std::time::Instant::now();
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let mut seq: u64 = 0;
-    let now_ts = || chrono::Utc::now().to_rfc3339();
 
     // Model first: session_start marks "ready" (agents key on it).
     let (model, fast_model_label, fallback_warning) = resolve_fast_model(config, is_cancelled)?;
@@ -3956,13 +4062,12 @@ pub fn run_listen_session(
             )
         })
         .transpose()?;
-    let (mut capture, capture_backend, device_label, capture_warning) =
-        open_capture_source(config)?;
+    let (capture, capture_backend, device_label, capture_warning) = open_capture_source(config)?;
     // A source can supply its rate/channel layout only after opening (notably
     // cpal device discovery and WAV headers). Complete the allocation-safety
     // check before spawning the confirm lane, opening persistence, or emitting
     // session_start, whose contract means the session is ready.
-    let mut resampler = if capture.sample_rate() != SAMPLE_RATE as u32 || capture.channels() != 1 {
+    let resampler = if capture.sample_rate() != SAMPLE_RATE as u32 || capture.channels() != 1 {
         Some(crate::capture::StreamingResampler::new(
             capture.sample_rate(),
             capture.channels(),
@@ -3972,23 +4077,6 @@ pub fn run_listen_session(
         None
     };
 
-    let source_label = match &config.source {
-        ListenSource::Mic { .. } => "mic",
-        ListenSource::StdinPcm { .. } => "stdin-pcm",
-        ListenSource::FileReplay { .. } => "file-replay",
-    };
-    let mut policy: Box<dyn EmissionPolicy> = match config.policy {
-        ListenPolicy::AlignAtt => Box::new(AlignAttPolicy::with_grain(
-            config.alignatt_holdback_ms,
-            config.alignatt_grain,
-        )),
-        ListenPolicy::EndpointCommit => Box::new(EndpointCommitPolicy),
-        ListenPolicy::LocalAgreement => Box::new(LocalAgreementPolicy::new()),
-        ListenPolicy::LocalAgreementWord => Box::new(LocalAgreementPolicy::word_grain()),
-    };
-    let record_token_attn = policy.needs_token_attn();
-    let word_timestamps = policy.needs_word_timestamps();
-    let confirm_disabled_by_fallback = fallback_warning.is_some();
     // Confirm lane (bd-rt-confirm-lane-3okr): resolve enablement + label
     // up front (cheap stat), spawn the worker; the model LOAD itself stays
     // lazy on the worker thread so time-to-session_start is unaffected.
@@ -4062,6 +4150,80 @@ pub fn run_listen_session(
             decoder,
         )
     });
+
+    run_prepared_listen_session(
+        config,
+        emit,
+        is_cancelled,
+        PreparedListenSession {
+            capture: (capture, capture_backend, device_label, capture_warning),
+            resampler,
+            fast_model_label,
+            fallback_warning,
+            confirm_label,
+            confirm_lane,
+            diarization_lane,
+            diarization_mode,
+            fast_lane_threads,
+            session_started,
+        },
+        &mut |samples, params, check| model.transcribe(samples, params, check),
+    )
+}
+
+fn run_prepared_listen_session(
+    config: &ListenConfig,
+    emit: &mut dyn FnMut(serde_json::Value) -> FwResult<()>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    prepared: PreparedListenSession,
+    decode_audio: &mut ListenFastDecoder<'_>,
+) -> FwResult<bool> {
+    use crate::native_engine::decode::{AudioCtxPolicy, DecodeParams};
+    let PreparedListenSession {
+        capture: (mut capture, capture_backend, device_label, capture_warning),
+        mut resampler,
+        fast_model_label,
+        fallback_warning,
+        confirm_label,
+        confirm_lane,
+        diarization_lane,
+        diarization_mode,
+        fast_lane_threads,
+        session_started,
+    } = prepared;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut seq: u64 = 0;
+    let now_ts = || chrono::Utc::now().to_rfc3339();
+    let checkpoint = || -> FwResult<()> {
+        if is_cancelled() {
+            Err(FwError::Cancelled("listen session interrupted".to_owned()))
+        } else {
+            Ok(())
+        }
+    };
+    let mut step_ctrl = config
+        .adaptive_controllers
+        .then(|| AdaptiveStepController::new(config.step_ms));
+    let mut hold_ctrl = config
+        .adaptive_controllers
+        .then(|| AdaptiveHoldbackController::new(config.alignatt_holdback_ms));
+    let source_label = match &config.source {
+        ListenSource::Mic { .. } => "mic",
+        ListenSource::StdinPcm { .. } => "stdin-pcm",
+        ListenSource::FileReplay { .. } => "file-replay",
+    };
+    let mut policy: Box<dyn EmissionPolicy> = match config.policy {
+        ListenPolicy::AlignAtt => Box::new(AlignAttPolicy::with_grain(
+            config.alignatt_holdback_ms,
+            config.alignatt_grain,
+        )),
+        ListenPolicy::EndpointCommit => Box::new(EndpointCommitPolicy),
+        ListenPolicy::LocalAgreement => Box::new(LocalAgreementPolicy::new()),
+        ListenPolicy::LocalAgreementWord => Box::new(LocalAgreementPolicy::word_grain()),
+    };
+    let record_token_attn = policy.needs_token_attn();
+    let word_timestamps = policy.needs_word_timestamps();
+    let confirm_disabled_by_fallback = fallback_warning.is_some();
 
     // Persistence sink (bd-rt-persist-a66y): one run row per session,
     // utterance-granular flushes. Open failure degrades the session to
@@ -4250,6 +4412,11 @@ pub fn run_listen_session(
         let mut resampled: Vec<f32> = Vec::new();
         let mut source_ended = false;
         let mut source_error = None;
+        let mut native_capture_cursor = 0u64;
+        let mut admitted_capture_drops = 0u64;
+        let mut overrun_notice_pending = false;
+        // This flag is per contiguous island: a trailing gap must not flush
+        // a reset resampler's empty history into fabricated audio at EOF.
         let mut received_capture_frames = false;
         let mut cancelled = false;
         // `--max-seconds` bounds the listening itself: it starts when capture
@@ -4374,7 +4541,7 @@ pub fn run_listen_session(
             fast_params.initial_prompt = buffer.prompt();
             phase.configure_alignment(&mut fast_params, record_token_attn, word_timestamps);
             decode_listen_window(buffer, from_sec, through_sec, |samples| {
-                model.transcribe(samples, &fast_params, check)
+                decode_audio(samples, &fast_params, check)
             })
         };
         // All three close paths share the same deadline, loss report, and
@@ -4385,14 +4552,14 @@ pub fn run_listen_session(
             let phase = $phase;
             // Unpaced replay is an accuracy/evaluation path: host speed must
             // not decide which words make it into a clean replay transcript.
-            let budget_ms = (!config.source.is_unpaced_replay() || cancelled || source_error.is_some() || config.max_seconds > 0.0)
+            let budget_ms = (phase == ListenDecodePhase::CaptureGap || !config.source.is_unpaced_replay() || cancelled || source_error.is_some() || config.max_seconds > 0.0)
                 .then(|| step_latencies_ms.endpoint_budget_ms());
             let started = std::time::Instant::now();
             let stop_check = || {
                 // Once interrupted, give the open utterance one bounded
                 // attempt. A fresh interrupt during an ordinary decode is
                 // still observed immediately by the existing session loop.
-                if phase == ListenDecodePhase::SessionEnd && cancelled {
+                if matches!(phase, ListenDecodePhase::SessionEnd | ListenDecodePhase::CaptureGap) && cancelled {
                     Ok(())
                 } else {
                     checkpoint()
@@ -4421,11 +4588,15 @@ pub fn run_listen_session(
                     ));
                     (from, PolicyDecision::default())
                 }
+                Err(FwError::Cancelled(_)) if phase == ListenDecodePhase::CaptureGap => {
+                    cancelled = true;
+                    (from, PolicyDecision::default())
+                }
                 Err(FwError::Cancelled(_)) if !cancelled => {
                     cancelled = true;
                     continue $session;
                 }
-                Err(error) if source_error.is_some() => {
+                Err(error) if source_error.is_some() || phase == ListenDecodePhase::CaptureGap => {
                     emit_seq!(robot::listen_warning_value(
                         &run_id, seq, &now_ts(), "endpoint_flush_failed",
                         serde_json::json!({"utterance_id": utterance_id, "detail": error.to_string()}),
@@ -4538,17 +4709,41 @@ pub fn run_listen_session(
 
             // -- pull audio up to the next step deadline ----------------------
             let wait = step_schedule.capture_wait(step_time(&buffer), buffer.end_sample());
-            let frames = match capture.read(&mut raw, wait) {
+            let read = capture.read(&mut raw, wait).and_then(|read| {
+                native_capture_cursor = capture_read_end(
+                    &read,
+                    native_capture_cursor,
+                    raw.len() / usize::from(capture.channels()),
+                )?;
+                Ok(read)
+            });
+            let (frames, discontinuity) = match read {
                 Ok(read) => {
                     source_ended = read.ended;
-                    if read.overrun_frames_dropped > stats.capture_overruns
-                        && let Some(lane) = &diarization_lane
-                    {
-                        lane.capture_gap(read.overrun_frames_dropped);
+                    if read.overrun_frames_dropped > stats.capture_overruns {
+                        if let Some(lane) = &diarization_lane {
+                            lane.capture_gap(read.overrun_frames_dropped);
+                        }
+                        if !overrun_notice_pending {
+                            emit_seq!(robot::listen_warning_value(
+                                &run_id,
+                                seq,
+                                &now_ts(),
+                                "capture_overrun",
+                                serde_json::json!({
+                                    "phase": "detected",
+                                    "cumulative_frames_dropped": read.overrun_frames_dropped,
+                                    "native_sample_rate_hz": capture.sample_rate(),
+                                    "action": "waiting_for_ordered_boundary",
+                                }),
+                            ));
+                            overrun_notice_pending = true;
+                        }
                     }
-                    stats.capture_overruns = read.overrun_frames_dropped;
+                    stats.capture_overruns =
+                        stats.capture_overruns.max(read.overrun_frames_dropped);
                     received_capture_frames |= read.frames > 0;
-                    read.frames
+                    (read.frames, read.discontinuity)
                 }
                 Err(error) => {
                     // The source drained its valid frames before reporting the
@@ -4556,9 +4751,120 @@ pub fn run_listen_session(
                     // over exactly that audio, then return the original error.
                     source_error = Some(error);
                     source_ended = true;
-                    0
+                    (0, None)
                 }
             };
+
+            if let Some(gap) = discontinuity {
+                let (start_sample, end_sample) = match resampler.as_ref() {
+                    Some(rs) => (
+                        rs.output_frame_at_native_frame(gap.start_frame)?,
+                        rs.output_frame_at_native_frame(gap.end_frame)?,
+                    ),
+                    None => (gap.start_frame, gap.end_frame),
+                };
+                if start_sample != buffer.end_sample() {
+                    return Err(FwError::ContractViolation(
+                        "capture discontinuity does not follow the admitted session sample clock"
+                            .to_owned(),
+                    ));
+                }
+                let context_epoch = buffer.context_epoch.checked_add(1).ok_or_else(|| {
+                    FwError::ContractViolation("capture continuity epoch overflow".to_owned())
+                })?;
+                let dropped_frames = gap.end_frame - gap.start_frame;
+                admitted_capture_drops += dropped_frames;
+                stats.capture_overruns = stats.capture_overruns.max(admitted_capture_drops);
+                if let Some(lane) = &diarization_lane {
+                    // The ordered marker is authoritative even if a custom
+                    // source's cumulative telemetry has not caught up yet.
+                    lane.capture_gap(stats.capture_overruns);
+                }
+                let retained_through_sec = buffer.session_duration_sec();
+                emit_seq!(robot::listen_warning_value(
+                    &run_id,
+                    seq,
+                    &now_ts(),
+                    "capture_overrun",
+                    serde_json::json!({
+                        "phase": "boundary",
+                        "start_frame": gap.start_frame,
+                        "end_frame": gap.end_frame,
+                        "dropped_frames": dropped_frames,
+                        "native_sample_rate_hz": capture.sample_rate(),
+                        "start_sample": start_sample,
+                        "end_sample": end_sample,
+                        "t0_sec": samples_to_seconds(start_sample),
+                        "t1_sec": samples_to_seconds(end_sample),
+                        "retained_through_sec": retained_through_sec,
+                        "cumulative_frames_dropped": stats.capture_overruns,
+                        "context_epoch": context_epoch,
+                        "action": "closed_utterance_reset_context",
+                    }),
+                ));
+                cancelled |= is_cancelled();
+                if in_speech {
+                    let (delta_start, decision) = finalize_tail!(
+                        retained_through_sec,
+                        ListenDecodePhase::CaptureGap,
+                        'session
+                    );
+                    if !decision.commit_text.is_empty() {
+                        let delta_text =
+                            append_live_commit(&mut committed_text, &decision.commit_text);
+                        delta_count += 1;
+                        stats.deltas += 1;
+                        emit_seq!(robot::transcript_delta_value(
+                            &run_id,
+                            seq,
+                            &now_ts(),
+                            utterance_id,
+                            delta_text,
+                            delta_start,
+                            retained_through_sec,
+                            decision.commit_tokens,
+                            decision.commit_confidence,
+                        ));
+                    }
+                    stats.utterances += 1;
+                    emit_utterance_end!(robot::utterance_end_value(
+                        &run_id,
+                        seq,
+                        &now_ts(),
+                        utterance_id,
+                        UtteranceEndReason::CaptureGap,
+                        utterance_t0,
+                        retained_through_sec,
+                        &committed_text,
+                        delta_count,
+                    ));
+                }
+                persist_flush!();
+                if in_speech {
+                    submit_confirm!(retained_through_sec);
+                }
+                // Discard the resampler's pending filter history instead of
+                // zero-flushing it across audio that was never captured.
+                if let Some(rs) = resampler.as_mut() {
+                    rs.reset_at_native_frame(gap.end_frame)?;
+                }
+                resampled.clear();
+                received_capture_frames = false;
+                buffer.reset_after_capture_gap(end_sample)?;
+                vad.reset_at_sample(end_sample);
+                policy.reset();
+                gap_warnings = DecodeGapWarnings::default();
+                in_speech = false;
+                utterance_t0 = samples_to_seconds(end_sample);
+                utterance_committed_through = 0.0;
+                committed_text.clear();
+                delta_count = 0;
+                partial_generation = 0;
+                step_schedule.advance(step_time(&buffer), buffer.end_sample(), config.step_ms);
+                overrun_notice_pending = admitted_capture_drops < stats.capture_overruns;
+                continue 'session;
+            }
+
             let fresh: &[f32] = &raw[..frames * usize::from(capture.channels())];
             let fresh_16k: &[f32] = if let Some(rs) = resampler.as_mut() {
                 resampled.clear();
@@ -4572,7 +4878,7 @@ pub fn run_listen_session(
             };
             if !fresh_16k.is_empty() {
                 if let Some(lane) = &diarization_lane {
-                    // Use the same received-audio sample clock as the ASR buffer,
+                    // Use the same absolute sample clock as the ASR buffer,
                     // before pushing this block. Feed all audio, including silence.
                     lane.submit_with_events(
                         buffer.end_sample(),
@@ -4602,7 +4908,7 @@ pub fn run_listen_session(
                     sink.feed_pcm(fresh_16k);
                 }
                 buffer.push(fresh_16k);
-                stats.audio_sec = buffer.session_duration_sec();
+                stats.audio_sec = buffer.received_audio_sec();
 
                 // -- VAD edges -------------------------------------------------
                 let edges = if config.vad_enabled {
@@ -5088,7 +5394,7 @@ fn fill_step_stats(
     buffer: &SessionBuffer,
 ) {
     stats.wall_sec = session_started.elapsed().as_secs_f64();
-    stats.audio_sec = buffer.session_duration_sec();
+    stats.audio_sec = buffer.received_audio_sec();
     stats.mean_step_latency_ms = step_latencies_ms.mean_ms();
     if let Some((_, p95)) = step_latencies_ms.rolling_percentiles_ms() {
         stats.p95_step_latency_ms = p95;
@@ -5349,6 +5655,517 @@ mod tests {
             speaker_turns_ms: Vec::new(),
             word_timings: None,
         }
+    }
+
+    #[test]
+    fn capture_gap_read_requires_ordered_unmixed_native_boundaries() {
+        use crate::capture::{CaptureDiscontinuity, CaptureRead};
+
+        let boundary = CaptureRead {
+            frames: 0,
+            ended: false,
+            overrun_frames_dropped: 10,
+            discontinuity: Some(CaptureDiscontinuity {
+                start_frame: 10,
+                end_frame: 20,
+            }),
+        };
+        assert_eq!(capture_read_end(&boundary, 10, 100).unwrap(), 20);
+        for invalid in [
+            CaptureRead {
+                frames: 1,
+                ..boundary
+            },
+            CaptureRead {
+                ended: true,
+                ..boundary
+            },
+            CaptureRead {
+                discontinuity: Some(CaptureDiscontinuity {
+                    start_frame: 9,
+                    end_frame: 20,
+                }),
+                ..boundary
+            },
+            CaptureRead {
+                discontinuity: Some(CaptureDiscontinuity {
+                    start_frame: 11,
+                    end_frame: 20,
+                }),
+                ..boundary
+            },
+            CaptureRead {
+                discontinuity: Some(CaptureDiscontinuity {
+                    start_frame: 10,
+                    end_frame: 10,
+                }),
+                ..boundary
+            },
+            CaptureRead {
+                discontinuity: Some(CaptureDiscontinuity {
+                    start_frame: 10,
+                    end_frame: 9,
+                }),
+                ..boundary
+            },
+        ] {
+            assert!(capture_read_end(&invalid, 10, 100).is_err());
+        }
+        let telemetry_only = CaptureRead {
+            discontinuity: None,
+            overrun_frames_dropped: 999,
+            ..boundary
+        };
+        assert_eq!(capture_read_end(&telemetry_only, 10, 100).unwrap(), 10);
+        let pcm = CaptureRead {
+            frames: 2,
+            ..telemetry_only
+        };
+        assert_eq!(capture_read_end(&pcm, 10, 100).unwrap(), 12);
+        assert!(capture_read_end(&pcm, 10, 1).is_err());
+        assert!(capture_read_end(&pcm, u64::MAX, 100).is_err());
+    }
+
+    #[test]
+    fn capture_gap_buffer_reset_preserves_received_count_and_drops_context() {
+        let mut buffer = SessionBuffer::new(cfg());
+        buffer.push(&[0.1; 800]);
+        buffer.append_committed_text("previous utterance");
+        buffer.end_utterance();
+        buffer.append_committed_text("current committed words");
+        assert!(buffer.prompt().is_some());
+        buffer.reset_after_capture_gap(1_777).unwrap();
+        assert!(buffer.window().is_empty());
+        assert!(buffer.prompt().is_none());
+        assert_eq!(buffer.end_sample(), 1_777);
+        assert_eq!(buffer.committed_through, 1_777);
+        assert_eq!(buffer.received_audio_sec(), 0.05);
+        assert_eq!(buffer.context_epoch, 1);
+        buffer.push(&[0.2; 320]);
+        assert_eq!(buffer.end_sample(), 2_097);
+        assert_eq!(buffer.received_audio_sec(), 0.07);
+        assert!(buffer.reset_after_capture_gap(2_096).is_err());
+        assert_eq!(buffer.window(), &[0.2; 320]);
+        // A native-rate loss can fit between two 16 kHz sample positions.
+        // Even a zero-width mapped gap must break prompt continuity.
+        buffer.append_committed_text("must not carry");
+        buffer.reset_after_capture_gap(2_097).unwrap();
+        assert!(buffer.prompt().is_none());
+        assert_eq!(buffer.context_epoch, 2);
+        assert_eq!(buffer.received_audio_sec(), 0.07);
+    }
+
+    #[test]
+    fn capture_gap_vad_reset_discards_partial_frames_and_onset_evidence() {
+        let mut vad = StreamingVad::new(StreamingVadConfig {
+            min_speech_ms: 40,
+            endpoint_ms: 40,
+            pre_pad_ms: 200,
+            ..StreamingVadConfig::default()
+        });
+        assert!(vad.push(&[0.1; 480]).is_empty());
+        assert_eq!(vad.partial.len(), 160);
+        assert_eq!(vad.onset_window.len(), 1);
+        vad.reset_at_sample(1_003);
+        assert!(vad.partial.is_empty());
+        assert!(vad.onset_window.is_empty());
+        assert!(!vad.in_speech());
+        assert!(vad.push(&[0.2; 320]).is_empty());
+        assert_eq!(
+            vad.push(&[0.2; 320]),
+            vec![VadEdge::SpeechStarted {
+                t_sec: 1_003.0 / 16_000.0
+            }]
+        );
+        assert_eq!(
+            vad.push(&[0.0; 640]),
+            vec![VadEdge::Endpoint {
+                t_sec: 1_643.0 / 16_000.0
+            }]
+        );
+    }
+
+    fn capture_gap_config() -> ListenConfig {
+        ListenConfig {
+            source: ListenSource::FileReplay {
+                path: std::path::PathBuf::from("injected-capture.wav"),
+                realtime_pace: false,
+            },
+            policy: ListenPolicy::EndpointCommit,
+            quality_model: QualityModelSetting::Disabled,
+            vad_enabled: false,
+            stats_interval_sec: 0.0,
+            ..ListenConfig::default()
+        }
+    }
+
+    fn prepared_capture_fixture(
+        sample_rate: u32,
+        script: Vec<crate::capture::MockStep>,
+    ) -> PreparedListenSession {
+        PreparedListenSession {
+            capture: (
+                Box::new(crate::capture::MockCaptureSource::new(
+                    sample_rate,
+                    1,
+                    script,
+                )),
+                "injected",
+                "injected capture".to_owned(),
+                None,
+            ),
+            resampler: (sample_rate != SAMPLE_RATE as u32).then(|| {
+                crate::capture::StreamingResampler::new(sample_rate, 1, SAMPLE_RATE as u32)
+                    .expect("fixture resampler")
+            }),
+            fast_model_label: "injected-fast".to_owned(),
+            fallback_warning: None,
+            confirm_label: None,
+            confirm_lane: None,
+            diarization_lane: None,
+            diarization_mode: crate::listen_diarization::ListenDiarizationMode::Replay,
+            fast_lane_threads: 1,
+            session_started: Instant::now(),
+        }
+    }
+
+    fn assert_capture_gap_driver_timestamps(persist: bool) {
+        use crate::capture::{CaptureDiscontinuity, MockStep};
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = ListenConfig {
+            persist,
+            db_path: directory.path().join("capture-gap.sqlite3"),
+            ..capture_gap_config()
+        };
+        let prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.1; 800]),
+                // Telemetry races ahead of retained pre-gap audio. It must
+                // not close the utterance or move its sample clock early.
+                MockStep::Overruns(1_600),
+                MockStep::Deliver(vec![0.1; 800]),
+                MockStep::Discontinuity(CaptureDiscontinuity {
+                    start_frame: 1_600,
+                    end_frame: 3_200,
+                }),
+                MockStep::Deliver(vec![0.2; 1_600]),
+                MockStep::End,
+            ],
+        );
+        let mut events = Vec::new();
+        let mut decoded = Vec::new();
+        let cancelled = run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, params, check| {
+                check()?;
+                assert!(pcm.iter().all(|sample| *sample == pcm[0]));
+                decoded.push((pcm.len(), pcm[0], params.initial_prompt.clone()));
+                let text = if pcm[0] == 0.1 { "before" } else { "after" };
+                Ok(live_decode_output(
+                    &[(0.0, pcm.len() as f64 / SAMPLE_RATE as f64, text)],
+                    &[],
+                ))
+            },
+        )
+        .expect("recover across capture gap");
+        assert!(!cancelled);
+        assert_eq!(
+            decoded,
+            vec![(800, 0.1, None), (1_600, 0.1, None), (1_600, 0.2, None)]
+        );
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], index as u64);
+        }
+        let closed: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "utterance_end")
+            .collect();
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[0]["reason"], "capture_gap");
+        assert_eq!(closed[0]["text"], "before");
+        assert_eq!(closed[0]["t0_sec"], 0.0);
+        assert_eq!(closed[0]["t1_sec"], 0.1);
+        assert_eq!(closed[1]["text"], "after");
+        assert_eq!(closed[1]["t0_sec"], 0.2);
+        assert_eq!(closed[1]["t1_sec"], 0.3);
+        let notices: Vec<_> = events
+            .iter()
+            .filter(|event| event["reason"] == "capture_overrun")
+            .collect();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0]["detail"]["phase"], "detected");
+        assert_eq!(notices[1]["detail"]["phase"], "boundary");
+        assert_eq!(notices[1]["detail"]["start_sample"], 1_600);
+        assert_eq!(notices[1]["detail"]["end_sample"], 3_200);
+        assert_eq!(notices[1]["detail"]["context_epoch"], 1);
+        assert!(notices[1]["seq"].as_u64().unwrap() < closed[0]["seq"].as_u64().unwrap());
+        let final_stats = events.last().unwrap();
+        assert_eq!(final_stats["event"], "listen.session_stats");
+        assert_eq!(final_stats["audio_sec"], 0.2);
+        assert_eq!(final_stats["capture_overruns"], 1_600);
+
+        if persist {
+            let run_id = events[0]["run_id"].as_str().unwrap();
+            let store = crate::storage::RunStore::open(&config.db_path).unwrap();
+            let saved = store.load_run_details(run_id).unwrap().unwrap();
+            assert_eq!(saved.transcript, "before after");
+            assert_eq!(saved.segments.len(), 2);
+            assert_eq!(saved.segments[0].end_sec, Some(0.1));
+            assert_eq!(saved.segments[1].start_sec, Some(0.2));
+            assert!(
+                saved
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == "capture_overrun")
+            );
+            assert!(
+                saved
+                    .events
+                    .iter()
+                    .any(|event| event.code == "utterance_end"
+                        && event.payload["reason"] == "capture_gap")
+            );
+        }
+    }
+
+    #[test]
+    fn capture_gap_driver_closes_exact_audio_and_preserves_separate_timestamps() {
+        assert_capture_gap_driver_timestamps(false);
+    }
+
+    #[test]
+    fn capture_gap_driver_closes_exact_audio_and_persists_separate_timestamps() {
+        assert_capture_gap_driver_timestamps(true);
+    }
+
+    #[test]
+    fn capture_gap_trailing_resampler_reset_never_flushes_synthetic_audio() {
+        use crate::capture::{CaptureDiscontinuity, MockStep, StreamingResampler};
+
+        for before_frames in [0usize, 4_800] {
+            let before = vec![0.1; before_frames];
+            let mut retained = Vec::new();
+            StreamingResampler::new(48_000, 1, 16_000)
+                .unwrap()
+                .process(&before, &mut retained)
+                .unwrap();
+            let prepared = prepared_capture_fixture(
+                48_000,
+                vec![
+                    MockStep::Deliver(before),
+                    MockStep::Discontinuity(CaptureDiscontinuity {
+                        start_frame: before_frames as u64,
+                        end_frame: before_frames as u64 + 3,
+                    }),
+                    MockStep::End,
+                ],
+            );
+            let mut events = Vec::new();
+            let mut decoded = Vec::new();
+            run_prepared_listen_session(
+                &capture_gap_config(),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+                &|| false,
+                prepared,
+                &mut |pcm, _, check| {
+                    check()?;
+                    decoded.push(pcm.to_vec());
+                    Ok(live_decode_output(
+                        &[(0.0, pcm.len() as f64 / 16_000.0, "retained")],
+                        &[],
+                    ))
+                },
+            )
+            .unwrap();
+
+            let closed: Vec<_> = events
+                .iter()
+                .filter(|event| event["event"] == "utterance_end")
+                .collect();
+            if retained.is_empty() {
+                assert!(decoded.is_empty());
+                assert!(closed.is_empty());
+            } else {
+                assert_eq!(decoded.len(), 2, "step and capture-gap finalization only");
+                assert_eq!(decoded.last().unwrap(), &retained);
+                assert_eq!(closed.len(), 1);
+                assert_eq!(closed[0]["reason"], "capture_gap");
+                assert_eq!(closed[0]["t1_sec"], retained.len() as f64 / 16_000.0);
+            }
+            assert_eq!(
+                events.last().unwrap()["audio_sec"],
+                retained.len() as f64 / 16_000.0
+            );
+            let boundary = events
+                .iter()
+                .find(|event| event["detail"]["phase"] == "boundary")
+                .unwrap();
+            assert_eq!(
+                boundary["detail"]["end_sample"],
+                (before_frames as u64 + 3).div_ceil(3)
+            );
+        }
+    }
+
+    #[test]
+    fn capture_gap_driver_discards_partial_vad_onset_and_uses_exact_new_origin() {
+        use crate::capture::{CaptureDiscontinuity, MockStep};
+
+        let config = ListenConfig {
+            vad_enabled: true,
+            vad: StreamingVadConfig {
+                min_speech_ms: 40,
+                endpoint_ms: 40,
+                pre_pad_ms: 200,
+                ..StreamingVadConfig::default()
+            },
+            ..capture_gap_config()
+        };
+        let prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.1; 480]),
+                MockStep::Discontinuity(CaptureDiscontinuity {
+                    start_frame: 480,
+                    end_frame: 1_003,
+                }),
+                MockStep::Deliver(vec![0.2; 320]),
+                MockStep::Deliver(vec![0.2; 320]),
+                MockStep::End,
+            ],
+        );
+        let mut events = Vec::new();
+        let mut decoded = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, params, check| {
+                check()?;
+                assert!(pcm.iter().all(|sample| *sample == 0.2));
+                assert!(params.initial_prompt.is_none());
+                decoded.push(pcm.len());
+                Ok(live_decode_output(
+                    &[(0.0, pcm.len() as f64 / 16_000.0, "after")],
+                    &[],
+                ))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(decoded, vec![640]);
+        let started: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "speech_started")
+            .collect();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["t_session_sec"], 1_003.0 / 16_000.0);
+        let closed: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "utterance_end")
+            .collect();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["t0_sec"], 1_003.0 / 16_000.0);
+        assert_eq!(closed[0]["t1_sec"], 1_643.0 / 16_000.0);
+    }
+
+    fn assert_capture_gap_cancellation(persist: bool) {
+        use crate::capture::{CaptureDiscontinuity, MockStep};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = ListenConfig {
+            persist,
+            db_path: directory.path().join("cancel-at-gap.sqlite3"),
+            ..capture_gap_config()
+        };
+        let prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.1; 1_600]),
+                MockStep::Discontinuity(CaptureDiscontinuity {
+                    start_frame: 1_600,
+                    end_frame: 3_200,
+                }),
+                MockStep::Deliver(vec![0.2; 1_600]),
+                MockStep::End,
+            ],
+        );
+        let cancelled = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let interrupted = run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                if event["detail"]["phase"] == "boundary" {
+                    cancelled.store(true, Ordering::Release);
+                }
+                events.push(event);
+                Ok(())
+            },
+            &|| cancelled.load(Ordering::Acquire),
+            prepared,
+            &mut |pcm, _, check| {
+                check()?;
+                assert!(pcm.iter().all(|sample| *sample == 0.1));
+                Ok(live_decode_output(
+                    &[(0.0, pcm.len() as f64 / 16_000.0, "retained")],
+                    &[],
+                ))
+            },
+        )
+        .expect("graceful cancellation at gap");
+        assert!(interrupted);
+        let closed: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "utterance_end")
+            .collect();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["reason"], "capture_gap");
+        assert_eq!(closed[0]["text"], "retained");
+        assert_eq!(events.last().unwrap()["audio_sec"], 0.1);
+        if persist {
+            let run_id = events[0]["run_id"].as_str().unwrap();
+            let saved = crate::storage::RunStore::open(&config.db_path)
+                .unwrap()
+                .load_run_details(run_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.transcript, "retained");
+            assert_eq!(saved.segments.len(), 1);
+            assert_eq!(saved.segments[0].end_sec, Some(0.1));
+            assert!(
+                saved
+                    .events
+                    .iter()
+                    .any(|event| event.code == "utterance_end"
+                        && event.payload["reason"] == "capture_gap")
+            );
+        }
+    }
+
+    #[test]
+    fn capture_gap_cancellation_closes_only_the_retained_prefix() {
+        assert_capture_gap_cancellation(false);
+    }
+
+    #[test]
+    fn capture_gap_cancellation_closes_and_persists_only_the_retained_prefix() {
+        assert_capture_gap_cancellation(true);
     }
 
     struct TerminalCapture {
@@ -7682,6 +8499,7 @@ mod tests {
                 ListenDecodePhase::Endpoint,
                 ListenDecodePhase::Step,
                 ListenDecodePhase::SessionEnd,
+                ListenDecodePhase::CaptureGap,
             ] {
                 phase.configure_alignment(&mut params, attention, words);
                 let live = phase == ListenDecodePhase::Step;
@@ -8129,6 +8947,7 @@ mod tests {
     fn fake_job(id: u32, text: &str) -> ConfirmJob {
         ConfirmJob {
             utterance_id: id,
+            context_epoch: 0,
             start_sec: 0.0,
             pcm: vec![0.0; 1600],
             committed_text: text.to_owned(),
@@ -8197,6 +9016,58 @@ mod tests {
         assert_eq!(seen[1].1, "hello world");
         let (_, abandoned) = lane.drain(0.05, &|| false);
         assert_eq!(abandoned, 0);
+    }
+
+    #[test]
+    fn capture_gap_quality_prompt_does_not_cross_queued_context_epochs() {
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = std::sync::Arc::clone(&prompts);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let decoder: QualityDecoder = Box::new(move |job, previous, _abort| {
+            observed
+                .lock()
+                .unwrap()
+                .push((job.utterance_id, previous.to_owned()));
+            if job.utterance_id == 1 {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            DecodeOutcome::Segments(
+                vec![segment(&job.committed_text)],
+                "injected-quality".to_owned(),
+            )
+        });
+        let lane = ConfirmLane::spawn(4, ConfirmBackpressure::Block, decoder);
+        assert!(lane.submit(fake_job(1, "old in flight"), &|| false));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(lane.submit(fake_job(2, "old queued"), &|| false));
+        let mut first_after = fake_job(3, "new first");
+        first_after.context_epoch = 1;
+        let mut second_after = fake_job(4, "new second");
+        second_after.context_epoch = 1;
+        assert!(lane.submit(first_after, &|| false));
+        assert!(lane.submit(second_after, &|| false));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (events, abandoned) = lane.drain_until_idle(&|| Instant::now() >= deadline);
+        assert_eq!(abandoned, 0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ConfirmLaneEvent::Verdict(_)))
+                .count(),
+            4
+        );
+        assert_eq!(
+            *prompts.lock().unwrap(),
+            vec![
+                (1, String::new()),
+                (2, "old in flight".to_owned()),
+                (3, String::new()),
+                (4, "new first".to_owned()),
+            ]
+        );
     }
 
     #[test]
