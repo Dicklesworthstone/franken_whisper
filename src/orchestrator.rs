@@ -736,6 +736,27 @@ impl CancellationToken {
         }
     }
 
+    /// Cap this token by a named operation's timeout without extending an
+    /// inherited deadline or losing its cancellation source. Nested operations
+    /// retain the earlier deadline and its original error classification.
+    pub(crate) fn with_stage_timeout(self, stage: &'static str, timeout: Duration) -> Self {
+        let deadline = chrono::Duration::from_std(timeout)
+            .ok()
+            .and_then(|duration| Utc::now().checked_add_signed(duration))
+            .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC);
+        if self.deadline.is_some_and(|existing| existing <= deadline) {
+            return self;
+        }
+        Self {
+            deadline: Some(deadline),
+            deadline_failure: DeadlineFailure::StageTimeout {
+                stage,
+                budget_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            },
+            ..self
+        }
+    }
+
     /// Create a token with a deadline relative to now.
     #[cfg(test)]
     pub(crate) fn with_deadline_from_now(duration: std::time::Duration) -> Self {
@@ -11104,6 +11125,74 @@ mod tests {
         let other = PipelineCx::new(None);
         assert!(other.checkpoint().is_ok());
         assert!(other.stage_token(60_000).checkpoint().is_ok());
+    }
+
+    #[test]
+    fn native_timeout_token_caps_unbounded_tokens_and_keeps_parent_immutable() {
+        let parent = CancellationToken::unbounded();
+        let bounded = parent.with_stage_timeout("backend", Duration::ZERO);
+        assert!(parent.checkpoint().is_ok());
+        assert!(matches!(
+            bounded.checkpoint(),
+            Err(FwError::StageTimeout { ref stage, budget_ms: 0 }) if stage == "backend"
+        ));
+    }
+
+    #[test]
+    fn native_timeout_token_preserves_earlier_deadlines_and_their_error_kind() {
+        let expired = chrono::DateTime::<Utc>::MIN_UTC;
+        for failure in [
+            super::DeadlineFailure::Cancelled,
+            super::DeadlineFailure::StageTimeout {
+                stage: "outer",
+                budget_ms: 17,
+            },
+        ] {
+            let parent = CancellationToken {
+                deadline: Some(expired),
+                deadline_failure: failure,
+                run_cancel: None,
+            };
+            let bounded = parent.with_stage_timeout("backend", Duration::ZERO);
+            assert_eq!(bounded.deadline, parent.deadline);
+            assert_eq!(
+                bounded.checkpoint().unwrap_err().to_string(),
+                parent.checkpoint().unwrap_err().to_string()
+            );
+        }
+        let parent =
+            CancellationToken::unbounded().with_stage_timeout("outer", Duration::from_secs(60));
+        let nested = parent.with_stage_timeout("backend", Duration::from_secs(120));
+        assert_eq!(nested.deadline, parent.deadline);
+        assert!(matches!(
+            nested.deadline_failure,
+            super::DeadlineFailure::StageTimeout {
+                stage: "outer",
+                budget_ms: 60_000
+            }
+        ));
+    }
+
+    #[test]
+    fn native_timeout_token_preserves_run_cancel_and_handles_duration_overflow() {
+        let cancel = super::RunCancel::new();
+        let parent = CancellationToken {
+            run_cancel: Some(cancel),
+            ..CancellationToken::unbounded()
+        };
+        let bounded = parent.with_stage_timeout("backend", Duration::MAX);
+        assert_eq!(bounded.deadline, Some(chrono::DateTime::<Utc>::MAX_UTC));
+        assert!(bounded.checkpoint().is_ok());
+        cancel.cancel();
+        assert!(matches!(
+            bounded.checkpoint(),
+            Err(FwError::Cancelled(ref reason)) if reason == "run cancelled by its caller"
+        ));
+        let expired = parent.with_stage_timeout("backend", Duration::ZERO);
+        assert!(matches!(
+            expired.checkpoint(),
+            Err(FwError::Cancelled(ref reason)) if reason == "run cancelled by its caller"
+        ));
     }
 
     // ── checkpoint_or_emit failure path ──

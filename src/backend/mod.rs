@@ -838,7 +838,9 @@ pub trait Engine: Send + Sync {
     /// Whether the engine's external binary/script is currently available.
     fn is_available(&self) -> bool;
 
-    /// Execute a transcription request.
+    /// Execute a transcription request. Native engines enforce `timeout`
+    /// cooperatively across model loading, input reads, and inference even
+    /// without a caller token; an earlier caller deadline remains authoritative.
     fn run(
         &self,
         request: &TranscribeRequest,
@@ -1690,6 +1692,25 @@ pub fn request_compute_threads(request: &TranscribeRequest) -> usize {
             .threads
             .and_then(|t| usize::try_from(t).ok()),
     )
+}
+
+/// Honor the engine API's timeout even when its caller supplies no pipeline
+/// token. The same capped token covers model authentication/loading, input
+/// reads, inference, and streaming callbacks. Check completion too: a blocking
+/// callback cannot be preempted, but cannot return a successful late result.
+fn with_native_timeout<T>(
+    timeout: Duration,
+    token: Option<&CancellationToken>,
+    operation: impl FnOnce(&CancellationToken) -> FwResult<T>,
+) -> FwResult<T> {
+    let token = token
+        .copied()
+        .unwrap_or_else(CancellationToken::unbounded)
+        .with_stage_timeout("backend", timeout);
+    token.checkpoint()?;
+    let result = operation(&token);
+    token.checkpoint()?;
+    result
 }
 
 /// Execute a native backend's whole request under one device permission,
@@ -4944,6 +4965,183 @@ mod tests {
             timeout_ms: None,
             backend_params: crate::model::BackendParams::default(),
         }
+    }
+
+    #[test]
+    fn native_timeout_precedes_io_for_every_batch_and_streaming_engine() {
+        let engines: [&dyn super::StreamingEngine; 3] = [
+            &super::WhisperCppNativeEngine,
+            &super::InsanelyFastNativeEngine,
+            &super::WhisperDiarizationNativeEngine,
+        ];
+        let directory = tempfile::tempdir().expect("work directory");
+        let wav = directory.path().join("does-not-exist.wav");
+        let mut request = test_request(false);
+        request.model = Some("unavailable-timeout-test-model".to_owned());
+        let unbounded = crate::orchestrator::CancellationToken::unbounded();
+        for engine in engines {
+            for token in [None, Some(&unbounded)] {
+                let batch = engine.run(&request, &wav, directory.path(), Duration::ZERO, token);
+                let stream = engine.run_streaming(
+                    &request,
+                    &wav,
+                    directory.path(),
+                    Duration::ZERO,
+                    token,
+                    Box::new(|_| panic!("expired request must not publish a segment")),
+                );
+                for result in [batch, stream] {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(crate::error::FwError::StageTimeout { ref stage, budget_ms: 0 })
+                                if stage == "backend"
+                        ),
+                        "{} must time out before touching audio or model files: {result:?}",
+                        engine.name()
+                    );
+                }
+            }
+        }
+        // The pipeline uses a separate provisional ASR-preview entry point
+        // for diarization; it must enforce the same deadline before any I/O.
+        for token in [None, Some(&unbounded)] {
+            let progress = super::whisper_diarization_native::run_with_progress(
+                &request,
+                &wav,
+                directory.path(),
+                Duration::ZERO,
+                token,
+                &|_| panic!("expired request must not publish an ASR preview"),
+            );
+            assert!(matches!(
+                progress,
+                Err(crate::error::FwError::StageTimeout { ref stage, budget_ms: 0 })
+                    if stage == "backend"
+            ));
+        }
+    }
+
+    #[test]
+    fn native_timeout_preserves_caller_cancellation_at_public_entries() {
+        let engines: [&dyn super::StreamingEngine; 3] = [
+            &super::WhisperCppNativeEngine,
+            &super::InsanelyFastNativeEngine,
+            &super::WhisperDiarizationNativeEngine,
+        ];
+        let directory = tempfile::tempdir().expect("work directory");
+        let wav = directory.path().join("does-not-exist.wav");
+        let request = test_request(false);
+        let cancelled = crate::orchestrator::CancellationToken::already_expired();
+        for engine in engines {
+            let batch = engine.run(
+                &request,
+                &wav,
+                directory.path(),
+                Duration::ZERO,
+                Some(&cancelled),
+            );
+            let stream = engine.run_streaming(
+                &request,
+                &wav,
+                directory.path(),
+                Duration::ZERO,
+                Some(&cancelled),
+                Box::new(|_| panic!("cancelled request must not publish a segment")),
+            );
+            for result in [batch, stream] {
+                assert!(
+                    matches!(result, Err(crate::error::FwError::Cancelled(_))),
+                    "{} must preserve the earlier cancellation: {result:?}",
+                    engine.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_timeout_allows_model_free_silent_batch_and_streaming_results() {
+        let engines: [&dyn super::StreamingEngine; 3] = [
+            &super::WhisperCppNativeEngine,
+            &super::InsanelyFastNativeEngine,
+            &super::WhisperDiarizationNativeEngine,
+        ];
+        let directory = tempfile::tempdir().expect("work directory");
+        let wav = directory.path().join("silent.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav, spec).expect("silent WAV");
+        for _ in 0..1600 {
+            writer.write_sample(0_i16).expect("silent sample");
+        }
+        writer.finalize().expect("finalize WAV");
+        let mut request = test_request(false);
+        request.model = Some("unavailable-timeout-test-model".to_owned());
+        request.backend_params.threads = Some(1);
+        request.backend_params.no_gpu = true;
+        for engine in engines {
+            let batch = engine
+                .run(
+                    &request,
+                    &wav,
+                    directory.path(),
+                    Duration::from_secs(60),
+                    None,
+                )
+                .expect("silence bypasses model loading within its deadline");
+            let stream = engine
+                .run_streaming(
+                    &request,
+                    &wav,
+                    directory.path(),
+                    Duration::from_secs(60),
+                    None,
+                    Box::new(|_| panic!("silence must not publish a segment")),
+                )
+                .expect("silence streaming completes within its deadline");
+            assert!(batch.transcript.is_empty());
+            assert!(stream.transcript.is_empty());
+            assert!(batch.segments.is_empty());
+            assert!(stream.segments.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_timeout_checks_completion_after_an_operation_ignores_expiration() {
+        let entered = std::cell::Cell::new(false);
+        let result = super::with_native_timeout(Duration::from_secs(1), None, |token| {
+            entered.set(true);
+            // Simulate a blocking consumer that notices the deadline but
+            // incorrectly returns success instead of propagating it.
+            while token.checkpoint().is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok("late transcript")
+        });
+        assert!(entered.get(), "operation must have actually run");
+        assert!(matches!(
+            result,
+            Err(crate::error::FwError::StageTimeout { ref stage, budget_ms: 1000 })
+                if stage == "backend"
+        ));
+    }
+
+    #[test]
+    fn native_timeout_preserves_errors_before_expiration() {
+        let result: crate::error::FwResult<()> =
+            super::with_native_timeout(Duration::MAX, None, |_| {
+                Err(crate::error::FwError::InvalidRequest(
+                    "invalid model".to_owned(),
+                ))
+            });
+        assert!(matches!(
+            result,
+            Err(crate::error::FwError::InvalidRequest(ref message)) if message == "invalid model"
+        ));
     }
 
     #[test]

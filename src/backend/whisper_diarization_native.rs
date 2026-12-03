@@ -223,8 +223,17 @@ pub fn run(
 ) -> FwResult<TranscriptionResult> {
     // `--threads` bounds the model load, the decode and the diarizer alike
     // (bd-threads-flag-unbounded-f4pq).
-    super::with_native_compute(request, super::request_compute_threads(request), || {
-        run_in_compute_pool(request, normalized_wav, work_dir, timeout, token, None)
+    super::with_native_timeout(timeout, token, |token| {
+        super::with_native_compute(request, super::request_compute_threads(request), || {
+            run_in_compute_pool(
+                request,
+                normalized_wav,
+                work_dir,
+                timeout,
+                Some(token),
+                None,
+            )
+        })
     })
 }
 
@@ -244,28 +253,30 @@ pub(crate) fn run_with_progress(
     token: Option<&crate::orchestrator::CancellationToken>,
     on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
-    let mut result =
-        super::with_native_compute(request, super::request_compute_threads(request), || {
-            run_in_compute_pool(
-                request,
-                normalized_wav,
-                work_dir,
-                timeout,
-                token,
-                Some(on_segment),
-            )
-        })?;
-    // Silence, empty slices, and language-only detection return before the ASR
-    // projector is constructed, but still identify their zero-preview path.
-    if result
-        .raw_output
-        .get("streaming_preview_segments")
-        .is_none()
-    {
-        result.raw_output["streaming_preview_segments"] = json!(0);
-    }
-    result.raw_output["streaming_preview_kind"] = json!("asr_before_diarization");
-    Ok(result)
+    super::with_native_timeout(timeout, token, |token| {
+        let mut result =
+            super::with_native_compute(request, super::request_compute_threads(request), || {
+                run_in_compute_pool(
+                    request,
+                    normalized_wav,
+                    work_dir,
+                    timeout,
+                    Some(token),
+                    Some(on_segment),
+                )
+            })?;
+        // Silence, empty slices, and language-only detection return before the ASR
+        // projector is constructed, but still identify their zero-preview path.
+        if result
+            .raw_output
+            .get("streaming_preview_segments")
+            .is_none()
+        {
+            result.raw_output["streaming_preview_segments"] = json!(0);
+        }
+        result.raw_output["streaming_preview_kind"] = json!("asr_before_diarization");
+        Ok(result)
+    })
 }
 
 fn run_in_compute_pool(
@@ -491,23 +502,23 @@ pub fn run_streaming(
     token: Option<&crate::orchestrator::CancellationToken>,
     on_segment: &dyn Fn(TranscriptionSegment),
 ) -> FwResult<TranscriptionResult> {
-    let mut result = run(request, normalized_wav, work_dir, timeout, token)?;
+    super::with_native_timeout(timeout, token, |token| {
+        let mut result = run(request, normalized_wav, work_dir, timeout, Some(token))?;
 
-    for segment in &result.segments {
-        if let Some(tok) = token {
-            tok.checkpoint()?;
+        for segment in &result.segments {
+            token.checkpoint()?;
+            on_segment(segment.clone());
         }
-        on_segment(segment.clone());
-    }
 
-    if let Value::Object(map) = &mut result.raw_output {
-        map.insert(
-            "streaming_emitted_segments".to_owned(),
-            json!(result.segments.len()),
-        );
-    }
+        if let Value::Object(map) = &mut result.raw_output {
+            map.insert(
+                "streaming_emitted_segments".to_owned(),
+                json!(result.segments.len()),
+            );
+        }
 
-    Ok(result)
+        Ok(result)
+    })
 }
 
 /// The honest raw-output metadata JSON for a real-inference diarization run.

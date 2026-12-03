@@ -523,8 +523,17 @@ pub fn run(
     timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<TranscriptionResult> {
-    super::with_native_compute(request, total_threads_for(request), || {
-        run_in_compute_pool(request, normalized_wav, work_dir, timeout, token, None)
+    super::with_native_timeout(timeout, token, |token| {
+        super::with_native_compute(request, total_threads_for(request), || {
+            run_in_compute_pool(
+                request,
+                normalized_wav,
+                work_dir,
+                timeout,
+                Some(token),
+                None,
+            )
+        })
     })
 }
 
@@ -544,25 +553,27 @@ pub fn run_streaming(
     token: Option<&crate::orchestrator::CancellationToken>,
     on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
-    let mut result = super::with_native_compute(request, total_threads_for(request), || {
-        run_in_compute_pool(
-            request,
-            normalized_wav,
-            work_dir,
-            timeout,
-            token,
-            Some(on_segment),
-        )
-    })?;
-    // Silence and language-only paths do not construct a range coordinator.
-    if result
-        .raw_output
-        .get("streaming_emitted_segments")
-        .is_none()
-    {
-        result.raw_output["streaming_emitted_segments"] = json!(0);
-    }
-    Ok(result)
+    super::with_native_timeout(timeout, token, |token| {
+        let mut result = super::with_native_compute(request, total_threads_for(request), || {
+            run_in_compute_pool(
+                request,
+                normalized_wav,
+                work_dir,
+                timeout,
+                Some(token),
+                Some(on_segment),
+            )
+        })?;
+        // Silence and language-only paths do not construct a range coordinator.
+        if result
+            .raw_output
+            .get("streaming_emitted_segments")
+            .is_none()
+        {
+            result.raw_output["streaming_emitted_segments"] = json!(0);
+        }
+        Ok(result)
+    })
 }
 
 fn run_in_compute_pool(

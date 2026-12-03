@@ -63,6 +63,10 @@ jobs:
             native_streaming_ backend_stream_ \
             runtime_context_tests:: \
             orchestrator::tests::vad_ orchestrator::tests::punctuate_ \
+            orchestrator::tests::native_timeout_token_ \
+            backend::tests::native_timeout_ \
+            native_engine::decode::tests::wav_window_ \
+            audio::tests::native_transcription_window_ \
             listen::tests::live_latency_ \
             listen::tests::live_repeated_warning_summary_ \
             listen::tests::live_heartbeats_ \
