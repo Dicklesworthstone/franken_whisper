@@ -7,6 +7,8 @@ mod whisper_cpp_native;
 mod whisper_diarization;
 mod whisper_diarization_native;
 
+pub(crate) use whisper_cpp_native::{DIARIZATION_WORD_UNITS_KEY, DiarizationWordUnitPlan};
+
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
@@ -1805,6 +1807,15 @@ pub(crate) fn tag_audio_window(
         tag["empty_slice"] = Value::Bool(true);
     }
     map.insert("audio_window".to_owned(), tag);
+}
+
+/// Whether the request selects word or length-limited output units rather
+/// than the engine's semantic segments. Punctuation must not add a sentence
+/// ending to each such unit.
+pub(crate) fn punctuation_uses_word_units(request: &TranscribeRequest) -> bool {
+    request.backend_params.split_on_word
+        || whisper_cpp_native::request_word_timestamp_mode(request)
+            != whisper_cpp_native::WordTimestampMode::None
 }
 
 /// Collapse the per-word units a native backend emitted only so native

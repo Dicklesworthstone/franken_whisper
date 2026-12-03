@@ -62,6 +62,12 @@ jobs:
             vocabulary_prefill_uses_sot silent_sot_blocks_vocabulary \
             native_streaming_ backend_stream_ \
             runtime_context_tests:: \
+            orchestrator::tests::vad_ orchestrator::tests::punctuate_ \
+            listen::tests::live_latency_ \
+            listen::tests::live_repeated_warning_summary_ \
+            listen::tests::live_heartbeats_ \
+            listen::tests::explicit_missing_quality_model_ \
+            robot::tests::listen_stats_expose_rolling_latency_scope_ \
             storage::tests::runtime_context_storage_executes_sql_without_regranting_caller_caps
           cargo test --locked --test cli_integration "${features[@]}" -- \
             robot_backend_previews_persist_in_stream_order_without_changing_the_final_result --exact

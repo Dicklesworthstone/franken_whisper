@@ -2422,7 +2422,7 @@ async fn run_pipeline_body(
                 execute_align(pcx, log, stage_budgets, &mut inter).await?;
             }
             PipelineStage::Punctuate => {
-                execute_punctuate(pcx, log, stage_budgets, &mut inter).await?;
+                execute_punctuate(pcx, log, request, stage_budgets, &mut inter).await?;
             }
             PipelineStage::Diarize => {
                 execute_diarize(pcx, log, request, stage_budgets, &mut inter).await?;
@@ -5362,6 +5362,8 @@ struct PunctuateReport {
     segments_total: usize,
     /// Number of segments modified.
     segments_modified: usize,
+    /// Whether the canonical transcript changed.
+    transcript_modified: bool,
     /// Notes about the punctuation process.
     notes: Vec<String>,
 }
@@ -5413,18 +5415,17 @@ fn is_decimal_period(text: &str, period_byte_pos: usize) -> bool {
 /// Return `true` when the period at `period_byte_pos` inside `text` is part
 /// of an ellipsis sequence ("...").
 fn is_ellipsis_period(text: &str, period_byte_pos: usize) -> bool {
-    // Check if there is a run of at least 3 consecutive periods containing
-    // this position.
+    // Only two neighbors on either side can establish a three-period run.
+    // Avoid rescanning a long ellipsis for every character in a transcript.
     let bytes = text.as_bytes();
-    let mut start = period_byte_pos;
-    while start > 0 && bytes.get(start - 1) == Some(&b'.') {
-        start -= 1;
+    if bytes.get(period_byte_pos) != Some(&b'.') {
+        return false;
     }
-    let mut end = period_byte_pos;
-    while bytes.get(end + 1) == Some(&b'.') {
-        end += 1;
-    }
-    (end - start + 1) >= 3
+    let left = period_byte_pos > 0 && bytes.get(period_byte_pos - 1) == Some(&b'.');
+    let right = bytes.get(period_byte_pos + 1) == Some(&b'.');
+    (left && right)
+        || (left && period_byte_pos > 1 && bytes.get(period_byte_pos - 2) == Some(&b'.'))
+        || (right && bytes.get(period_byte_pos + 2) == Some(&b'.'))
 }
 
 /// Apply rule-based punctuation restoration to transcript segments.
@@ -5448,6 +5449,7 @@ fn punctuate_segments(
         return Ok(PunctuateReport {
             segments_total: 0,
             segments_modified: 0,
+            transcript_modified: false,
             notes,
         });
     }
@@ -5468,7 +5470,10 @@ fn punctuate_segments(
         // Rule 1: Normalize consecutive whitespace to single spaces.
         let mut normalized = String::with_capacity(text.len());
         let mut prev_ws = false;
-        for ch in text.chars() {
+        for (char_index, ch) in text.chars().enumerate() {
+            if char_index % 256 == 0 {
+                token.checkpoint()?;
+            }
             if ch.is_whitespace() {
                 if !prev_ws {
                     normalized.push(' ');
@@ -5503,7 +5508,10 @@ fn punctuate_segments(
         let mut result = String::with_capacity(text.len());
         let mut capitalize_next = false;
         let mut byte_offset: usize = 0;
-        for ch in text.chars() {
+        for (char_index, ch) in text.chars().enumerate() {
+            if char_index % 256 == 0 {
+                token.checkpoint()?;
+            }
             if capitalize_next && ch.is_alphabetic() {
                 result.extend(ch.to_uppercase());
                 capitalize_next = false;
@@ -5542,13 +5550,286 @@ fn punctuate_segments(
     Ok(PunctuateReport {
         segments_total: total,
         segments_modified: modified,
+        transcript_modified: false,
         notes,
     })
+}
+
+/// Locate each text in order without reconstructing the transcript from words.
+/// Only whitespace may separate pieces; missing/reordered text fails closed.
+fn punctuation_source_spans<'a>(
+    source: &str,
+    texts: impl IntoIterator<Item = &'a str>,
+    token: &CancellationToken,
+) -> FwResult<Option<Vec<std::ops::Range<usize>>>> {
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    for text in texts {
+        token.checkpoint()?;
+        let text = text.trim();
+        if text.is_empty() {
+            spans.push(cursor..cursor);
+            continue;
+        }
+        let start = source.len() - source[cursor..].trim_start().len();
+        if !source[start..].starts_with(text) {
+            return Ok(None);
+        }
+        cursor = start + text.len();
+        spans.push(start..cursor);
+    }
+    Ok(source[cursor..].trim().is_empty().then_some(spans))
+}
+
+/// Map requested source boundaries through the formatter's actual edits.
+/// Unicode uppercase expansions may change byte length. A final inserted
+/// period belongs to the last word, while separators remain in the transcript.
+fn punctuation_output_offsets(
+    source: &str,
+    formatted: &str,
+    boundaries: &[usize],
+    token: &CancellationToken,
+) -> FwResult<Option<Vec<usize>>> {
+    let mut offsets = Vec::with_capacity(boundaries.len());
+    let mut output = 0;
+    let mut previous_whitespace = false;
+    for (index, (position, ch)) in source.char_indices().enumerate() {
+        if index % 256 == 0 {
+            token.checkpoint()?;
+        }
+        while boundaries.get(offsets.len()) == Some(&position) {
+            offsets.push(output);
+        }
+        if ch.is_whitespace() {
+            if !previous_whitespace {
+                if !formatted[output..].starts_with(' ') {
+                    return Ok(None);
+                }
+                output += 1;
+            }
+            previous_whitespace = true;
+        } else {
+            if formatted[output..].starts_with(ch) {
+                output += ch.len_utf8();
+            } else {
+                let uppercase: String = ch.to_uppercase().collect();
+                if !formatted[output..].starts_with(uppercase.as_str()) {
+                    return Ok(None);
+                }
+                output += uppercase.len();
+            }
+            previous_whitespace = false;
+        }
+    }
+    if !matches!(&formatted[output..], "" | ".") {
+        return Ok(None);
+    }
+    while boundaries.get(offsets.len()) == Some(&source.len()) {
+        offsets.push(formatted.len());
+    }
+    Ok((offsets.len() == boundaries.len()).then_some(offsets))
+}
+
+/// Apply punctuation consistently to canonical text, output units, and the
+/// cached parent text used by diarization regrouping. Stage all edits first so
+/// a text/plan mismatch or cancellation cannot publish a partial transformation.
+fn punctuate_transcription_result(
+    result: &mut crate::model::TranscriptionResult,
+    word_output: bool,
+    token: &CancellationToken,
+) -> FwResult<PunctuateReport> {
+    token.checkpoint()?;
+    let skipped = || {
+        PunctuateReport {
+        segments_total: result.segments.len(),
+        segments_modified: 0,
+        transcript_modified: false,
+        notes: vec![
+            "punctuation skipped: transcript, segments, or word-unit plan do not match; original text preserved"
+                .to_owned(),
+        ],
+    }
+    };
+    let source = &result.transcript;
+    let unit_spans = if result.segments.is_empty() {
+        Vec::new()
+    } else {
+        let Some(spans) = punctuation_source_spans(
+            source,
+            result.segments.iter().map(|segment| segment.text.as_str()),
+            token,
+        )?
+        else {
+            return Ok(skipped());
+        };
+        spans
+    };
+    let plan: Option<backend::DiarizationWordUnitPlan> =
+        match result.raw_output.get(backend::DIARIZATION_WORD_UNITS_KEY) {
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(plan) => Some(plan),
+                Err(_) => return Ok(skipped()),
+            },
+            None => None,
+        };
+    let chunks = if let Some(plan) = &plan {
+        if plan.units != unit_spans.len() {
+            return Ok(skipped());
+        }
+        let Some(parents) = punctuation_source_spans(
+            source,
+            plan.segments.iter().map(|segment| segment.text.as_str()),
+            token,
+        )?
+        else {
+            return Ok(skipped());
+        };
+        let mut expected_start = 0;
+        for (parent, span) in plan.segments.iter().zip(&parents) {
+            if parent.unit_start != expected_start
+                || parent.unit_end <= parent.unit_start
+                || parent.unit_end > unit_spans.len()
+                || span.is_empty()
+            {
+                return Ok(skipped());
+            }
+            let units = &unit_spans[parent.unit_start..parent.unit_end];
+            if units.first().map(|unit| unit.start) != Some(span.start)
+                || units.last().map(|unit| unit.end) != Some(span.end)
+            {
+                return Ok(skipped());
+            }
+            expected_start = parent.unit_end;
+        }
+        if expected_start != unit_spans.len() {
+            return Ok(skipped());
+        }
+        parents
+    } else if word_output || result.segments.is_empty() {
+        let start = source.len() - source.trim_start().len();
+        let end = source.trim_end().len();
+        if start < end {
+            vec![start..end]
+        } else {
+            Vec::new()
+        }
+    } else {
+        unit_spans
+            .iter()
+            .filter(|span| !span.is_empty())
+            .cloned()
+            .collect()
+    };
+
+    let mut formatted: Vec<crate::model::TranscriptionSegment> = chunks
+        .iter()
+        .map(|span| crate::model::TranscriptionSegment {
+            start_sec: None,
+            end_sec: None,
+            text: source[span.clone()].to_owned(),
+            speaker: None,
+            confidence: None,
+        })
+        .collect();
+    let mut report = punctuate_segments(&mut formatted, token)?;
+    let mut updated_segments = result.segments.clone();
+    let mut units = unit_spans
+        .iter()
+        .enumerate()
+        .filter(|(_, span)| !span.is_empty())
+        .peekable();
+    let mut transcript = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for (chunk, replacement) in chunks.iter().zip(&formatted) {
+        token.checkpoint()?;
+        let mut indices = Vec::new();
+        let mut boundaries = Vec::new();
+        while let Some(&(index, span)) = units.peek() {
+            if span.start >= chunk.end {
+                break;
+            }
+            if span.start < chunk.start || span.end > chunk.end {
+                return Ok(skipped());
+            }
+            indices.push(index);
+            boundaries.extend([span.start - chunk.start, span.end - chunk.start]);
+            units.next();
+        }
+        let Some(offsets) = punctuation_output_offsets(
+            &source[chunk.clone()],
+            &replacement.text,
+            &boundaries,
+            token,
+        )?
+        else {
+            return Ok(skipped());
+        };
+        for (index, pair) in indices.into_iter().zip(offsets.chunks_exact(2)) {
+            updated_segments[index].text = replacement.text[pair[0]..pair[1]].to_owned();
+        }
+        transcript.push_str(&source[cursor..chunk.start]);
+        transcript.push_str(&replacement.text);
+        cursor = chunk.end;
+    }
+    if units.next().is_some() {
+        return Ok(skipped());
+    }
+    transcript.push_str(&source[cursor..]);
+    let updated_plan = if plan.is_some() {
+        // Preserve every other metadata field, including unknown extensions.
+        let mut value = result.raw_output[backend::DIARIZATION_WORD_UNITS_KEY].clone();
+        let Some(parents) = value.get_mut("segments").and_then(Value::as_array_mut) else {
+            return Ok(skipped());
+        };
+        if parents.len() != formatted.len() {
+            return Ok(skipped());
+        }
+        for (parent, replacement) in parents.iter_mut().zip(&formatted) {
+            token.checkpoint()?;
+            let Some(fields) = parent.as_object_mut() else {
+                return Ok(skipped());
+            };
+            fields.insert("text".to_owned(), Value::String(replacement.text.clone()));
+        }
+        Some(value)
+    } else {
+        None
+    };
+    let speaker_segments = result.diarization.as_ref().map(|report| {
+        diarization::build_speaker_attributed_segments(&updated_segments, &report.turns)
+    });
+    report.segments_total = result.segments.len();
+    report.segments_modified = result
+        .segments
+        .iter()
+        .zip(&updated_segments)
+        .filter(|(before, after)| before.text != after.text)
+        .count();
+    report.transcript_modified = result.transcript != transcript;
+    if report.segments_modified > 0 || report.transcript_modified {
+        report
+            .notes
+            .retain(|note| note != "no segments required punctuation changes");
+    }
+    token.checkpoint()?;
+
+    result.segments = updated_segments;
+    result.transcript = transcript;
+    if let Some(report) = result.diarization.as_mut()
+        && let Some(segments) = speaker_segments
+    {
+        report.speaker_segments = segments;
+    }
+    if let Some(plan) = updated_plan {
+        result.raw_output[backend::DIARIZATION_WORD_UNITS_KEY] = plan;
+    }
+    Ok(report)
 }
 
 async fn execute_punctuate(
     pcx: &mut PipelineCx,
     log: &mut EventLog,
+    request: &TranscribeRequest,
     stage_budgets: StageBudgetPolicy,
     inter: &mut PipelineIntermediate,
 ) -> FwResult<()> {
@@ -5571,10 +5852,11 @@ async fn execute_punctuate(
 
     let punct_budget_ms = stage_budgets.punctuate_ms;
     let punct_token = pcx.stage_token(punct_budget_ms); // ubs:ignore — cancellation token is not a secret
+    let word_output = backend::punctuation_uses_word_units(request);
 
     let (updated_result, report) =
         match run_stage_with_budget("punctuate", punct_budget_ms, move || {
-            let report = punctuate_segments(&mut result.segments, &punct_token)?;
+            let report = punctuate_transcription_result(&mut result, word_output, &punct_token)?;
             Ok((result, report))
         }) {
             Ok(output) => output,
@@ -5606,6 +5888,7 @@ async fn execute_punctuate(
         json!({
             "segments_total": report.segments_total,
             "segments_modified": report.segments_modified,
+            "transcript_modified": report.transcript_modified,
             "notes": report.notes,
         }),
     );
@@ -16911,6 +17194,329 @@ mod tests {
     fn default_stages_include_punctuate() {
         let config = PipelineConfig::default();
         assert!(config.has_stage(PipelineStage::Punctuate));
+    }
+
+    fn punctuate_result_fixture(transcript: &str, texts: &[&str]) -> TranscriptionResult {
+        TranscriptionResult {
+            backend: BackendKind::WhisperCpp,
+            transcript: transcript.to_owned(),
+            language: Some("en".to_owned()),
+            segments: texts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| make_segment(index as f64, (index + 1) as f64, text))
+                .collect(),
+            acceleration: None,
+            diarization: None,
+            raw_output: json!({"retained": "backend payload"}),
+            artifact_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn punctuate_result_keeps_canonical_text_console_and_exports_consistent() {
+        let token = CancellationToken::no_deadline(); // ubs:ignore — cancellation token is not a secret
+        let mut result =
+            punctuate_result_fixture("hello   world\ngoodbye", &["hello   world", "goodbye"]);
+        for segment in &mut result.segments {
+            segment.start_sec = None;
+            segment.end_sec = None;
+        }
+        let raw = result.raw_output.clone();
+        let report = super::punctuate_transcription_result(&mut result, false, &token).unwrap();
+        assert!(report.transcript_modified);
+        assert_eq!(report.segments_modified, 2);
+        assert_eq!(result.transcript, "Hello world.\nGoodbye.");
+        assert_eq!(result.segments[0].text, "Hello world.");
+        assert_eq!(result.segments[1].text, "Goodbye.");
+        assert_eq!(result.raw_output, raw);
+        assert_eq!(
+            crate::export::render_console_transcript(&result),
+            "Hello world.\nGoodbye.\n"
+        );
+
+        let dir = tempdir().unwrap();
+        let paths = crate::export::write_artifacts(
+            &[
+                crate::model::OutputFormat::Txt,
+                crate::model::OutputFormat::JsonFull,
+            ],
+            &result,
+            &dir.path().join("punctuated"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths[0]).unwrap(),
+            "Hello world.\nGoodbye.\n"
+        );
+        let exported: Value = serde_json::from_slice(&std::fs::read(&paths[1]).unwrap()).unwrap();
+        assert_eq!(exported["transcript"], result.transcript);
+        assert_eq!(exported["segments"][0]["text"], "Hello world.");
+    }
+
+    #[test]
+    fn punctuate_word_output_preserves_unicode_separators_and_timing() {
+        let token = CancellationToken::no_deadline(); // ubs:ignore — cancellation token is not a secret
+        let cases: &[(&str, &[&str], &str, &[&str])] = &[
+            (
+                "hello world",
+                &["hello", "world"],
+                "Hello world.",
+                &["Hello", "world."],
+            ),
+            (
+                "same same",
+                &["same", "same"],
+                "Same same.",
+                &["Same", "same."],
+            ),
+            (
+                "你好世界",
+                &["你好", "世界"],
+                "你好世界.",
+                &["你好", "世界."],
+            ),
+            (
+                "ßeta next",
+                &["ßeta", "next"],
+                "SSeta next.",
+                &["SSeta", "next."],
+            ),
+            (
+                "ǰump next",
+                &["ǰump", "next"],
+                "J\u{030c}ump next.",
+                &["J\u{030c}ump", "next."],
+            ),
+            (
+                "ﬁnal next",
+                &["ﬁnal", "next"],
+                "FInal next.",
+                &["FInal", "next."],
+            ),
+            (
+                " \thello\u{00a0}world \n",
+                &["hello", "world"],
+                " \tHello world. \n",
+                &["Hello", "world."],
+            ),
+            (
+                "\"hello\" world",
+                &["\"hello\"", "world"],
+                "\"hello\" world.",
+                &["\"hello\"", "world."],
+            ),
+            (
+                "hello  there world",
+                &["hello  there", "world"],
+                "Hello there world.",
+                &["Hello there", "world."],
+            ),
+            (
+                "hello.\tworld",
+                &["hello.", "world"],
+                "Hello. World.",
+                &["Hello.", "World."],
+            ),
+            (
+                "hello world",
+                &[" ", "hello", "", "world", "\t"],
+                "Hello world.",
+                &[" ", "Hello", "", "world.", "\t"],
+            ),
+        ];
+        for &(source, words, expected, expected_words) in cases {
+            let mut result = punctuate_result_fixture(source, words);
+            for segment in &mut result.segments {
+                segment.speaker = Some("speaker_0".to_owned());
+                segment.confidence = Some(0.7);
+            }
+            let original = result.clone();
+            super::punctuate_transcription_result(&mut result, true, &token).unwrap();
+            assert_eq!(result.transcript, expected, "source={source:?}");
+            assert_eq!(
+                result
+                    .segments
+                    .iter()
+                    .map(|segment| segment.text.as_str())
+                    .collect::<Vec<_>>(),
+                expected_words,
+                "source={source:?}"
+            );
+            for (before, after) in original.segments.iter().zip(&result.segments) {
+                assert_eq!(before.start_sec, after.start_sec);
+                assert_eq!(before.end_sec, after.end_sec);
+                assert_eq!(before.speaker, after.speaker);
+                assert_eq!(before.confidence, after.confidence);
+            }
+            assert_eq!(result.raw_output, original.raw_output);
+        }
+    }
+
+    #[test]
+    fn punctuate_diarization_plan_survives_whole_and_speaker_split_regrouping() {
+        let token = CancellationToken::no_deadline(); // ubs:ignore — cancellation token is not a secret
+        for (source, words, expected, expected_words) in [
+            (
+                "hello world",
+                ["hello", "world"],
+                "Hello world.",
+                ["Hello", "world."],
+            ),
+            ("你好世界", ["你好", "世界"], "你好世界.", ["你好", "世界."]),
+        ] {
+            for split_speakers in [false, true] {
+                let mut result = punctuate_result_fixture(source, &words);
+                result.segments[0].speaker = Some("speaker_0".to_owned());
+                result.segments[1].speaker = Some(
+                    if split_speakers {
+                        "speaker_1"
+                    } else {
+                        "speaker_0"
+                    }
+                    .to_owned(),
+                );
+                result.raw_output["diarization_word_units"] = json!({
+                    "units": 2,
+                    "extension": "retain parent metadata",
+                    "segments": [{
+                        "unit_start": 0,
+                        "unit_end": 2,
+                        "start_sec": 0.0,
+                        "end_sec": 2.0,
+                        "text": source,
+                        "extension": "retain segment metadata",
+                    }],
+                });
+                super::punctuate_transcription_result(&mut result, false, &token).unwrap();
+                assert_eq!(result.transcript, expected);
+                assert_eq!(
+                    result
+                        .segments
+                        .iter()
+                        .map(|segment| segment.text.as_str())
+                        .collect::<Vec<_>>(),
+                    expected_words
+                );
+                let plan = &result.raw_output["diarization_word_units"];
+                assert_eq!(plan["segments"][0]["text"], expected);
+                assert_eq!(plan["extension"], "retain parent metadata");
+                assert_eq!(plan["segments"][0]["extension"], "retain segment metadata");
+                assert_eq!(
+                    crate::backend::regroup_diarization_word_units(&mut result),
+                    Some(2)
+                );
+                assert_eq!(result.transcript, expected);
+                if split_speakers {
+                    assert_eq!(result.segments.len(), 2);
+                    assert_eq!(result.segments[0].text, expected_words[0]);
+                    assert_eq!(result.segments[1].text, expected_words[1]);
+                } else {
+                    assert_eq!(result.segments.len(), 1);
+                    assert_eq!(result.segments[0].text, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn punctuate_mismatched_source_or_plan_preserves_the_entire_result() {
+        let token = CancellationToken::no_deadline(); // ubs:ignore — cancellation token is not a secret
+        let original = punctuate_result_fixture("hello world", &["hello", "world"]);
+        let mut bad_text = original.clone();
+        bad_text.segments[1].text = "different".to_owned();
+        let mut bad_plan = original.clone();
+        bad_plan.raw_output["diarization_word_units"] = json!({
+            "units": 2,
+            "segments": [{
+                "unit_start": 0, "unit_end": 3,
+                "start_sec": 0.0, "end_sec": 2.0, "text": "hello world"
+            }],
+        });
+        let mut crossing_plan = original.clone();
+        crossing_plan.raw_output["diarization_word_units"] = json!({
+            "units": 2,
+            "segments": [
+                {"unit_start": 0, "unit_end": 1, "text": "hel"},
+                {"unit_start": 1, "unit_end": 2, "text": "lo world"},
+            ],
+        });
+        let mut malformed = original.clone();
+        malformed.raw_output["diarization_word_units"] = json!("not a plan");
+        for mut result in [bad_text, bad_plan, crossing_plan, malformed] {
+            let before = serde_json::to_value(&result).unwrap();
+            let report = super::punctuate_transcription_result(&mut result, true, &token).unwrap();
+            assert_eq!(report.segments_modified, 0);
+            assert!(!report.transcript_modified);
+            assert!(
+                report
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("punctuation skipped"))
+            );
+            assert_eq!(serde_json::to_value(&result).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn punctuate_text_only_result_and_cancellation_are_consistent() {
+        let token = CancellationToken::no_deadline(); // ubs:ignore — cancellation token is not a secret
+        let mut result = punctuate_result_fixture("hello world", &[]);
+        let report = super::punctuate_transcription_result(&mut result, false, &token).unwrap();
+        assert_eq!(result.transcript, "Hello world.");
+        assert!(report.transcript_modified);
+        assert_eq!(report.segments_total, 0);
+        assert!(result.segments.is_empty());
+        assert_eq!(
+            crate::export::render_console_transcript(&result),
+            "Hello world.\n"
+        );
+
+        let cancelled = CancellationToken::with_deadline_from_now(Duration::ZERO); // ubs:ignore — cancellation token is not a secret
+        let before = serde_json::to_value(&result).unwrap();
+        assert!(matches!(
+            super::punctuate_transcription_result(&mut result, true, &cancelled),
+            Err(FwError::Cancelled(_))
+        ));
+        assert_eq!(serde_json::to_value(&result).unwrap(), before);
+    }
+
+    #[test]
+    fn punctuate_stage_honors_requested_word_output() {
+        let mut request = vad_test_request();
+        request.backend_params.timestamp_level = Some(crate::model::TimestampLevel::Word);
+        request.backend_params.punctuation = Some(crate::model::PunctuationConfig {
+            enabled: true,
+            ..crate::model::PunctuationConfig::default()
+        });
+        let mut inter = super::PipelineIntermediate::new();
+        inter.result = Some(punctuate_result_fixture("hello world", &["hello", "world"]));
+        let mut pcx = PipelineCx::new(None);
+        let mut log = EventLog::new(
+            "punctuate-stage-test".to_owned(),
+            "00000000000000000000000000000000".to_owned(),
+            None,
+        );
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        runtime
+            .block_on(super::execute_punctuate(
+                &mut pcx,
+                &mut log,
+                &request,
+                StageBudgetPolicy::from_source(|_| None),
+                &mut inter,
+            ))
+            .unwrap();
+        let result = inter.result.unwrap();
+        assert_eq!(result.transcript, "Hello world.");
+        assert_eq!(result.segments[0].text, "Hello");
+        assert_eq!(result.segments[1].text, "world.");
+        let event = log
+            .events
+            .iter()
+            .find(|event| event.code == "punctuate.ok")
+            .unwrap();
+        assert_eq!(event.payload["transcript_modified"], true);
     }
 
     #[test]
