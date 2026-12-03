@@ -328,10 +328,13 @@ fn run_in_compute_pool(
     let checkpoint = checkpoint_for(token);
     let model = model_source.load_with_checkpoint(&checkpoint)?;
 
-    let Some((samples, window_offset_ms)) = super::windowed_samples(
-        crate::audio::read_native_transcription_wav_with_checkpoint(normalized_wav, &checkpoint)?,
-        audio_window,
-    ) else {
+    let Some((samples, window_offset_ms)) =
+        crate::audio::read_native_transcription_window_with_checkpoint(
+            normalized_wav,
+            audio_window,
+            &checkpoint,
+        )?
+    else {
         let mut result = silence_result(request, &spec, 0);
         super::tag_audio_window(&mut result.raw_output, audio_window, true);
         return Ok(result);

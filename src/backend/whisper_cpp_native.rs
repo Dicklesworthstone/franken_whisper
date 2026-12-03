@@ -58,7 +58,7 @@ use crate::native_engine::dtw::WordTiming;
 use crate::native_engine::{self, WhisperHParams, decode};
 
 use super::native_audio::analyze_wav_with_token;
-use super::{requested_audio_window, shift_decode_output, tag_audio_window, windowed_samples};
+use super::{requested_audio_window, shift_decode_output, tag_audio_window};
 
 /// Stable schema tag for the honest native raw-output metadata.
 const SCHEMA_VERSION: &str = "native-v2";
@@ -794,13 +794,16 @@ fn run_in_compute_pool(
     let checkpoint = checkpoint_for(token);
     let model = model_source.load_with_checkpoint(&checkpoint)?;
 
-    // Read the normalized WAV to f32 mono samples, then apply the requested
-    // window. Timestamps are shifted back into the source timebase after
-    // decode so diarization/VAD/alignment stay consistent with the full clip.
-    let Some((samples, window_offset_ms)) = windowed_samples(
-        crate::audio::read_native_transcription_wav_with_checkpoint(normalized_wav, &checkpoint)?,
-        audio_window,
-    ) else {
+    // Read only the requested PCM window. Timestamps are shifted back into
+    // the source timebase after decode so diarization/VAD/alignment stay
+    // consistent with the full clip.
+    let Some((samples, window_offset_ms)) =
+        crate::audio::read_native_transcription_window_with_checkpoint(
+            normalized_wav,
+            audio_window,
+            &checkpoint,
+        )?
+    else {
         // Offset at/past EOF: an empty-but-valid result, honestly tagged with
         // the requested (empty) window, beats a decode error for a region probe.
         let mut result = silence_result(request, &spec, 0);

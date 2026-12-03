@@ -54,6 +54,7 @@
 #![allow(clippy::module_name_repetitions)]
 
 use rayon::prelude::*;
+use std::io::{Read, Seek, SeekFrom};
 
 use crate::error::{FwError, FwResult};
 use crate::model::TranscriptionSegment;
@@ -5233,6 +5234,108 @@ pub(crate) fn read_wav_16k_mono_with_checkpoint(
     bytes: &[u8],
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<Vec<f32>> {
+    let layout = read_pcm16_wav_layout(
+        &mut std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+        checkpoint,
+    )?;
+    let start =
+        usize::try_from(layout.data_offset).map_err(|_| bad_wav("data offset exceeds usize"))?;
+    let data = &bytes[start..start + layout.data_bytes];
+    checkpoint()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(layout.frames())
+        .map_err(|_| bad_wav("PCM sample buffer allocation failed"))?;
+    for chunk in data.chunks(layout.conversion_chunk_bytes()) {
+        checkpoint()?;
+        append_pcm16_frames(&mut out, chunk, layout.channels);
+    }
+    checkpoint()?;
+    Ok(out)
+}
+
+/// Read only the selected half-open frame interval from a seekable WAV.
+///
+/// Validate the complete RIFF layout, including chunks after the selected
+/// audio, before seeking to its PCM. Working memory is the selected mono
+/// output plus one frame-aligned conversion chunk, independent of the
+/// recording's total duration. The caller owns the file snapshot boundary.
+pub(crate) fn read_wav_16k_mono_window_with_checkpoint(
+    reader: &mut (impl Read + Seek),
+    file_bytes: u64,
+    select_frames: impl FnOnce(usize) -> (usize, usize),
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<Vec<f32>>> {
+    let layout = read_pcm16_wav_layout(reader, file_bytes, checkpoint)?;
+    let (start, end) = select_frames(layout.frames());
+    if start > end || end > layout.frames() {
+        return Err(bad_wav("selected frame interval is outside the audio"));
+    }
+    checkpoint()?;
+    if start == end {
+        return Ok(None);
+    }
+    let frame_bytes = layout.frame_bytes();
+    let data_start = layout
+        .data_offset
+        .checked_add((start as u64) * (frame_bytes as u64))
+        .ok_or_else(|| bad_wav("selected data offset overflow"))?;
+    reader.seek(SeekFrom::Start(data_start))?;
+    let mut remaining = (end - start) * frame_bytes;
+    let mut out = Vec::new();
+    out.try_reserve_exact(end - start)
+        .map_err(|_| bad_wav("PCM sample buffer allocation failed"))?;
+    let chunk_bytes = layout.conversion_chunk_bytes().min(remaining);
+    let mut chunk = Vec::new();
+    chunk
+        .try_reserve_exact(chunk_bytes)
+        .map_err(|_| bad_wav("PCM conversion buffer allocation failed"))?;
+    chunk.resize(chunk_bytes, 0);
+    while remaining > 0 {
+        checkpoint()?;
+        let count = remaining.min(chunk.len());
+        reader.read_exact(&mut chunk[..count])?;
+        append_pcm16_frames(&mut out, &chunk[..count], layout.channels);
+        remaining -= count;
+    }
+    checkpoint()?;
+    Ok(Some(out))
+}
+
+struct Pcm16WavLayout {
+    channels: usize,
+    data_offset: u64,
+    data_bytes: usize,
+}
+
+impl Pcm16WavLayout {
+    fn frame_bytes(&self) -> usize {
+        2 * self.channels
+    }
+
+    fn frames(&self) -> usize {
+        self.data_bytes / self.frame_bytes()
+    }
+
+    fn conversion_chunk_bytes(&self) -> usize {
+        // At most 32 KiB normally, or one complete frame for a very wide
+        // channel layout (bounded by the WAV header's u16 channel count).
+        (32 * 1024 / self.frame_bytes()).max(1) * self.frame_bytes()
+    }
+}
+
+fn bad_wav(message: &str) -> FwError {
+    FwError::InvalidRequest(format!("read_wav: {message}"))
+}
+
+/// One strict parser for both the in-memory and seekable readers. Preserve
+/// the established last-fmt/last-data semantics while rejecting truncated
+/// chunks, missing padding, and torn trailing headers throughout the file.
+fn read_pcm16_wav_layout(
+    reader: &mut (impl Read + Seek),
+    file_bytes: u64,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Pcm16WavLayout> {
     checkpoint()?;
     let rd_u32 = |b: &[u8], o: usize| -> Option<u32> {
         b.get(o..o + 4)
@@ -5241,83 +5344,96 @@ pub(crate) fn read_wav_16k_mono_with_checkpoint(
     let rd_u16 = |b: &[u8], o: usize| -> Option<u16> {
         b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
     };
-    let bad = |s: &str| FwError::InvalidRequest(format!("read_wav: {s}"));
-
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(bad("not a RIFF/WAVE file"));
+    if file_bytes < 12 {
+        return Err(bad_wav("not a RIFF/WAVE file"));
     }
-    let mut pos = 12usize;
+    let mut header = [0_u8; 12];
+    reader.seek(SeekFrom::Start(0))?;
+    reader.read_exact(&mut header)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return Err(bad_wav("not a RIFF/WAVE file"));
+    }
+    let mut pos = 12_u64;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
     let mut bits = 0u16;
-    let mut data: Option<&[u8]> = None;
-    while bytes.len().saturating_sub(pos) >= 8 {
+    let mut data = None;
+    while file_bytes.saturating_sub(pos) >= 8 {
         checkpoint()?;
-        let id = &bytes[pos..pos + 4];
-        let size = rd_u32(bytes, pos + 4).ok_or_else(|| bad("truncated chunk header"))? as usize;
+        let mut chunk_header = [0_u8; 8];
+        reader.seek(SeekFrom::Start(pos))?;
+        reader.read_exact(&mut chunk_header)?;
+        let id = &chunk_header[..4];
+        let size =
+            u64::from(rd_u32(&chunk_header, 4).ok_or_else(|| bad_wav("truncated chunk header"))?);
         let body_start = pos
             .checked_add(8)
-            .ok_or_else(|| bad("chunk header offset overflow"))?;
+            .ok_or_else(|| bad_wav("chunk header offset overflow"))?;
         let body_end = body_start
             .checked_add(size)
-            .ok_or_else(|| bad("chunk size overflow"))?;
-        if body_end > bytes.len() {
-            return Err(bad("truncated chunk body"));
+            .ok_or_else(|| bad_wav("chunk size overflow"))?;
+        if body_end > file_bytes {
+            return Err(bad_wav("truncated chunk body"));
         }
         match id {
             b"fmt " => {
-                let body = &bytes[body_start..body_end];
-                let fmt = rd_u16(body, 0).ok_or_else(|| bad("bad fmt"))?;
+                let mut fields = [0_u8; 16];
+                let count = size.min(fields.len() as u64) as usize;
+                reader.read_exact(&mut fields[..count])?;
+                let body = &fields[..count];
+                let fmt = rd_u16(body, 0).ok_or_else(|| bad_wav("bad fmt"))?;
                 if fmt != 1 {
-                    return Err(bad("only PCM (fmt=1) supported"));
+                    return Err(bad_wav("only PCM (fmt=1) supported"));
                 }
-                channels = rd_u16(body, 2).ok_or_else(|| bad("bad channels"))?;
-                sample_rate = rd_u32(body, 4).ok_or_else(|| bad("bad rate"))?;
-                bits = rd_u16(body, 14).ok_or_else(|| bad("bad bits"))?;
+                channels = rd_u16(body, 2).ok_or_else(|| bad_wav("bad channels"))?;
+                sample_rate = rd_u32(body, 4).ok_or_else(|| bad_wav("bad rate"))?;
+                bits = rd_u16(body, 14).ok_or_else(|| bad_wav("bad bits"))?;
             }
             b"data" => {
-                data = Some(&bytes[body_start..body_end]);
+                data = Some((body_start, size));
             }
             _ => {}
         }
         // Chunks are word-aligned (pad byte if odd size).
         pos = body_end
             .checked_add(size & 1)
-            .ok_or_else(|| bad("chunk padding offset overflow"))?;
-        if pos > bytes.len() {
-            return Err(bad("truncated chunk padding"));
+            .ok_or_else(|| bad_wav("chunk padding offset overflow"))?;
+        if pos > file_bytes {
+            return Err(bad_wav("truncated chunk padding"));
         }
     }
     // 1-7 trailing bytes are a torn chunk header, not a clean end of file
     // (bd-2skl; matches the strict pre-gate parser in native_audio).
-    if pos != bytes.len() {
-        return Err(bad("truncated chunk header"));
+    if pos != file_bytes {
+        return Err(bad_wav("truncated chunk header"));
     }
     if bits != 16 {
-        return Err(bad("only 16-bit PCM supported"));
+        return Err(bad_wav("only 16-bit PCM supported"));
     }
     if sample_rate != SAMPLE_RATE as u32 {
-        return Err(bad("expected 16 kHz audio"));
+        return Err(bad_wav("expected 16 kHz audio"));
     }
     if channels == 0 {
-        return Err(bad("channel count must be nonzero"));
+        return Err(bad_wav("channel count must be nonzero"));
     }
     let channels = usize::from(channels);
-    let data = data.ok_or_else(|| bad("no data chunk"))?;
+    let (data_offset, data_bytes) = data.ok_or_else(|| bad_wav("no data chunk"))?;
+    let data_bytes =
+        usize::try_from(data_bytes).map_err(|_| bad_wav("data length exceeds usize"))?;
     let frame_bytes = 2_usize
         .checked_mul(channels)
-        .ok_or_else(|| bad("PCM frame size overflow"))?;
-    if !data.len().is_multiple_of(frame_bytes) {
-        return Err(bad("data chunk ends inside a PCM frame"));
+        .ok_or_else(|| bad_wav("PCM frame size overflow"))?;
+    if !data_bytes.is_multiple_of(frame_bytes) {
+        return Err(bad_wav("data chunk ends inside a PCM frame"));
     }
-    let n_frames = data.len() / frame_bytes;
-    checkpoint()?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(n_frames)
-        .map_err(|_| bad("PCM sample buffer allocation failed"))?;
-    // Bound conversion work by input bytes, including multichannel frames.
-    // Keep each inner conversion unchanged so PCM values stay bit-identical.
-    let frames_per_checkpoint = (32 * 1024 / frame_bytes).max(1);
+    Ok(Pcm16WavLayout {
+        channels,
+        data_offset,
+        data_bytes,
+    })
+}
+
+fn append_pcm16_frames(out: &mut Vec<f32>, data: &[u8], channels: usize) {
     if channels == 1 {
         // Mono fast path (the whisper input format, so the common case): a plain
         // i16→f32 map — `s as f32 / 32768.0` — that LLVM autovectorizes (vcvt + mul
@@ -5327,30 +5443,22 @@ pub(crate) fn read_wav_16k_mono_with_checkpoint(
         // mantissa), while `/1.0` is the identity and `/32768.0` (÷2¹⁵) is exact.
         let (samples, remainder) = data.as_chunks::<2>();
         debug_assert!(remainder.is_empty());
-        for chunk in samples.chunks(frames_per_checkpoint) {
-            checkpoint()?;
-            out.extend(
-                chunk
-                    .iter()
-                    .map(|&sample| i16::from_le_bytes(sample) as f32 / 32768.0),
-            );
-        }
+        out.extend(
+            samples
+                .iter()
+                .map(|&sample| i16::from_le_bytes(sample) as f32 / 32768.0),
+        );
     } else {
-        for f in 0..n_frames {
-            if f.is_multiple_of(frames_per_checkpoint) {
-                checkpoint()?;
-            }
+        for frame in data.chunks_exact(2 * channels) {
             let mut acc = 0i32;
             for c in 0..channels {
-                let o = (f * channels + c) * 2;
-                let s = i16::from_le_bytes([data[o], data[o + 1]]);
+                let o = c * 2;
+                let s = i16::from_le_bytes([frame[o], frame[o + 1]]);
                 acc += i32::from(s);
             }
             out.push((acc as f32 / channels as f32) / 32768.0);
         }
     }
-    checkpoint()?;
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -8011,6 +8119,252 @@ mod tests {
         wav.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
         wav.extend_from_slice(data_bytes);
         wav
+    }
+
+    #[test]
+    fn wav_window_reader_matches_pcm_values_and_frame_aligned_full_reads() {
+        for channels in [1_u16, 2, 3, 32_767] {
+            let sample_count = if channels > 3 {
+                usize::from(channels) * 3
+            } else {
+                65_536 / usize::from(channels) * usize::from(channels)
+            };
+            let pcm: Vec<i16> = (0..sample_count).map(|index| index as i16).collect();
+            let data = pcm
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect::<Vec<_>>();
+            let wav = synthetic_pcm_wav(channels, &data);
+            let expected = pcm
+                .chunks_exact(usize::from(channels))
+                .map(|frame| {
+                    let sum = frame.iter().map(|&sample| i32::from(sample)).sum::<i32>();
+                    ((sum as f32 / f32::from(channels)) / 32768.0).to_bits()
+                })
+                .collect::<Vec<_>>();
+            let full = read_wav_16k_mono(&wav).expect("full PCM decode");
+            assert_eq!(
+                full.iter()
+                    .map(|sample| sample.to_bits())
+                    .collect::<Vec<_>>(),
+                expected,
+                "channels={channels}",
+            );
+            let frames = expected.len();
+            for (start, end) in [
+                (0, frames),
+                (1, frames.min(33)),
+                (frames - 1, frames),
+                (0, 0),
+                (frames, frames),
+            ] {
+                let actual = read_wav_16k_mono_window_with_checkpoint(
+                    &mut std::io::Cursor::new(&wav),
+                    wav.len() as u64,
+                    |_| (start, end),
+                    &|| Ok(()),
+                )
+                .expect("selected PCM decode");
+                if start == end {
+                    assert!(actual.is_none());
+                } else {
+                    assert_eq!(
+                        actual
+                            .expect("nonempty excerpt")
+                            .iter()
+                            .map(|sample| sample.to_bits())
+                            .collect::<Vec<_>>(),
+                        expected[start..end],
+                        "channels={channels}, frames={start}..{end}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wav_window_reader_preserves_last_chunk_semantics_and_validates_unselected_tail() {
+        let mut wav = synthetic_pcm_wav(1, &0_i16.to_le_bytes());
+        wav.extend_from_slice(b"JUNK\x03\0\0\0abc\0");
+        wav.extend_from_slice(b"data\x04\0\0\0");
+        wav.extend_from_slice(&i16::MIN.to_le_bytes());
+        wav.extend_from_slice(&i16::MAX.to_le_bytes());
+        // The final fmt also remains authoritative, even after the data.
+        let stereo_header = synthetic_pcm_wav(2, &[]);
+        wav.extend_from_slice(&stereo_header[12..36]);
+        let selected = read_wav_16k_mono_window_with_checkpoint(
+            &mut std::io::Cursor::new(&wav),
+            wav.len() as u64,
+            |frames| (0, frames),
+            &|| Ok(()),
+        )
+        .expect("multiple chunks")
+        .expect("final data frame");
+        assert_eq!(selected, vec![-0.5 / 32768.0]);
+        assert_eq!(selected, read_wav_16k_mono(&wav).unwrap());
+
+        let mut malformed = Vec::new();
+        for trailing in 1..8 {
+            let mut torn = wav.clone();
+            torn.extend(std::iter::repeat_n(0, trailing));
+            malformed.push(torn);
+        }
+        let mut missing_pad = wav.clone();
+        missing_pad.extend_from_slice(b"JUNK\x03\0\0\0abc");
+        malformed.push(missing_pad);
+        let mut truncated_body = wav.clone();
+        truncated_body.extend_from_slice(b"JUNK\x04\0\0\0abc");
+        malformed.push(truncated_body);
+        malformed.push(synthetic_pcm_wav(2, &0_i16.to_le_bytes()));
+        malformed.push(synthetic_pcm_wav(0, &[]));
+        for invalid in malformed {
+            let expected = read_wav_16k_mono(&invalid)
+                .expect_err("full decode rejects malformed container")
+                .to_string();
+            for empty_selection in [false, true] {
+                let error = read_wav_16k_mono_window_with_checkpoint(
+                    &mut std::io::Cursor::new(&invalid),
+                    invalid.len() as u64,
+                    |frames| (0, if empty_selection { 0 } else { frames.min(1) }),
+                    &|| Ok(()),
+                )
+                .expect_err("even an empty excerpt must reject a malformed source");
+                assert_eq!(error.to_string(), expected);
+            }
+        }
+    }
+
+    /// An eight-hour PCM recording without an eight-hour allocation. The
+    /// reader refuses every PCM byte outside the explicitly admitted excerpt,
+    /// so a regression to scanning the prefix or tail fails immediately.
+    struct ExcerptOnlyWav {
+        header: Vec<u8>,
+        file_bytes: u64,
+        position: u64,
+        admitted: std::ops::Range<u64>,
+        bytes_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_read: usize,
+    }
+
+    impl Read for ExcerptOnlyWav {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            let count = output
+                .len()
+                .min(self.file_bytes.saturating_sub(self.position) as usize);
+            for (index, slot) in output[..count].iter_mut().enumerate() {
+                let position = self.position + index as u64;
+                *slot = if position < self.header.len() as u64 {
+                    self.header[position as usize]
+                } else {
+                    if !self.admitted.contains(&position) {
+                        return Err(std::io::Error::other("read outside selected PCM"));
+                    }
+                    let relative = position - self.header.len() as u64;
+                    ((relative / 2) as i16).to_le_bytes()[(relative % 2) as usize]
+                };
+            }
+            self.position += count as u64;
+            self.bytes_read
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            self.max_read = self.max_read.max(count);
+            Ok(count)
+        }
+    }
+
+    impl Seek for ExcerptOnlyWav {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            let next = match position {
+                SeekFrom::Start(offset) => i128::from(offset),
+                SeekFrom::End(offset) => i128::from(self.file_bytes) + i128::from(offset),
+                SeekFrom::Current(offset) => i128::from(self.position) + i128::from(offset),
+            };
+            self.position = u64::try_from(next)
+                .map_err(|_| std::io::Error::other("seek outside virtual file"))?;
+            Ok(self.position)
+        }
+    }
+
+    fn excerpt_only_wav(start: usize, end: usize) -> ExcerptOnlyWav {
+        let data_bytes = 8_u32 * 60 * 60 * 16_000 * 2;
+        let mut header = synthetic_pcm_wav(1, &[]);
+        header[4..8].copy_from_slice(&(36 + data_bytes).to_le_bytes());
+        header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+        ExcerptOnlyWav {
+            file_bytes: 44 + u64::from(data_bytes),
+            header,
+            position: 0,
+            admitted: (44 + start as u64 * 2)..(44 + end as u64 * 2),
+            bytes_read: std::sync::Arc::default(),
+            max_read: 0,
+        }
+    }
+
+    #[test]
+    fn wav_window_reader_seeks_over_hours_of_unselected_pcm() {
+        use std::sync::atomic::Ordering;
+
+        let start = 7 * 60 * 60 * 16_000;
+        let end = start + 5 * 16_000;
+        let mut reader = excerpt_only_wav(start, end);
+        let file_bytes = reader.file_bytes;
+        let selected = read_wav_16k_mono_window_with_checkpoint(
+            &mut reader,
+            file_bytes,
+            |_| (start, end),
+            &|| Ok(()),
+        )
+        .expect("seekable excerpt")
+        .expect("five seconds of audio");
+        assert_eq!(selected.len(), 5 * 16_000);
+        for (index, sample) in selected.iter().enumerate() {
+            let expected = (start + index) as i16 as f32 / 32768.0;
+            assert_eq!(sample.to_bits(), expected.to_bits());
+        }
+        assert_eq!(reader.bytes_read.load(Ordering::Relaxed), 44 + 5 * 32_000);
+        assert!(reader.max_read <= 32 * 1024);
+    }
+
+    #[test]
+    fn wav_window_reader_preserves_typed_cancellation_between_pcm_chunks() {
+        use std::sync::atomic::Ordering;
+
+        let start = 7 * 60 * 60 * 16_000;
+        let end = start + 5 * 16_000;
+        for timeout in [false, true] {
+            let mut reader = excerpt_only_wav(start, end);
+            let file_bytes = reader.file_bytes;
+            let observed = std::sync::Arc::clone(&reader.bytes_read);
+            let error = read_wav_16k_mono_window_with_checkpoint(
+                &mut reader,
+                file_bytes,
+                |_| (start, end),
+                &|| {
+                    if observed.load(Ordering::Relaxed) <= 44 {
+                        Ok(())
+                    } else if timeout {
+                        Err(FwError::StageTimeout {
+                            stage: "backend".to_owned(),
+                            budget_ms: 17,
+                        })
+                    } else {
+                        Err(FwError::Cancelled("excerpt cancelled".to_owned()))
+                    }
+                },
+            )
+            .expect_err("cancel before a second PCM chunk is read");
+            if timeout {
+                assert!(matches!(
+                    error,
+                    FwError::StageTimeout { stage, budget_ms: 17 } if stage == "backend"
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    FwError::Cancelled(message) if message == "excerpt cancelled"
+                ));
+            }
+            assert_eq!(observed.load(Ordering::Relaxed), 44 + 32 * 1024);
+        }
     }
 
     #[test]

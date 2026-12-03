@@ -1777,6 +1777,7 @@ pub(crate) fn window_sample_bounds(
 /// Apply the requested audio window to normalized 16 kHz samples, returning
 /// the decode input and its offset (ms) in the source timebase. `None` means
 /// the window starts at or past the end of the audio (an empty slice).
+#[cfg(test)]
 pub(crate) fn windowed_samples(
     samples: Vec<f32>,
     window: Option<(u64, Option<u64>)>,

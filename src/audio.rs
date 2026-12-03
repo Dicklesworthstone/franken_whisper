@@ -336,6 +336,40 @@ pub(crate) fn read_native_transcription_wav_with_checkpoint(
     crate::native_engine::decode::read_wav_16k_mono_with_checkpoint(&bytes, checkpoint)
 }
 
+/// Read native ASR input with optional source-time excerpt bounds.
+///
+/// A windowed request seeks over unselected PCM instead of holding the full
+/// recording as both container bytes and decoded samples. The unwindowed path
+/// retains its existing snapshot behavior. Neither path applies a denoiser.
+/// Normalization and optional full-recording pipeline stages have their own
+/// resource contracts; this bound applies to the native transcription read.
+pub(crate) fn read_native_transcription_window_with_checkpoint(
+    path: &Path,
+    window: Option<(u64, Option<u64>)>,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<(Vec<f32>, u64)>> {
+    let Some((offset_ms, duration_ms)) = window else {
+        return read_native_transcription_wav_with_checkpoint(path, checkpoint)
+            .map(|samples| Some((samples, 0)));
+    };
+    checkpoint()?;
+    let mut file = open_regular_wav(path)?;
+    let file_bytes = file.metadata()?.len();
+    let samples = crate::native_engine::decode::read_wav_16k_mono_window_with_checkpoint(
+        &mut file,
+        file_bytes,
+        |frames| crate::backend::window_sample_bounds(frames, offset_ms, duration_ms),
+        checkpoint,
+    )?;
+    checkpoint()?;
+    if file.metadata()?.len() != file_bytes {
+        return Err(FwError::InvalidRequest(
+            "normalized WAV size changed while being read".to_owned(),
+        ));
+    }
+    Ok(samples.map(|samples| (samples, offset_ms)))
+}
+
 /// Open only a regular WAV input without waiting for a FIFO writer on Unix.
 /// Existing regular-file symlinks remain supported; validation describes the
 /// opened descriptor, so replacing the path cannot turn the read into a pipe.
@@ -4323,6 +4357,125 @@ mod tests {
         assert!(!DEFAULT_STATE_DIR.is_empty());
         assert!(!FFMPEG_TOOLS_DIR.is_empty());
         assert!(DOWNLOAD_TIMEOUT.as_secs() > 0);
+    }
+
+    #[test]
+    fn native_transcription_window_matches_full_read_and_preserves_source_offset() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("native-excerpt.wav");
+        let pcm = (i16::MIN..=i16::MAX).collect::<Vec<_>>();
+        write_test_wav(&path, &pcm, 16_000);
+        let full = super::read_native_transcription_wav_with_checkpoint(&path, &|| Ok(()))
+            .expect("full transcription input");
+        for window in [
+            None,
+            Some((0, Some(0))),
+            Some((1_001, Some(500))),
+            Some((1_001, None)),
+            Some((4_000, Some(1_000))),
+            Some((4_096, None)),
+            Some((u64::MAX, Some(u64::MAX))),
+            Some((1, Some(u64::MAX))),
+        ] {
+            let expected = crate::backend::windowed_samples(full.clone(), window);
+            let selected =
+                super::read_native_transcription_window_with_checkpoint(&path, window, &|| Ok(()))
+                    .expect("native excerpt input");
+            assert_eq!(selected.is_some(), expected.is_some(), "window={window:?}");
+            if let (Some((actual, offset)), Some((expected, expected_offset))) =
+                (selected, expected)
+            {
+                assert_eq!(offset, expected_offset, "window={window:?}");
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|sample| sample.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .map(|sample| sample.to_bits())
+                        .collect::<Vec<_>>(),
+                    "window={window:?}",
+                );
+                if window == Some((1_001, Some(500))) {
+                    assert_eq!(offset, 1_001);
+                    assert_eq!(actual.len(), 8_000);
+                    assert_eq!(actual[0], f32::from(pcm[16_016]) / 32768.0);
+                    assert_eq!(actual[7_999], f32::from(pcm[24_015]) / 32768.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_transcription_window_rejects_resize_outside_the_selected_audio() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("changing-excerpt.wav");
+        for grow in [false, true] {
+            write_test_wav(&path, &vec![100_i16; 32_000], 16_000);
+            let initial_bytes = std::fs::metadata(&path).unwrap().len();
+            let checkpoints = AtomicUsize::new(0);
+            let error = super::read_native_transcription_window_with_checkpoint(
+                &path,
+                Some((0, Some(1))),
+                &|| {
+                    // Admission has captured the descriptor's length before
+                    // layout parsing. Change only the unselected tail: the
+                    // selected first millisecond remains fully readable.
+                    if checkpoints.fetch_add(1, Ordering::Relaxed) == 1 {
+                        let writer = std::fs::OpenOptions::new().write(true).open(&path)?;
+                        writer.set_len(if grow {
+                            initial_bytes + 2
+                        } else {
+                            initial_bytes - 2
+                        })?;
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err("a resized source must not produce an accepted excerpt");
+            assert!(matches!(
+                error,
+                FwError::InvalidRequest(message) if message.contains("size changed")
+            ));
+        }
+    }
+
+    #[test]
+    fn native_transcription_window_preserves_admission_and_typed_cancellation() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let missing = directory.path().join("missing-excerpt.wav");
+        let error = super::read_native_transcription_window_with_checkpoint(
+            &missing,
+            Some((1_001, Some(500))),
+            &|| Err(FwError::Cancelled("excerpt cancelled".to_owned())),
+        )
+        .expect_err("cancellation must precede file admission");
+        assert!(matches!(error, FwError::Cancelled(message) if message == "excerpt cancelled"));
+        let error = super::read_native_transcription_window_with_checkpoint(
+            &missing,
+            Some((1_001, Some(500))),
+            &|| {
+                Err(FwError::StageTimeout {
+                    stage: "backend".to_owned(),
+                    budget_ms: 17,
+                })
+            },
+        )
+        .expect_err("timeout must precede file admission");
+        assert!(matches!(
+            error,
+            FwError::StageTimeout { stage, budget_ms: 17 } if stage == "backend"
+        ));
+        let error = super::read_native_transcription_window_with_checkpoint(
+            directory.path(),
+            Some((1_001, Some(500))),
+            &|| Ok(()),
+        )
+        .expect_err("a directory is never a WAV");
+        assert!(error.to_string().contains("regular file"));
     }
 
     #[test]
