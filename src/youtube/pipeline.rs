@@ -101,6 +101,11 @@ pub struct ManifestEntry {
     pub id: String,
     pub title: String,
     pub url: String,
+    /// Versioned identity of the transcription, rendering, and audio-retention
+    /// request that owns `state`. Missing legacy identities cannot certify a
+    /// completed result or consume a new request's retry budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_fingerprint: Option<String>,
     #[serde(default)]
     pub state: Option<VideoState>,
 }
@@ -156,6 +161,7 @@ impl Manifest {
                     id: video.id.clone(),
                     title: video.title.clone(),
                     url: video.url.clone(),
+                    request_fingerprint: None,
                     state: Some(VideoState::Pending),
                 },
             );
@@ -177,6 +183,34 @@ impl Manifest {
             ) => *attempts,
             _ => 0,
         }
+    }
+
+    /// Bind one video's work to the current request before considering any
+    /// terminal state. A previous render (including cleanup intent) is not
+    /// authoritative for changed or unknown settings. Preserve its audio for
+    /// the normal ownership/regular-file validation in `select_download_work`
+    /// and leave published transcripts untouched during invalidation.
+    fn bind_request(&mut self, id: &str, fingerprint: &str) {
+        let Some(entry) = self.entries.get_mut(id) else {
+            return;
+        };
+        if entry.request_fingerprint.as_deref() == Some(fingerprint) {
+            return;
+        }
+        let audio_path = match entry.state.as_ref() {
+            Some(VideoState::Downloaded { audio_path, .. })
+            | Some(VideoState::CleanupPending { audio_path, .. }) => Some(audio_path.clone()),
+            Some(VideoState::Done { audio_path, .. }) => audio_path.clone(),
+            _ => None,
+        };
+        entry.state = Some(match audio_path {
+            Some(audio_path) => VideoState::Downloaded {
+                audio_path,
+                attempts: 0,
+            },
+            None => VideoState::Pending,
+        });
+        entry.request_fingerprint = Some(fingerprint.to_owned());
     }
 
     /// Requeue a completed render if either published output has disappeared
@@ -394,6 +428,44 @@ pub struct YoutubeRunOptions {
     /// bd-27v1.1: destination for robot-mode NDJSON `youtube.*` events
     /// (`--robot` selects [`YoutubeRobotEvents::Stdout`]).
     pub robot_events: YoutubeRobotEvents,
+}
+
+impl YoutubeRunOptions {
+    /// Identity of the work requested for each video, independent of input
+    /// ordering, scheduling, retry controls, and progress-output destination.
+    /// Include new transcription/render/retention controls here when adding
+    /// them; bump the schema when their interpretation changes. The product
+    /// version also invalidates results when shipped defaults are upgraded.
+    /// Model specs identify selections, not bytes of a replaced custom file.
+    fn request_fingerprint(&self) -> String {
+        use sha2::Digest as _;
+
+        let mut request = serde_json::json!({
+            "schema": "youtube-request-v1",
+            "version": env!("CARGO_PKG_VERSION"),
+            "backend": self.backend,
+            "backend_params": BackendParams::default(),
+            "model": self.model,
+            "native_default_model": self.model.as_deref().filter(|model| !model.is_empty())
+                .is_none().then(crate::native_engine::configured_or_release_model_spec),
+            "language": self.language,
+            "translate": false,
+            "diarize": self.diarize,
+            "naming_style": match self.naming_style {
+                naming::NamingStyle::Slug => "slug",
+                naming::NamingStyle::Pretty => "pretty",
+                naming::NamingStyle::Ascii => "ascii",
+            },
+            "keep_audio": self.keep_audio,
+        });
+        // A dependency can unify serde_json's preserve_order feature into the
+        // build. Object insertion order must not change a persisted identity.
+        request.sort_all_objects();
+        format!(
+            "youtube-request-v1:{:x}",
+            sha2::Sha256::digest(request.to_string().as_bytes())
+        )
+    }
 }
 
 /// Final outcome of a run, for the CLI to report / set an exit code.
@@ -676,8 +748,10 @@ fn run_with_info_body(
 
     let mut manifest = Manifest::load(&manifest_path)?;
     let videos = resolve_videos(info, opts, token)?;
+    let request_fingerprint = opts.request_fingerprint();
     for v in &videos {
         manifest.upsert_discovered(v);
+        manifest.bind_request(&v.id, &request_fingerprint);
         manifest.recover_missing_outputs(v, &manifest_path)?;
     }
     manifest.save(&manifest_path)?;
@@ -1730,6 +1804,140 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resume_fingerprint_tracks_output_options_but_not_run_controls() {
+        let mut baseline = opts_with_urls(vec![vr("resume00001").url]);
+        baseline.model = Some("tiny.en".to_owned());
+        let fingerprint = baseline.request_fingerprint();
+        let changes: [fn(&mut YoutubeRunOptions); 6] = [
+            |opts| opts.model = Some("large-v3-turbo".to_owned()),
+            |opts| opts.language = Some("en".to_owned()),
+            |opts| opts.backend = BackendKind::WhisperCpp,
+            |opts| opts.diarize = true,
+            |opts| opts.naming_style = naming::NamingStyle::Pretty,
+            |opts| opts.keep_audio = true,
+        ];
+        for change in changes {
+            let mut changed = baseline.clone();
+            change(&mut changed);
+            assert_ne!(
+                changed.request_fingerprint(),
+                fingerprint,
+                "changed output settings must not reuse the previous transcript"
+            );
+        }
+
+        let mut operational = baseline.clone();
+        operational.urls.push(vr("resume00002").url);
+        operational.batch_file = Some(PathBuf::from("different-input-list.txt"));
+        operational.output_dir = PathBuf::from("another-output-dir");
+        operational.batch_size = 32;
+        operational.concurrency = 8;
+        operational.retry_failed = true;
+        operational.abort_on_error = true;
+        operational.robot_events = YoutubeRobotEvents::Stdout;
+        assert_eq!(operational.request_fingerprint(), fingerprint);
+    }
+
+    #[test]
+    fn changed_or_legacy_resume_request_preserves_audio_and_resets_retry_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let video = vr("request0001");
+        let paths = naming::output_paths(dir.path(), "previous_request0001");
+        std::fs::create_dir_all(&paths.audio_dir).expect("audio dir");
+        let audio_path = paths.audio_dir.join("request0001.wav");
+        std::fs::write(&audio_path, b"owned recording").expect("audio");
+        seed_transcript_outputs(&paths);
+        let opts = opts_with_urls(vec![video.url.clone()]);
+        let fingerprint = opts.request_fingerprint();
+        let old_states = [
+            VideoState::Done {
+                audio_path: Some(audio_path.display().to_string()),
+                markdown_path: paths.md.display().to_string(),
+                json_path: paths.json.display().to_string(),
+            },
+            VideoState::CleanupPending {
+                title: video.title.clone(),
+                audio_path: audio_path.display().to_string(),
+                markdown_path: paths.md.display().to_string(),
+                json_path: paths.json.display().to_string(),
+                wall_ms: 1,
+                rtf: None,
+                attempts: MAX_ATTEMPTS,
+                last_error: Some("old cleanup failure".to_owned()),
+            },
+            VideoState::Downloaded {
+                audio_path: audio_path.display().to_string(),
+                attempts: MAX_ATTEMPTS,
+            },
+            VideoState::Failed {
+                error: "previous request exhausted its budget".to_owned(),
+                attempts: MAX_ATTEMPTS,
+            },
+        ];
+        for previous_key in [None, Some("youtube-request-v0:old")] {
+            for previous_state in &old_states {
+                let mut manifest = Manifest::default();
+                manifest.upsert_discovered(&video);
+                let entry = manifest.entries.get_mut(&video.id).expect("entry");
+                entry.request_fingerprint = previous_key.map(str::to_owned);
+                entry.state = Some(previous_state.clone());
+                manifest.bind_request(&video.id, &fingerprint);
+                let manifest_path = dir.path().join(MANIFEST_NAME);
+                manifest.save(&manifest_path).expect("save bound request");
+                let restored = Manifest::load(&manifest_path).expect("reload request");
+                let entry = &restored.entries[&video.id];
+                assert_eq!(
+                    entry.request_fingerprint.as_deref(),
+                    Some(fingerprint.as_str())
+                );
+                assert_eq!(restored.attempts(&video.id), 0);
+                assert!(matches!(
+                    entry.state,
+                    Some(VideoState::Pending | VideoState::Downloaded { .. })
+                ));
+                assert!(matches!(
+                    select_download_work(&video, entry.state.as_ref(), &paths.audio_dir),
+                    DownloadWork::Reuse { audio_path: selected, .. } if selected == audio_path
+                ));
+                assert_eq!(
+                    std::fs::read(&audio_path).expect("kept audio"),
+                    b"owned recording"
+                );
+                assert_eq!(
+                    std::fs::read(&paths.md).expect("kept Markdown"),
+                    b"# transcript"
+                );
+                assert_eq!(std::fs::read(&paths.json).expect("kept JSON"), b"{}");
+            }
+        }
+    }
+
+    #[test]
+    fn matching_resume_request_preserves_completion_and_retry_state() {
+        let video = vr("matching001");
+        let fingerprint = opts_with_urls(vec![video.url.clone()]).request_fingerprint();
+        let states = [
+            VideoState::Done {
+                audio_path: None,
+                markdown_path: "matching001.md".to_owned(),
+                json_path: "matching001.json".to_owned(),
+            },
+            VideoState::Failed {
+                error: "same request failed before".to_owned(),
+                attempts: MAX_ATTEMPTS,
+            },
+        ];
+        for state in states {
+            let mut manifest = Manifest::default();
+            manifest.upsert_discovered(&video);
+            manifest.bind_request(&video.id, &fingerprint);
+            manifest.set_state(&video.id, state.clone());
+            manifest.bind_request(&video.id, &fingerprint);
+            assert_eq!(manifest.entries[&video.id].state, Some(state));
+        }
+    }
+
     fn vr(id: &str) -> VideoRef {
         VideoRef {
             id: id.to_owned(),
@@ -2367,8 +2575,11 @@ https://youtu.be/ccccccccccc
         std::fs::write(&audio_path, b"reusable cancelled download").expect("seed audio");
 
         let video = vr("canceltry01");
+        let (mut opts, buffer) = capturing_opts(vec![video.url.clone()], dir.path());
+        opts.retry_failed = true;
         let mut manifest = Manifest::default();
         manifest.upsert_discovered(&video);
+        manifest.bind_request(&video.id, &opts.request_fingerprint());
         manifest.set_state(
             &video.id,
             VideoState::Failed {
@@ -2407,8 +2618,6 @@ https://youtu.be/ccccccccccc
             .expect("retain terminal cancelled download");
         assert_eq!(retained.attempts(&video.id), MAX_ATTEMPTS);
 
-        let (mut opts, buffer) = capturing_opts(vec![video.url.clone()], dir.path());
-        opts.retry_failed = true;
         let summary = run_with_info(&opts, &stub_info()).expect("terminal budget run");
         assert_eq!(summary.skipped, vec![video.id.clone()]);
         assert!(summary.done.is_empty());
@@ -3002,11 +3211,13 @@ https://youtu.be/ccccccccccc
         let audio_dir = dir.path().join("audio");
         std::fs::create_dir_all(&audio_dir).expect("audio dir");
         let video = vr("pendingclean01");
+        let (opts, buffer) = capturing_opts(vec![video.url.clone()], dir.path());
         let audio_path = audio_dir.join("pendingclean01.wav");
         std::fs::write(&audio_path, b"pending cleanup").expect("seed audio");
         let manifest_path = dir.path().join(MANIFEST_NAME);
         let mut manifest = Manifest::default();
         manifest.upsert_discovered(&video);
+        manifest.bind_request(&video.id, &opts.request_fingerprint());
         manifest.set_state(
             &video.id,
             VideoState::Failed {
@@ -3030,7 +3241,6 @@ https://youtu.be/ccccccccccc
         persist_cleanup_intent_with(&mut manifest, &manifest_path, &rendered, &mut save_manifest)
             .expect("persist cleanup intent");
 
-        let (opts, buffer) = capturing_opts(vec![video.url.clone()], dir.path());
         let summary = run_with_info(&opts, &stub_info())
             .expect("restart should settle pending deletion without retrying ASR");
 
@@ -3458,6 +3668,10 @@ https://youtu.be/ccccccccccc
         // Both videos pre-Done in the manifest: the run emits the full
         // bookkeeping stream without ever reaching transcription.
         let dir = tempfile::tempdir().expect("tempdir");
+        let (opts, buffer) = capturing_opts(
+            vec!["https://www.youtube.com/playlist?list=PLstub".to_owned()],
+            dir.path(),
+        );
         let manifest_path = dir.path().join(MANIFEST_NAME);
         let mut manifest = Manifest::default();
         for vid in ["vid000000001", "vid000000002"] {
@@ -3470,6 +3684,7 @@ https://youtu.be/ccccccccccc
                     id: vid.to_owned(),
                     title: format!("Title {vid}"),
                     url: format!("https://www.youtube.com/watch?v={vid}"),
+                    request_fingerprint: Some(opts.request_fingerprint()),
                     state: Some(VideoState::Done {
                         audio_path: None,
                         markdown_path: paths.md.display().to_string(),
@@ -3480,10 +3695,6 @@ https://youtu.be/ccccccccccc
         }
         manifest.save(&manifest_path).expect("seed manifest");
 
-        let (opts, buffer) = capturing_opts(
-            vec!["https://www.youtube.com/playlist?list=PLstub".to_owned()],
-            dir.path(),
-        );
         let summary = run_with_info(&opts, &stub_info()).expect("run");
 
         assert_eq!(summary.skipped.len(), 2);

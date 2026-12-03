@@ -4,12 +4,13 @@
 //! The stub (`tests/fixtures/youtube/ytdlp_stub.sh`) answers `--version`,
 //! `--flat-playlist --dump-json`, `-j` metadata, and best-audio downloads
 //! (copying the repo `jfk.wav` as the "downloaded" track). Transcription
-//! still needs a real model, so these tests are GATED on `tiny.en` being
+//! still needs a real model, so native-ASR tests are GATED on `tiny.en` being
 //! resolvable and force the native engine (`FRANKEN_WHISPER_NATIVE_EXECUTION=1`,
 //! rollout `sole`, all bridge bins missing) — exactly like the other gated
 //! e2e tests. When the model is absent they print a `SKIP` line and pass unless
 //! `FW_REQUIRE_YOUTUBE_E2E=1` selects the strict closure lane, where absence is
-//! a hard failure rather than vacuous credit.
+//! a hard failure rather than vacuous credit. Resume-state tests instead use
+//! the tracked whisper.cpp mock and run without model weights.
 
 use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
@@ -63,6 +64,278 @@ fn run_youtube(args: &[&str], state_root: &Path) -> CliRun {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// Exercise successful transcription/render/resume without downloading model
+/// weights: only the external ASR process is replaced by the tracked fixture.
+fn run_mock_youtube(args: &[&str], state_root: &Path, default_model: Option<&str>) -> CliRun {
+    let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
+    command
+        .args(["youtube", "run"])
+        .args(args)
+        .env("FRANKEN_WHISPER_STATE_DIR", state_root)
+        .env("FRANKEN_WHISPER_YTDLP_BIN", stub_path())
+        .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+        .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+        .env(
+            "FRANKEN_WHISPER_WHISPER_CPP_BIN",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mocks/mock_whisper_cpp.sh"),
+        )
+        .env("FW_DENOISE", "0")
+        .env("STUB_CALL_LOG", state_root.join("ytdlp-calls.log"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match default_model {
+        Some(model) => {
+            command.env("FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL", model);
+        }
+        None => {
+            command.env_remove("FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL");
+        }
+    }
+    let output = command.output().expect("spawn mock-backed YouTube run");
+    CliRun {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn successful_robot_events(run: CliRun) -> Vec<serde_json::Value> {
+    assert!(
+        run.status.success(),
+        "YouTube run failed: stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+    let events: Vec<serde_json::Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("robot event"))
+        .collect();
+    assert_eq!(
+        events.last().expect("terminal event")["event"],
+        "youtube.run_complete"
+    );
+    events
+}
+
+#[test]
+fn youtube_resume_reprocesses_changed_and_legacy_requests_without_redownloading() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let manifest_path = out.join(".fw_youtube_manifest.json");
+    let invoke = |model: &str, naming: &str, controls: &[&str]| {
+        let mut args = vec![
+            "https://www.youtube.com/watch?v=RESUME00001",
+            "--output-dir",
+            out.to_str().expect("output path"),
+            "--backend",
+            "whisper-cpp",
+            "--no-diarize",
+            "--model",
+            model,
+            "--naming-style",
+            naming,
+            "--robot",
+        ];
+        args.extend_from_slice(controls);
+        successful_robot_events(run_mock_youtube(&args, dir.path(), None))
+    };
+    let load_manifest = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&manifest_path).expect("read manifest"))
+            .expect("manifest JSON")
+    };
+
+    let first = invoke("requested-model-a", "slug", &[]);
+    assert!(first.iter().any(|event| event["event"] == "youtube.done"));
+    let original = load_manifest();
+    let original_entry = &original["entries"]["RESUME00001"];
+    assert_eq!(original_entry["state"]["state"], "done");
+    let original_key = original_entry["request_fingerprint"].clone();
+    assert!(
+        original_key
+            .as_str()
+            .is_some_and(|key| key.starts_with("youtube-request-v1:"))
+    );
+    let audio_path = original_entry["state"]["audio_path"]
+        .as_str()
+        .expect("retained audio");
+    let recording = std::fs::read(audio_path).expect("read recording");
+
+    let unchanged = invoke(
+        "requested-model-a",
+        "slug",
+        &[
+            "--concurrency",
+            "2",
+            "--batch-size",
+            "1",
+            "--no-retry",
+            "--abort-on-error",
+        ],
+    );
+    assert!(
+        unchanged
+            .iter()
+            .any(|event| event["event"] == "youtube.skipped" && event["reason"] == "already_done")
+    );
+    assert!(
+        unchanged
+            .iter()
+            .all(|event| event["event"] != "youtube.transcribing")
+    );
+    assert_eq!(
+        load_manifest()["entries"]["RESUME00001"]["request_fingerprint"],
+        original_key
+    );
+
+    let changed = invoke("requested-model-b", "pretty", &[]);
+    assert!(
+        changed
+            .iter()
+            .any(|event| event["event"] == "youtube.downloaded" && event["reused"] == true)
+    );
+    assert!(
+        changed
+            .iter()
+            .any(|event| event["event"] == "youtube.transcribing")
+    );
+    assert!(changed.iter().any(|event| event["event"] == "youtube.done"));
+    let updated = load_manifest();
+    let updated_entry = &updated["entries"]["RESUME00001"];
+    assert_eq!(updated_entry["state"]["state"], "done");
+    assert_ne!(updated_entry["request_fingerprint"], original_key);
+    assert_ne!(
+        updated_entry["state"]["json_path"],
+        original_entry["state"]["json_path"]
+    );
+    let sidecar: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            updated_entry["state"]["json_path"]
+                .as_str()
+                .expect("JSON path"),
+        )
+        .expect("updated JSON"),
+    )
+    .expect("sidecar JSON");
+    assert_eq!(sidecar["run"]["model"], "requested-model-b");
+    assert_eq!(
+        std::fs::read(audio_path).expect("reused recording"),
+        recording
+    );
+
+    // A newly completed request must publish its identity with Done, or this
+    // next identical invocation would retranscribe indefinitely.
+    let completed = invoke("requested-model-b", "pretty", &[]);
+    assert!(
+        completed
+            .iter()
+            .any(|event| event["event"] == "youtube.skipped")
+    );
+    assert!(
+        completed
+            .iter()
+            .all(|event| event["event"] != "youtube.transcribing")
+    );
+
+    let mut legacy = updated.clone();
+    assert!(
+        legacy["entries"]["RESUME00001"]
+            .as_object_mut()
+            .expect("entry")
+            .remove("request_fingerprint")
+            .is_some()
+    );
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&legacy).expect("legacy JSON"),
+    )
+    .expect("seed legacy manifest");
+    let migrated = invoke("requested-model-b", "pretty", &[]);
+    assert!(
+        migrated
+            .iter()
+            .any(|event| event["event"] == "youtube.done")
+    );
+    assert!(
+        migrated
+            .iter()
+            .any(|event| event["event"] == "youtube.downloaded" && event["reused"] == true)
+    );
+    assert_eq!(
+        load_manifest()["entries"]["RESUME00001"]["request_fingerprint"],
+        updated_entry["request_fingerprint"]
+    );
+    assert_eq!(
+        std::fs::read(audio_path).expect("retained recording"),
+        recording
+    );
+
+    let calls =
+        std::fs::read_to_string(dir.path().join("ytdlp-calls.log")).expect("yt-dlp call log");
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.contains("bestaudio/best"))
+            .count(),
+        1,
+        "configuration changes must reuse audio, not download it again"
+    );
+}
+
+#[test]
+fn youtube_resume_tracks_default_model_only_when_request_uses_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let invoke = |default_model: &str, explicit_model: Option<&str>| {
+        let mut args = vec![
+            "https://www.youtube.com/watch?v=DEFAULT0001",
+            "--output-dir",
+            out.to_str().expect("output path"),
+            "--backend",
+            "whisper-cpp",
+            "--no-diarize",
+            "--robot",
+        ];
+        if let Some(model) = explicit_model {
+            args.extend_from_slice(&["--model", model]);
+        }
+        successful_robot_events(run_mock_youtube(&args, dir.path(), Some(default_model)))
+    };
+    assert!(
+        invoke("first-default", None)
+            .iter()
+            .any(|event| event["event"] == "youtube.done")
+    );
+    assert!(
+        invoke("first-default", None)
+            .iter()
+            .any(|event| event["event"] == "youtube.skipped")
+    );
+    let changed = invoke("second-default", None);
+    assert!(changed.iter().any(|event| event["event"] == "youtube.done"));
+    assert!(
+        changed
+            .iter()
+            .any(|event| event["event"] == "youtube.downloaded" && event["reused"] == true)
+    );
+    assert!(
+        invoke("second-default", Some("explicit-model"))
+            .iter()
+            .any(|event| event["event"] == "youtube.done")
+    );
+    let explicit = invoke("irrelevant-default", Some("explicit-model"));
+    assert!(
+        explicit
+            .iter()
+            .any(|event| event["event"] == "youtube.skipped")
+    );
+    assert!(
+        explicit
+            .iter()
+            .all(|event| event["event"] != "youtube.transcribing")
+    );
 }
 
 #[test]
