@@ -5374,6 +5374,7 @@ mod tests {
                 frames: 0,
                 ended: true,
                 overrun_frames_dropped: 0,
+                discontinuity: None,
             })
         }
 

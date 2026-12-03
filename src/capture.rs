@@ -14,13 +14,14 @@
 //!   into a preallocated lock-free ring ([`ringbuf`]) and bumps atomics.
 //! - **Device overruns are visible, never silent.** When the ring is full, incoming
 //!   audio is dropped *frame-aligned* and counted; the driver surfaces the
-//!   cumulative count in `session_stats.capture_overruns`.
+//!   cumulative count in `session_stats.capture_overruns`. Ordered gap markers
+//!   keep retained pre-loss and post-loss audio on their original source clock.
 //!   Deviation from the bead's "drop-oldest" wording, recorded here on
 //!   purpose: a lock-free SPSC producer cannot evict already-queued samples,
 //!   so overflow drops the *incoming* (newest) chunk instead. With the
 //!   default ~30 s ring this only happens when the consumer stalls for tens
-//!   of seconds, at which point which end is dropped is immaterial — the
-//!   contract that matters (audio loss is counted and observable) holds.
+//!   of seconds. The exact loss boundary remains observable even while older
+//!   accepted audio is still queued ahead of it.
 //!   Piped recordings on stdin can pause upstream, so their reader waits for
 //!   free frames when decoding falls behind.
 //! - **Device-native format.** The cpal source captures at the device's own
@@ -37,7 +38,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ringbuf::HeapRb;
-use ringbuf::traits::{Consumer as _, Observer as _, Split as _};
+use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split as _};
 
 use crate::error::{FwError, FwResult};
 
@@ -51,6 +52,9 @@ const PIPE_CHILD_EXIT_WAIT: Duration = Duration::from_secs(1);
 /// caller- or device-supplied rate/channel values from becoming an unbounded
 /// allocation request.
 const MAX_CAPTURE_RING_SAMPLES: usize = 32 * 1024 * 1024;
+/// Four KiB of ordered loss metadata, independent of the PCM ring's capacity.
+/// If full, producers coalesce further loss until a marker can be admitted.
+const CAPTURE_GAP_CAPACITY: usize = 256;
 /// Multichannel downmix is useful for real audio layouts, but a raw u16 channel
 /// count is not a safe allocation/CPU contract for a streaming resampler.
 const MAX_RESAMPLER_CHANNELS: u16 = 64;
@@ -63,6 +67,14 @@ const MAX_RESAMPLER_TAPS_PER_PHASE: usize = 4 * 1024;
 /// larger rational ratios are rejected before allocation.
 const MAX_RESAMPLER_FILTER_TAPS: usize = 4 * 1024 * 1024;
 
+/// Missing source audio, in native frames from stream origin zero. The end is
+/// exclusive. No returned PCM crosses this interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureDiscontinuity {
+    pub start_frame: u64,
+    pub end_frame: u64,
+}
+
 /// Result of one [`CaptureSource::read`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureRead {
@@ -74,6 +86,10 @@ pub struct CaptureRead {
     pub ended: bool,
     /// Cumulative frames dropped to ring overruns since the source opened.
     pub overrun_frames_dropped: u64,
+    /// Exact ordered loss boundary. Such reads have `frames == 0` and
+    /// `ended == false`; later reads deliver post-gap PCM or the terminal.
+    /// The cumulative overrun counter can advance before this boundary arrives.
+    pub discontinuity: Option<CaptureDiscontinuity>,
 }
 
 /// A continuous, pull-based audio source delivering interleaved `f32`
@@ -88,8 +104,10 @@ pub trait CaptureSource: Send {
     /// Fills `out` with interleaved samples in whole frames only. Returns
     /// `frames: 0` on timeout (not an error). `out.len()` must be at least
     /// one frame (`channels()` samples).
-    /// A failing producer delivers its buffered frames before its terminal
-    /// error. Those reads keep `ended` false until the caller sees the error.
+    /// A failing producer delivers its buffered frames and discontinuities
+    /// before its terminal error. Those reads keep `ended` false until the
+    /// caller sees the error. Loss markers are separate zero-frame reads,
+    /// including trailing loss immediately before EOF.
     fn read(&mut self, out: &mut [f32], max_wait: Duration) -> FwResult<CaptureRead>;
     /// Stop the source. Idempotent; `read` after `stop` drains any buffered
     /// audio then reports `ended: true`. Cleanup failures are returned so a
@@ -125,6 +143,195 @@ fn feed_ring<P: ringbuf::traits::Producer<Item = f32> + ringbuf::traits::Observe
     // vacancy concurrently, so the whole slice lands.
     debug_assert_eq!(wrote, write_frames * channels);
     (want_frames - write_frames) as u64
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CaptureGapMarker {
+    accepted_frames_before_gap: u64,
+    dropped_frames: u64,
+}
+
+/// Both rings are allocated before capture begins. A gap is published before
+/// the first later PCM; marker pressure therefore drops input, never metadata.
+struct CaptureRingProducer {
+    samples: ringbuf::HeapProd<f32>,
+    gaps: ringbuf::HeapProd<CaptureGapMarker>,
+    channels: usize,
+    accepted_frames: u64,
+    pending_dropped_frames: u64,
+}
+
+struct CaptureRingConsumer {
+    samples: ringbuf::HeapCons<f32>,
+    gaps: ringbuf::HeapCons<CaptureGapMarker>,
+    channels: usize,
+    accepted_frames: u64,
+    reported_dropped_frames: u64,
+    next_gap: Option<CaptureGapMarker>,
+}
+
+fn capture_ring(
+    capacity_samples: usize,
+    channels: usize,
+    gap_capacity: usize,
+) -> (CaptureRingProducer, CaptureRingConsumer) {
+    let (samples_tx, samples_rx) = HeapRb::<f32>::new(capacity_samples).split();
+    let (gaps_tx, gaps_rx) = HeapRb::<CaptureGapMarker>::new(gap_capacity).split();
+    (
+        CaptureRingProducer {
+            samples: samples_tx,
+            gaps: gaps_tx,
+            channels,
+            accepted_frames: 0,
+            pending_dropped_frames: 0,
+        },
+        CaptureRingConsumer {
+            samples: samples_rx,
+            gaps: gaps_rx,
+            channels,
+            accepted_frames: 0,
+            reported_dropped_frames: 0,
+            next_gap: None,
+        },
+    )
+}
+
+impl CaptureRingProducer {
+    fn vacant_frames(&self) -> usize {
+        self.samples.vacant_len() / self.channels
+    }
+
+    /// Callback-safe: no allocation, lock, wait, or unbounded metadata queue.
+    /// Returns newly dropped native frames for SharedState's cumulative count.
+    fn feed(&mut self, samples: &[f32]) -> u64 {
+        debug_assert_eq!(samples.len() % self.channels, 0);
+        let wanted = samples.len() / self.channels;
+        let mut accepted = wanted.min(self.vacant_frames());
+        if accepted > 0 && self.pending_dropped_frames > 0 {
+            let marker = CaptureGapMarker {
+                accepted_frames_before_gap: self.accepted_frames,
+                dropped_frames: self.pending_dropped_frames,
+            };
+            if self.gaps.try_push(marker).is_ok() {
+                self.pending_dropped_frames = 0;
+            } else {
+                // Never let PCM advance beyond a loss that cannot be described.
+                accepted = 0;
+            }
+        }
+        if accepted > 0 {
+            let dropped = feed_ring(
+                &mut self.samples,
+                &samples[..accepted * self.channels],
+                self.channels,
+            );
+            debug_assert_eq!(dropped, 0);
+            self.accepted_frames = self.accepted_frames.saturating_add(accepted as u64);
+        }
+        let dropped = (wanted - accepted) as u64;
+        self.pending_dropped_frames = self.pending_dropped_frames.saturating_add(dropped);
+        dropped
+    }
+}
+
+impl CaptureRingConsumer {
+    fn discontinuity(&mut self, dropped_frames: u64) -> FwResult<CaptureDiscontinuity> {
+        let start_frame = self
+            .accepted_frames
+            .checked_add(self.reported_dropped_frames)
+            .ok_or_else(|| FwError::ContractViolation("capture source clock overflow".into()))?;
+        let end_frame = start_frame
+            .checked_add(dropped_frames)
+            .filter(|end| *end > start_frame)
+            .ok_or_else(|| FwError::ContractViolation("invalid capture loss interval".into()))?;
+        self.reported_dropped_frames = self
+            .reported_dropped_frames
+            .checked_add(dropped_frames)
+            .ok_or_else(|| FwError::ContractViolation("capture loss counter overflow".into()))?;
+        Ok(CaptureDiscontinuity {
+            start_frame,
+            end_frame,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.samples.is_empty() && self.next_gap.is_none() && self.gaps.is_empty()
+    }
+
+    fn read(
+        &mut self,
+        out: &mut [f32],
+        finished: bool,
+        total_overruns: u64,
+    ) -> FwResult<CaptureRead> {
+        // ringbuf 0.5's cached consumer refreshes its producer index with an
+        // Acquire inside occupied_len(). Take this PCM snapshot BEFORE reading
+        // gap metadata: every marker for these samples was published first.
+        let available_samples = self.samples.occupied_len();
+        let (frames, mut discontinuity) = self.read_snapshot(out, available_samples)?;
+        if frames == 0 && discontinuity.is_none() && finished && self.is_empty() {
+            // A final loss has no later PCM on which to hang a marker. The
+            // caller observed producer_finished with Acquire, so its final
+            // cumulative counter includes every admitted callback's loss.
+            let trailing = total_overruns.saturating_sub(self.reported_dropped_frames);
+            if trailing > 0 {
+                discontinuity = Some(self.discontinuity(trailing)?);
+            }
+        }
+        // A callback can publish a marker before it publishes its cumulative
+        // counter. Never report less loss than the exact intervals delivered.
+        let overrun_frames_dropped = total_overruns.max(self.reported_dropped_frames);
+        Ok(CaptureRead {
+            frames,
+            ended: discontinuity.is_none()
+                && finished
+                && self.is_empty()
+                && self.reported_dropped_frames == overrun_frames_dropped,
+            overrun_frames_dropped,
+            discontinuity,
+        })
+    }
+
+    /// The supplied snapshot is an upper bound even if the producer publishes
+    /// more PCM while the marker is inspected. Keeping this boundary explicit
+    /// also lets tests schedule publication at either side of that observation.
+    fn read_snapshot(
+        &mut self,
+        out: &mut [f32],
+        available_samples: usize,
+    ) -> FwResult<(usize, Option<CaptureDiscontinuity>)> {
+        if self.next_gap.is_none() {
+            self.next_gap = self.gaps.try_pop();
+        }
+        let mut frames = (available_samples / self.channels).min(out.len() / self.channels);
+        if let Some(marker) = self.next_gap {
+            let before_gap = marker
+                .accepted_frames_before_gap
+                .checked_sub(self.accepted_frames)
+                .ok_or_else(|| {
+                    FwError::ContractViolation("capture loss marker arrived after its PCM".into())
+                })?;
+            if before_gap == 0 {
+                let gap = self.discontinuity(marker.dropped_frames)?;
+                self.next_gap = None;
+                return Ok((0, Some(gap)));
+            }
+            frames = frames.min(usize::try_from(before_gap).unwrap_or(usize::MAX));
+        }
+        let next_frame = self
+            .accepted_frames
+            .checked_add(frames as u64)
+            .ok_or_else(|| FwError::ContractViolation("capture frame counter overflow".into()))?;
+        let wanted_samples = frames * self.channels;
+        let popped = self.samples.pop_slice(&mut out[..wanted_samples]);
+        if popped != wanted_samples {
+            return Err(FwError::ContractViolation(
+                "capture ring lost previously published PCM".into(),
+            ));
+        }
+        self.accepted_frames = next_frame;
+        Ok((frames, None))
+    }
 }
 
 /// Rate-limited overrun logging: warn on the first overrun and again each
@@ -274,7 +481,7 @@ impl SharedState {
 /// macOS); this handle holds the ring consumer and a stop channel and is
 /// `Send`, satisfying [`CaptureSource`].
 pub struct CpalCaptureSource {
-    consumer: ringbuf::HeapCons<f32>,
+    consumer: CaptureRingConsumer,
     shared: Arc<SharedState>,
     stop_tx: Option<mpsc::Sender<()>>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -305,7 +512,7 @@ impl CpalCaptureSource {
         // The ring is created on the audio thread once the device config is
         // known (capacity depends on the native rate), and the consumer half
         // is shipped back through this channel.
-        let (cons_tx, cons_rx) = mpsc::channel::<ringbuf::HeapCons<f32>>();
+        let (cons_tx, cons_rx) = mpsc::channel::<CaptureRingConsumer>();
 
         let device_name_owned = device_name.map(str::to_owned);
         let shared_audio = Arc::clone(&shared);
@@ -349,8 +556,11 @@ impl CpalCaptureSource {
                             return;
                         }
                     };
-                let ring = HeapRb::<f32>::new(capacity_samples);
-                let (mut producer, consumer) = ring.split();
+                let (mut producer, consumer) = capture_ring(
+                    capacity_samples,
+                    usize::from(channels),
+                    CAPTURE_GAP_CAPACITY,
+                );
                 if cons_tx.send(consumer).is_err() {
                     return; // handle construction aborted
                 }
@@ -362,24 +572,25 @@ impl CpalCaptureSource {
                     shared_err.record_error(format!("capture stream error: {err}"));
                 };
 
-                // One conversion scratch buffer, preallocated at roughly the
-                // largest callback size we expect; grown only if a platform
-                // hands us more (grow happens outside steady state).
+                // Convert even unusually large callbacks in frame-aligned
+                // pieces. Capacity never grows on the real-time callback.
                 let mut scratch: Vec<f32> = Vec::with_capacity(capacity_samples.min(65_536));
+                let conversion_samples = scratch.capacity() / ch * ch;
                 macro_rules! build_stream {
                     ($ty:ty, $to_f32:expr) => {
                         device.build_input_stream(
                             &config,
                             move |data: &[$ty], _info: &cpal::InputCallbackInfo| {
                                 shared_data.publish(|| {
-                                    scratch.clear();
-                                    if scratch.capacity() < data.len() {
-                                        scratch.reserve(data.len() - scratch.capacity());
+                                    let aligned = data.len() - data.len() % ch;
+                                    let mut dropped = 0;
+                                    for chunk in data[..aligned].chunks(conversion_samples) {
+                                        scratch.clear();
+                                        #[allow(clippy::redundant_closure_call)]
+                                        scratch.extend(chunk.iter().map(|&s| ($to_f32)(s)));
+                                        dropped += producer.feed(&scratch);
                                     }
-                                    #[allow(clippy::redundant_closure_call)]
-                                    scratch.extend(data.iter().map(|&s| ($to_f32)(s)));
-                                    let aligned = scratch.len() - (scratch.len() % ch);
-                                    feed_ring(&mut producer, &scratch[..aligned], ch)
+                                    dropped
                                 });
                             },
                             err_cb,
@@ -506,27 +717,29 @@ impl CaptureSource for CpalCaptureSource {
         }
         let usable = out.len() - (out.len() % ch);
         let deadline = Instant::now() + max_wait;
-        let mut written = 0usize;
         loop {
             let finished = self.shared.producer_finished();
-            written += self.consumer.pop_slice(&mut out[written..usable]);
-            // Return as soon as we have data (whole frames are guaranteed by
-            // the producer's alignment), or on deadline, or at stream end.
-            if written > 0 || Instant::now() >= deadline || finished {
-                let ended = finished
-                    && self.consumer.is_empty()
-                    && self
+            let total_overruns = self.shared.overrun_frames.load(Ordering::Relaxed);
+            let mut read = self
+                .consumer
+                .read(&mut out[..usable], finished, total_overruns)?;
+            if read.frames > 0
+                || read.discontinuity.is_some()
+                || Instant::now() >= deadline
+                || finished
+            {
+                if read.ended {
+                    read.ended = self
                         .shared
-                        .terminal_read(written)
+                        .terminal_read(read.frames * ch)
                         .map_err(|message| FwError::Io(std::io::Error::other(message)))?;
-                let total_overruns = self.shared.overrun_frames.load(Ordering::Relaxed);
-                maybe_log_overruns(total_overruns, &self.shared.overrun_logged, "cpal");
-                debug_assert_eq!(written % ch, 0);
-                return Ok(CaptureRead {
-                    frames: written / ch,
-                    ended,
-                    overrun_frames_dropped: total_overruns,
-                });
+                }
+                maybe_log_overruns(
+                    read.overrun_frames_dropped,
+                    &self.shared.overrun_logged,
+                    "cpal",
+                );
+                return Ok(read);
             }
             std::thread::sleep(READ_POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
@@ -667,6 +880,7 @@ impl CaptureSource for FixtureCaptureSource {
                 frames: 0,
                 ended: true,
                 overrun_frames_dropped: 0,
+                discontinuity: None,
             });
         }
         let out_frames = out.len() / ch;
@@ -690,6 +904,7 @@ impl CaptureSource for FixtureCaptureSource {
                         frames: 0,
                         ended: false,
                         overrun_frames_dropped: 0,
+                        discontinuity: None,
                     });
                 }
                 std::thread::sleep(READ_POLL.min(deadline - now));
@@ -702,6 +917,7 @@ impl CaptureSource for FixtureCaptureSource {
             frames: allowed,
             ended: self.pos >= self.data.len(),
             overrun_frames_dropped: 0,
+            discontinuity: None,
         })
     }
 
@@ -878,6 +1094,7 @@ impl<R: std::io::Read + Send> CaptureSource for WavCaptureSource<R> {
                 frames: 0,
                 ended: true,
                 overrun_frames_dropped: 0,
+                discontinuity: None,
             });
         }
         let mut allowed = (out.len() / channels)
@@ -899,6 +1116,7 @@ impl<R: std::io::Read + Send> CaptureSource for WavCaptureSource<R> {
                         frames: 0,
                         ended: false,
                         overrun_frames_dropped: 0,
+                        discontinuity: None,
                     });
                 }
                 std::thread::sleep(READ_POLL.min(deadline - now));
@@ -925,6 +1143,7 @@ impl<R: std::io::Read + Send> CaptureSource for WavCaptureSource<R> {
                             frames: written_frames,
                             ended: false,
                             overrun_frames_dropped: 0,
+                            discontinuity: None,
                         });
                     }
                 }
@@ -936,6 +1155,7 @@ impl<R: std::io::Read + Send> CaptureSource for WavCaptureSource<R> {
             frames: allowed,
             ended: self.remaining_frames == 0,
             overrun_frames_dropped: 0,
+            discontinuity: None,
         })
     }
 
@@ -1128,7 +1348,7 @@ impl std::fmt::Debug for PipePcmSource {
 }
 
 pub struct PipePcmSource {
-    consumer: ringbuf::HeapCons<f32>,
+    consumer: CaptureRingConsumer,
     shared: Arc<SharedState>,
     join: Option<std::thread::JoinHandle<()>>,
     /// Child owner when this pipe is a subprocess's stdout (kill-on-stop).
@@ -1183,8 +1403,11 @@ impl PipePcmSource {
     ) -> FwResult<Self> {
         let capacity_samples =
             capture_ring_capacity_samples(sample_rate, channels, ring_capacity_sec)?;
-        let ring = HeapRb::<f32>::new(capacity_samples);
-        let (mut producer, consumer) = ring.split();
+        let (mut producer, consumer) = capture_ring(
+            capacity_samples,
+            usize::from(channels),
+            CAPTURE_GAP_CAPACITY,
+        );
         let shared = SharedState::new();
         let shared_reader = Arc::clone(&shared);
         let ch = usize::from(channels);
@@ -1206,7 +1429,7 @@ impl PipePcmSource {
                     // N frame-widths of bytes can therefore complete at most N
                     // frames, including on a ragged sample or channel boundary.
                     let read_len = if input == PipeInput::Recording {
-                        let free_frames = producer.vacant_len() / ch;
+                        let free_frames = producer.vacant_frames();
                         if free_frames == 0 {
                             std::thread::sleep(READ_POLL);
                             continue;
@@ -1255,7 +1478,7 @@ impl PipePcmSource {
                             // by the chunk boundary stay pending for the next
                             // read (never lost, never misaligned).
                             let aligned = pending.len() - pending.len() % ch;
-                            shared_reader.publish(|| feed_ring(&mut producer, &pending[..aligned], ch));
+                            shared_reader.publish(|| producer.feed(&pending[..aligned]));
                             pending.drain(..aligned);
                         }
                     }
@@ -1304,30 +1527,41 @@ impl CaptureSource for PipePcmSource {
         }
         let usable = out.len() - out.len() % ch;
         let deadline = Instant::now() + max_wait;
-        let mut written = 0usize;
         loop {
             let finished = self.shared.producer_finished();
-            written += self.consumer.pop_slice(&mut out[written..usable]);
-            if written > 0 || Instant::now() >= deadline || finished {
-                let total_overruns = self.shared.overrun_frames.load(Ordering::Relaxed);
-                maybe_log_overruns(total_overruns, &self.shared.overrun_logged, "pipe");
-                debug_assert_eq!(written % ch, 0);
-                let mut ended = finished
-                    && self.consumer.is_empty()
-                    && self.shared.terminal_read(written).map_err(|mut message| {
-                        self.check_child_exit = false;
-                        if let Some(child) = &self.child {
-                            let tail = child.stderr_tail();
-                            if !tail.is_empty() {
-                                message.push_str("; stderr tail: ");
-                                message.push_str(&tail);
-                            }
-                        }
-                        FwError::Io(std::io::Error::other(message))
-                    })?;
-                if ended && self.check_child_exit {
-                    if written != 0 {
-                        ended = false;
+            let total_overruns = self.shared.overrun_frames.load(Ordering::Relaxed);
+            let mut read = self
+                .consumer
+                .read(&mut out[..usable], finished, total_overruns)?;
+            if read.frames > 0
+                || read.discontinuity.is_some()
+                || Instant::now() >= deadline
+                || finished
+            {
+                maybe_log_overruns(
+                    read.overrun_frames_dropped,
+                    &self.shared.overrun_logged,
+                    "pipe",
+                );
+                if read.ended {
+                    read.ended =
+                        self.shared
+                            .terminal_read(read.frames * ch)
+                            .map_err(|mut message| {
+                                self.check_child_exit = false;
+                                if let Some(child) = &self.child {
+                                    let tail = child.stderr_tail();
+                                    if !tail.is_empty() {
+                                        message.push_str("; stderr tail: ");
+                                        message.push_str(&tail);
+                                    }
+                                }
+                                FwError::Io(std::io::Error::other(message))
+                            })?;
+                }
+                if read.ended && self.check_child_exit {
+                    if read.frames != 0 {
+                        read.ended = false;
                     } else {
                         self.check_child_exit = false;
                         if let Some(child) = self.child.as_mut() {
@@ -1335,11 +1569,7 @@ impl CaptureSource for PipePcmSource {
                         }
                     }
                 }
-                return Ok(CaptureRead {
-                    frames: written / ch,
-                    ended,
-                    overrun_frames_dropped: total_overruns,
-                });
+                return Ok(read);
             }
             std::thread::sleep(READ_POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
@@ -1678,6 +1908,32 @@ impl StreamingResampler {
         self.out_rate
     }
 
+    /// First output sample on or after an absolute native input-frame origin.
+    /// Integer ceiling preserves one global output clock across short gaps.
+    pub fn output_frame_at_native_frame(&self, frame: u64) -> FwResult<u64> {
+        let output = (u128::from(frame) * u128::from(self.l)).div_ceil(u128::from(self.m));
+        u64::try_from(output).map_err(|_| {
+            FwError::InvalidRequest("resampler absolute output sample exceeds u64".to_owned())
+        })
+    }
+
+    /// Start a new continuous span after missing source frames. Discard filter
+    /// history and partial interleaved input without emitting padded tail audio;
+    /// the retained coefficients need no reconstruction. Returns the absolute
+    /// output-sample origin, with phase aligned to the original stream clock.
+    pub fn reset_at_native_frame(&mut self, frame: u64) -> FwResult<u64> {
+        let origin = self.output_frame_at_native_frame(frame)?;
+        let remainder = (u128::from(frame) * u128::from(self.l)) % u128::from(self.m);
+        let phase = (self.m - remainder as u64) % self.m;
+        self.buf.clear();
+        self.buf.resize(self.taps_per_phase - 1, 0.0);
+        self.buf_start = 0;
+        self.t = (self.taps_per_phase as u64 - 1) * self.l + phase;
+        self.pending_frame.clear();
+        self.flushed = false;
+        Ok(origin)
+    }
+
     /// Feed interleaved input samples; append produced mono output samples
     /// to `out`. Chunk boundaries may split frames — a partial frame is
     /// carried to the next call.
@@ -1792,6 +2048,9 @@ pub enum MockStep {
     Timeout,
     /// Report this many cumulative overrun frames from here on.
     Overruns(u64),
+    /// Deliver an exact ordered native-frame gap, independently of when its
+    /// cumulative overrun counter first became visible.
+    Discontinuity(CaptureDiscontinuity),
     /// Fail the `read` call with an I/O error carrying this message.
     Fail(String),
     /// End of stream.
@@ -1806,6 +2065,8 @@ pub struct MockCaptureSource {
     pub sample_rate: u32,
     pub channels: u16,
     overruns: u64,
+    source_frame: u64,
+    reported_dropped_frames: u64,
     ended: bool,
 }
 
@@ -1817,6 +2078,8 @@ impl MockCaptureSource {
             sample_rate,
             channels,
             overruns: 0,
+            source_frame: 0,
+            reported_dropped_frames: 0,
             ended: false,
         }
     }
@@ -1833,12 +2096,19 @@ impl CaptureSource for MockCaptureSource {
     }
 
     fn read(&mut self, out: &mut [f32], _max_wait: Duration) -> FwResult<CaptureRead> {
+        let channels = usize::from(self.channels);
+        if channels == 0 || out.len() < channels {
+            return Err(FwError::InvalidRequest(
+                "mock capture requires a buffer holding at least one valid frame".into(),
+            ));
+        }
         loop {
             if self.ended {
                 return Ok(CaptureRead {
                     frames: 0,
                     ended: true,
                     overrun_frames_dropped: self.overruns,
+                    discontinuity: None,
                 });
             }
             match self.script.pop_front() {
@@ -1850,18 +2120,49 @@ impl CaptureSource for MockCaptureSource {
                         frames: 0,
                         ended: false,
                         overrun_frames_dropped: self.overruns,
+                        discontinuity: None,
                     });
                 }
                 Some(MockStep::Overruns(count)) => {
-                    self.overruns = count;
+                    self.overruns = self.overruns.max(count);
+                }
+                Some(MockStep::Discontinuity(gap)) => {
+                    if gap.start_frame != self.source_frame || gap.end_frame <= gap.start_frame {
+                        return Err(FwError::ContractViolation(
+                            "mock capture discontinuity does not follow delivered audio".into(),
+                        ));
+                    }
+                    self.reported_dropped_frames = self
+                        .reported_dropped_frames
+                        .checked_add(gap.end_frame - gap.start_frame)
+                        .ok_or_else(|| {
+                            FwError::ContractViolation("mock capture loss counter overflow".into())
+                        })?;
+                    self.source_frame = gap.end_frame;
+                    self.overruns = self.overruns.max(self.reported_dropped_frames);
+                    return Ok(CaptureRead {
+                        frames: 0,
+                        ended: false,
+                        overrun_frames_dropped: self.overruns,
+                        discontinuity: Some(gap),
+                    });
                 }
                 Some(MockStep::Fail(message)) => {
                     return Err(FwError::Io(std::io::Error::other(message)));
                 }
                 Some(MockStep::Deliver(samples)) => {
-                    let n = samples
-                        .len()
-                        .min(out.len() - out.len() % usize::from(self.channels));
+                    if samples.len() % channels != 0 {
+                        return Err(FwError::InvalidRequest(
+                            "mock capture PCM must contain whole frames".into(),
+                        ));
+                    }
+                    let n = samples.len().min(out.len() - out.len() % channels);
+                    self.source_frame = self
+                        .source_frame
+                        .checked_add((n / channels) as u64)
+                        .ok_or_else(|| {
+                            FwError::ContractViolation("mock capture source clock overflow".into())
+                        })?;
                     out[..n].copy_from_slice(&samples[..n]);
                     // Anything the caller's buffer cannot hold is pushed back
                     // for the next read so no scripted audio is lost.
@@ -1870,9 +2171,10 @@ impl CaptureSource for MockCaptureSource {
                             .push_front(MockStep::Deliver(samples[n..].to_vec()));
                     }
                     return Ok(CaptureRead {
-                        frames: n / usize::from(self.channels),
+                        frames: n / channels,
                         ended: false,
                         overrun_frames_dropped: self.overruns,
+                        discontinuity: None,
                     });
                 }
             }
@@ -1892,7 +2194,6 @@ impl CaptureSource for MockCaptureSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ringbuf::traits::Producer as _;
 
     fn stereo_frames(n: usize) -> Vec<f32> {
         // Distinct values per sample so misalignment is detectable.
@@ -1901,7 +2202,7 @@ mod tests {
 
     #[test]
     fn cpal_delivers_buffered_frames_before_the_first_error_then_stays_closed() {
-        let (mut producer, consumer) = HeapRb::<f32>::new(16).split();
+        let (mut producer, consumer) = capture_ring(16, 2, CAPTURE_GAP_CAPACITY);
         let shared = SharedState::new();
         let mut source = CpalCaptureSource {
             shared: Arc::clone(&shared),
@@ -1916,7 +2217,7 @@ mod tests {
             // Simulate a device error arriving during this admitted callback.
             shared.record_error("device lost".into());
             assert!(!shared.producer_finished());
-            feed_ring(&mut producer, &samples, 2)
+            producer.feed(&samples)
         });
         shared.publish(|| panic!("callback accepted after device error"));
         shared.record_error("repeated device notification".into());
@@ -1983,6 +2284,203 @@ mod tests {
         let ring = HeapRb::<f32>::new(64);
         let (mut producer, _consumer) = ring.split();
         assert_eq!(feed_ring(&mut producer, &stereo_frames(10), 2), 0);
+    }
+
+    fn assert_capture_pcm(
+        consumer: &mut CaptureRingConsumer,
+        expected: &[f32],
+        total_dropped: u64,
+    ) {
+        let mut out = vec![0.0; expected.len()];
+        let read = consumer.read(&mut out, false, total_dropped).unwrap();
+        assert_eq!(read.frames * consumer.channels, expected.len());
+        assert!(read.discontinuity.is_none());
+        assert!(!read.ended);
+        assert_eq!(out, expected);
+    }
+
+    fn assert_capture_gap(
+        consumer: &mut CaptureRingConsumer,
+        start_frame: u64,
+        end_frame: u64,
+        total_dropped: u64,
+    ) {
+        let mut out = [91.0; 16];
+        let read = consumer.read(&mut out, false, total_dropped).unwrap();
+        assert_eq!(read.frames, 0);
+        assert!(!read.ended);
+        assert_eq!(
+            read.discontinuity,
+            Some(CaptureDiscontinuity {
+                start_frame,
+                end_frame,
+            })
+        );
+        assert_eq!(out, [91.0; 16], "a gap cannot manufacture PCM");
+    }
+
+    #[test]
+    fn ordered_capture_gap_preserves_queued_audio_and_source_clock() {
+        let (mut producer, mut consumer) = capture_ring(4, 1, CAPTURE_GAP_CAPACITY);
+        assert_eq!(producer.feed(&[0.0, 1.0, 2.0, 3.0]), 0);
+        assert_eq!(producer.feed(&[4.0, 5.0, 6.0, 7.0]), 4);
+        // The cumulative loss is visible while pre-gap PCM remains queued.
+        assert_capture_pcm(&mut consumer, &[0.0, 1.0], 4);
+        assert_eq!(producer.feed(&[8.0, 9.0]), 0);
+        let mut out = [0.0; 8];
+        let read = consumer.read(&mut out, false, 4).unwrap();
+        assert_eq!(read.frames, 2, "one read cannot cross the queued gap");
+        assert_eq!(&out[..2], &[2.0, 3.0]);
+        assert!(read.discontinuity.is_none());
+        assert_capture_gap(&mut consumer, 4, 8, 4);
+        assert_capture_pcm(&mut consumer, &[8.0, 9.0], 4);
+
+        assert_eq!(producer.feed(&[10.0, 11.0, 12.0, 13.0]), 0);
+        assert_eq!(producer.feed(&[14.0, 15.0]), 2);
+        assert_capture_pcm(&mut consumer, &[10.0, 11.0, 12.0, 13.0], 6);
+        assert_eq!(producer.feed(&[16.0]), 0);
+        assert_capture_gap(&mut consumer, 14, 16, 6);
+        assert_capture_pcm(&mut consumer, &[16.0], 6);
+    }
+
+    #[test]
+    fn capture_pcm_snapshot_excludes_later_publication() {
+        let (mut producer, mut consumer) = capture_ring(4, 1, CAPTURE_GAP_CAPACITY);
+        assert_eq!(producer.feed(&[0.0, 1.0, 2.0, 3.0]), 0);
+        assert_eq!(producer.feed(&[4.0, 5.0]), 2);
+        assert_capture_pcm(&mut consumer, &[0.0, 1.0], 2);
+        let snapshot = consumer.samples.occupied_len();
+        assert_eq!(snapshot, 2);
+        // Publish after the consumer observed PCM, before it acquires markers.
+        assert_eq!(producer.feed(&[6.0, 7.0]), 0);
+        let mut out = [0.0; 8];
+        let (frames, gap) = consumer.read_snapshot(&mut out, snapshot).unwrap();
+        assert_eq!(frames, 2);
+        assert!(gap.is_none());
+        assert_eq!(&out[..2], &[2.0, 3.0]);
+        assert_capture_gap(&mut consumer, 4, 6, 2);
+        assert_capture_pcm(&mut consumer, &[6.0, 7.0], 2);
+
+        // Even without a gap, a new publication cannot enlarge an old read.
+        let snapshot = consumer.samples.occupied_len();
+        assert_eq!(snapshot, 0);
+        assert_eq!(producer.feed(&[8.0, 9.0]), 0);
+        assert_eq!(
+            consumer.read_snapshot(&mut out, snapshot).unwrap(),
+            (0, None)
+        );
+        assert_capture_pcm(&mut consumer, &[8.0, 9.0], 2);
+    }
+
+    #[test]
+    fn capture_gap_marker_pressure_never_admits_unmarked_pcm() {
+        let (mut producer, mut consumer) = capture_ring(8, 1, 1);
+        assert_eq!(producer.feed(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), 0);
+        assert_eq!(producer.feed(&[8.0]), 1);
+        assert_capture_pcm(&mut consumer, &[0.0, 1.0], 1);
+        assert_eq!(producer.feed(&[9.0]), 0); // first marker fills the queue
+        assert_eq!(producer.feed(&[10.0, 11.0, 12.0, 13.0, 14.0, 15.0]), 5);
+        assert_capture_pcm(&mut consumer, &[2.0], 6); // retain the first marker locally
+        assert_eq!(producer.feed(&[16.0]), 0); // second marker fills it again
+        assert_eq!(producer.feed(&[17.0]), 1);
+        assert_capture_pcm(&mut consumer, &[3.0], 7);
+        assert_eq!(producer.vacant_frames(), 1);
+        let accepted = producer.accepted_frames;
+        assert_eq!(
+            producer.feed(&[18.0]),
+            1,
+            "metadata pressure must drop input"
+        );
+        assert_eq!(producer.accepted_frames, accepted);
+        assert_eq!(producer.pending_dropped_frames, 2);
+
+        assert_capture_pcm(&mut consumer, &[4.0, 5.0, 6.0, 7.0], 8);
+        assert_capture_gap(&mut consumer, 8, 9, 8);
+        assert_capture_pcm(&mut consumer, &[9.0, 10.0], 8);
+        assert_capture_gap(&mut consumer, 11, 16, 8);
+        assert_capture_pcm(&mut consumer, &[16.0], 8);
+        assert_eq!(producer.feed(&[19.0]), 0);
+        assert_capture_gap(&mut consumer, 17, 19, 8);
+        assert_capture_pcm(&mut consumer, &[19.0], 8);
+        assert!(consumer.is_empty());
+    }
+
+    #[test]
+    fn capture_stereo_gaps_count_frames_and_preserve_channel_alignment() {
+        let (mut producer, mut consumer) = capture_ring(5, 2, CAPTURE_GAP_CAPACITY);
+        assert_eq!(producer.feed(&[1.0, 11.0, 2.0, 12.0, 3.0, 13.0]), 1);
+        assert_capture_pcm(&mut consumer, &[1.0, 11.0], 1);
+        assert_eq!(producer.feed(&[4.0, 14.0]), 0);
+        let mut out = [0.0; 5];
+        let read = consumer.read(&mut out, false, 1).unwrap();
+        assert_eq!(read.frames, 1);
+        assert_eq!(&out[..2], &[2.0, 12.0]);
+        assert_capture_gap(&mut consumer, 2, 3, 1);
+        assert_capture_pcm(&mut consumer, &[4.0, 14.0], 1);
+    }
+
+    #[test]
+    fn capture_trailing_gap_precedes_terminal_error_or_eof() {
+        for fails in [false, true] {
+            let (mut producer, consumer) = capture_ring(8, 2, CAPTURE_GAP_CAPACITY);
+            let shared = SharedState::new();
+            let mut source = CpalCaptureSource {
+                consumer,
+                shared: Arc::clone(&shared),
+                stop_tx: None,
+                join: None,
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            shared.publish(|| producer.feed(&stereo_frames(6)));
+            if fails {
+                shared.record_error("device lost after overrun".to_owned());
+            } else {
+                shared.close();
+            }
+            let mut out = [0.0; 16];
+            let read = source.read(&mut out, Duration::ZERO).unwrap();
+            assert_eq!(read.frames, 4);
+            assert!(!read.ended);
+            assert_eq!(&out[..8], &stereo_frames(4));
+            let gap = source.read(&mut out, Duration::ZERO).unwrap();
+            assert_eq!(gap.frames, 0);
+            assert!(!gap.ended);
+            assert_eq!(gap.overrun_frames_dropped, 2);
+            assert_eq!(
+                gap.discontinuity,
+                Some(CaptureDiscontinuity {
+                    start_frame: 4,
+                    end_frame: 6,
+                })
+            );
+            if fails {
+                assert!(
+                    source
+                        .read(&mut out, Duration::ZERO)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("device lost after overrun")
+                );
+            }
+            let end = source.read(&mut out, Duration::ZERO).unwrap();
+            assert!(end.ended);
+            assert!(end.discontinuity.is_none());
+            assert_eq!(end.frames, 0);
+        }
+    }
+
+    #[test]
+    fn capture_gap_can_precede_cumulative_callback_counter_publication() {
+        let (mut producer, mut consumer) = capture_ring(1, 1, CAPTURE_GAP_CAPACITY);
+        assert_eq!(producer.feed(&[1.0, 2.0]), 1);
+        assert_capture_pcm(&mut consumer, &[1.0], 0);
+        assert_eq!(producer.feed(&[3.0]), 0);
+        let mut out = [0.0; 1];
+        let gap = consumer.read(&mut out, false, 0).unwrap();
+        assert_eq!(gap.overrun_frames_dropped, 1);
+        assert_eq!(gap.discontinuity.unwrap().start_frame, 1);
+        assert_capture_pcm(&mut consumer, &[3.0], 1);
     }
 
     // ---- FixtureCaptureSource: unpaced ----
@@ -2362,6 +2860,38 @@ mod tests {
         assert_eq!(&small[..4], &[4.0, 5.0, 6.0, 7.0]);
     }
 
+    #[test]
+    fn mock_source_separates_loss_notification_from_exact_gap() {
+        let gap = CaptureDiscontinuity {
+            start_frame: 2,
+            end_frame: 9,
+        };
+        let mut source = MockCaptureSource::new(
+            16_000,
+            1,
+            vec![
+                MockStep::Overruns(7),
+                MockStep::Deliver(vec![1.0, 2.0]),
+                MockStep::Discontinuity(gap),
+                MockStep::Deliver(vec![3.0]),
+                MockStep::End,
+            ],
+        );
+        let mut out = [0.0; 8];
+        let before = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!(before.frames, 2);
+        assert_eq!(before.overrun_frames_dropped, 7);
+        assert!(before.discontinuity.is_none());
+        let boundary = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!(boundary.discontinuity, Some(gap));
+        assert_eq!(boundary.frames, 0);
+        assert!(!boundary.ended);
+        let after = source.read(&mut out, Duration::ZERO).unwrap();
+        assert_eq!(after.frames, 1);
+        assert_eq!(out[0], 3.0);
+        assert!(source.read(&mut out, Duration::ZERO).unwrap().ended);
+    }
+
     // ---- overrun log rate limiting ----
 
     #[test]
@@ -2507,6 +3037,72 @@ mod tests {
         }
         chunked.flush(&mut out);
         assert_eq!(expected, out, "chunked processing must be bit-identical");
+    }
+
+    #[test]
+    fn resampler_gap_reset_preserves_absolute_fractional_phase() {
+        let mut resumed = StreamingResampler::new(44_100, 1, 16_000).unwrap();
+        let input: Vec<f32> = (0..137).map(|index| (index as f32 * 0.13).sin()).collect();
+        for start in [1_u64, 2, 7, 43, 440, 441, 442, 10_003] {
+            let mut reference = StreamingResampler::new(44_100, 1, 16_000).unwrap();
+            let mut continuous_input = vec![0.0; start as usize];
+            continuous_input.extend_from_slice(&input);
+            let mut continuous_output = Vec::new();
+            reference
+                .process(&continuous_input, &mut continuous_output)
+                .unwrap();
+
+            let origin = resumed.reset_at_native_frame(start).unwrap();
+            let mut actual = Vec::new();
+            for chunk in input.chunks(11) {
+                resumed.process(chunk, &mut actual).unwrap();
+            }
+            assert_eq!(
+                actual,
+                continuous_output[origin as usize..],
+                "reset at native frame {start} changed the global sample grid"
+            );
+            assert_eq!(
+                origin + actual.len() as u64,
+                ((start + input.len() as u64) * 16_000).div_ceil(44_100),
+                "resets must not accumulate fractional-sample drift"
+            );
+        }
+    }
+
+    #[test]
+    fn resampler_gap_reset_discards_filter_and_partial_frame_history() {
+        let mut rs = StreamingResampler::new(48_000, 2, 16_000).unwrap();
+        let mut before = Vec::new();
+        rs.process(&vec![1.0; 481], &mut before).unwrap();
+        assert_eq!(rs.pending_frame, vec![1.0]);
+        let filter_address = rs.filter.as_ptr();
+        let filter_capacity = rs.filter.capacity();
+        let before_len = before.len();
+        assert_eq!(rs.reset_at_native_frame(1_003).unwrap(), 335);
+        assert_eq!(
+            before.len(),
+            before_len,
+            "reset must not append a padded tail"
+        );
+        assert_eq!(rs.filter.as_ptr(), filter_address);
+        assert_eq!(rs.filter.capacity(), filter_capacity);
+        assert!(rs.pending_frame.is_empty());
+        let mut after = Vec::new();
+        rs.process(&[0.0; 480], &mut after).unwrap();
+        assert!(!after.is_empty());
+        assert!(after.iter().all(|sample| *sample == 0.0));
+        assert_eq!(after.len() as u64, (1_243_u64).div_ceil(3) - 335);
+    }
+
+    #[test]
+    fn resampler_gap_origin_rejects_overflow_without_mutating_state() {
+        let mut rs = StreamingResampler::new(8_000, 1, 16_000).unwrap();
+        let mut out = Vec::new();
+        rs.process(&[0.25, 0.5], &mut out).unwrap();
+        let before = (rs.buf.clone(), rs.buf_start, rs.t, rs.flushed);
+        assert!(rs.reset_at_native_frame(u64::MAX).is_err());
+        assert_eq!((rs.buf.clone(), rs.buf_start, rs.t, rs.flushed), before);
     }
 
     #[test]
