@@ -975,6 +975,38 @@ fn run(cli: Cli) -> FwResult<()> {
             };
 
             if let Some(run_id) = &args.id {
+                if !args.export.is_empty() {
+                    let result = store.load_export_result(run_id)?.ok_or_else(|| {
+                        FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
+                    })?;
+                    let prefix = args.output_prefix.as_deref().ok_or_else(|| {
+                        FwError::InvalidRequest("--export requires --output-prefix".to_owned())
+                    })?;
+                    let paths =
+                        franken_whisper::export::write_artifacts(&args.export, &result, prefix)?;
+                    match args.format {
+                        RunsOutputFormat::Plain => {
+                            for path in &paths {
+                                println!("{}", path.display());
+                            }
+                        }
+                        RunsOutputFormat::Json | RunsOutputFormat::Ndjson => {
+                            let receipt = serde_json::json!({
+                                "run_id": run_id,
+                                "artifact_paths": paths.iter()
+                                    .map(|path| path.display().to_string())
+                                    .collect::<Vec<_>>(),
+                            });
+                            let serialized = if args.format == RunsOutputFormat::Json {
+                                serde_json::to_string_pretty(&receipt)?
+                            } else {
+                                serde_json::to_string(&receipt)?
+                            };
+                            println!("{serialized}");
+                        }
+                    }
+                    return Ok(());
+                }
                 if args.speaker_review {
                     let review = store.load_speaker_review(run_id)?.ok_or_else(|| {
                         FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
@@ -1794,6 +1826,103 @@ mod tests {
             super::sortformer_audio_duration_ms(16_001).expect("one second plus one sample"),
             1_001
         );
+    }
+
+    #[test]
+    fn runs_exports_saved_results_without_source_audio_or_inference() {
+        use franken_whisper::model::{OutputFormat, TranscriptionSegment};
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("history.sqlite3");
+        let mut report = fixture_report("saved-export", &db_path);
+        let missing_audio = dir.path().join("removed-source.wav");
+        report.request.input = InputSource::File {
+            path: missing_audio.clone(),
+        };
+        report.input_path = missing_audio.display().to_string();
+        report.result.transcript = "bonjour".to_owned();
+        report.result.language = Some("fr".to_owned());
+        report.result.raw_output = json!({"original_decoder": "preserved"});
+        report.result.artifact_paths = vec!["old/meeting.txt".to_owned()];
+        report.result.segments = vec![TranscriptionSegment {
+            start_sec: Some(0.25),
+            end_sec: Some(1.75),
+            text: "bonjour".to_owned(),
+            speaker: Some("Speaker 1".to_owned()),
+            confidence: Some(0.9),
+        }];
+        RunStore::open(&db_path)
+            .expect("store")
+            .persist_report(&report)
+            .expect("persist");
+        assert!(!missing_audio.exists());
+        let prefix = dir.path().join("exports/meeting");
+
+        super::run(super::Cli {
+            command: super::Command::Runs(franken_whisper::cli::RunsArgs {
+                db: db_path.clone(),
+                id: Some(report.run_id.clone()),
+                speaker_review: false,
+                export: vec![OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
+                output_prefix: Some(prefix.clone()),
+                limit: 20,
+                format: super::RunsOutputFormat::Json,
+            }),
+        })
+        .expect("export saved result");
+
+        assert_eq!(
+            std::fs::read_to_string(prefix.with_extension("srt")).expect("SRT"),
+            "1\n00:00:00,250 --> 00:00:01,750\n[Speaker 1] bonjour\n\n"
+        );
+        let exported: TranscriptionResult = serde_json::from_slice(
+            &std::fs::read(prefix.with_extension("json_full")).expect("full JSON"),
+        )
+        .expect("parse full JSON");
+        assert_eq!(exported.language, report.result.language);
+        assert_eq!(exported.raw_output, report.result.raw_output);
+        assert_eq!(exported.segments, report.result.segments);
+        assert_eq!(
+            exported.artifact_paths,
+            ["txt", "srt", "json_full"]
+                .iter()
+                .map(|ext| prefix.with_extension(ext).display().to_string())
+                .collect::<Vec<_>>()
+        );
+        let stored = RunStore::open(&db_path)
+            .expect("reopen history")
+            .load_export_result(&report.run_id)
+            .expect("reload result")
+            .expect("stored result");
+        assert_eq!(stored.artifact_paths, vec!["old/meeting.txt"]);
+    }
+
+    #[test]
+    fn runs_propagates_requested_artifact_failure() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("history.sqlite3");
+        RunStore::open(&db_path)
+            .expect("store")
+            .persist_report(&fixture_report("failed-export", &db_path))
+            .expect("persist");
+        let prefix = dir.path().join("meeting");
+        std::fs::create_dir(prefix.with_extension("txt")).expect("conflicting destination");
+
+        let error = super::run(super::Cli {
+            command: super::Command::Runs(franken_whisper::cli::RunsArgs {
+                db: db_path,
+                id: Some("failed-export".to_owned()),
+                speaker_review: false,
+                export: vec![franken_whisper::model::OutputFormat::Txt],
+                output_prefix: Some(prefix.clone()),
+                limit: 20,
+                format: super::RunsOutputFormat::Ndjson,
+            }),
+        })
+        .expect_err("requested export cannot silently succeed");
+
+        assert!(error.to_string().contains("not a regular file"));
+        assert!(prefix.with_extension("txt").is_dir());
     }
 
     #[test]

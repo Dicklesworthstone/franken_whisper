@@ -1815,13 +1815,45 @@ Query persisted run history.
 
 ```bash
 franken_whisper runs [--limit 20] [--format plain|json|ndjson] [--id <RUN_ID>]
+
+# Regenerate subtitles and transcripts from a saved run, without inference:
+franken_whisper runs --id <RUN_ID> \
+  --export txt,srt,vtt,json-full --output-prefix ./exports/meeting --format json
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--limit <N>` | 20 | Max recent runs |
-| `--format` | `plain` | `plain` (table), `json` (pretty), `ndjson` (streaming) |
+| `--format` | `plain` | List/details output or export receipt: `plain`, `json` (pretty), `ndjson` (compact) |
 | `--id <UUID>` | — | Fetch a specific run by ID |
+| `--export <FORMATS>` | — | Comma-separated `txt,vtt,srt,csv,json,json-full,lrc`; requires `--id` and `--output-prefix` |
+| `--output-prefix <PATH>` | — | Artifact destination prefix; parent directories are created |
+
+
+Stored-result export does not need the original audio, models, or backend. It
+preserves the saved language, segment timing, materialized speaker labels, and
+full backend metadata. For live sessions it reads the durable transcript and
+segments from one database snapshot, including committed text available before
+session close. Its text includes the still-open utterance's durable delta tail,
+with exact intra-utterance spacing and no duplication after the utterance closes.
+In-flight audio or text that has not reached the database is not included. Live speaker updates remain a separate event timeline and are not
+reconstructed into these exported segments.
+
+The example writes `meeting.txt`, `meeting.srt`, `meeting.vtt`, and
+`meeting.json_full`. Plain output lists the completed paths; JSON and NDJSON
+return an object with `run_id` and `artifact_paths`. The full JSON artifact records
+the new export paths, while the saved run remains unchanged. Export cannot be
+combined with `--speaker-review`. All formats are staged before publication as
+described in [Output Format Reference](#output-format-reference); an export
+failure returns an error instead of a successful receipt.
+
+When transcription completes but a requested artifact cannot be exported, the
+pipeline saves its result before returning an error. That error identifies the
+saved run and database for re-export without repeating inference. Persistence
+must be enabled and included in the pipeline; otherwise the error states that
+the result was not persisted. A persistence failure remains the returned error.
+Export errors also retain the incomplete-transcript recovery payload when ASR
+completed, so callers can recover public text even without saved history.
 
 ### `sync`
 

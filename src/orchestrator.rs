@@ -2611,12 +2611,26 @@ async fn run_pipeline_body(
             artifact_paths: Vec::new(),
         });
 
+    let mut artifact_export_failure = None;
     let output_formats = &request.backend_params.output_formats;
     if !output_formats.is_empty() {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let output_prefix = artifact_output_prefix(&request.input, &cwd);
 
         let (paths, warnings) = export_requested_artifacts(output_formats, &result, &output_prefix);
+        if !warnings.is_empty() {
+            artifact_export_failure = Some(warnings.join("; "));
+            log.push(
+                "export",
+                "export.error",
+                "one or more requested artifacts could not be exported",
+                json!({
+                    "run_id": run_id,
+                    "errors": &warnings,
+                    "artifact_paths": &paths,
+                }),
+            );
+        }
         result.artifact_paths = paths;
         inter.warnings.extend(warnings);
     }
@@ -2713,6 +2727,32 @@ async fn run_pipeline_body(
             stage_skip_payload("persist_disabled", json!({"persist": request.persist})),
         );
         report.events = log.events.clone();
+    }
+
+    if let Some(failure) = artifact_export_failure {
+        // Persistence errors have already returned above. Only advertise
+        // history recovery once the configured persistence stage succeeded.
+        let recovery = if has_persist && request.persist {
+            format!(
+                "completed transcription saved as run {run_id:?} in database {}; \
+                 use fw runs with --id, --db, --export and --output-prefix to \
+                 regenerate artifacts without inference",
+                request.db_path.display()
+            )
+        } else {
+            "completed transcription was not persisted".to_owned()
+        };
+        return retain_completed_transcript(
+            Err(FwError::Io(std::io::Error::other(format!(
+                "requested artifact export failed: {failure}; {recovery}"
+            )))),
+            completed_transcript_snapshot(
+                Some(&report.result),
+                completed_transcript_stage,
+                run_id,
+                "export",
+            ),
+        );
     }
 
     Ok(report)
@@ -9022,6 +9062,90 @@ mod tests {
             std::fs::read(blocked.join("keep.txt")).expect("retained destination"),
             b"original directory contents"
         );
+    }
+
+    #[test]
+    fn requested_export_failure_is_reported_after_optional_history_persistence() {
+        use crate::model::OutputFormat;
+
+        let dir = tempdir().expect("tempdir");
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        // The output prefix is based on cwd and the input stem. Reserve a
+        // unique conflicting destination without changing the process cwd.
+        let blocked = tempfile::Builder::new()
+            .prefix(".fw-export-failure-")
+            .suffix(".txt")
+            .tempdir_in(std::env::current_dir().expect("current directory"))
+            .expect("conflicting artifact destination");
+
+        for (index, (persist, has_persist)) in [(true, true), (false, true), (true, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let db_path = dir.path().join(format!("case-{index}.sqlite3"));
+            let request = TranscribeRequest {
+                input: InputSource::File {
+                    path: blocked.path().with_extension("wav"),
+                },
+                backend: BackendKind::Auto,
+                model: None,
+                language: None,
+                translate: false,
+                diarize: false,
+                persist,
+                db_path: db_path.clone(),
+                timeout_ms: None,
+                backend_params: BackendParams {
+                    output_formats: vec![OutputFormat::Txt],
+                    ..BackendParams::default()
+                },
+            };
+            let config = PipelineConfig::new(if has_persist {
+                vec![PipelineStage::Persist]
+            } else {
+                Vec::new()
+            });
+
+            let error = runtime
+                .block_on(run_pipeline(request, dir.path(), None, &config, None))
+                .expect_err("requested artifact failure must fail the run");
+            let message = error.to_string();
+            assert_eq!(error.error_code(), "FW-IO");
+            assert!(message.contains("not a regular file"));
+            assert!(blocked.path().is_dir());
+
+            if persist && has_persist {
+                let store = RunStore::open(&db_path).expect("saved history");
+                let runs = store.list_recent_runs(1).expect("list saved result");
+                assert_eq!(runs.len(), 1);
+                assert!(message.contains(&runs[0].run_id));
+                assert!(message.contains("regenerate artifacts without inference"));
+                let saved = store
+                    .load_run_details(&runs[0].run_id)
+                    .expect("load saved failure evidence")
+                    .expect("saved result");
+                assert!(saved.events.iter().any(|event| event.code == "export.error"));
+                assert!(
+                    saved
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.contains("not a regular file"))
+                );
+                assert!(
+                    store
+                        .load_export_result(&runs[0].run_id)
+                        .expect("recoverable result")
+                        .is_some()
+                );
+            } else {
+                assert!(!db_path.exists());
+                assert!(message.contains("completed transcription was not persisted"));
+                assert!(!message.contains("regenerate artifacts"));
+                assert!(!message.contains("saved as run"));
+            }
+        }
     }
 
     #[test]

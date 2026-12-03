@@ -363,7 +363,7 @@ pub enum Command {
         #[command(subcommand)]
         command: RobotCommand,
     },
-    /// Query persisted transcription runs.
+    /// Query persisted transcription runs or regenerate their output artifacts.
     Runs(RunsArgs),
     /// Export or import the SQLite state as an auditable JSONL snapshot.
     Sync {
@@ -2157,7 +2157,7 @@ pub struct RunsArgs {
     #[arg(long, env = "FRANKEN_WHISPER_DB", default_value_os_t = default_db_path())]
     pub db: PathBuf,
 
-    /// Fetch a specific run by ID (prints full JSON details).
+    /// Fetch a specific stored run by ID.
     #[arg(long)]
     pub id: Option<String>,
 
@@ -2168,11 +2168,26 @@ pub struct RunsArgs {
     #[arg(long, requires = "id")]
     pub speaker_review: bool,
 
+    /// Regenerate artifact formats from a stored result without rerunning inference.
+    #[arg(
+        long = "export",
+        value_enum,
+        value_delimiter = ',',
+        num_args = 1..,
+        requires_all = ["id", "output_prefix"],
+        conflicts_with = "speaker_review"
+    )]
+    pub export: Vec<OutputFormat>,
+
+    /// Destination prefix for exported artifacts; parent directories are created.
+    #[arg(long, requires = "export")]
+    pub output_prefix: Option<PathBuf>,
+
     /// Maximum number of recent runs to list.
     #[arg(long, default_value_t = 20)]
     pub limit: usize,
 
-    /// Output format for list mode.
+    /// Output format for run details, recent runs, or the export receipt.
     #[arg(long, value_enum, default_value_t = RunsOutputFormat::Plain)]
     pub format: RunsOutputFormat,
 }
@@ -3752,6 +3767,83 @@ mod tests {
         .expect("standalone review");
         assert_eq!(direct.known_intervals, diarization.known_intervals);
         assert_eq!(direct.speaker_review, Some(review));
+    }
+
+    #[test]
+    fn stored_artifact_export_requires_id_and_destination() {
+        for args in [
+            vec!["fw", "runs", "--export", "txt"],
+            vec!["fw", "runs", "--id", "saved-run", "--export", "txt"],
+            vec![
+                "fw",
+                "runs",
+                "--output-prefix",
+                "out/meeting",
+                "--export",
+                "txt",
+            ],
+            vec![
+                "fw",
+                "runs",
+                "--id",
+                "saved-run",
+                "--output-prefix",
+                "out/meeting",
+            ],
+            vec![
+                "fw",
+                "runs",
+                "--id",
+                "saved-run",
+                "--speaker-review",
+                "--export",
+                "txt",
+                "--output-prefix",
+                "out/meeting",
+            ],
+            vec![
+                "fw",
+                "runs",
+                "--id",
+                "saved-run",
+                "--export",
+                "pdf",
+                "--output-prefix",
+                "out/meeting",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+
+        let cli = Cli::try_parse_from([
+            "fw",
+            "runs",
+            "--id",
+            "saved-run",
+            "--export",
+            "txt,srt,vtt,json-full",
+            "--output-prefix",
+            "out/meeting",
+            "--format",
+            "json",
+        ])
+        .expect("stored artifact export command");
+        let Command::Runs(args) = cli.command else {
+            panic!("expected runs command");
+        };
+        assert_eq!(args.id.as_deref(), Some("saved-run"));
+        assert_eq!(args.output_prefix, Some(PathBuf::from("out/meeting")));
+        assert_eq!(
+            args.export,
+            vec![
+                OutputFormat::Txt,
+                OutputFormat::Srt,
+                OutputFormat::Vtt,
+                OutputFormat::JsonFull
+            ]
+        );
+        assert_eq!(args.format, RunsOutputFormat::Json);
+        assert!(!args.speaker_review);
     }
 
     #[test]

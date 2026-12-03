@@ -684,6 +684,169 @@ impl RunStore {
         self.load_run_details_cancellable(run_id, None)
     }
 
+    /// Load the canonical result for artifact regeneration without loading the
+    /// full event history or discarding language and backend metadata. Live runs use
+    /// the durable transcript and segment projection from the same snapshot.
+    pub fn load_export_result(&self, run_id: &str) -> FwResult<Option<TranscriptionResult>> {
+        self.with_read_snapshot(|| {
+            let acceleration_expr = if self.table_has_column("runs", "acceleration_json")? {
+                "acceleration_json"
+            } else {
+                "'{}' AS acceleration_json"
+            };
+            let sql = format!(
+                "SELECT backend, result_json, transcript, {acceleration_expr} \
+                 FROM runs WHERE id = ?1 LIMIT 1"
+            );
+            let rows = self
+                .connection
+                .query_with_params(&sql, &[SqliteValue::Text(run_id.to_owned().into())])
+                .map_err(|error| FwError::Storage(error.to_string()))?;
+            let Some(row) = rows.first() else {
+                return Ok(None);
+            };
+
+            let backend_text = value_to_string(row.get(0));
+            let result_json = value_to_string(row.get(1));
+            let acceleration_json = value_to_string(row.get(3));
+            let mut result: TranscriptionResult =
+                serde_json::from_str(&result_json).map_err(|error| {
+                    FwError::Storage(format!("invalid result_json for run {run_id}: {error}"))
+                })?;
+            let backend =
+                validate_stored_backend_coherence(run_id, &backend_text, result.backend)?;
+            result.acceleration = parse_optional_acceleration_json(run_id, &acceleration_json)?
+                .or(result.acceleration);
+
+            if backend == BackendKind::NativeListen {
+                let closed_transcript = row
+                    .get(2)
+                    .and_then(SqliteValue::as_text)
+                    .ok_or_else(|| {
+                        FwError::Storage(format!(
+                            "invalid durable transcript for run {run_id}: expected text"
+                        ))
+                    })?
+                    .to_owned();
+                result.transcript =
+                    self.load_live_export_transcript_tail(run_id, closed_transcript)?;
+                let segment_rows = self
+                    .connection
+                    .query_with_params(
+                        "SELECT idx, start_sec, end_sec, speaker, text, confidence \
+                         FROM segments WHERE run_id = ?1 ORDER BY idx ASC",
+                        &[SqliteValue::Text(run_id.to_owned().into())],
+                    )
+                    .map_err(|error| FwError::Storage(error.to_string()))?;
+                result.segments = parse_durable_segment_rows(run_id, &segment_rows, 0)?;
+            } else if result.transcript.trim().is_empty() {
+                result.transcript = value_to_string(row.get(2));
+            }
+
+            validate_stored_result_contracts(run_id, &result)?;
+            let _ = stored_projection_timeline(&result.raw_output, run_id)?;
+            Ok(Some(result))
+        })
+    }
+
+    /// Append admitted words from the one still-open utterance. The durable
+    /// summary already includes every closed utterance and quality correction;
+    /// only delta events after its latest close can extend that prefix.
+    fn load_live_export_transcript_tail(
+        &self,
+        run_id: &str,
+        mut closed: String,
+    ) -> FwResult<String> {
+        let ends = self
+            .connection
+            .query_with_params(
+                "SELECT seq FROM events WHERE run_id = ?1 AND code = 'utterance_end' \
+                 ORDER BY seq DESC LIMIT 1",
+                &[SqliteValue::Text(run_id.to_owned().into())],
+            )
+            .map_err(|error| FwError::Storage(error.to_string()))?;
+        let mut cursor = match ends.first() {
+            Some(row) => row
+                .get(0)
+                .and_then(SqliteValue::as_integer)
+                .filter(|seq| *seq >= 0)
+                .ok_or_else(|| listen_projection_error(-1, "invalid utterance-end sequence"))?,
+            None => -1,
+        };
+        let mut open_utterance = None;
+        let mut tail = String::new();
+        loop {
+            let rows = self
+                .connection
+                .query_with_params(
+                    "SELECT seq, payload_json FROM events WHERE run_id = ?1 \
+                     AND code = 'transcript.delta' AND seq > ?2 ORDER BY seq LIMIT 128",
+                    &[
+                        SqliteValue::Text(run_id.to_owned().into()),
+                        SqliteValue::Integer(cursor),
+                    ],
+                )
+                .map_err(|error| FwError::Storage(error.to_string()))?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                let seq = row
+                    .get(0)
+                    .and_then(SqliteValue::as_integer)
+                    .filter(|seq| *seq > cursor)
+                    .ok_or_else(|| {
+                        listen_projection_error(cursor, "invalid export-tail event sequence")
+                    })?;
+                let payload = row
+                    .get(1)
+                    .and_then(SqliteValue::as_text)
+                    .ok_or_else(|| listen_projection_error(seq, "missing event payload"))?;
+                let event = serde_json::from_str::<ListenTranscriptEvent>(payload)
+                    .map_err(|_| listen_projection_error(seq, "invalid event payload"))?;
+                let ListenTranscriptEvent::Delta {
+                    utterance_id,
+                    text,
+                    t0_sec,
+                    t1_sec,
+                    confidence,
+                } = event
+                else {
+                    return Err(listen_projection_error(
+                        seq,
+                        "expected transcript.delta payload in export tail",
+                    ));
+                };
+                if open_utterance.is_some_and(|id| id != utterance_id) {
+                    return Err(listen_projection_error(
+                        seq,
+                        "multiple open utterances in export tail",
+                    ));
+                }
+                open_utterance = Some(utterance_id);
+                let segment = TranscriptionSegment {
+                    start_sec: Some(t0_sec),
+                    end_sec: Some(t1_sec),
+                    text,
+                    speaker: None,
+                    confidence,
+                };
+                validate_listen_projected_segment(&segment, seq)?;
+                // Delta strings already contain their exact separators. A
+                // trim/join would alter whitespace or split partial words.
+                tail.push_str(&segment.text);
+                cursor = seq;
+            }
+        }
+        if !tail.is_empty() {
+            if !closed.is_empty() {
+                closed.push(' ');
+            }
+            closed.push_str(&tail);
+        }
+        Ok(closed)
+    }
+
     /// Export questions and prior caller supervision from one stored row.
     /// Reading request and result together prevents a concurrent import from
     /// mixing the questions of one revision with another revision's hints.
@@ -5691,6 +5854,12 @@ mod tests {
             !error.to_string().contains("PRIVATE_SENTINEL"),
             "storage errors must not echo rejected private values"
         );
+
+        let export_error = store
+            .load_export_result("run-projection-privacy")
+            .expect_err("export must reject unsupported projection metadata");
+        assert!(export_error.to_string().contains("unsupported field"));
+        assert!(!export_error.to_string().contains("PRIVATE_SENTINEL"));
     }
 
     #[test]
@@ -7539,6 +7708,211 @@ mod tests {
         // result.transcript is "" → trim() → "" → is_empty() → true → fallback.
         // Fallback is also "" (same value was stored in the transcript column).
         assert_eq!(details.transcript, "");
+    }
+
+    #[test]
+    fn export_result_preserves_metadata_and_rejects_backend_corruption() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("export_result.sqlite3");
+        let store = RunStore::open(&db_path).expect("store");
+        let mut report = minimal_report("export-result", &db_path);
+        report.result.language = Some("fr".to_owned());
+        report.result.raw_output = json!({"metadata": "preserved", "nested": {"count": 3}});
+        report.result.artifact_paths = vec!["original/meeting.txt".to_owned()];
+        store.persist_report(&report).expect("persist");
+
+        let result = store
+            .load_export_result(&report.run_id)
+            .expect("load export result")
+            .expect("stored result");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize loaded"),
+            serde_json::to_value(&report.result).expect("serialize original")
+        );
+        assert!(
+            store
+                .load_export_result("missing-run")
+                .expect("missing lookup")
+                .is_none()
+        );
+
+        store
+            .connection
+            .execute_with_params(
+                "UPDATE runs SET backend = ?1 WHERE id = ?2",
+                &[
+                    SqliteValue::Text("native-listen".to_owned().into()),
+                    SqliteValue::Text(report.run_id.clone().into()),
+                ],
+            )
+            .expect("inject backend mismatch");
+        let error = store
+            .load_export_result(&report.run_id)
+            .expect_err("backend mismatch must fail");
+        assert!(error.to_string().contains("backend mismatch"));
+    }
+
+    #[test]
+    fn live_export_uses_durable_text_and_segments_over_stale_result_json() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("live_export.sqlite3");
+        let run_id = "live-export";
+        let (reader, writer) = live_history_snapshot_fixture(&db_path, run_id);
+        append_live_history_snapshot_mutation(&writer, run_id).expect("append durable utterance");
+        let mut stale = minimal_report(run_id, &db_path).result;
+        stale.backend = BackendKind::NativeListen;
+        stale.transcript = "stale nonempty summary".to_owned();
+        stale.language = Some("en".to_owned());
+        stale.raw_output = json!({"live_metadata": "preserved"});
+        stale.segments = vec![TranscriptionSegment {
+            start_sec: Some(20.0),
+            end_sec: Some(21.0),
+            text: "stale segment".to_owned(),
+            speaker: None,
+            confidence: None,
+        }];
+        writer
+            .connection
+            .execute_with_params(
+                "UPDATE runs SET result_json = ?1 WHERE id = ?2",
+                &[
+                    SqliteValue::Text(
+                        serde_json::to_string(&stale)
+                            .expect("serialize stale result")
+                            .into(),
+                    ),
+                    SqliteValue::Text(run_id.to_owned().into()),
+                ],
+            )
+            .expect("persist stale summary");
+
+        let result = reader
+            .load_export_result(run_id)
+            .expect("load live export")
+            .expect("live run");
+        assert_eq!(result.backend, BackendKind::NativeListen);
+        assert_eq!(result.transcript, "before after");
+        assert_eq!(result.segments.len(), 2);
+        assert_eq!(result.segments[0].text, "before");
+        assert_eq!(result.segments[0].start_sec, Some(0.0));
+        assert_eq!(result.segments[1].text, "after");
+        assert_eq!(result.segments[1].start_sec, Some(1.0));
+        assert_eq!(result.language, stale.language);
+        assert_eq!(result.raw_output, stale.raw_output);
+    }
+
+    #[test]
+    fn live_export_recovers_open_delta_tail_without_repeating_closed_words() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("live_export_open_tail.sqlite3");
+        let run_id = "live-export-open-tail";
+        let (reader, writer) = live_history_snapshot_fixture(&db_path, run_id);
+        let timestamp = "2026-08-27T12:00:02Z";
+        let segments = [
+            super::ListenSegmentRow {
+                idx: 1,
+                start_sec: 1.0,
+                end_sec: 1.5,
+                text: "hel".to_owned(),
+                confidence: Some(0.75),
+            },
+            super::ListenSegmentRow {
+                idx: 2,
+                start_sec: 1.5,
+                end_sec: 2.0,
+                text: "lo  world".to_owned(),
+                confidence: Some(0.75),
+            },
+        ];
+        let events = segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| super::ListenEventRow {
+                seq: index as u64 + 1,
+                ts_rfc3339: timestamp.to_owned(),
+                code: "transcript.delta".to_owned(),
+                payload_json: json!({
+                    "event": "transcript.delta",
+                    "run_id": run_id,
+                    "seq": index + 1,
+                    "ts": timestamp,
+                    "utterance_id": 2,
+                    "text": segment.text,
+                    "t0_sec": segment.start_sec,
+                    "t1_sec": segment.end_sec,
+                    "confidence": segment.confidence,
+                })
+                .to_string(),
+            })
+            .collect::<Vec<_>>();
+        writer
+            .listen_flush_utterance(run_id, &segments, &events, "", timestamp)
+            .expect("flush admitted open words");
+
+        let details = reader
+            .load_run_details(run_id)
+            .expect("load ordinary history")
+            .expect("live run");
+        assert_eq!(details.transcript, "before");
+        let exported = reader
+            .load_export_result(run_id)
+            .expect("export before utterance close")
+            .expect("live result");
+        assert_eq!(exported.transcript, "before hello  world");
+        assert_eq!(exported.segments.len(), 3);
+        assert_eq!(exported.segments[1].text, "hel");
+        assert_eq!(exported.segments[2].text, "lo  world");
+
+        let end = super::ListenEventRow {
+            seq: 3,
+            ts_rfc3339: timestamp.to_owned(),
+            code: "utterance_end".to_owned(),
+            payload_json: json!({
+                "event": "utterance_end",
+                "run_id": run_id,
+                "seq": 3,
+                "ts": timestamp,
+                "utterance_id": 2,
+                "delta_count": 2,
+            })
+            .to_string(),
+        };
+        writer
+            .listen_flush_utterance(run_id, &[], &[end], "hello  world", timestamp)
+            .expect("close utterance without duplicating its delta rows");
+        let exported = reader
+            .load_export_result(run_id)
+            .expect("export after utterance close")
+            .expect("live result");
+        assert_eq!(exported.transcript, "before hello  world");
+        assert_eq!(exported.segments.len(), 3);
+    }
+
+    #[test]
+    fn live_export_rejects_nontext_durable_transcript() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("live_export_invalid_transcript.sqlite3");
+        let run_id = "live-export-invalid-transcript";
+        let (reader, writer) = live_history_snapshot_fixture(&db_path, run_id);
+        writer
+            .connection
+            .execute_with_params(
+                "UPDATE runs SET transcript = ?1 WHERE id = ?2",
+                &[
+                    SqliteValue::Blob(b"PRIVATE_SENTINEL".to_vec().into()),
+                    SqliteValue::Text(run_id.to_owned().into()),
+                ],
+            )
+            .expect("inject nontext transcript");
+
+        let error = reader
+            .load_export_result(run_id)
+            .expect_err("nontext durable transcript must fail closed");
+        let message = error.to_string();
+        assert!(message.contains("invalid durable transcript"));
+        assert!(message.contains(run_id));
+        assert!(!message.contains("PRIVATE_SENTINEL"));
+        assert!(!message.contains("<blob:"));
     }
 
     #[test]
@@ -11138,6 +11512,14 @@ mod tests {
             "column override should take priority over result_json"
         );
         assert_eq!(accel.notes, vec!["overridden".to_owned()]);
+
+        let exported = store
+            .load_export_result("run-accel-override")
+            .expect("load export with acceleration override")
+            .expect("stored result");
+        let exported_accel = exported.acceleration.expect("exported acceleration");
+        assert_eq!(exported_accel.input_values, 999);
+        assert_eq!(exported_accel.notes, vec!["overridden".to_owned()]);
     }
 
     #[test]
