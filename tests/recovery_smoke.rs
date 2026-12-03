@@ -20,6 +20,16 @@ use franken_whisper::model::{
 use franken_whisper::storage::{BlockingConnection, RunStore};
 use franken_whisper::sync::{self, ConflictPolicy};
 
+fn snapshot_channels(export_dir: &Path) -> PathBuf {
+    let manifest: sync::SyncManifest = serde_json::from_slice(
+        &fs::read(export_dir.join("manifest.json")).expect("snapshot manifest"),
+    )
+    .expect("valid snapshot manifest");
+    manifest
+        .channel_directory(export_dir)
+        .expect("snapshot channels")
+}
+
 fn fixture_report(id: &str, db_path: &Path) -> RunReport {
     RunReport {
         run_id: id.to_owned(),
@@ -80,7 +90,7 @@ fn fixture_report(id: &str, db_path: &Path) -> RunReport {
 }
 
 fn mutate_export_runs_transcript(export_dir: &Path, transcript: &str) {
-    let runs_path = export_dir.join("runs.jsonl");
+    let runs_path = snapshot_channels(export_dir).join("runs.jsonl");
     let first_line = fs::read_to_string(&runs_path)
         .expect("runs.jsonl should be readable")
         .lines()
@@ -113,7 +123,9 @@ fn refresh_runs_checksum(export_dir: &Path) {
     let mut manifest: Value =
         serde_json::from_str(&fs::read_to_string(&manifest_path).expect("manifest"))
             .expect("manifest json");
-    manifest["checksums"]["runs_jsonl_sha256"] = json!(sha256_file(&export_dir.join("runs.jsonl")));
+    manifest["checksums"]["runs_jsonl_sha256"] = json!(sha256_file(
+        &snapshot_channels(export_dir).join("runs.jsonl")
+    ));
     fs::write(
         &manifest_path,
         serde_json::to_string_pretty(&manifest).expect("manifest serialize"),
@@ -169,7 +181,11 @@ fn recovery_smoke_failed_import_preserves_existing_db_state() {
     sync::export(&db_path, &export_dir, &state_root).expect("export");
 
     // Corrupt one channel so import fails deterministically on checksum.
-    fs::write(export_dir.join("events.jsonl"), "tampered\n").expect("tamper");
+    fs::write(
+        snapshot_channels(&export_dir).join("events.jsonl"),
+        "tampered\n",
+    )
+    .expect("tamper");
 
     let result = sync::import(&db_path, &export_dir, &state_root, ConflictPolicy::Reject);
     assert!(result.is_err());
@@ -207,9 +223,27 @@ fn recovery_smoke_export_recovers_from_stale_lock_and_temp_artifacts() {
     let tmp_file = export_dir.join("runs.jsonl.tmp");
     let mut file = fs::File::create(&tmp_file).expect("tmp");
     writeln!(file, "{{\"partial\":true}}").expect("write tmp");
+    let interrupted_generation = export_dir.join("snapshot-00000000000000000000000000000000");
+    fs::create_dir(&interrupted_generation).expect("interrupted generation");
+    fs::write(
+        interrupted_generation.join("runs.jsonl"),
+        "{\"partial\":true}\n",
+    )
+    .expect("interrupted channel");
 
     let manifest = sync::export(&db_path, &export_dir, &state_root).expect("export recovery");
     assert_eq!(manifest.row_counts.runs, 1);
+    assert_ne!(
+        manifest
+            .channel_directory(&export_dir)
+            .expect("published channels"),
+        interrupted_generation
+    );
+    assert!(
+        sync::verify_archive(&export_dir)
+            .expect("complete recovered archive")
+            .is_valid
+    );
     assert!(
         !stale_lock.exists(),
         "stale lock should be replaced and released"
@@ -566,14 +600,16 @@ fn assert_diarized_round_trip(make_report: fn(&str, &Path) -> RunReport) {
     assert_eq!(reexport.checksums, manifest.checksums);
     for channel in ["runs.jsonl", "segments.jsonl", "events.jsonl"] {
         assert_eq!(
-            fs::read(export_dir.join(channel)).expect("source channel"),
-            fs::read(reexport_dir.join(channel)).expect("restored channel"),
+            fs::read(snapshot_channels(&export_dir).join(channel)).expect("source channel"),
+            fs::read(snapshot_channels(&reexport_dir).join(channel)).expect("restored channel"),
             "canonical {channel} bytes changed during recovery"
         );
     }
     for (table, _) in &RECOVERY_TABLES[3..] {
         assert!(
-            !export_dir.join(format!("{table}.jsonl")).exists(),
+            !snapshot_channels(&export_dir)
+                .join(format!("{table}.jsonl"))
+                .exists(),
             "derived indexes must not become a second export authority"
         );
     }
@@ -594,7 +630,7 @@ fn recovery_smoke_acoustic_round_trip_preserves_enrollment_provenance() {
 type CanonicalMutation = fn(&mut Value, &mut Value);
 
 fn mutate_canonical_run(export_dir: &Path, run_id: &str, mutate: CanonicalMutation) {
-    let path = export_dir.join("runs.jsonl");
+    let path = snapshot_channels(export_dir).join("runs.jsonl");
     let mut rows: Vec<Value> = fs::read_to_string(&path)
         .expect("runs channel")
         .lines()
@@ -643,7 +679,8 @@ fn recovery_smoke_malformed_diarization_contracts_roll_back_fresh_and_existing_d
         .expect("later run before mutation");
     drop(source);
     sync::export(&source_db, &export_dir, &state_root).expect("export");
-    let canonical_runs = fs::read(export_dir.join("runs.jsonl")).expect("baseline channel");
+    let runs_path = snapshot_channels(&export_dir).join("runs.jsonl");
+    let canonical_runs = fs::read(&runs_path).expect("baseline channel");
 
     let target = RunStore::open(&target_db).expect("existing target");
     let mut existing = sortformer_report("z-invalid", &target_db);
@@ -702,14 +739,14 @@ fn recovery_smoke_malformed_diarization_contracts_roll_back_fresh_and_existing_d
         }),
     ];
     for (index, (name, mutate)) in mutations.iter().enumerate() {
-        fs::write(export_dir.join("runs.jsonl"), &canonical_runs).expect("reset baseline");
+        fs::write(&runs_path, &canonical_runs).expect("reset baseline");
         mutate_canonical_run(&export_dir, "z-invalid", *mutate);
         let manifest: Value =
             serde_json::from_slice(&fs::read(export_dir.join("manifest.json")).expect("manifest"))
                 .expect("manifest JSON");
         assert_eq!(
             manifest["checksums"]["runs_jsonl_sha256"],
-            json!(sha256_file(&export_dir.join("runs.jsonl")))
+            json!(sha256_file(&runs_path))
         );
         let fresh_db = dir.path().join(format!("fresh-invalid-{index}.sqlite3"));
         for (db, policy) in [
@@ -751,7 +788,7 @@ fn recovery_smoke_malformed_diarization_contracts_roll_back_fresh_and_existing_d
     }
 
     // Rejection must not poison the connection state, lock, or recovery path.
-    fs::write(export_dir.join("runs.jsonl"), canonical_runs).expect("restore valid snapshot");
+    fs::write(&runs_path, canonical_runs).expect("restore valid snapshot");
     refresh_runs_checksum(&export_dir);
     sync::import(
         &target_db,
@@ -793,7 +830,7 @@ fn recovery_smoke_checksums_protect_every_sortformer_snapshot_channel() {
         .iter()
         .enumerate()
     {
-        let path = export_dir.join(channel);
+        let path = snapshot_channels(&export_dir).join(channel);
         let original = fs::read(&path).expect("channel");
         let mut altered = original.clone();
         // Keep the JSONL syntactically valid; only its authenticated bytes change.
@@ -834,7 +871,7 @@ fn recovery_smoke_empty_snapshot_restores_a_fresh_database_without_deleting_exis
     assert_eq!(manifest.row_counts.events, 0);
     for channel in ["runs.jsonl", "segments.jsonl", "events.jsonl"] {
         assert!(
-            fs::read(export_dir.join(channel))
+            fs::read(snapshot_channels(&export_dir).join(channel))
                 .expect("empty channel")
                 .is_empty()
         );

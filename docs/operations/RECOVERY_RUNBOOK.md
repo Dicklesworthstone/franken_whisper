@@ -44,13 +44,28 @@ Procedure:
 ## Scenario B: Export Failed Mid-Write
 
 Symptoms:
-- `*.jsonl.tmp` exists, manifest incomplete.
+- an unselected `snapshot-<id>/` directory contains partial channels, or an
+  incremental archive contains `*.jsonl.tmp` files.
 
 Procedure:
 1. Ensure sync lock is released or confirmed stale.
-2. Remove stale temp files only after verification (non-destructive archival preferred).
-3. Re-run export end-to-end.
-4. Validate checksums + row counts.
+2. For a full export, keep the root manifest and its selected snapshot intact.
+   Failed staging or compression does not change the previously published
+   snapshot. Re-run the full export into the same output directory; it creates
+   a new staging directory without reusing partial files.
+3. Restore into a fresh database with
+   `sync import-jsonl --input <snapshot_dir> --db <fresh_db> --conflict-policy reject`;
+   import verifies channel checksums and row contracts before publication. A
+   complete retained child directory can be passed directly as
+   `--input <snapshot_dir>/snapshot-<id>` for the same verified restore.
+   Do not infer which snapshot is current from directory names; consult the root
+   manifest's `channels_dir` field. Retained children carry their own timestamps.
+4. If publication reports a directory-sync failure, the complete new snapshot
+   is visible but crash durability is uncertain. Preserve it and verify after
+   storage is healthy; do not remove its selected child directory.
+5. For an incremental export, retain the existing cursor and archive. Retry a
+   failed gzip operation in place only while that cursor still matches the
+   archive's starting position; otherwise use a fresh output directory.
 
 ## Scenario C: Import Conflict
 

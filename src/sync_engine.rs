@@ -104,6 +104,7 @@ impl ImportExec for Connection {
 
 const SCHEMA_VERSION: &str = "1.1";
 const EXPORT_FORMAT_VERSION: &str = "1.0";
+const FULL_EXPORT_FORMAT_VERSION: &str = "2.0";
 const LOCK_STALE_SECONDS: i64 = 300; // 5 minutes
 const MAX_SYNC_VALIDATION_CHILD_MISMATCHES: usize = 128;
 
@@ -115,6 +116,10 @@ const MAX_SYNC_VALIDATION_CHILD_MISMATCHES: usize = 128;
 pub struct SyncManifest {
     pub schema_version: String,
     pub export_format_version: String,
+    /// Immutable channel directory selected by a format-2 manifest. Legacy
+    /// format-1 archives keep their channels beside the manifest itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels_dir: Option<String>,
     pub created_at_rfc3339: String,
     pub source_db_path: String,
     pub row_counts: RowCounts,
@@ -539,12 +544,11 @@ pub fn export(db_path: &Path, output_dir: &Path, state_root: &Path) -> FwResult<
     export_inner(db_path, &destination)
 }
 
-/// [`export`], then compress the archive per `compression`, all under one
-/// state-root sync lock and one destination writer lock. Other exporters cannot
-/// interleave between publishing plain JSONL and replacing it with `.gz`, even
-/// when they use a different state root. Imports sharing this state root are
-/// also excluded; readers using other state roots still validate checksums.
-/// Returns the manifest plus the compressed file names (empty for
+/// Export and optionally compress a complete immutable snapshot before its
+/// manifest becomes visible, all under one state-root sync lock and one
+/// destination writer lock. A failed replacement preserves the previous
+/// snapshot. Returns the manifest plus compressed paths relative to `output_dir`
+/// (empty for
 /// [`CompressionMode::None`]).
 pub fn export_with_compression(
     db_path: &Path,
@@ -554,12 +558,7 @@ pub fn export_with_compression(
 ) -> FwResult<(SyncManifest, Vec<String>)> {
     let _lock = SyncLock::acquire(state_root, "export")?;
     let (destination, _destination_lock) = export_destination_lock(output_dir)?;
-    let manifest = export_inner(db_path, &destination)?;
-    let compressed = match compression {
-        CompressionMode::None => Vec::new(),
-        CompressionMode::Gzip => gzip_export_files(&destination)?,
-    };
-    Ok((manifest, compressed))
+    export_full_snapshot(db_path, &destination, compression, || {})
 }
 
 fn with_read_snapshot<T>(
@@ -594,12 +593,24 @@ fn export_inner_with_after_runs(
     output_dir: &Path,
     after_runs: impl FnOnce(),
 ) -> FwResult<SyncManifest> {
+    export_full_snapshot(db_path, output_dir, CompressionMode::None, after_runs)
+        .map(|(manifest, _)| manifest)
+}
+
+fn export_full_snapshot(
+    db_path: &Path,
+    output_dir: &Path,
+    compression: CompressionMode,
+    after_runs: impl FnOnce(),
+) -> FwResult<(SyncManifest, Vec<String>)> {
     require_full_export_destination(output_dir)?;
     fs::create_dir_all(output_dir)?;
 
     let connection = Connection::open(db_path.display().to_string())
         .map_err(|error| FwError::Storage(error.to_string()))?;
     verify_schema_exists(&connection)?;
+    let staging = FullExportStaging::create(output_dir)?;
+    let channel_dir = staging.path();
 
     let (
         (runs_count, runs_sha256),
@@ -607,28 +618,27 @@ fn export_inner_with_after_runs(
         (events_count, events_sha256),
     ) = with_read_snapshot(&connection, || {
         // Export runs
-        let runs_tmp = output_dir.join("runs.jsonl.tmp");
-        let runs_final = output_dir.join("runs.jsonl");
+        let runs_tmp = channel_dir.join("runs.jsonl.tmp");
+        let runs_final = channel_dir.join("runs.jsonl");
         let runs = export_table_runs(&connection, &runs_tmp)?;
         atomic_rename(&runs_tmp, &runs_final)?;
 
         after_runs();
 
         // Export segments
-        let segments_tmp = output_dir.join("segments.jsonl.tmp");
-        let segments_final = output_dir.join("segments.jsonl");
+        let segments_tmp = channel_dir.join("segments.jsonl.tmp");
+        let segments_final = channel_dir.join("segments.jsonl");
         let segments = export_table_segments(&connection, &segments_tmp)?;
         atomic_rename(&segments_tmp, &segments_final)?;
 
         // Export events
-        let events_tmp = output_dir.join("events.jsonl.tmp");
-        let events_final = output_dir.join("events.jsonl");
+        let events_tmp = channel_dir.join("events.jsonl.tmp");
+        let events_final = channel_dir.join("events.jsonl");
         let events = export_table_events(&connection, &events_tmp)?;
         atomic_rename(&events_tmp, &events_final)?;
 
         Ok((runs, segments, events))
     })?;
-    remove_stale_compressed_jsonl(output_dir, &["runs", "segments", "events"])?;
 
     // Checksums streamed while writing (HashingWriter) — no second pass to re-read
     // the JSONL files. Identical digest to `sha256_file` of the written bytes.
@@ -641,6 +651,7 @@ fn export_inner_with_after_runs(
     let manifest = SyncManifest {
         schema_version: SCHEMA_VERSION.to_owned(),
         export_format_version: EXPORT_FORMAT_VERSION.to_owned(),
+        channels_dir: None,
         created_at_rfc3339: Utc::now().to_rfc3339(),
         source_db_path: db_path.display().to_string(),
         row_counts: RowCounts {
@@ -651,11 +662,15 @@ fn export_inner_with_after_runs(
         checksums,
     };
 
-    let manifest_path = output_dir.join("manifest.json");
-    let manifest_json = serde_json::to_string_pretty(&manifest)?;
-    atomic_write_bytes(&manifest_path, manifest_json.as_bytes())?;
-
-    Ok(manifest)
+    let compressed = match compression {
+        CompressionMode::None => Vec::new(),
+        CompressionMode::Gzip => gzip_export_files(channel_dir)?
+            .into_iter()
+            .map(|name| format!("{}/{name}", staging.directory_name()))
+            .collect(),
+    };
+    let manifest = staging.publish(manifest)?;
+    Ok((manifest, compressed))
 }
 
 fn export_table_runs(connection: &Connection, path: &Path) -> FwResult<(u64, String)> {
@@ -1762,7 +1777,8 @@ fn import_inner_with_batch_mode(
     let input_paths = validate_checksums(&manifest, input_dir)?;
     // Deletions are honored only when the manifest explicitly declares the
     // channel; a missing or partial snapshot never implies deletion.
-    let deleted_runs = load_deleted_runs_channel(&manifest_text, input_dir)?;
+    let channel_dir = manifest.channel_directory(input_dir)?;
+    let deleted_runs = load_deleted_runs_channel(&manifest_text, &channel_dir)?;
 
     // Open DB and ensure schema exists
     if let Some(parent) = db_path.parent()
@@ -3340,25 +3356,24 @@ fn validate_schema_version(manifest: &SyncManifest) -> FwResult<()> {
 }
 
 fn validate_export_format_version(manifest: &SyncManifest) -> FwResult<()> {
-    let expected_major = EXPORT_FORMAT_VERSION.split('.').next().unwrap_or("1");
     let actual_major = manifest
         .export_format_version
         .split('.')
         .next()
         .unwrap_or("0");
 
-    if expected_major != actual_major {
+    if !matches!(actual_major, "1" | "2") {
         return Err(FwError::Storage(format!(
-            "export format version mismatch: expected major {expected_major}, got {}",
+            "export format version mismatch: expected major 1 or 2, got {}",
             manifest.export_format_version
         )));
     }
-
-    Ok(())
+    validate_manifest_channel_layout(manifest)
 }
 
 fn validate_checksums(manifest: &SyncManifest, input_dir: &Path) -> FwResult<JsonlInputPaths> {
-    let input_paths = JsonlInputPaths::resolve(input_dir);
+    let channel_dir = manifest.channel_directory(input_dir)?;
+    let input_paths = JsonlInputPaths::resolve(&channel_dir);
     validate_checksums_for_paths(manifest, &input_paths)?;
     Ok(input_paths)
 }
@@ -4440,7 +4455,19 @@ fn resolve_jsonl_path(dir: &Path, stem: &str) -> PathBuf {
 }
 
 fn require_validation_jsonl_inputs(dir: &Path) -> FwResult<JsonlInputPaths> {
-    let input_paths = JsonlInputPaths::resolve(dir);
+    // Private pinned inputs have no manifest; public archives may select an
+    // immutable generation. Resolve it once so a concurrent publication cannot
+    // switch channels partway through the comparison.
+    let channel_dir = match fs::read(dir.join("manifest.json")) {
+        Ok(bytes) => {
+            let manifest: SyncManifest = serde_json::from_slice(&bytes)
+                .map_err(|error| FwError::Storage(format!("invalid manifest: {error}")))?;
+            manifest.channel_directory(dir)?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => dir.to_path_buf(),
+        Err(error) => return Err(error.into()),
+    };
+    let input_paths = JsonlInputPaths::resolve(&channel_dir);
     for (logical_name, path) in [
         ("runs.jsonl", &input_paths.runs),
         ("segments.jsonl", &input_paths.segments),
@@ -4630,6 +4657,20 @@ mod tests {
 
     use super::*;
 
+    fn exported_channel_dir(archive: &Path) -> PathBuf {
+        let manifest: SyncManifest = serde_json::from_slice(
+            &fs::read(archive.join("manifest.json")).expect("export manifest"),
+        )
+        .expect("valid export manifest");
+        manifest
+            .channel_directory(archive)
+            .expect("valid export channel directory")
+    }
+
+    fn exported_channel_path(archive: &Path, filename: &str) -> PathBuf {
+        exported_channel_dir(archive).join(filename)
+    }
+
     fn write_jsonl_snapshot(
         output_dir: &Path,
         runs_rows: &[serde_json::Value],
@@ -4689,6 +4730,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: SCHEMA_VERSION.to_owned(),
             export_format_version: EXPORT_FORMAT_VERSION.to_owned(),
+            channels_dir: None,
             created_at_rfc3339: Utc::now().to_rfc3339(),
             source_db_path: "fixture.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -5133,9 +5175,9 @@ mod tests {
 
         // Verify files exist
         assert!(export_dir.join("manifest.json").exists());
-        assert!(export_dir.join("runs.jsonl").exists());
-        assert!(export_dir.join("segments.jsonl").exists());
-        assert!(export_dir.join("events.jsonl").exists());
+        assert!(exported_channel_path(&export_dir, "runs.jsonl").exists());
+        assert!(exported_channel_path(&export_dir, "segments.jsonl").exists());
+        assert!(exported_channel_path(&export_dir, "events.jsonl").exists());
     }
 
     #[test]
@@ -5236,7 +5278,7 @@ mod tests {
             ("segments.jsonl", "run_id"),
             ("events.jsonl", "run_id"),
         ] {
-            let rows: Vec<serde_json::Value> = fs::read_to_string(export_dir.join(file_name))
+            let rows: Vec<serde_json::Value> = fs::read_to_string(exported_channel_path(&export_dir, file_name))
                 .expect("read snapshot file")
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("parse snapshot row"))
@@ -5622,7 +5664,7 @@ mod tests {
         source_store.persist_report(&report).expect("persist");
         export(&source_db, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let line = fs::read_to_string(&runs_path).expect("runs jsonl");
         let mut row: serde_json::Value =
             serde_json::from_str(line.trim()).expect("canonical run row");
@@ -5690,7 +5732,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Corrupt a file
-        fs::write(export_dir.join("runs.jsonl"), "corrupted data\n").expect("write");
+        fs::write(exported_channel_path(&export_dir, "runs.jsonl"), "corrupted data\n").expect("write");
 
         let target_db = dir.path().join("target.sqlite3");
         let result = import(&target_db, &export_dir, &state_root, ConflictPolicy::Reject);
@@ -5736,7 +5778,7 @@ mod tests {
         store.persist_report(&report).expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let first_line = fs::read_to_string(&runs_path)
             .expect("runs.jsonl should be readable")
             .lines()
@@ -5784,7 +5826,7 @@ mod tests {
         store.persist_report(&report).expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let first_line = fs::read_to_string(&runs_path)
             .expect("runs.jsonl should be readable")
             .lines()
@@ -6388,7 +6430,7 @@ mod tests {
         let mut manifest_value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&manifest_path).expect("manifest read"))
                 .expect("manifest json");
-        manifest_value["export_format_version"] = json!("2.0");
+        manifest_value["export_format_version"] = json!("3.0");
         fs::write(
             &manifest_path,
             serde_json::to_string_pretty(&manifest_value).expect("manifest serialize"),
@@ -6496,7 +6538,7 @@ mod tests {
         store.persist_report(&report).expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let first_line = fs::read_to_string(&runs_path)
             .expect("runs.jsonl should be readable")
             .lines()
@@ -6544,7 +6586,7 @@ mod tests {
         store.persist_report(&report).expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let first_line = fs::read_to_string(&runs_path)
             .expect("runs.jsonl should be readable")
             .lines()
@@ -6751,6 +6793,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: "2.0".to_owned(),
             export_format_version: "1.0".to_owned(),
+            channels_dir: None,
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             source_db_path: "db.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -6773,6 +6816,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: "1.99".to_owned(),
             export_format_version: "1.0".to_owned(),
+            channels_dir: None,
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             source_db_path: "db.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -6939,6 +6983,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: "1.1".to_owned(),
             export_format_version: "1.0".to_owned(),
+            channels_dir: None,
             created_at_rfc3339: "2026-02-22T12:00:00Z".to_owned(),
             source_db_path: "/tmp/test.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -6958,6 +7003,7 @@ mod tests {
 
         assert_eq!(deserialized.schema_version, "1.1");
         assert_eq!(deserialized.export_format_version, "1.0");
+        assert_eq!(deserialized.channels_dir, None);
         assert_eq!(deserialized.created_at_rfc3339, "2026-02-22T12:00:00Z");
         assert_eq!(deserialized.source_db_path, "/tmp/test.sqlite3");
         assert_eq!(deserialized.row_counts, manifest.row_counts);
@@ -7148,6 +7194,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: "1.1".to_owned(),
             export_format_version: "1.0".to_owned(),
+            channels_dir: None,
             created_at_rfc3339: Utc::now().to_rfc3339(),
             source_db_path: "test.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -7183,6 +7230,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: "1.1".to_owned(),
             export_format_version: "1.0".to_owned(),
+            channels_dir: None,
             created_at_rfc3339: Utc::now().to_rfc3339(),
             source_db_path: "test.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -7334,6 +7382,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: "1.1".to_owned(),
             export_format_version: "1.0".to_owned(),
+            channels_dir: None,
             created_at_rfc3339: Utc::now().to_rfc3339(),
             source_db_path: "test.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -7435,7 +7484,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Mutate a segment's text in the JSONL.
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let original = fs::read_to_string(&seg_path).expect("read segments");
         let mutated = original.replace("hello world", "replaced text");
         fs::write(&seg_path, &mutated).expect("write segments");
@@ -7624,7 +7673,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Mutate an event's message in the JSONL.
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let original = fs::read_to_string(&evt_path).expect("read events");
         let mutated = original.replace("input materialized", "replaced event message");
         fs::write(&evt_path, &mutated).expect("write events");
@@ -7719,7 +7768,7 @@ mod tests {
         store.persist_report(&report).expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let original = fs::read_to_string(&seg_path).expect("read segments");
         let mut rows: Vec<serde_json::Value> = original
             .lines()
@@ -7787,7 +7836,7 @@ mod tests {
         store.persist_report(&report).expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let original = fs::read_to_string(&evt_path).expect("read events");
         let mutated = original.replace("input materialized", "strict replaced event");
         fs::write(&evt_path, &mutated).expect("write events");
@@ -8037,7 +8086,8 @@ mod tests {
         let manifest = export(&db_path, &export_dir, &state_root).expect("export");
 
         assert_eq!(manifest.schema_version, SCHEMA_VERSION);
-        assert_eq!(manifest.export_format_version, EXPORT_FORMAT_VERSION);
+        assert_eq!(manifest.export_format_version, FULL_EXPORT_FORMAT_VERSION);
+        assert!(manifest.channels_dir.is_some());
         assert!(!manifest.created_at_rfc3339.is_empty());
         assert!(manifest.source_db_path.contains("version_check.sqlite3"));
     }
@@ -8060,11 +8110,11 @@ mod tests {
         assert_eq!(manifest.row_counts.events, 2);
 
         // JSONL files should exist and be non-empty
-        let runs_content = fs::read_to_string(export_dir.join("runs.jsonl")).expect("read");
+        let runs_content = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
         assert!(!runs_content.trim().is_empty());
-        let segs_content = fs::read_to_string(export_dir.join("segments.jsonl")).expect("read");
+        let segs_content = fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
         assert!(!segs_content.trim().is_empty());
-        let events_content = fs::read_to_string(export_dir.join("events.jsonl")).expect("read");
+        let events_content = fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl")).expect("read");
         assert!(!events_content.trim().is_empty());
     }
 
@@ -8241,7 +8291,7 @@ mod tests {
 
         // Inject blank and whitespace-only lines into each JSONL file.
         for filename in ["runs.jsonl", "segments.jsonl", "events.jsonl"] {
-            let path = export_dir.join(filename);
+            let path = exported_channel_path(&export_dir, filename);
             let original = fs::read_to_string(&path).expect("read");
             let with_blanks = format!("\n  \n\t\n{original}\n  \n");
             fs::write(&path, &with_blanks).expect("write");
@@ -8252,11 +8302,11 @@ mod tests {
         let mut manifest_value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read")).expect("json");
         manifest_value["checksums"]["runs_jsonl_sha256"] =
-            json!(sha256_file(&export_dir.join("runs.jsonl")).expect("checksum"));
+            json!(sha256_file(&exported_channel_path(&export_dir, "runs.jsonl")).expect("checksum"));
         manifest_value["checksums"]["segments_jsonl_sha256"] =
-            json!(sha256_file(&export_dir.join("segments.jsonl")).expect("checksum"));
+            json!(sha256_file(&exported_channel_path(&export_dir, "segments.jsonl")).expect("checksum"));
         manifest_value["checksums"]["events_jsonl_sha256"] =
-            json!(sha256_file(&export_dir.join("events.jsonl")).expect("checksum"));
+            json!(sha256_file(&exported_channel_path(&export_dir, "events.jsonl")).expect("checksum"));
         fs::write(
             &manifest_path,
             serde_json::to_string_pretty(&manifest_value).expect("serialize"),
@@ -8285,7 +8335,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Replace runs.jsonl with malformed JSON.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         fs::write(&runs_path, "{not valid json\n").expect("write malformed");
 
         // Update checksum.
@@ -8424,6 +8474,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: "1".to_owned(),
             export_format_version: "1".to_owned(),
+            channels_dir: None,
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             source_db_path: "test.db".to_owned(),
             row_counts: RowCounts {
@@ -8448,6 +8499,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: "2".to_owned(),
             export_format_version: "1".to_owned(),
+            channels_dir: None,
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             source_db_path: "test.db".to_owned(),
             row_counts: RowCounts {
@@ -8580,7 +8632,7 @@ mod tests {
         import(&target_db, &export_dir, &state_root, ConflictPolicy::Reject).expect("first import");
 
         // Mutate a segment in segments.jsonl.
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let seg_content = fs::read_to_string(&seg_path).expect("read");
         let first_line = seg_content.lines().next().expect("has at least one line");
         let mut mutated: serde_json::Value =
@@ -8664,7 +8716,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Corrupt segments.jsonl: valid JSON but missing required idx field.
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         fs::write(&seg_path, r#"{"run_id":"rollback-1","text":"bad"}"#)
             .expect("write corrupt segments");
 
@@ -8712,7 +8764,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Replace segments.jsonl with invalid JSON.
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         fs::write(&seg_path, "{not valid json at all!!!}\n").expect("write");
 
         // Update checksum.
@@ -8764,7 +8816,7 @@ mod tests {
         import(&target_db, &export_dir, &state_root, ConflictPolicy::Reject).expect("first import");
 
         // Mutate an event in events.jsonl.
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let evt_content = fs::read_to_string(&evt_path).expect("read");
         let first_line = evt_content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid event");
@@ -8811,9 +8863,9 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Remove the actual data files.
-        let _ = fs::remove_file(export_dir.join("runs.jsonl"));
-        let _ = fs::remove_file(export_dir.join("segments.jsonl"));
-        let _ = fs::remove_file(export_dir.join("events.jsonl"));
+        let _ = fs::remove_file(exported_channel_path(&export_dir, "runs.jsonl"));
+        let _ = fs::remove_file(exported_channel_path(&export_dir, "segments.jsonl"));
+        let _ = fs::remove_file(exported_channel_path(&export_dir, "events.jsonl"));
 
         let error = import(&target_db, &export_dir, &state_root, ConflictPolicy::Reject)
             .expect_err("missing JSONL files should fail");
@@ -8859,7 +8911,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Corrupt runs.jsonl content to invalidate checksum.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         fs::write(&runs_path, "extra garbage line\n").expect("write");
 
         let error = import(&target_db, &export_dir, &state_root, ConflictPolicy::Reject)
@@ -8896,7 +8948,7 @@ mod tests {
         .expect("first import");
 
         // Mutate the transcript in runs.jsonl.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -8972,7 +9024,7 @@ mod tests {
 
         // Mutate the run transcript and clear segments/events from the import.
         // This requires deleting stale child rows in target DB.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -8984,11 +9036,11 @@ mod tests {
         .expect("write");
 
         // Empty out segments.jsonl so no segments are re-imported.
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         fs::write(&seg_path, "").expect("write empty segments");
 
         // Empty out events.jsonl so no events are re-imported.
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         fs::write(&evt_path, "").expect("write empty events");
 
         // Update manifest checksums and row counts.
@@ -9142,7 +9194,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Verify runs.jsonl contains replay_json field.
-        let runs_content = fs::read_to_string(export_dir.join("runs.jsonl")).expect("read");
+        let runs_content = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
         assert!(
             runs_content.contains("replay_json"),
             "runs.jsonl should contain replay_json field"
@@ -9282,6 +9334,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: SCHEMA_VERSION.to_owned(),
             export_format_version: EXPORT_FORMAT_VERSION.to_owned(),
+            channels_dir: None,
             created_at_rfc3339: Utc::now().to_rfc3339(),
             source_db_path: "test.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -9321,7 +9374,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Overwrite events.jsonl with seq as a string instead of integer.
-        let events_path = export_dir.join("events.jsonl");
+        let events_path = exported_channel_path(&export_dir, "events.jsonl");
         fs::write(
             &events_path,
             r#"{"run_id":"string-seq","seq":"1","ts_rfc3339":"2026-01-01T00:00:01Z","stage":"ingest","code":"ingest.ok","message":"test","payload_json":"{}"}"#,
@@ -9366,7 +9419,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         fs::write(
             &seg_path,
             r#"{"run_id":"float-idx","idx":0.5,"text":"bad","start_sec":null,"end_sec":null,"speaker":null,"confidence":null}"#,
@@ -9505,6 +9558,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: String::new(),
             export_format_version: EXPORT_FORMAT_VERSION.to_owned(),
+            channels_dir: None,
             created_at_rfc3339: Utc::now().to_rfc3339(),
             source_db_path: "test.sqlite3".to_owned(),
             row_counts: RowCounts {
@@ -9539,7 +9593,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let content = fs::read_to_string(export_dir.join("runs.jsonl")).expect("read");
+        let content = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
         let line = content
             .lines()
             .next()
@@ -9595,7 +9649,7 @@ mod tests {
         store.persist_report(&report).expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let content = fs::read_to_string(export_dir.join("segments.jsonl")).expect("read");
+        let content = fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
         let line = content.lines().next().expect("should have segment line");
         let row: serde_json::Value = serde_json::from_str(line).expect("parse");
 
@@ -9711,7 +9765,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         let events_text =
-            fs::read_to_string(export_dir.join("events.jsonl")).expect("events.jsonl");
+            fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl")).expect("events.jsonl");
         let first_line = events_text.lines().next().expect("at least one event line");
         let obj: serde_json::Value = serde_json::from_str(first_line).expect("parse");
         let map = obj.as_object().expect("should be object");
@@ -9802,7 +9856,7 @@ mod tests {
 
         // All JSONL files should exist and be empty.
         for filename in ["runs.jsonl", "segments.jsonl", "events.jsonl"] {
-            let path = export_dir.join(filename);
+            let path = exported_channel_path(&export_dir, filename);
             assert!(path.exists(), "{filename} should exist");
             let content = fs::read_to_string(&path).expect("read");
             assert!(
@@ -9974,7 +10028,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Corrupt segments.jsonl by appending extra data (simulating file damage).
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let mut seg_file = OpenOptions::new()
             .append(true)
             .open(&seg_path)
@@ -10023,9 +10077,9 @@ mod tests {
         assert_eq!(disk_manifest.checksums, manifest.checksums);
 
         // Independently compute checksums and verify they match.
-        let runs_hash = sha256_file(&export_dir.join("runs.jsonl")).expect("hash runs");
-        let segs_hash = sha256_file(&export_dir.join("segments.jsonl")).expect("hash segments");
-        let evts_hash = sha256_file(&export_dir.join("events.jsonl")).expect("hash events");
+        let runs_hash = sha256_file(&exported_channel_path(&export_dir, "runs.jsonl")).expect("hash runs");
+        let segs_hash = sha256_file(&exported_channel_path(&export_dir, "segments.jsonl")).expect("hash segments");
+        let evts_hash = sha256_file(&exported_channel_path(&export_dir, "events.jsonl")).expect("hash events");
 
         assert_eq!(manifest.checksums.runs_jsonl_sha256, runs_hash);
         assert_eq!(manifest.checksums.segments_jsonl_sha256, segs_hash);
@@ -10048,7 +10102,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Corrupt events.jsonl.
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         fs::write(&evt_path, "this is not valid jsonl content\n").expect("corrupt events");
 
         // Attempt import -- should fail at checksum validation, before any DB writes.
@@ -10255,7 +10309,7 @@ mod tests {
         assert_eq!(manifest.row_counts.events, 2); // fixture_report has 2 events
 
         // Verify segments.jsonl is empty.
-        let seg_content = fs::read_to_string(export_dir.join("segments.jsonl")).expect("read");
+        let seg_content = fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
         assert!(
             seg_content.trim().is_empty(),
             "segments.jsonl should be empty for a run with no segments"
@@ -10312,7 +10366,7 @@ mod tests {
 
         // Verify events.jsonl has 150 lines.
         let events_content =
-            fs::read_to_string(export_dir.join("events.jsonl")).expect("read events");
+            fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl")).expect("read events");
         let event_lines: Vec<&str> = events_content
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -10383,7 +10437,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Modify events.jsonl slightly (change a single character).
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let original = fs::read_to_string(&evt_path).expect("read");
         let modified = original.replacen("ingest", "Ingest", 1); // Capitalize one word
         assert_ne!(original, modified, "modification should change content");
@@ -10642,7 +10696,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Append a byte to runs.jsonl to invalidate its checksum.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let mut f = OpenOptions::new()
             .append(true)
             .open(&runs_path)
@@ -10739,7 +10793,7 @@ mod tests {
 
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_text = fs::read_to_string(export_dir.join("runs.jsonl")).expect("runs.jsonl");
+        let runs_text = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("runs.jsonl");
         let ids: Vec<String> = runs_text
             .lines()
             .filter(|l| !l.is_empty())
@@ -10855,7 +10909,7 @@ mod tests {
         store.persist_report(&report_a).expect("persist a");
 
         let export_dir = dir.path().join("export");
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let manifest = export_inner(&db_path, &export_dir).expect("export");
         assert_eq!(manifest.row_counts.segments, 3);
 
@@ -10891,7 +10945,7 @@ mod tests {
         store.persist_report(&report_a).expect("persist a");
 
         let export_dir = dir.path().join("export");
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let _manifest = export_inner(&db_path, &export_dir).expect("export");
 
         let lines: Vec<serde_json::Value> = fs::read_to_string(&evt_path)
@@ -10932,7 +10986,7 @@ mod tests {
         export_inner(&db_path, &export_dir).expect("export");
 
         // Overwrite segments.jsonl with a row missing the "text" field.
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let bad_segment = json!({
             "run_id": "run-1",
             "idx": 0,
@@ -10987,7 +11041,7 @@ mod tests {
         export_inner(&db_path, &export_dir).expect("export");
 
         // Overwrite events.jsonl with a row missing "message".
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let bad_event = json!({
             "run_id": "run-1",
             "seq": 1,
@@ -11032,14 +11086,23 @@ mod tests {
     // bd-246.1: Incremental export tests
     // -----------------------------------------------------------------------
 
-    fn incremental_archive_bytes(directory: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
-        let mut files: Vec<_> = fs::read_dir(directory)
-            .expect("read archive directory")
-            .map(|entry| {
+    fn incremental_archive_bytes(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn collect(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in fs::read_dir(directory).expect("read archive directory") {
                 let entry = entry.expect("archive entry");
-                (entry.file_name(), fs::read(entry.path()).expect("archive bytes"))
-            })
-            .collect();
+                let path = entry.path();
+                if entry.file_type().expect("archive entry type").is_dir() {
+                    collect(root, &path, files);
+                } else {
+                    files.push((
+                        path.strip_prefix(root).expect("archive-relative path").to_owned(),
+                        fs::read(&path).expect("archive bytes"),
+                    ));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(directory, directory, &mut files);
         files.sort_by(|left, right| left.0.cmp(&right.0));
         files
     }
@@ -11986,6 +12049,7 @@ mod tests {
         let sync_manifest = SyncManifest {
             schema_version: incr_manifest.schema_version.clone(),
             export_format_version: incr_manifest.export_format_version.clone(),
+            channels_dir: None,
             created_at_rfc3339: incr_manifest.created_at_rfc3339.clone(),
             source_db_path: incr_manifest.source_db_path.clone(),
             row_counts: incr_manifest.row_counts.clone(),
@@ -12508,7 +12572,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Mutate the transcript in the runs.jsonl
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -12548,7 +12612,7 @@ mod tests {
                 .is_valid
         );
 
-        let segments_path = export_dir.join("segments.jsonl");
+        let segments_path = exported_channel_path(&export_dir, "segments.jsonl");
         let mut segments = fs::read_to_string(&segments_path)
             .expect("read segments")
             .lines()
@@ -12567,7 +12631,7 @@ mod tests {
         )
         .expect("write segments");
 
-        let events_path = export_dir.join("events.jsonl");
+        let events_path = exported_channel_path(&export_dir, "events.jsonl");
         let mut events = fs::read_to_string(&events_path)
             .expect("read events")
             .lines()
@@ -12619,7 +12683,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let segments_path = export_dir.join("segments.jsonl");
+        let segments_path = exported_channel_path(&export_dir, "segments.jsonl");
         let mut rows = fs::read_to_string(&segments_path)
             .expect("read segments")
             .lines()
@@ -12659,7 +12723,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let segments_path = export_dir.join("segments.jsonl");
+        let segments_path = exported_channel_path(&export_dir, "segments.jsonl");
         let mut rows = fs::read_to_string(&segments_path)
             .expect("read segments")
             .lines()
@@ -12699,7 +12763,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let segments_path = export_dir.join("segments.jsonl");
+        let segments_path = exported_channel_path(&export_dir, "segments.jsonl");
         let original = fs::read_to_string(&segments_path).expect("read segments");
         let mut rows = original
             .lines()
@@ -12736,7 +12800,7 @@ mod tests {
         assert!(duplicate_message.contains("child-shape/0"));
 
         fs::write(&segments_path, &original).expect("restore segments");
-        let events_path = export_dir.join("events.jsonl");
+        let events_path = exported_channel_path(&export_dir, "events.jsonl");
         let events = fs::read_to_string(&events_path).expect("read events");
         let first_event = events.lines().next().expect("fixture has event");
         fs::write(&events_path, format!("{first_event}\n{first_event}\n"))
@@ -12762,7 +12826,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         for filename in ["segments.jsonl", "events.jsonl"] {
-            let path = export_dir.join(filename);
+            let path = exported_channel_path(&export_dir, filename);
             let content = fs::read_to_string(&path).expect("read child rows");
             let mut lines = content.lines().collect::<Vec<_>>();
             lines.reverse();
@@ -13095,8 +13159,8 @@ mod tests {
 
         // Compress all JSONL files and remove the originals
         for stem in ["runs", "segments", "events"] {
-            let plain = export_dir.join(format!("{stem}.jsonl"));
-            let gz = export_dir.join(format!("{stem}.jsonl.gz"));
+            let plain = exported_channel_path(&export_dir, &format!("{stem}.jsonl"));
+            let gz = exported_channel_path(&export_dir, &format!("{stem}.jsonl.gz"));
             compress_jsonl(&plain, &gz).expect("compress");
             fs::remove_file(&plain).expect("remove plain");
         }
@@ -13126,14 +13190,19 @@ mod tests {
             .persist_report(&fixture_report("reexport-1", &source_db))
             .expect("persist first report");
 
-        let (_, compressed) =
+        let (gzip_manifest, compressed) =
             export_with_compression(&source_db, &export_dir, &state_root, CompressionMode::Gzip)
                 .expect("gzip export");
+        let gzip_dir = gzip_manifest.channel_directory(&export_dir).expect("gzip channel directory");
         assert_eq!(
             compressed,
-            vec!["runs.jsonl.gz", "segments.jsonl.gz", "events.jsonl.gz"]
+            ["runs.jsonl.gz", "segments.jsonl.gz", "events.jsonl.gz"]
+                .map(|name| format!("{}/{name}", gzip_manifest.channels_dir.as_deref().expect("generation")))
         );
-        assert!(!export_dir.join("runs.jsonl").exists());
+        for name in &compressed {
+            assert!(export_dir.join(name).is_file(), "returned gzip path must exist");
+        }
+        assert!(!gzip_dir.join("runs.jsonl").exists());
 
         // New data, then a PLAIN export into the same directory. Readers prefer
         // `.gz`, so stale compressed files would shadow the fresh plain ones.
@@ -13146,9 +13215,10 @@ mod tests {
         assert!(compressed.is_empty());
         for stem in ["runs", "segments", "events"] {
             assert!(
-                !export_dir.join(format!("{stem}.jsonl.gz")).exists(),
-                "stale {stem}.jsonl.gz must be gone"
+                !exported_channel_path(&export_dir, &format!("{stem}.jsonl.gz")).exists(),
+                "stale {stem}.jsonl.gz must not shadow the selected plain generation"
             );
+            assert!(gzip_dir.join(format!("{stem}.jsonl.gz")).is_file(), "prior generation remains available");
         }
 
         let result = import(
@@ -13228,8 +13298,10 @@ mod tests {
             export(&source_db, &plain_export_dir, &export_state_root).expect("plain export");
 
         fs::create_dir_all(&gzip_export_dir).expect("gzip export dir");
+        // The generation's standalone manifest keeps this hand-compressed
+        // fixture in the legacy root-channel layout.
         fs::copy(
-            plain_export_dir.join("manifest.json"),
+            exported_channel_dir(&plain_export_dir).join("manifest.json"),
             gzip_export_dir.join("manifest.json"),
         )
         .expect("copy manifest");
@@ -13239,7 +13311,7 @@ mod tests {
             ("segments", &manifest.checksums.segments_jsonl_sha256),
             ("events", &manifest.checksums.events_jsonl_sha256),
         ] {
-            let plain = plain_export_dir.join(format!("{stem}.jsonl"));
+            let plain = exported_channel_path(&plain_export_dir, &format!("{stem}.jsonl"));
             let gzip = gzip_export_dir.join(format!("{stem}.jsonl.gz"));
             compress_jsonl(&plain, &gzip).expect("compress JSONL");
             let physical_hash = sha256_file(&gzip).expect("hash physical gzip bytes");
@@ -13297,7 +13369,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Append an extra line to segments.jsonl
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let mut seg_file = OpenOptions::new()
             .append(true)
             .open(&seg_path)
@@ -13605,7 +13677,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Append an extra line to events.jsonl
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let mut evt_file = OpenOptions::new()
             .append(true)
             .open(&evt_path)
@@ -13681,7 +13753,7 @@ mod tests {
         export_inner(&db_path, &export_dir).expect("export");
 
         // Overwrite runs.jsonl with a valid JSON row that has no "id" key.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let bad_row = json!({
             "started_at": "2026-01-01T00:00:00Z",
             "finished_at": "2026-01-01T00:00:05Z",
@@ -13736,7 +13808,7 @@ mod tests {
         export_inner(&db_path, &export_dir).expect("export");
 
         // Overwrite segments.jsonl with a row missing "run_id".
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let bad_seg = json!({
             "idx": 0,
             "start_sec": 0.0,
@@ -13789,7 +13861,7 @@ mod tests {
         export_inner(&db_path, &export_dir).expect("export");
 
         // Replace events.jsonl with malformed JSON.
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         fs::write(&evt_path, "{not valid json!!!}\n").expect("write");
 
         // Update manifest checksum.
@@ -13843,7 +13915,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Mutate only the backend field in runs.jsonl (leave transcript unchanged).
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -13878,7 +13950,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -13913,7 +13985,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -13951,7 +14023,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -13986,7 +14058,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -14021,7 +14093,7 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -14571,7 +14643,7 @@ mod tests {
         import(&target_db, &export_dir, &state_root, ConflictPolicy::Skip).expect("import 1");
 
         // Mutate the transcript in runs.jsonl.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let original_line = fs::read_to_string(&runs_path)
             .expect("read")
             .lines()
@@ -14674,7 +14746,7 @@ mod tests {
         let original_aggregate = dump_target();
 
         let read_rows = |name: &str| -> Vec<serde_json::Value> {
-            fs::read_to_string(export_dir.join(name))
+                fs::read_to_string(exported_channel_path(&export_dir, name))
                 .expect("read JSONL")
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("parse JSONL row"))
@@ -14904,7 +14976,7 @@ mod tests {
         import(&target_db, &export_dir, &state_root, ConflictPolicy::Skip).expect("import 1");
 
         // Mutate a segment's text in segments.jsonl.
-        let seg_path = export_dir.join("segments.jsonl");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let original = fs::read_to_string(&seg_path).expect("read");
         let mutated = original.replace("hello world", "SKIP SEGMENT MUTATED");
         assert_ne!(original, mutated, "mutation should change the content");
@@ -14963,7 +15035,7 @@ mod tests {
         import(&target_db, &export_dir, &state_root, ConflictPolicy::Skip).expect("import 1");
 
         // Mutate an event's message in events.jsonl.
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let original = fs::read_to_string(&evt_path).expect("read");
         let mutated = original.replace("input materialized", "SKIP EVENT MUTATED");
         assert_ne!(original, mutated, "mutation should change the content");
@@ -15021,7 +15093,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Mutate only the started_at field in runs.jsonl.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -15057,7 +15129,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Mutate only the finished_at field in runs.jsonl.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -15217,7 +15289,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Mutate only the replay_json field in runs.jsonl.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -15253,7 +15325,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Mutate only the acceleration_json field in runs.jsonl.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read");
         let first_line = content.lines().next().expect("has line");
         let mut mutated: serde_json::Value = serde_json::from_str(first_line).expect("valid run");
@@ -15786,7 +15858,7 @@ mod tests {
         export(&source, &archive, &dir.path().join("s")).expect("full export");
         // A stale tombstone file that the manifest does not declare is ignored.
         fs::write(
-            archive.join("deleted_runs.jsonl"),
+            exported_channel_path(&archive, "deleted_runs.jsonl"),
             "{\"run_id\":\"run-target-only\",\"mutation_seq\":1}\n",
         )
         .expect("stale file");
@@ -15912,7 +15984,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Tamper with transcript field in runs.jsonl
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let content = fs::read_to_string(&runs_path).expect("read runs");
         let tampered = content.replace("hello world from sync test", "TAMPERED TRANSCRIPT");
         assert_ne!(content, tampered, "sanity: content should have changed");
@@ -15987,7 +16059,7 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Strip "replay_json" and "acceleration_json" from the JSONL to simulate legacy.
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let original = fs::read_to_string(&runs_path).expect("read");
         let mut parsed: serde_json::Value = serde_json::from_str(original.trim()).expect("parse");
         parsed.as_object_mut().unwrap().remove("replay_json");
@@ -16196,6 +16268,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: SCHEMA_VERSION.to_owned(),
             export_format_version: EXPORT_FORMAT_VERSION.to_owned(),
+            channels_dir: None,
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             source_db_path: "test.db".to_owned(),
             row_counts: RowCounts {
@@ -16296,6 +16369,7 @@ mod tests {
         let manifest = SyncManifest {
             schema_version: SCHEMA_VERSION.to_owned(),
             export_format_version: EXPORT_FORMAT_VERSION.to_owned(),
+            channels_dir: None,
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             source_db_path: "test.db".to_owned(),
             row_counts: RowCounts {
@@ -16967,7 +17041,7 @@ mod tests {
         export_inner(&db_path, &export_dir).expect("export");
 
         // Overwrite events.jsonl with a row that has valid seq but no "run_id".
-        let evt_path = export_dir.join("events.jsonl");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let bad_event = json!({
             "seq": 1,
             "ts_rfc3339": "2026-01-01T00:00:01Z",
@@ -17025,7 +17099,7 @@ mod tests {
         export_inner(&db_path, &export_dir).expect("export");
 
         // Overwrite runs.jsonl with a row that has "id" but not "started_at".
-        let runs_path = export_dir.join("runs.jsonl");
+        let runs_path = exported_channel_path(&export_dir, "runs.jsonl");
         let valid_result_json =
             serde_json::to_string(&fixture_report("run-no-started-at", &db_path).result)
                 .expect("serialize valid result");

@@ -80,19 +80,38 @@ still authenticate archive bytes; they do not hold this writer lock.
 
 ## Snapshot Semantics
 
-### Export (`db -> jsonl`)
-1. Acquire lock.
-2. Write export manifest (`manifest.json`) with:
-- schema version
-- created timestamp
-- source DB path
-- row counts
-- checksum placeholders
-3. Stream each table to temp `*.jsonl.tmp`.
-4. Flush + fsync temp files.
-5. Atomic rename `*.tmp -> *.jsonl`.
-6. Update manifest checksums.
-7. Release lock.
+### Full export (`db -> jsonl`)
+
+1. Acquire the state-root and canonical destination writer locks.
+2. Create a new `snapshot-<32 lowercase hex digits>/` child directory without
+   reusing any previous attempt's directory.
+3. Stream all three tables from one database read snapshot, computing row
+   counts and checksums over the actual JSONL bytes.
+4. Finish optional gzip compression in that new directory; flush and fsync the
+   physical channel files before publication.
+5. Write and sync a standalone format-1 child manifest, then sync the child
+   directory and its parent. If replacing a legacy root-layout archive, first
+   preserve its exact manifest and verified independent channel copies in a
+   separate retained snapshot directory.
+6. Atomically replace the root `manifest.json` with a format-2 manifest whose
+   `channels_dir` selects the completed snapshot. Sync the root directory.
+7. Release the locks.
+
+The root manifest replacement is the sole publication point. Until it succeeds,
+readers see the previous complete snapshot. Readers capture that manifest once
+and resolve all channels from it, so subsequent publication cannot mix channels
+from different full exports. A failure syncing the directory after replacement
+is reported as a published complete snapshot with uncertain crash durability;
+its channels are never removed on that error path.
+
+No published generation is mutated or automatically pruned. Earlier snapshots
+and failed staging directories consume disk space until the operator chooses a
+retention policy. A child with a complete, valid `manifest.json` can be imported
+directly as a standalone archive. A child without one is incomplete and never
+selected by the root manifest. Move or copy the whole export directory when
+preserving the current format-2 archive. Format-1 archives remain readable;
+format-2 readers reject missing, non-canonical, or symlinked snapshot directories
+instead of falling back to stale root channel files.
 
 ### Incremental Export (`db -> jsonl`, CLI and library)
 
@@ -112,8 +131,9 @@ final channel files without a usable manifest, fail closed; preserve those
 files and retry into a new directory. Full-on-full replacement remains supported.
 
 These checks run under both the state-root sync lock and the destination writer
-lock. Publication of a whole directory is still not atomic; imports using other
-state roots continue to validate the archive and reject inconsistent bytes.
+lock. Incremental archives retain their format-1 publication and retry contract;
+imports using other state roots continue to validate them and reject inconsistent
+bytes. Full exports use the atomic manifest publication described above.
 
 Schema v6 triggers replace the single `sync_run_mutations` row for a run when
 its parent, segment, or event rows change. The resulting SQLite-assigned

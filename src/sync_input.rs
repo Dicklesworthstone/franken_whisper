@@ -45,6 +45,7 @@ fn pin_import(input_dir: &Path) -> FwResult<PinnedImport> {
         .map_err(|error| FwError::Storage(format!("invalid manifest: {error}")))?;
     validate_schema_version(&manifest)?;
     validate_export_format_version(&manifest)?;
+    let channel_dir = manifest.channel_directory(input_dir)?;
 
     #[derive(Deserialize)]
     struct Extensions {
@@ -74,11 +75,11 @@ fn pin_import(input_dir: &Path) -> FwResult<PinnedImport> {
         ("segments", manifest.checksums.segments_jsonl_sha256.as_str()),
         ("events", manifest.checksums.events_jsonl_sha256.as_str()),
     ] {
-        pin_import_channel(input_dir, directory.path(), stem, digest)?;
+        pin_import_channel(&channel_dir, directory.path(), stem, digest)?;
     }
     if let Some(channel) = extensions.deleted_runs.as_ref() {
         pin_import_channel(
-            input_dir,
+            &channel_dir,
             directory.path(),
             DELETED_RUNS_STEM,
             &channel.sha256,
@@ -519,6 +520,7 @@ mod pinned_channel_tests {
         let manifest = SyncManifest {
             schema_version: SCHEMA_VERSION.to_owned(),
             export_format_version: EXPORT_FORMAT_VERSION.to_owned(),
+            channels_dir: None,
             created_at_rfc3339: "2026-10-15T12:00:02Z".to_owned(),
             source_db_path: "fixture.sqlite3".to_owned(),
             row_counts: RowCounts {

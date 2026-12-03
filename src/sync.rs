@@ -14,6 +14,7 @@ use crate::storage::BlockingConnection;
 // implementation module. Its source is unchanged by the publication boundary.
 mod engine {
     include!("sync_engine.rs");
+    include!("sync_publish.rs");
     include!("sync_input.rs");
     include!("sync_verify.rs");
 
@@ -217,6 +218,16 @@ mod fresh_restore_tests {
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
+    fn snapshot_channels(archive: &Path) -> PathBuf {
+        let manifest: SyncManifest = serde_json::from_slice(
+            &fs::read(archive.join("manifest.json")).expect("snapshot manifest"),
+        )
+        .expect("valid snapshot manifest");
+        manifest
+            .channel_directory(archive)
+            .expect("snapshot channels")
+    }
+
     fn snapshot(root: &Path, with_run: bool) -> PathBuf {
         let db = root.join("source.sqlite3");
         let store = RunStore::open(&db).expect("source store");
@@ -307,7 +318,7 @@ mod fresh_restore_tests {
     fn fresh_restore_bad_typed_request_leaves_no_destination_and_can_retry() {
         let dir = tempfile::tempdir().expect("tempdir");
         let archive = snapshot(dir.path(), true);
-        let runs = archive.join("runs.jsonl");
+        let runs = snapshot_channels(&archive).join("runs.jsonl");
         let original = fs::read(&runs).expect("runs");
         let manifest_path = archive.join("manifest.json");
         let original_manifest = fs::read(&manifest_path).expect("manifest");
@@ -440,7 +451,7 @@ mod fresh_restore_tests {
                 .expect("manifest JSON");
         manifest["checksums"]["runs_jsonl_sha256"] = json!(format!(
             "{:x}",
-            Sha256::digest(fs::read(archive.join("runs.jsonl")).expect("runs"))
+            Sha256::digest(fs::read(snapshot_channels(archive).join("runs.jsonl")).expect("runs"))
         ));
         fs::write(manifest_path, manifest.to_string()).expect("checksum update");
     }
@@ -449,6 +460,7 @@ mod fresh_restore_tests {
     fn pinned_import_replays_verified_bytes_after_source_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let archive = snapshot(dir.path(), true);
+        let channels = snapshot_channels(&archive);
         let target = dir.path().join("pinned.sqlite3");
         let state = dir.path().join("state");
         let _lock = SyncLock::acquire(&state, "import").expect("import lock");
@@ -457,9 +469,9 @@ mod fresh_restore_tests {
             &archive,
             ConflictPolicy::Reject,
             || {
-                fs::write(archive.join("runs.jsonl"), b"null\n")?;
+                fs::write(channels.join("runs.jsonl"), b"null\n")?;
                 fs::write(
-                    archive.join("events.jsonl"),
+                    channels.join("events.jsonl"),
                     b"changed after verification\n",
                 )?;
                 fs::write(archive.join("manifest.json"), b"not the verified manifest")?;
@@ -490,7 +502,7 @@ mod fresh_restore_tests {
             .expect("store")
             .stored_request_json("restore-run")
             .expect("request");
-        let runs = archive.join("runs.jsonl");
+        let runs = snapshot_channels(&archive).join("runs.jsonl");
         let mut row: serde_json::Value =
             serde_json::from_slice(&fs::read(&runs).expect("runs")).expect("run JSON");
         let mut request: serde_json::Value =
@@ -517,7 +529,7 @@ mod fresh_restore_tests {
         let target = dir.path().join("counts.sqlite3");
         let state = dir.path().join("state");
         import(&target, &archive, &state, ConflictPolicy::Reject).expect("initial restore");
-        let runs = archive.join("runs.jsonl");
+        let runs = snapshot_channels(&archive).join("runs.jsonl");
         let mut row: serde_json::Value =
             serde_json::from_slice(&fs::read(&runs).expect("runs")).expect("run JSON");
         row["input_path"] = json!("different input creates a skip conflict");
@@ -544,7 +556,7 @@ mod fresh_restore_tests {
     fn pinned_import_rejects_duplicate_keys_with_matching_manifest_count() {
         let dir = tempfile::tempdir().expect("tempdir");
         let archive = snapshot(dir.path(), true);
-        let runs = archive.join("runs.jsonl");
+        let runs = snapshot_channels(&archive).join("runs.jsonl");
         let line = fs::read_to_string(&runs).expect("one run");
         fs::write(runs, format!("{line}{line}")).expect("duplicate the record");
         let manifest_path = archive.join("manifest.json");

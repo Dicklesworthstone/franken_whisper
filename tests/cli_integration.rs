@@ -2140,6 +2140,8 @@ fn sync_export_empty_db_valid_manifest() {
     let manifest = sync::export(&db_path, &export_dir, &state_root).expect("export");
 
     assert_eq!(manifest.schema_version, "1.1");
+    assert_eq!(manifest.export_format_version, "2.0");
+    assert!(manifest.channels_dir.is_some());
     assert_eq!(manifest.row_counts.runs, 0);
     assert_eq!(manifest.row_counts.segments, 0);
     assert_eq!(manifest.row_counts.events, 0);
@@ -2379,10 +2381,13 @@ fn sync_import_rejects_tampered_files() {
     store
         .persist_report(&fixture_report("tamper-1", &db_path))
         .expect("persist");
-    sync::export(&db_path, &export_dir, &state_root).expect("export");
+    let manifest = sync::export(&db_path, &export_dir, &state_root).expect("export");
 
     // Tamper with events.jsonl
-    std::fs::write(export_dir.join("events.jsonl"), "tampered\n").expect("tamper");
+    let channels = manifest
+        .channel_directory(&export_dir)
+        .expect("export channels");
+    std::fs::write(channels.join("events.jsonl"), "tampered\n").expect("tamper");
 
     let target_db = dir.path().join("target.sqlite3");
     let result = sync::import(&target_db, &export_dir, &state_root, ConflictPolicy::Reject);

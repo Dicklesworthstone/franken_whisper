@@ -419,6 +419,14 @@ mod archive_verification_tests {
     };
     use serde_json::json;
 
+    fn snapshot_channels(archive: &Path) -> PathBuf {
+        let manifest: SyncManifest = serde_json::from_slice(
+            &fs::read(archive.join("manifest.json")).expect("snapshot manifest"),
+        )
+        .expect("valid snapshot manifest");
+        manifest.channel_directory(archive).expect("snapshot channels")
+    }
+
     fn fixture(root: &Path, with_run: bool) -> (PathBuf, PathBuf) {
         let db = root.join("source.sqlite3");
         let store = RunStore::open(&db).expect("source store");
@@ -567,7 +575,7 @@ mod archive_verification_tests {
     fn verify_archive_rejects_correctly_checksummed_unknown_diarization_contract() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_, archive) = fixture(dir.path(), true);
-        let runs = archive.join("runs.jsonl");
+        let runs = snapshot_channels(&archive).join("runs.jsonl");
         let mut row: serde_json::Value =
             serde_json::from_slice(&fs::read(&runs).expect("runs")).expect("one row");
         let mut result: serde_json::Value =
@@ -615,9 +623,11 @@ mod archive_verification_tests {
     fn verified_sync_reads_pinned_archive_after_original_files_are_replaced() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (db, archive) = fixture(dir.path(), true);
+        let channels = snapshot_channels(&archive);
         let report = validate_verified_sync_with_after_run_ids(&db, &archive, || {
-            for name in ["manifest.json", "runs.jsonl", "segments.jsonl", "events.jsonl"] {
-                fs::write(archive.join(name), b"replaced after pinning\n")?;
+            fs::write(archive.join("manifest.json"), b"replaced after pinning\n")?;
+            for name in ["runs.jsonl", "segments.jsonl", "events.jsonl"] {
+                fs::write(channels.join(name), b"replaced after pinning\n")?;
             }
             Ok(())
         }).expect("compare the verified bytes");

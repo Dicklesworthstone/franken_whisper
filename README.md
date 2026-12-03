@@ -1844,7 +1844,7 @@ franken_whisper sync import-jsonl --input ./snapshot \
 franken_whisper sync validate-jsonl --input ./snapshot [--db <PATH>]
 ```
 
-An export produces `runs.jsonl`, `segments.jsonl`, `events.jsonl`, and `manifest.json` (with row counts and SHA-256 checksums over the uncompressed bytes). An incremental export also writes `deleted_runs.jsonl`, declared in the manifest; absence from a partial snapshot never implies deletion. Applying a listed deletion to an existing target run requires `--conflict-policy overwrite` or `overwrite-strict`. The default `reject` policy rolls back the import because a v1 tombstone cannot verify whether the target was changed or recreated; `skip` preserves that run and reports a conflict. An already-absent run is a no-op under every policy.
+Full exports publish format-2 snapshots: the root `manifest.json` selects an immutable `snapshot-<id>/` directory containing `runs.jsonl`, `segments.jsonl`, and `events.jsonl`. All channels, checksums, and optional gzip compression finish before one atomic manifest replacement makes the new snapshot visible. A failed replacement preserves the previous complete backup. Each retained snapshot has its own standalone manifest and can be imported directly; earlier snapshots and incomplete staging directories are retained, so export history consumes additional disk space. Existing format-1 archives remain readable, and replacing one preserves its exact manifest and verified channel copies before publication. An incremental export keeps the format-1 root layout and also writes `deleted_runs.jsonl`, declared in the manifest; absence from a partial snapshot never implies deletion. Applying a listed deletion to an existing target run requires `--conflict-policy overwrite` or `overwrite-strict`. The default `reject` policy rolls back the import because a v1 tombstone cannot verify whether the target was changed or recreated; `skip` preserves that run and reports a conflict. An already-absent run is a no-op under every policy.
 
 Import of a full snapshot automatically runs `validate_sync()` after the row inserts and reports `validation_ok` plus per-table count comparison; for an incremental archive it reports `archive_mode: "incremental"`, `runs_deleted`, and skips the full-snapshot comparison (`validation_ok: null`).
 
@@ -2954,19 +2954,21 @@ The sync module provides one-way JSONL snapshot export/import with distributed l
 
 The lock is **kept alive while the owning PID is still running** and **age-gated** when the PID is unknown; stale locks are archived with a reason suffix and a new lock is acquired. PID-liveness checks handle Windows (`tasklist` errors treated as unknown rather than dead), Linux EPERM on `kill -0` (treated as alive: the process exists but isn't ours), and missing `/proc` entries. The combined effect is that long sync jobs never get killed by spurious lock-stealing and crashed jobs never leave permanent locks.
 
-**Export Format.** Four files:
+**Full Export Format.** The root manifest selects one immutable snapshot through its `channels_dir` field. Copy the complete export directory when moving a backup, or copy one retained snapshot directory as a standalone archive. Import and validation resolve the selected snapshot from the same captured manifest, so an export finishing concurrently cannot switch channels during a read.
 
-```
-snapshot/
-  runs.jsonl          # one JSON object per run
-  segments.jsonl      # one JSON object per segment
-  events.jsonl        # one JSON object per event
-  manifest.json       # row counts + SHA-256 checksums (always uncompressed)
-```
+| Path within the export directory | Contents |
+|---|---|
+| `manifest.json` | Format 2, selected `channels_dir`, row counts, and SHA-256 checksums over logical uncompressed bytes |
+| `snapshot-<id>/runs.jsonl` | One JSON object per run |
+| `snapshot-<id>/segments.jsonl` | One JSON object per segment |
+| `snapshot-<id>/events.jsonl` | One JSON object per event |
+| `snapshot-<id>/manifest.json` | Standalone format-1 manifest for restoring this snapshot directly |
+
+With `--gzip`, the channel files use `.jsonl.gz`. A full export never rewrites a previously published snapshot's channels. Previous generations are retained without automatic pruning; the root manifest identifies the current one. Legacy full archives and incremental exports use the original root-channel layout and remain readable. Library callers can use `SyncManifest::channel_directory()` to locate the selected channels.
 
 **Incremental Export (CLI and library).** `sync export-jsonl --incremental` and `sync::export_incremental()` export cursor-based deltas. Schema v6 maintains one bounded `sync_run_mutations` row per run aggregate; database triggers assign a monotonic sequence whenever a run, segment, or event is inserted, updated, or deleted. The database identity and snapshot sequence high-water mark in `sync_cursor.json` prevent backdated inserts and child-only updates from being skipped and reject cursors from unrelated databases. Each selected run is exported with its complete current segment and event set from one read snapshot. The cursor advances after manifest publication and, when requested, successful gzip compression. Use a fresh output directory for each successful delta; an earlier delta cannot be overwritten with a later starting cursor. Failed compression can be retried in place while the original cursor still applies. An empty no-op delta may be reused because it contains no intervening mutations. Legacy cursors without a database identity cause a safe full re-export. Child deletion marks its surviving parent, whose complete aggregate can be applied with `overwrite-strict`. Parent deletion travels in the explicit `deleted-runs-v1` channel; deleting an existing target aggregate requires an explicit overwrite policy.
 
-**JSONL Compression (CLI and library).** `sync export-jsonl --gzip` compresses the published channels under the same sync lock; for incremental exports, the cursor is saved only after compression succeeds. `sync::export_with_compression()` and `sync::export_incremental_with_compression()` expose the same behavior to library callers. The individual `sync::compress_jsonl()` / `sync::decompress_jsonl()` helpers are also available. Import transparently reads plain or gzip channels, including concatenated gzip members, and checksums always cover the uncompressed logical bytes. The manifest stays uncompressed so it can be inspected without decompression.
+**JSONL Compression (CLI and library).** `sync export-jsonl --gzip` compresses full snapshots before publishing their root manifest; incremental exports compress under the same sync lock and save the cursor only after compression succeeds. `sync::export_with_compression()` and `sync::export_incremental_with_compression()` expose the same behavior to library callers and return compressed file paths relative to the export directory. The individual `sync::compress_jsonl()` / `sync::decompress_jsonl()` helpers are also available. Import transparently reads plain or gzip channels, including concatenated gzip members, and checksums always cover the uncompressed logical bytes. The manifest stays uncompressed so it can be inspected without decompression.
 
 **Sync Validation.** After import, `validate_sync()` compares the database state against the imported JSONL files, checking for row count mismatches and checksum mismatches. End-to-end integrity verification.
 

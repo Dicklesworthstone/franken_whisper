@@ -602,7 +602,8 @@ fn gated_robot_acoustic_diarization_accepts_canonical_dtw_projection() {
 
     let manifest = sync::export(&source_db, &snapshot, &sync_state).expect("JSONL export");
     assert_eq!(manifest.schema_version, "1.1");
-    assert_eq!(manifest.export_format_version, "1.0");
+    assert_eq!(manifest.export_format_version, "2.0");
+    assert!(manifest.channels_dir.is_some());
     sync::import(&target_db, &snapshot, &sync_state, ConflictPolicy::Reject)
         .expect("JSONL recovery into a fresh database");
 
