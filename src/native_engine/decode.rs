@@ -256,8 +256,10 @@ impl SamplingTemperature {
 /// Decoding parameters for [`transcribe_samples`] (greedy by default).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct DecodeParams {
-    /// Source language code (e.g. `"en"`). `None` triggers auto-detection on
-    /// multilingual models; ignored by English-only models.
+    /// Source language code (e.g. `"en"`). `None` or `Some("auto")` triggers
+    /// auto-detection on multilingual models. Unknown codes and codes absent
+    /// from a multilingual model are rejected; valid hints are ignored by
+    /// English-only models.
     pub language: Option<String>,
     /// Translate to English instead of transcribing in the source language.
     pub translate: bool,
@@ -3330,8 +3332,10 @@ fn reduce_attn_frame(
 /// transcription at token granularity — the project's cancellation contract.
 ///
 /// # Errors
-/// - [`FwError::InvalidRequest`] for empty input or a model/shape mismatch
-///   surfaced by the encoder/decoder.
+/// - [`FwError::InvalidRequest`] for an unknown language code, empty input, or
+///   a model/shape mismatch surfaced by the encoder/decoder.
+/// - [`FwError::Unsupported`] when the requested language is absent from the
+///   multilingual model's vocabulary.
 /// - Whatever `checkpoint` returns (e.g. [`FwError::Cancelled`]), promptly.
 pub fn transcribe_samples(
     m: &LoadedModel,
@@ -3347,6 +3351,25 @@ pub fn transcribe_samples(
 /// Returning an error stops decoding before the next window.
 pub type WindowHook<'a> =
     &'a (dyn Fn(&[TranscriptionSegment], Option<&[Vec<WordTiming>]>) -> FwResult<()> + Sync);
+
+/// Validate language requests before compute admission and cache lookup.
+/// Normalize `auto` to the same request as an omitted language, so the cache
+/// cannot retain an incorrectly English-prompted result under that sentinel.
+fn params_for_decode_language<'a>(
+    params: &'a DecodeParams,
+    tokenizer: &Tokenizer,
+) -> FwResult<std::borrow::Cow<'a, DecodeParams>> {
+    tokenizer.resolve_decode_language(params.language.as_deref())?;
+    if params.language.as_deref() == Some("auto") {
+        let mut effective = params.clone();
+        effective.language = None;
+        Ok(std::borrow::Cow::Owned(effective))
+    } else {
+        // Keep existing valid requests and their cache identities unchanged,
+        // including English-only models that ignore a valid language hint.
+        Ok(std::borrow::Cow::Borrowed(params))
+    }
+}
 
 /// Cache identity follows the effective device permission, including a
 /// stricter enclosing backend/stage. Preserve borrowed params on the common
@@ -3383,6 +3406,9 @@ pub fn transcribe_samples_with_window_hook(
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     on_window: Option<WindowHook<'_>>,
 ) -> FwResult<DecodeOutput> {
+    checkpoint()?;
+    let effective_params = params_for_decode_language(params, &m.tokenizer)?;
+    let params = effective_params.as_ref();
     // Enter before cache lookup too: a cached result's hook and checkpoints
     // inherit exactly the same permission as a physically decoded result.
     super::with_compute_policy(
@@ -3460,6 +3486,13 @@ fn transcribe_samples_uncached(
         ));
     }
     let initial_temperature = params.initial_temperature.value()?;
+    // Resolve before mel/encoder work even when internal callers bypass the
+    // result cache. Multilingual `auto` remains unset until window-0 detection;
+    // unsupported languages must never reach the prompt's English fallback.
+    let mut used_language = m
+        .tokenizer
+        .resolve_decode_language(params.language.as_deref())?
+        .map(str::to_owned);
     let regex_suppressed = regex_suppressed_tokens(&m.tokenizer, params, checkpoint)?;
 
     let tk = &m.tokenizer;
@@ -3500,10 +3533,6 @@ fn transcribe_samples_uncached(
         let numer = (n_samples + STAGE_2_PAD - FRAME_SIZE).max(0);
         (1 + numer / FRAME_STEP).max(DELTA_MIN)
     };
-
-    // Resolve language: explicit / en-only now; multilingual auto-detect is
-    // deferred to the first window so its encoder output is computed once.
-    let mut used_language = resolve_language_fast(m, params);
 
     // The `" "` token id, for blank suppression (whisper.cpp 6220).
     let space_token = (0..tk.vocab_size()).find(|&id| tk.token_bytes(id) == Some(b" ".as_slice()));
@@ -5055,27 +5084,6 @@ fn emit_segment_words(
     *seg_idx += 1;
 }
 
-/// Resolve the working language: an explicit code is echoed; a multilingual
-/// model with no language auto-detects on the first window (whisper.cpp
-/// 4035-4108); English-only models use `"en"` here (the caller squashes the
-/// reported language to `None` at the end).
-/// Cheap language resolution that never touches the model: explicit request
-/// language, or implicit English for non-multilingual models. Returns `None`
-/// when auto-detection is required — the window loop then detects from the
-/// FIRST window's already-computed encoder output instead of running a
-/// hidden duplicate encode (hotspot #2, 8.8 s on large-v3-turbo: the old
-/// `resolve_language` encoded window 0, then the loop encoded it again).
-fn resolve_language_fast(m: &LoadedModel, params: &DecodeParams) -> Option<String> {
-    if let Some(lang) = &params.language {
-        return Some(lang.clone());
-    }
-    if !m.tokenizer.is_multilingual() {
-        // English-only model: language is implicitly English, no detection.
-        return Some("en".to_string());
-    }
-    None
-}
-
 /// Auto-detect the spoken language from an already-encoded window: forward
 /// `[sot]`, argmax over the language-token logits (whisper.cpp 4053-4107).
 /// `st` is reset afterwards so the caller can reuse it (and its precomputed
@@ -5569,6 +5577,80 @@ mod tests {
             .unwrap();
         assert_eq!(cached.speaker_turns_ms, [500, 1_500]);
         assert_eq!(cached.work, DecodeWorkStats::default());
+    }
+
+    #[test]
+    fn native_language_request_normalizes_auto_before_cache_identity() {
+        let tokenizer = Tokenizer::from_vocab(&hp(51866), vec![b".".to_vec(); 51866]);
+        let automatic = DecodeParams {
+            language: Some("auto".to_owned()),
+            translate: true,
+            initial_prompt: Some("domain vocabulary".to_owned()),
+            carry_initial_prompt: true,
+            beam_size: Some(3),
+            no_gpu: true,
+            word_timestamps: true,
+            ..DecodeParams::default()
+        };
+        let normalized =
+            params_for_decode_language(&automatic, &tokenizer).expect("automatic language request");
+        let mut omitted = automatic.clone();
+        omitted.language = None;
+        assert_eq!(normalized.as_ref(), &omitted);
+        assert_eq!(automatic.language.as_deref(), Some("auto"));
+        let samples = [0.25, -0.5];
+        assert_eq!(
+            batch_job_fingerprint(&samples, &normalized),
+            batch_job_fingerprint(&samples, &omitted)
+        );
+        assert!(batch_jobs_identical(
+            (&samples, &normalized),
+            (&samples, &omitted)
+        ));
+
+        let mut english = omitted.clone();
+        english.language = Some("en".to_owned());
+        assert!(!batch_jobs_identical(
+            (&samples, &normalized),
+            (&samples, &english)
+        ));
+        for params in [&omitted, &english] {
+            assert!(matches!(
+                params_for_decode_language(params, &tokenizer).unwrap(),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn native_language_request_checks_model_capabilities_before_decode() {
+        let legacy = Tokenizer::from_vocab(&hp(51865), vec![b".".to_vec(); 51865]);
+        let current = Tokenizer::from_vocab(&hp(51866), vec![b".".to_vec(); 51866]);
+        let english = Tokenizer::from_vocab(&hp(51864), vec![b".".to_vec(); 51864]);
+        let request = |language: &str| DecodeParams {
+            language: Some(language.to_owned()),
+            ..DecodeParams::default()
+        };
+        assert!(matches!(
+            params_for_decode_language(&request("not-a-language"), &current),
+            Err(FwError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            params_for_decode_language(&request("yue"), &legacy),
+            Err(FwError::Unsupported(_))
+        ));
+        let cantonese = request("yue");
+        assert!(matches!(
+            params_for_decode_language(&cantonese, &current).unwrap(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let english_params = params_for_decode_language(&cantonese, &english).unwrap();
+        assert!(matches!(english_params, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(english_params.as_ref(), &cantonese);
+        assert_eq!(
+            english.sot_sequence(english_params.language.as_deref(), true, true),
+            vec![english.sot]
+        );
     }
 
     #[test]

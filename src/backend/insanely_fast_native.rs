@@ -709,7 +709,12 @@ fn run_in_compute_pool(
         merged.word_timings.as_deref(),
         token,
     )?;
-    let language = merged.language.or_else(|| request.language.clone());
+    let language = merged.language.or_else(|| {
+        request
+            .language
+            .clone()
+            .filter(|language| language != "auto")
+    });
     let version_tag = model.version_tag_with_checkpoint(&checkpoint)?;
 
     let mut raw_output = raw_output_json(
@@ -1183,7 +1188,10 @@ fn silence_result(
     let mut result = TranscriptionResult {
         backend: BackendKind::InsanelyFast,
         transcript: String::new(),
-        language: request.language.clone(),
+        language: request
+            .language
+            .clone()
+            .filter(|language| language != "auto"),
         segments: Vec::new(),
         acceleration: None,
         diarization: None,

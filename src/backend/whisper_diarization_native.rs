@@ -436,7 +436,12 @@ fn run_in_compute_pool(
         token,
     )?;
 
-    let language = output.language.clone().or_else(|| request.language.clone());
+    let language = output.language.clone().or_else(|| {
+        request
+            .language
+            .clone()
+            .filter(|language| language != "auto")
+    });
 
     // Honest audio provenance from the energy pre-gate (frame RMS, active
     // regions): this is the cheap waveform analysis, NOT the diarizer's clusters.
@@ -578,7 +583,10 @@ fn silence_result(
     let mut result = TranscriptionResult {
         backend: BackendKind::WhisperDiarization,
         transcript: String::new(),
-        language: request.language.clone(),
+        language: request
+            .language
+            .clone()
+            .filter(|language| language != "auto"),
         segments: Vec::new(),
         acceleration: None,
         diarization: None,

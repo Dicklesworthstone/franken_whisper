@@ -884,7 +884,12 @@ fn run_in_compute_pool(
         output.word_timings.as_deref(),
         token,
     )?;
-    let language = output.language.clone().or_else(|| request.language.clone());
+    let language = output.language.clone().or_else(|| {
+        request
+            .language
+            .clone()
+            .filter(|language| language != "auto")
+    });
 
     let t_tag = std::time::Instant::now();
     let version_tag = model.version_tag_with_checkpoint(&checkpoint)?;
@@ -1584,7 +1589,10 @@ fn silence_result(
     let mut result = TranscriptionResult {
         backend: BackendKind::WhisperCpp,
         transcript: String::new(),
-        language: request.language.clone(),
+        language: request
+            .language
+            .clone()
+            .filter(|language| language != "auto"),
         segments: Vec::new(),
         acceleration: None,
         diarization: None,
@@ -2295,6 +2303,7 @@ mod tests {
         request.backend_params.threads = Some(1);
         request.backend_params.no_gpu = true;
         request.backend_params.no_fallback = true;
+        request.language = Some("auto".to_owned());
         request.backend_params.decoding = Some(crate::model::DecodingParams {
             no_speech_threshold: Some(1.0),
             ..crate::model::DecodingParams::default()
@@ -2363,6 +2372,7 @@ mod tests {
                         });
                         assert!(result.transcript.is_empty());
                         assert!(result.segments.is_empty());
+                        assert_eq!(result.language, None, "auto is a policy, not a language");
                         assert_eq!(result.raw_output["silence"], true);
                         assert_eq!(result.raw_output["model_loaded"], false);
                     } else {

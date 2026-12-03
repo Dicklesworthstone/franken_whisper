@@ -835,6 +835,49 @@ impl Tokenizer {
         Some(self.sot + 1 + lang_id)
     }
 
+    /// Resolve a transcription request's source-language policy before model
+    /// execution. `None` and `"auto"` defer multilingual language detection to
+    /// the first encoded window. Explicit requests must name an exact language
+    /// code from [`LANGUAGES`] that the model actually supports.
+    ///
+    /// English-only models retain their established behavior: valid language
+    /// hints are ignored and their working language is English. Their decoder
+    /// omits language/task tokens and does not report a detected language.
+    ///
+    /// This validates requests separately from [`Self::sot_sequence`], whose
+    /// low-level prompt API assumes its language has already been resolved.
+    pub(crate) fn resolve_decode_language(
+        &self,
+        language: Option<&str>,
+    ) -> FwResult<Option<&'static str>> {
+        let language = match language {
+            None | Some("auto") => None,
+            Some(requested) => Some(
+                LANGUAGES
+                    .iter()
+                    .find(|(code, _, _)| *code == requested)
+                    .map(|(code, _, _)| *code)
+                    .ok_or_else(|| {
+                        FwError::InvalidRequest(format!(
+                            "unknown native source-language code {requested:?}; use a supported language code or auto"
+                        ))
+                    })?,
+            ),
+        };
+        if !self.is_multilingual() {
+            return Ok(Some("en"));
+        }
+        if let Some(code) = language
+            && self.language_token(code).is_none()
+        {
+            return Err(FwError::Unsupported(format!(
+                "native model does not support source-language code {code:?} ({} language tokens)",
+                self.num_languages()
+            )));
+        }
+        Ok(language)
+    }
+
     /// The non-speech suppress set (sorted token ids).
     #[must_use]
     pub fn non_speech_tokens(&self) -> &[i32] {
@@ -1522,6 +1565,59 @@ mod tests {
         assert_eq!(tk.language_token("zh"), Some(50260));
         assert_eq!(tk.language_token("yue"), Some(50259 + 99));
         assert!(tk.is_multilingual());
+    }
+
+    #[test]
+    fn native_language_request_resolves_auto_and_all_supported_codes() {
+        for (n_vocab, n_languages) in [(51865, 99), (51866, 100)] {
+            let tk = Tokenizer::from_vocab(&hp(n_vocab, 4), synthetic_vocab(n_vocab));
+            assert_eq!(tk.resolve_decode_language(None).unwrap(), None);
+            assert_eq!(tk.resolve_decode_language(Some("auto")).unwrap(), None);
+            for &(code, id, _) in LANGUAGES {
+                if id < n_languages {
+                    let resolved = tk.resolve_decode_language(Some(code)).unwrap();
+                    assert_eq!(resolved, Some(code));
+                    assert_eq!(tk.language_token(resolved.unwrap()), Some(tk.sot + 1 + id));
+                } else {
+                    assert!(matches!(
+                        tk.resolve_decode_language(Some(code)),
+                        Err(FwError::Unsupported(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_language_request_rejects_unknown_codes_without_english_fallback() {
+        for n_vocab in [51864, 51865, 51866] {
+            let tk = Tokenizer::from_vocab(&hp(n_vocab, 4), synthetic_vocab(n_vocab));
+            // The request contract takes codes, not names, locale tags, or
+            // implicit normalization rules. Reject them deterministically.
+            for language in ["", "xx", "english", "EN", " en", "en-US", "en\n", "日本語"] {
+                assert!(
+                    matches!(
+                        tk.resolve_decode_language(Some(language)),
+                        Err(FwError::InvalidRequest(_))
+                    ),
+                    "{language:?} must not become an English decode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_language_request_preserves_english_only_model_semantics() {
+        let tk = Tokenizer::from_vocab(&hp(51864, 4), synthetic_vocab(51864));
+        for language in [None, Some("auto"), Some("en"), Some("es"), Some("yue")] {
+            let resolved = tk.resolve_decode_language(language).unwrap();
+            assert_eq!(resolved, Some("en"));
+            assert_eq!(tk.sot_sequence(resolved, false, true), vec![tk.sot]);
+            assert_eq!(
+                tk.sot_sequence(resolved, true, false),
+                vec![tk.sot, tk.no_timestamps]
+            );
+        }
     }
 
     #[test]
