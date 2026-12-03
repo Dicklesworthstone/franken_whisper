@@ -4175,6 +4175,8 @@ pub struct RunEvent {
     pub payload: Value,
 }
 
+pub use crate::error::{RecoverableTranscript, RecoveryStatus};
+
 /// Deterministic replay envelope for regression drift detection.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReplayEnvelope {

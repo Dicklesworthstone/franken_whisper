@@ -3494,6 +3494,7 @@ fn classify_sortformer_skip(
 
 fn classify_ecapa_failure(error: &FwError) -> Option<ModelComparisonOutcomeCode> {
     match error {
+        FwError::RunIncomplete { cause, .. } => classify_ecapa_failure(cause),
         FwError::InvalidRequest(message) if message.starts_with("ecapa.") => {
             Some(match classify_ecapa_fallback_reason(error) {
                 EcapaFallbackReason::InvalidInput => ModelComparisonOutcomeCode::EcapaInvalidInput,

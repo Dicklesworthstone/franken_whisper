@@ -4,6 +4,32 @@ use thiserror::Error;
 
 pub type FwResult<T> = Result<T, FwError>;
 
+/// A failed pipeline can retain a completed transcription without asserting
+/// that the requested alignment, speaker analysis, or persistence succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryStatus {
+    Incomplete,
+}
+
+/// The last authoritative text snapshot available when a later stage failed.
+/// Shared by native, browser, and Apple error surfaces; it requires only the
+/// portable segment contract and never imports the native CLI model surface.
+/// This is not a completed run report and excludes raw backend output, audio,
+/// model state, and paths to temporary artifacts.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RecoverableTranscript {
+    pub schema_version: &'static str,
+    pub status: RecoveryStatus,
+    pub run_id: String,
+    pub failed_stage: String,
+    pub completed_stage: String,
+    pub backend: String,
+    pub language: Option<String>,
+    pub transcript: String,
+    pub segments: Vec<crate::model::TranscriptionSegment>,
+}
+
 /// Stable process exit-code contract exposed by `capabilities --json`.
 pub const PROCESS_EXIT_CODES: &[(i32, &str, &str)] = &[
     (0, "success", "requested operation completed"),
@@ -127,9 +153,46 @@ pub enum FwError {
     /// already reported its own error object.
     #[error("batch incomplete: {failed} of {total} inputs failed")]
     BatchIncomplete { failed: usize, total: usize },
+
+    /// ASR completed, but a later stage failed. The cause retains its stable
+    /// code and source identity; recovered text never changes failure into
+    /// success or claims that the requested pipeline finished.
+    #[error("{cause}")]
+    RunIncomplete {
+        #[source]
+        cause: Box<FwError>,
+        recovery: Box<RecoverableTranscript>,
+    },
 }
 
 impl FwError {
+    /// Inspect the initiating failure, independently of any recoverable text.
+    #[must_use]
+    pub const fn root_cause(&self) -> &Self {
+        match self {
+            Self::RunIncomplete { cause, .. } => cause.root_cause(),
+            other => other,
+        }
+    }
+
+    /// The explicitly incomplete transcript retained by a failed pipeline.
+    #[must_use]
+    pub fn recovery(&self) -> Option<&RecoverableTranscript> {
+        match self {
+            Self::RunIncomplete { recovery, .. } => Some(recovery),
+            _ => None,
+        }
+    }
+
+    /// Attach an explicitly incomplete snapshot while retaining this cause.
+    #[must_use]
+    pub fn with_recovery(self, recovery: RecoverableTranscript) -> Self {
+        Self::RunIncomplete {
+            cause: Box::new(self),
+            recovery: Box::new(recovery),
+        }
+    }
+
     #[must_use]
     pub fn from_command_failure(command: String, status: i32, stderr: String) -> Self {
         let trimmed = stderr.trim();
@@ -168,13 +231,14 @@ impl FwError {
             Self::InvalidRequest(_) => "FW-ROBOT-REQUEST",
             Self::Storage(_) => "FW-ROBOT-STORAGE",
             Self::Cancelled(_) => "FW-ROBOT-CANCELLED",
+            Self::RunIncomplete { cause, .. } => cause.robot_error_code(),
             _ => "FW-ROBOT-EXEC",
         }
     }
 
-    /// Stable, unique, machine-readable error code for every variant.
-    /// Unlike `robot_error_code()` which groups variants, this gives each
-    /// variant its own distinct code string.
+    /// Stable, unique, machine-readable code for each initiating failure.
+    /// Unlike `robot_error_code()` which groups failures, this preserves the
+    /// distinct cause code when a recoverable transcript is attached.
     #[must_use]
     pub const fn error_code(&self) -> &'static str {
         match self {
@@ -192,6 +256,7 @@ impl FwError {
             Self::Cancelled(_) => "FW-CANCELLED",
             Self::StageTimeout { .. } => "FW-STAGE-TIMEOUT",
             Self::BatchIncomplete { .. } => "FW-BATCH-INCOMPLETE",
+            Self::RunIncomplete { cause, .. } => cause.error_code(),
         }
     }
 }
@@ -199,6 +264,98 @@ impl FwError {
 #[cfg(test)]
 mod tests {
     use super::FwError;
+
+    fn recovery_fixture() -> super::RecoverableTranscript {
+        super::RecoverableTranscript {
+            schema_version: "franken-whisper-recoverable-transcript-v1",
+            status: super::RecoveryStatus::Incomplete,
+            run_id: "recovered-run".to_owned(),
+            failed_stage: "diarize".to_owned(),
+            completed_stage: "align".to_owned(),
+            backend: "whisper_cpp".to_owned(),
+            language: Some("en".to_owned()),
+            transcript: "Retain every word.".to_owned(),
+            segments: vec![crate::model::TranscriptionSegment {
+                start_sec: Some(0.0),
+                end_sec: Some(1.0),
+                text: "Retain every word.".to_owned(),
+                speaker: None,
+                confidence: Some(0.9),
+            }],
+        }
+    }
+
+    #[test]
+    fn recoverable_failure_preserves_original_codes_display_and_cause() {
+        for cause in [
+            FwError::Cancelled("requested by caller".to_owned()),
+            FwError::StageTimeout {
+                stage: "diarize".to_owned(),
+                budget_ms: 25,
+            },
+            FwError::Storage("read-only state directory".to_owned()),
+            FwError::ContractViolation("invalid speaker output".to_owned()),
+        ] {
+            let code = cause.error_code();
+            let robot_code = cause.robot_error_code();
+            let message = cause.to_string();
+            let error = cause.with_recovery(recovery_fixture());
+            assert_eq!(error.error_code(), code);
+            assert_eq!(error.robot_error_code(), robot_code);
+            assert_eq!(error.to_string(), message);
+            assert_eq!(error.root_cause().to_string(), message);
+            assert_eq!(
+                std::error::Error::source(&error).unwrap().to_string(),
+                message
+            );
+            assert_eq!(error.recovery().unwrap().transcript, "Retain every word.");
+            let nested = error.with_recovery(recovery_fixture());
+            assert_eq!(nested.error_code(), code);
+            assert_eq!(nested.root_cause().error_code(), code);
+            if code == "FW-CANCELLED" {
+                assert!(matches!(nested.root_cause(), FwError::Cancelled(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn recoverable_transcript_is_explicitly_incomplete_and_contains_only_public_text() {
+        let value = serde_json::to_value(recovery_fixture()).unwrap();
+        assert_eq!(value["status"], "incomplete");
+        assert_eq!(
+            value["schema_version"],
+            "franken-whisper-recoverable-transcript-v1"
+        );
+        assert_eq!(value["failed_stage"], "diarize");
+        assert_eq!(value["completed_stage"], "align");
+        assert_eq!(value["segments"][0]["text"], value["transcript"]);
+        let mut keys = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "backend",
+                "completed_stage",
+                "failed_stage",
+                "language",
+                "run_id",
+                "schema_version",
+                "segments",
+                "status",
+                "transcript"
+            ]
+        );
+        assert!(
+            FwError::Cancelled("before ASR".to_owned())
+                .recovery()
+                .is_none()
+        );
+    }
 
     #[test]
     fn timeout_errors_map_to_timeout_robot_code() {
@@ -468,8 +625,13 @@ mod tests {
             ),
         ];
 
-        // Verify we cover all 14 variants.
-        assert_eq!(cases.len(), 14, "test should cover every FwError variant");
+        // Cover every distinct initiating error; RunIncomplete delegates to
+        // its cause and is exercised separately above.
+        assert_eq!(
+            cases.len(),
+            14,
+            "test should cover every initiating FwError variant"
+        );
 
         for (error, expected_substring) in cases {
             let text = error.to_string();

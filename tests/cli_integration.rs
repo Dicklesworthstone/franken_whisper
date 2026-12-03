@@ -7011,6 +7011,158 @@ fn batch_fixture_clips(dir: &std::path::Path) -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
+#[test]
+fn post_asr_storage_failure_delivers_recovery_across_cli_surfaces_and_stays_failed() {
+    let directory = tempdir().expect("tempdir");
+    let state_root = directory.path().join("state");
+    let stub = write_whisper_cpp_stub_binary(directory.path());
+    let clips = batch_fixture_clips(directory.path());
+    // A directory is an invalid database file, but does not prevent ASR from
+    // completing. Failure is real at the requested persistence boundary.
+    let invalid_db = directory.path().join("database-is-a-directory");
+    std::fs::create_dir(&invalid_db).expect("invalid database fixture");
+    let retained = invalid_db.join("keep.txt");
+    std::fs::write(&retained, b"retained").expect("retained directory contents");
+
+    for mode in ["human", "json", "robot"] {
+        for count in [1, 2] {
+            let mut args = if mode == "robot" {
+                vec!["robot", "run"]
+            } else {
+                vec!["transcribe"]
+            };
+            for clip in &clips[..count] {
+                args.extend(["--input", clip.to_str().expect("UTF-8 input")]);
+            }
+            args.extend([
+                "--backend",
+                "whisper-cpp",
+                "--db",
+                invalid_db.to_str().expect("UTF-8 database"),
+            ]);
+            if mode == "json" {
+                args.push("--json");
+            }
+            let output = run_fw_with_stub(&args, None, &stub, &state_root);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{mode}, {count} inputs: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if mode == "human" {
+                let stdout = String::from_utf8(output.stdout).expect("human output");
+                assert_eq!(
+                    stdout
+                        .matches("Partial transcript — incomplete run")
+                        .count(),
+                    count
+                );
+                assert_eq!(stdout.matches("stub transcript").count(), count);
+                assert!(stdout.contains("persist failed"));
+                continue;
+            }
+            let records = ndjson_lines(&output);
+            let failures: Vec<_> = records
+                .iter()
+                .filter(|record| record["event"] == "run_error" || record["status"] == "error")
+                .collect();
+            assert_eq!(failures.len(), count, "{mode}: {records:?}");
+            for failure in failures {
+                let code = if failure.get("error").is_some() {
+                    &failure["error"]["code"]
+                } else {
+                    &failure["code"]
+                };
+                assert_eq!(code, "FW-STORAGE");
+                let recovery = &failure["recovery"];
+                assert_eq!(recovery["status"], "incomplete");
+                assert_eq!(recovery["failed_stage"], "persist");
+                assert_eq!(recovery["transcript"], "stub transcript");
+                assert_eq!(recovery["segments"][0]["text"], "stub transcript");
+                assert_eq!(recovery["backend"], "whisper_cpp");
+                assert!(
+                    recovery["completed_stage"]
+                        .as_str()
+                        .is_some_and(|stage| !stage.is_empty() && stage != "persist")
+                );
+                assert!(failure.get("report").is_none());
+                assert!(recovery.get("raw_output").is_none());
+            }
+            assert!(
+                !records
+                    .iter()
+                    .any(|record| record["event"] == "run_complete")
+            );
+            if mode == "robot" {
+                let errors = event_schema_violations(&robot_event_schema_fixture(), &records);
+                assert!(
+                    errors.is_empty(),
+                    "recovery events must satisfy the closed schema: {errors:?}"
+                );
+                if count == 2 {
+                    let summary = records.last().expect("batch summary");
+                    assert_eq!(summary["event"], "batch.complete");
+                    assert_eq!(summary["status"], "incomplete");
+                    assert_eq!(summary["failed"], 2);
+                    assert_eq!(summary["succeeded"], 0);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        std::fs::read(&retained).expect("retained directory content"),
+        b"retained"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn transcribe_json_ingest_failure_emits_error_without_recovery() {
+    let directory = tempdir().expect("tempdir");
+    let state_root = directory.path().join("state");
+    let stub = write_whisper_cpp_stub_binary(directory.path());
+    let missing = directory.path().join("missing.wav");
+    let output = run_fw_with_stub(
+        &[
+            "transcribe",
+            "--input",
+            missing.to_str().expect("UTF-8 input"),
+            "--json",
+            "--no-persist",
+        ],
+        None,
+        &stub,
+        &state_root,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let records = ndjson_lines(&output);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["event"], "run_error");
+    assert_eq!(records[0]["code"], "FW-INVALID-REQUEST");
+    assert!(records[0].get("recovery").is_none());
+
+    let output = run_fw_with_stub(
+        &[
+            "transcribe",
+            "--inputs-from",
+            missing.to_str().expect("UTF-8 input list"),
+            "--json",
+            "--no-persist",
+        ],
+        None,
+        &stub,
+        &state_root,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let records = ndjson_lines(&output);
+    assert_eq!(records.len(), 1, "batch preparation emits its own failure");
+    assert_eq!(records[0]["event"], "run_error");
+    assert_eq!(records[0]["code"], "FW-INVALID-REQUEST");
+    assert!(records[0].get("recovery").is_none());
+}
+
+#[cfg(unix)]
 fn single_run_result(
     clip: &std::path::Path,
     stub_bin: &std::path::Path,
@@ -7754,6 +7906,47 @@ fn robot_event_schema_fixture_is_generated_from_the_robot_catalog() {
         generated["$defs"]["run_error"]["properties"]["code"]["enum"],
         json!(codes)
     );
+}
+
+#[test]
+fn recoverable_transcript_error_schema_accepts_incomplete_and_rejects_success_claims() {
+    use franken_whisper::error::{FwError, RecoverableTranscript, RecoveryStatus};
+
+    let error = FwError::RunIncomplete {
+        cause: Box::new(FwError::Storage("fixture persistence failure".to_owned())),
+        recovery: Box::new(RecoverableTranscript {
+            schema_version: "franken-whisper-recoverable-transcript-v1",
+            status: RecoveryStatus::Incomplete,
+            run_id: "recovered-run".to_owned(),
+            failed_stage: "persist".to_owned(),
+            completed_stage: "align".to_owned(),
+            backend: "whisper_cpp".to_owned(),
+            language: Some("en".to_owned()),
+            transcript: "retained words".to_owned(),
+            segments: vec![TranscriptionSegment {
+                start_sec: Some(0.0),
+                end_sec: Some(1.0),
+                text: "retained words".to_owned(),
+                speaker: None,
+                confidence: Some(0.9),
+            }],
+        }),
+    };
+    let schema = robot_event_schema_fixture();
+    let value = franken_whisper::robot::run_error_value_from_fw(&error);
+    assert!(schema_violation(&schema, &schema, &value, "$").is_none());
+    let mut invalid = value.clone();
+    invalid["recovery"]["status"] = json!("complete");
+    assert!(schema_violation(&schema, &schema, &invalid, "$").is_some());
+    let mut invalid = value.clone();
+    invalid["recovery"]
+        .as_object_mut()
+        .unwrap()
+        .remove("failed_stage");
+    assert!(schema_violation(&schema, &schema, &invalid, "$").is_some());
+    let mut invalid = value;
+    invalid["recovery"]["artifact_paths"] = json!(["temporary.wav"]);
+    assert!(schema_violation(&schema, &schema, &invalid, "$").is_some());
 }
 
 /// Real `fw robot run` output (single input, batch, error) validates against

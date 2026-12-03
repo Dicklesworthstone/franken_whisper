@@ -286,6 +286,12 @@
         "message": {
           "type": "string"
         },
+        "run_id": {
+          "type": "string"
+        },
+        "recovery": {
+          "$ref": "#/$defs/recoverable_transcript"
+        },
         "clap_error_kind": {
           "type": "string"
         },
@@ -1132,6 +1138,57 @@
             "number",
             "null"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "recoverable_transcript": {
+      "description": "Explicitly incomplete transcription retained after a later pipeline failure; never a completed run report.",
+      "type": "object",
+      "required": [
+        "schema_version",
+        "status",
+        "run_id",
+        "failed_stage",
+        "completed_stage",
+        "backend",
+        "language",
+        "transcript",
+        "segments"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "franken-whisper-recoverable-transcript-v1"
+        },
+        "status": {
+          "const": "incomplete"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "failed_stage": {
+          "type": "string"
+        },
+        "completed_stage": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string"
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transcript": {
+          "type": "string"
+        },
+        "segments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/segment"
+          }
         }
       },
       "additionalProperties": false

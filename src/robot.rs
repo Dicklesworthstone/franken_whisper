@@ -293,12 +293,20 @@ pub fn routing_history_complete_value(records: usize) -> serde_json::Value {
 /// Emit a `run_error` event directly from an [`FwError`], using its
 /// [`error_code()`](FwError::error_code) as the machine-readable code.
 pub fn emit_robot_error_from_fw(error: &FwError) -> FwResult<()> {
-    emit_line(&json!({
-        "event": "run_error",
-        "schema_version": ROBOT_SCHEMA_VERSION,
-        "code": error.error_code(),
-        "message": error.to_string(),
-    }))
+    emit_line(&run_error_value_from_fw(error))
+}
+
+/// A failed run stays an error even when completed ASR text can be recovered.
+/// The optional snapshot explicitly identifies its incomplete status and the
+/// last completed stage; it is never presented as a successful run report.
+#[must_use]
+pub fn run_error_value_from_fw(error: &FwError) -> Value {
+    let mut value = run_error_value(&error.to_string(), error.error_code());
+    if let Some(recovery) = error.recovery() {
+        value["run_id"] = json!(recovery.run_id);
+        value["recovery"] = json!(recovery);
+    }
+    value
 }
 
 pub fn emit_robot_stage(run_id: &str, event: &RunEvent) -> FwResult<()> {
@@ -449,7 +457,7 @@ pub fn batch_result_value(item: &BatchItem, report: RunReport) -> FwResult<Value
 /// The `fw transcribe --json` batch record for a failed input.
 #[must_use]
 pub fn batch_error_value(item: &BatchItem, error: &FwError) -> Value {
-    json!({
+    let mut value = json!({
         "schema_version": BATCH_RESULT_SCHEMA_VERSION,
         "index": item.index,
         "total": item.total,
@@ -459,7 +467,11 @@ pub fn batch_error_value(item: &BatchItem, error: &FwError) -> Value {
             "code": error.error_code(),
             "message": error.to_string(),
         },
-    })
+    });
+    if let Some(recovery) = error.recovery() {
+        value["recovery"] = json!(recovery);
+    }
+    value
 }
 
 /// Emit one compact `fw transcribe --json` batch record line.
@@ -504,7 +516,7 @@ pub fn emit_robot_batch_complete(report: &RunReport, item: &BatchItem) -> FwResu
 
 /// Emit `run_error` for one batch input.
 pub fn emit_robot_batch_error(error: &FwError, item: &BatchItem) -> FwResult<()> {
-    let mut value = run_error_value(&error.to_string(), error.error_code());
+    let mut value = run_error_value_from_fw(error);
     value["batch"] = serde_json::to_value(item)?;
     emit_line(&value)
 }
@@ -3019,6 +3031,12 @@ pub fn robot_schema_value() -> serde_json::Value {
             },
             "run_error": {
                 "required": RUN_ERROR_REQUIRED_FIELDS,
+                "recovery": {
+                    "field": "recovery",
+                    "schema_version": "franken-whisper-recoverable-transcript-v1",
+                    "status": "incomplete",
+                    "description": "Optional last completed transcription snapshot when a later stage fails. The run remains failed; failed_stage and completed_stage identify its boundary. No successful persistence, final report, or artifact publication is implied.",
+                },
                 "example": run_error_value("backend failed", "FW-BACKEND-UNAVAILABLE"),
             },
             "backends.discovery": {
@@ -3595,6 +3613,29 @@ pub fn robot_event_json_schema() -> Value {
         }),
     );
     defs.insert(
+        "recoverable_transcript".to_owned(),
+        json!({
+            "description": "Explicitly incomplete transcription retained after a later pipeline failure; never a completed run report.",
+            "type": "object",
+            "required": [
+                "schema_version", "status", "run_id", "failed_stage", "completed_stage",
+                "backend", "language", "transcript", "segments",
+            ],
+            "properties": {
+                "schema_version": { "const": "franken-whisper-recoverable-transcript-v1" },
+                "status": { "const": "incomplete" },
+                "run_id": { "type": "string" },
+                "failed_stage": { "type": "string" },
+                "completed_stage": { "type": "string" },
+                "backend": { "type": "string" },
+                "language": { "type": ["string", "null"] },
+                "transcript": { "type": "string" },
+                "segments": { "type": "array", "items": { "$ref": "#/$defs/segment" } },
+            },
+            "additionalProperties": false,
+        }),
+    );
+    defs.insert(
         "diarization_turn".to_owned(),
         json!({
             "type": "object",
@@ -3685,6 +3726,8 @@ fn run_event_properties(name: &str, error_codes: &[&str]) -> Option<Map<String, 
         "run_error" => json!({
             "code": { "enum": error_codes },
             "message": string,
+            "run_id": string,
+            "recovery": { "$ref": "#/$defs/recoverable_transcript" },
             "clap_error_kind": string,
             "batch": batch,
         }),
@@ -6105,6 +6148,84 @@ mod tests {
             .expect("run_complete object")
             .remove("batch");
         assert_eq!(tagged, plain);
+    }
+
+    #[test]
+    fn recovered_transcripts_remain_error_envelopes_with_exact_text_and_stage_provenance() {
+        use crate::error::{FwError, RecoverableTranscript, RecoveryStatus};
+
+        let segment = TranscriptionSegment {
+            start_sec: Some(7.25),
+            end_sec: Some(8.5),
+            text: " Café — preserved.\n".to_owned(),
+            speaker: Some("SPEAKER_01".to_owned()),
+            confidence: Some(0.8),
+        };
+        for cause in [
+            FwError::Storage("database unavailable".to_owned()),
+            FwError::StageTimeout {
+                stage: "align".to_owned(),
+                budget_ms: 42,
+            },
+            FwError::Cancelled("caller stopped postprocessing".to_owned()),
+        ] {
+            let code = cause.error_code();
+            let message = cause.to_string();
+            let recovery = RecoverableTranscript {
+                schema_version: "franken-whisper-recoverable-transcript-v1",
+                status: RecoveryStatus::Incomplete,
+                run_id: "recover-run".to_owned(),
+                failed_stage: "align".to_owned(),
+                completed_stage: "backend".to_owned(),
+                backend: "whisper_cpp".to_owned(),
+                language: Some("fr".to_owned()),
+                transcript: segment.text.clone(),
+                segments: vec![segment.clone()],
+            };
+            let expected = serde_json::to_value(&recovery).expect("recovery JSON");
+            let error = FwError::RunIncomplete {
+                cause: Box::new(cause),
+                recovery: Box::new(recovery),
+            };
+            let single = super::run_error_value_from_fw(&error);
+            assert_eq!(single["event"], "run_error");
+            assert_eq!(single["code"], code);
+            assert_eq!(single["message"], message);
+            assert_eq!(single["run_id"], "recover-run");
+            assert_eq!(single["recovery"], expected);
+            let item = super::BatchItem::new(1, 3, std::path::Path::new("recording.wav"));
+            let batch = super::batch_error_value(&item, &error);
+            assert_eq!(batch["status"], "error");
+            assert_eq!(batch["error"]["code"], code);
+            assert_eq!(batch["error"]["message"], message);
+            assert_eq!(batch["recovery"], expected);
+            assert_eq!(batch["index"], 1);
+            for value in [&single, &batch] {
+                assert!(value.get("report").is_none());
+                assert_eq!(value["recovery"]["status"], "incomplete");
+                for forbidden in ["raw_output", "artifact_paths", "audio", "model"] {
+                    assert!(value["recovery"].get(forbidden).is_none());
+                }
+                let line = serde_json::to_string(value).expect("serialize one record");
+                assert!(!line.contains('\n'));
+            }
+        }
+    }
+
+    #[test]
+    fn errors_before_transcription_do_not_invent_recovery() {
+        let error = crate::error::FwError::InvalidRequest("missing input".to_owned());
+        let single = super::run_error_value_from_fw(&error);
+        assert_eq!(
+            single,
+            run_error_value(&error.to_string(), error.error_code())
+        );
+        let item = super::BatchItem::new(0, 1, std::path::Path::new("missing.wav"));
+        assert!(
+            super::batch_error_value(&item, &error)
+                .get("recovery")
+                .is_none()
+        );
     }
 
     #[test]

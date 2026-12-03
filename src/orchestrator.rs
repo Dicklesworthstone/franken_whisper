@@ -1860,7 +1860,9 @@ impl FrankenWhisperEngine {
 
     /// [`Self::transcribe_with_stream`], stopped at its next checkpoint once
     /// `cancel` is cancelled: see [`RunCancel`]. The run then fails
-    /// with [`FwError::Cancelled`] and persists nothing.
+    /// with a [`FwError::Cancelled`] root cause and persists nothing. If ASR
+    /// already completed, [`FwError::recovery`] retains the incomplete text;
+    /// inspect [`FwError::root_cause`] when classifying the cancellation.
     pub fn transcribe_with_stream_cancellable(
         &self,
         request: TranscribeRequest,
@@ -2122,6 +2124,40 @@ impl PipelineIntermediate {
             vocal_isolated: false,
         }
     }
+}
+
+/// Retain only public transcription data before a post-processing stage takes
+/// ownership of its input. Failed workers can consume or partially mutate the
+/// result; recovery must always describe the last completed stage instead.
+fn completed_transcript_snapshot(
+    result: Option<&crate::model::TranscriptionResult>,
+    completed_stage: Option<&str>,
+    run_id: &str,
+    failed_stage: &str,
+) -> Option<crate::model::RecoverableTranscript> {
+    let result = result?;
+    let completed_stage = completed_stage?;
+    Some(crate::model::RecoverableTranscript {
+        schema_version: "franken-whisper-recoverable-transcript-v1",
+        status: crate::model::RecoveryStatus::Incomplete,
+        run_id: run_id.to_owned(),
+        failed_stage: failed_stage.to_owned(),
+        completed_stage: completed_stage.to_owned(),
+        backend: result.backend.as_str().to_owned(),
+        language: result.language.clone(),
+        transcript: result.transcript.clone(),
+        segments: result.segments.clone(),
+    })
+}
+
+fn retain_completed_transcript<T>(
+    outcome: FwResult<T>,
+    recovery: Option<crate::model::RecoverableTranscript>,
+) -> FwResult<T> {
+    outcome.map_err(|error| match recovery {
+        Some(recovery) => error.with_recovery(recovery),
+        None => error,
+    })
 }
 
 fn stage_skip_payload(reason: &str, details: Value) -> Value {
@@ -2403,6 +2439,7 @@ async fn run_pipeline_body(
 
     let mut inter = PipelineIntermediate::new();
     inter.warnings.extend(threads_clamp_warning);
+    let mut completed_transcript_stage = None;
 
     for stage in pipeline_config.stages() {
         if let Some((_reason, payload)) = optional_stage_skip(*stage, request) {
@@ -2438,18 +2475,29 @@ async fn run_pipeline_body(
             continue;
         }
 
-        match stage {
+        // Keep one lean copy while a stage owns the authoritative result.
+        // Skipped stages never advance its provenance. There is no snapshot
+        // before a complete, validated Backend result exists.
+        let recovery = if *stage == PipelineStage::Persist {
+            None
+        } else {
+            completed_transcript_snapshot(
+                inter.result.as_ref(),
+                completed_transcript_stage,
+                run_id,
+                stage.label(),
+            )
+        };
+        let outcome = match stage {
             PipelineStage::Ingest => {
-                execute_ingest(pcx, log, request, run_tmp_dir, stage_budgets, &mut inter).await?;
+                execute_ingest(pcx, log, request, run_tmp_dir, stage_budgets, &mut inter).await
             }
             PipelineStage::Normalize => {
-                execute_normalize(pcx, log, stage_budgets, run_tmp_dir, &mut inter).await?;
+                execute_normalize(pcx, log, stage_budgets, run_tmp_dir, &mut inter).await
             }
-            PipelineStage::Vad => {
-                execute_vad(pcx, log, request, stage_budgets, &mut inter).await?;
-            }
+            PipelineStage::Vad => execute_vad(pcx, log, request, stage_budgets, &mut inter).await,
             PipelineStage::Separate => {
-                execute_separate(pcx, log, request, stage_budgets, run_tmp_dir, &mut inter).await?;
+                execute_separate(pcx, log, request, stage_budgets, run_tmp_dir, &mut inter).await
             }
             // When `request.backend_params.speculative` is set, the Backend stage
             // is replaced with a `SpeculativeStreamingPipeline`-driven path
@@ -2468,28 +2516,38 @@ async fn run_pipeline_body(
                         stage_budgets,
                         &mut inter,
                     )
-                    .await?;
+                    .await
                 } else {
-                    execute_backend(pcx, log, request, run_tmp_dir, stage_budgets, &mut inter)
-                        .await?;
+                    execute_backend(pcx, log, request, run_tmp_dir, stage_budgets, &mut inter).await
                 }
             }
             PipelineStage::Accelerate => {
-                execute_accelerate(pcx, log, request, stage_budgets, trace_id_str, &mut inter)
-                    .await?;
+                execute_accelerate(pcx, log, request, stage_budgets, trace_id_str, &mut inter).await
             }
-            PipelineStage::Align => {
-                execute_align(pcx, log, stage_budgets, &mut inter).await?;
-            }
+            PipelineStage::Align => execute_align(pcx, log, stage_budgets, &mut inter).await,
             PipelineStage::Punctuate => {
-                execute_punctuate(pcx, log, request, stage_budgets, &mut inter).await?;
+                execute_punctuate(pcx, log, request, stage_budgets, &mut inter).await
             }
             PipelineStage::Diarize => {
-                execute_diarize(pcx, log, request, stage_budgets, &mut inter).await?;
+                execute_diarize(pcx, log, request, stage_budgets, &mut inter).await
             }
             PipelineStage::Persist => {
                 // Persist is handled specially during report assembly below.
+                Ok(())
             }
+        };
+        retain_completed_transcript(outcome, recovery)?;
+        if inter.result.is_some()
+            && matches!(
+                stage,
+                PipelineStage::Backend
+                    | PipelineStage::Accelerate
+                    | PipelineStage::Align
+                    | PipelineStage::Punctuate
+                    | PipelineStage::Diarize
+            )
+        {
+            completed_transcript_stage = Some(stage.label());
         }
     }
 
@@ -2523,8 +2581,19 @@ async fn run_pipeline_body(
 
     // If persist is in the config, checkpoint before it.
     let has_persist = pipeline_config.has_stage(PipelineStage::Persist);
-    if has_persist && request.persist {
-        checkpoint_or_emit("persist", pcx, log)?;
+    if has_persist
+        && request.persist
+        && let Err(error) = checkpoint_or_emit("persist", pcx, log)
+    {
+        return retain_completed_transcript(
+            Err(error),
+            completed_transcript_snapshot(
+                inter.result.as_ref(),
+                completed_transcript_stage,
+                run_id,
+                "persist",
+            ),
+        );
     }
 
     let finished_at = Utc::now().to_rfc3339();
@@ -2617,7 +2686,15 @@ async fn run_pipeline_body(
                 stage_failure_message(&error, "failed to persist run report"),
                 json!({"error": error.to_string(), "budget_ms": stage_budgets.persist_ms}),
             );
-            return Err(error);
+            return retain_completed_transcript(
+                Err(error),
+                completed_transcript_snapshot(
+                    Some(&report.result),
+                    completed_transcript_stage,
+                    run_id,
+                    "persist",
+                ),
+            );
         }
 
         tracing::debug!(stage = "persist", "Pipeline stage complete");
@@ -8684,6 +8761,163 @@ mod tests {
         vad_energy_detect_with_analysis, validate_diarization_execution_request,
     };
     use super::{SpeculativeLaneTelemetry, run_stage_with_timeout_streaming};
+
+    fn recovery_transcript_fixture(text: &str) -> TranscriptionResult {
+        TranscriptionResult {
+            backend: BackendKind::WhisperCpp,
+            transcript: text.to_owned(),
+            language: Some("en".to_owned()),
+            segments: vec![TranscriptionSegment {
+                start_sec: Some(1.0),
+                end_sec: Some(2.0),
+                text: text.to_owned(),
+                speaker: Some("SPEAKER_01".to_owned()),
+                confidence: Some(0.8),
+            }],
+            acceleration: None,
+            diarization: None,
+            raw_output: json!({"private_model_state": "must-not-leak"}),
+            artifact_paths: vec!["temporary-backend-output.json".to_owned()],
+        }
+    }
+
+    #[test]
+    fn transcript_recovery_snapshot_survives_consumed_and_mutated_stage_input() {
+        let text = "Retain λ 世界. ".repeat(20_000);
+        let original = recovery_transcript_fixture(&text);
+        let mut inter = super::PipelineIntermediate::new();
+        inter.result = Some(original.clone());
+        let checkpoint = super::completed_transcript_snapshot(
+            inter.result.as_ref(),
+            Some("punctuate"),
+            "recovery-run",
+            "diarize",
+        );
+        // A failing worker owns its input, and can mutate it before failing.
+        // Neither dropping it nor losing inter.result may lose the last good
+        // transcript, timing, speaker labels, or confidence values.
+        let mut taken = inter.result.take().unwrap();
+        taken.transcript.clear();
+        taken.segments[0].text = "unfinished mutation".to_owned();
+        taken.segments[0].speaker = Some("UNFINISHED".to_owned());
+        drop(taken);
+        let error = super::retain_completed_transcript::<()>(
+            Err(FwError::ContractViolation(
+                "injected post-ASR failure".to_owned(),
+            )),
+            checkpoint,
+        )
+        .unwrap_err();
+        let recovered = error.recovery().unwrap();
+        assert_eq!(recovered.transcript, text);
+        assert_eq!(recovered.segments, original.segments);
+        assert_eq!(recovered.backend, original.backend.as_str());
+        assert_eq!(recovered.language, original.language);
+        assert_eq!(recovered.run_id, "recovery-run");
+        assert_eq!(recovered.completed_stage, "punctuate");
+        assert_eq!(recovered.failed_stage, "diarize");
+        assert_eq!(recovered.status, crate::model::RecoveryStatus::Incomplete);
+        let encoded = serde_json::to_string(recovered).unwrap();
+        assert!(!encoded.contains("must-not-leak"));
+        assert!(!encoded.contains("temporary-backend-output"));
+    }
+
+    #[test]
+    fn transcript_recovery_requires_completed_asr_and_does_not_change_success() {
+        let original = recovery_transcript_fixture("Complete words.");
+        assert!(
+            super::completed_transcript_snapshot(None, Some("backend"), "run", "align").is_none()
+        );
+        assert!(
+            super::completed_transcript_snapshot(Some(&original), None, "run", "backend").is_none()
+        );
+        let before_asr = super::retain_completed_transcript::<()>(
+            Err(FwError::Cancelled("before ASR".to_owned())),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(before_asr, FwError::Cancelled(_)));
+        assert!(before_asr.recovery().is_none());
+        let value = super::retain_completed_transcript(
+            Ok(42),
+            super::completed_transcript_snapshot(Some(&original), Some("backend"), "run", "align"),
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn transcript_recovery_preserves_cancelled_input_taken_by_every_post_asr_stage() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let request = TranscribeRequest {
+            input: InputSource::File {
+                path: PathBuf::from("unused.wav"),
+            },
+            backend: BackendKind::WhisperCpp,
+            model: None,
+            language: Some("en".to_owned()),
+            translate: false,
+            diarize: true,
+            persist: false,
+            db_path: PathBuf::from("unused.sqlite3"),
+            timeout_ms: None,
+            backend_params: BackendParams::default(),
+        };
+        let budgets = StageBudgetPolicy::from_source(|_| None);
+        for stage in [
+            PipelineStage::Accelerate,
+            PipelineStage::Align,
+            PipelineStage::Punctuate,
+            PipelineStage::Diarize,
+        ] {
+            let mut inter = super::PipelineIntermediate::new();
+            inter.result = Some(recovery_transcript_fixture("Already transcribed."));
+            inter.normalized_wav = Some(PathBuf::from("unused.wav"));
+            let recovery = super::completed_transcript_snapshot(
+                inter.result.as_ref(),
+                Some("backend"),
+                "cancelled-after-asr",
+                stage.label(),
+            );
+            let cancel = super::RunCancel::new();
+            cancel.cancel();
+            let mut pcx = PipelineCx::new(None);
+            pcx.run_cancel = Some(cancel);
+            let mut log = EventLog::new("cancelled-after-asr".to_owned(), "trace".to_owned(), None);
+            let result = runtime.block_on(async {
+                match stage {
+                    PipelineStage::Accelerate => {
+                        super::execute_accelerate(
+                            &mut pcx, &mut log, &request, budgets, "trace", &mut inter,
+                        )
+                        .await
+                    }
+                    PipelineStage::Align => {
+                        super::execute_align(&mut pcx, &mut log, budgets, &mut inter).await
+                    }
+                    PipelineStage::Punctuate => {
+                        super::execute_punctuate(&mut pcx, &mut log, &request, budgets, &mut inter)
+                            .await
+                    }
+                    PipelineStage::Diarize => {
+                        super::execute_diarize(&mut pcx, &mut log, &request, budgets, &mut inter)
+                            .await
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            assert!(
+                inter.result.is_none(),
+                "{stage} takes ownership before its checkpoint"
+            );
+            let error = super::retain_completed_transcript(result, recovery).unwrap_err();
+            assert!(matches!(error.root_cause(), FwError::Cancelled(_)));
+            assert_eq!(error.error_code(), "FW-CANCELLED");
+            assert_eq!(error.recovery().unwrap().transcript, "Already transcribed.");
+            assert_eq!(error.recovery().unwrap().failed_stage, stage.label());
+            assert_eq!(error.recovery().unwrap().completed_stage, "backend");
+        }
+    }
 
     #[test]
     fn isolate_input_panic_turns_a_panic_into_that_inputs_error() {

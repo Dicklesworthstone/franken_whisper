@@ -21,6 +21,7 @@ use franken_whisper::robot::{
     emit_robot_batch_error, emit_robot_batch_start, emit_robot_complete, emit_robot_error_from_fw,
     emit_robot_stage, emit_robot_start, listen_device_value, require_stdout_reader,
     robot_schema_value, routing_decision_line, routing_history_complete_value,
+    run_error_value_from_fw,
 };
 use franken_whisper::storage::RunStore;
 use franken_whisper::tty_audio;
@@ -178,6 +179,7 @@ fn parse_cli() -> Cli {
 fn command_uses_machine_output(command: &Command) -> bool {
     match command {
         Command::Robot { .. } => true,
+        Command::Transcribe(args) => args.json,
         Command::TtyAudio {
             command: TtyAudioCommand::DecodeTranscript,
         } => true,
@@ -536,14 +538,50 @@ fn warn_if_threads_clamped(request: &TranscribeRequest) {
     }
 }
 
+/// Present recoverable text without implying that postprocessing or storage
+/// completed. The caller still returns the original pipeline failure.
+fn write_human_recovery(
+    writer: &mut impl std::io::Write,
+    error: &FwError,
+    input: Option<&str>,
+) -> FwResult<()> {
+    let Some(recovery) = error.recovery() else {
+        return Ok(());
+    };
+    if let Some(input) = input {
+        writeln!(writer, "==> {input} <==")?;
+    }
+    writeln!(
+        writer,
+        "Partial transcript — incomplete run {} ({} failed; completed through {}).",
+        recovery.run_id, recovery.failed_stage, recovery.completed_stage,
+    )?;
+    writer.write_all(recovery.transcript.as_bytes())?;
+    if !recovery.transcript.ends_with('\n') {
+        writeln!(writer)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
     let json = args.json;
-    let batch = args.into_batch()?;
+    let prepared = args
+        .into_batch()
+        .and_then(|batch| Ok((batch, BatchTranscriber::new()?)));
+    let (batch, transcriber) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if json {
+                emit_event_value(&run_error_value_from_fw(&error))?;
+            }
+            return Err(error);
+        }
+    };
     if let Some(first) = batch.inputs.first() {
         warn_if_threads_clamped(&batch.request_for(first));
     }
     let total = batch.inputs.len();
-    let transcriber = BatchTranscriber::new()?;
     let mut tally = BatchTally {
         total,
         succeeded: 0,
@@ -576,6 +614,7 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
                 if json {
                     emit_batch_record(&batch_error_value(&item, &error))?;
                 } else {
+                    write_human_recovery(&mut std::io::stdout().lock(), &error, Some(&item.input))?;
                     eprintln!("error: {}: {error}", item.input);
                 }
             }
@@ -705,10 +744,23 @@ fn run(cli: Cli) -> FwResult<()> {
                 return run_transcribe_batch(*args);
             }
             let json = args.json;
-            let request = (*args).into_request()?;
-            warn_if_threads_clamped(&request);
-            let engine = FrankenWhisperEngine::new()?;
-            let report = engine.transcribe(request)?;
+            let outcome = (|| {
+                let request = (*args).into_request()?;
+                warn_if_threads_clamped(&request);
+                let engine = FrankenWhisperEngine::new()?;
+                engine.transcribe(request)
+            })();
+            let report = match outcome {
+                Ok(report) => report,
+                Err(error) => {
+                    if json {
+                        emit_event_value(&run_error_value_from_fw(&error))?;
+                    } else {
+                        write_human_recovery(&mut std::io::stdout().lock(), &error, None)?;
+                    }
+                    return Err(error);
+                }
+            };
 
             if json {
                 emit_pretty_run_report(report)?;
@@ -1634,6 +1686,45 @@ mod tests {
     };
     use franken_whisper::storage::RunStore;
     use tempfile::tempdir;
+
+    #[test]
+    fn human_recovery_labels_incomplete_output_and_preserves_canonical_text() {
+        use franken_whisper::error::{RecoverableTranscript, RecoveryStatus};
+
+        let text = " Café\n你好 — retained words.";
+        let error = super::FwError::RunIncomplete {
+            cause: Box::new(super::FwError::Storage("database unavailable".to_owned())),
+            recovery: Box::new(RecoverableTranscript {
+                schema_version: "franken-whisper-recoverable-transcript-v1",
+                status: RecoveryStatus::Incomplete,
+                run_id: "recover-run".to_owned(),
+                failed_stage: "persist".to_owned(),
+                completed_stage: "punctuate".to_owned(),
+                backend: "whisper_cpp".to_owned(),
+                language: Some("en".to_owned()),
+                transcript: text.to_owned(),
+                segments: Vec::new(),
+            }),
+        };
+        for input in [None, Some("recording.wav")] {
+            let mut bytes = Vec::new();
+            super::write_human_recovery(&mut bytes, &error, input).expect("render recovery");
+            let output = String::from_utf8(bytes).expect("UTF-8 output");
+            assert!(output.contains("Partial transcript — incomplete run recover-run"));
+            assert!(output.contains("persist failed; completed through punctuate"));
+            assert!(output.ends_with(&format!("{text}\n")));
+            assert_eq!(output.contains("==> recording.wav <=="), input.is_some());
+            assert_eq!(error.error_code(), "FW-STORAGE");
+        }
+        let mut bytes = Vec::new();
+        super::write_human_recovery(
+            &mut bytes,
+            &super::FwError::InvalidRequest("missing input".to_owned()),
+            Some("missing.wav"),
+        )
+        .expect("no recovery");
+        assert!(bytes.is_empty());
+    }
 
     fn fixture_report(run_id: &str, db_path: &Path) -> RunReport {
         RunReport {

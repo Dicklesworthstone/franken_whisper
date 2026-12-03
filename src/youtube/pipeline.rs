@@ -964,7 +964,7 @@ fn run_with_info_body(
                             break;
                         }
                     }
-                    Err(FwError::Cancelled(_)) => {
+                    Err(error) if matches!(error.root_cause(), FwError::Cancelled(_)) => {
                         // Keep the current manifest state unchanged: it may be
                         // `Pending` or a prior `Failed` state whose attempt budget
                         // must survive cancellation. A resume finds the completed
@@ -1015,7 +1015,7 @@ fn finalize_run(
         }
         Err(error) => {
             let summary = YoutubeRunSummary {
-                cancelled: matches!(&error, FwError::Cancelled(_)),
+                cancelled: matches!(error.root_cause(), FwError::Cancelled(_)),
                 ..YoutubeRunSummary::default()
             };
             if let Err(emit_error) = emit_run_complete(events, &summary) {
@@ -3480,6 +3480,36 @@ https://youtu.be/ccccccccccc
             .collect();
         assert_eq!(names, ["youtube.run_start", "youtube.run_complete"]);
         assert_eq!(parsed[1]["cancelled"], false);
+    }
+
+    #[test]
+    fn recovered_transcription_cancellation_keeps_cancelled_youtube_outcome() {
+        use crate::error::{RecoverableTranscript, RecoveryStatus};
+
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events =
+            YoutubeEventEmitter::new(YoutubeRobotEvents::Capture(std::sync::Arc::clone(&buffer)));
+        let error = FwError::RunIncomplete {
+            cause: Box::new(FwError::Cancelled("stopped after ASR".to_owned())),
+            recovery: Box::new(RecoverableTranscript {
+                schema_version: "franken-whisper-recoverable-transcript-v1",
+                status: RecoveryStatus::Incomplete,
+                run_id: "cancelled-video".to_owned(),
+                failed_stage: "diarize".to_owned(),
+                completed_stage: "backend".to_owned(),
+                backend: "whisper_cpp".to_owned(),
+                language: Some("en".to_owned()),
+                transcript: "retained text".to_owned(),
+                segments: Vec::new(),
+            }),
+        };
+        let returned = finalize_run(&events, Err(error)).expect_err("cancellation propagates");
+        assert!(matches!(returned.root_cause(), FwError::Cancelled(_)));
+        assert_eq!(returned.recovery().unwrap().transcript, "retained text");
+        let parsed = parse_events(&buffer);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["event"], "youtube.run_complete");
+        assert_eq!(parsed[0]["cancelled"], true);
     }
 
     #[test]
