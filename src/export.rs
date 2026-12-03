@@ -8,6 +8,10 @@ use crate::error::FwResult;
 use crate::model::{OutputFormat, TranscriptionResult, TranscriptionSegment};
 
 /// Write the transcription result into the requested output formats.
+///
+/// Each artifact replaces its destination atomically only after all of its
+/// bytes have been written and synced. Formats are independent publications;
+/// an error in a later format does not roll back earlier successful files.
 pub fn write_artifacts(
     formats: &[OutputFormat],
     result: &TranscriptionResult,
@@ -46,21 +50,50 @@ pub fn write_artifacts(
     Ok(artifacts)
 }
 
+/// Stage beside the destination so a failed render, write, or sync never
+/// truncates an existing transcript. The rename publishes one complete file;
+/// syncing the parent then confirms the directory entry on Unix filesystems.
+fn write_atomic(
+    path: &Path,
+    render: impl FnOnce(&mut BufWriter<tempfile::NamedTempFile>) -> FwResult<()>,
+) -> FwResult<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = tempfile::Builder::new()
+        .prefix(".fw-export-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    let mut writer = BufWriter::new(staging);
+    render(&mut writer)?;
+    writer.flush()?;
+    let staging = writer.into_inner().map_err(|error| error.into_error())?;
+    let file: &File = staging.as_file();
+    file.sync_all()?;
+    staging
+        .persist(path)
+        .map_err(|error| crate::error::FwError::Io(error.error))?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 fn write_txt(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
     // BufWriter batches the per-segment writeln! into ~8 KiB write() syscalls
     // instead of one syscall per line — byte-identical output, far fewer syscalls
     // on long transcripts. Explicit flush surfaces write errors (raw-File drop
     // would swallow them).
-    let mut file = BufWriter::new(File::create(path)?);
-    if result.segments.is_empty() && !result.transcript.is_empty() {
-        writeln!(file, "{}", result.transcript)?;
-    }
-    for seg in &result.segments {
-        write_speaker_prefix(&mut file, seg)?;
-        writeln!(file, "{}", seg.text)?;
-    }
-    file.flush()?;
-    Ok(())
+    write_atomic(path, |mut file| {
+        if result.segments.is_empty() && !result.transcript.is_empty() {
+            writeln!(file, "{}", result.transcript)?;
+        }
+        for seg in &result.segments {
+            write_speaker_prefix(&mut file, seg)?;
+            writeln!(file, "{}", seg.text)?;
+        }
+        Ok(())
+    })
 }
 
 /// The transcript `fw transcribe` prints in human mode: one whisper.cpp-style
@@ -202,49 +235,49 @@ fn format_timestamp_srt_owned(seconds: f64) -> String {
 }
 
 fn write_vtt(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
-    let mut file = BufWriter::new(File::create(path)?);
-    writeln!(file, "WEBVTT\n")?;
-    for seg in &result.segments {
-        if let (Some(start), Some(end)) = (seg.start_sec, seg.end_sec) {
-            writeln!(
-                file,
-                "{} --> {}",
-                format_timestamp_vtt(start),
-                format_timestamp_vtt(end)
-            )?;
-            match speaker_label(seg) {
-                Some(speaker) => {
-                    file.write_all(b"<v ")?;
-                    write_vtt_voice_annotation(&mut file, &speaker)?;
-                    writeln!(file, ">{}</v>\n", seg.text)?;
+    write_atomic(path, |mut file| {
+        writeln!(file, "WEBVTT\n")?;
+        for seg in &result.segments {
+            if let (Some(start), Some(end)) = (seg.start_sec, seg.end_sec) {
+                writeln!(
+                    file,
+                    "{} --> {}",
+                    format_timestamp_vtt(start),
+                    format_timestamp_vtt(end)
+                )?;
+                match speaker_label(seg) {
+                    Some(speaker) => {
+                        file.write_all(b"<v ")?;
+                        write_vtt_voice_annotation(&mut file, &speaker)?;
+                        writeln!(file, ">{}</v>\n", seg.text)?;
+                    }
+                    None => writeln!(file, "{}\n", seg.text)?,
                 }
-                None => writeln!(file, "{}\n", seg.text)?,
             }
         }
-    }
-    file.flush()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 fn write_srt(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
-    let mut file = BufWriter::new(File::create(path)?);
-    let mut cue_number = 0usize;
-    for seg in &result.segments {
-        if let (Some(start), Some(end)) = (seg.start_sec, seg.end_sec) {
-            cue_number += 1;
-            writeln!(file, "{cue_number}")?;
-            writeln!(
-                file,
-                "{} --> {}",
-                format_timestamp_srt(start),
-                format_timestamp_srt(end)
-            )?;
-            write_speaker_prefix(&mut file, seg)?;
-            writeln!(file, "{}\n", seg.text)?;
+    write_atomic(path, |mut file| {
+        let mut cue_number = 0usize;
+        for seg in &result.segments {
+            if let (Some(start), Some(end)) = (seg.start_sec, seg.end_sec) {
+                cue_number += 1;
+                writeln!(file, "{cue_number}")?;
+                writeln!(
+                    file,
+                    "{} --> {}",
+                    format_timestamp_srt(start),
+                    format_timestamp_srt(end)
+                )?;
+                write_speaker_prefix(&mut file, seg)?;
+                writeln!(file, "{}\n", seg.text)?;
+            }
         }
-    }
-    file.flush()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 fn write_csv_escaped(writer: &mut impl Write, value: &str) -> std::io::Result<()> {
@@ -274,10 +307,10 @@ fn write_csv_rows(writer: &mut impl Write, result: &TranscriptionResult) -> std:
 }
 
 fn write_csv(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
-    let mut file = BufWriter::new(File::create(path)?);
-    write_csv_rows(&mut file, result)?;
-    file.flush()?;
-    Ok(())
+    write_atomic(path, |mut file| {
+        write_csv_rows(&mut file, result)?;
+        Ok(())
+    })
 }
 
 #[derive(Serialize)]
@@ -286,44 +319,177 @@ struct JsonTranscript<'a> {
 }
 
 fn write_json(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
-    let mut file = BufWriter::new(File::create(path)?);
-    serde_json::to_writer_pretty(
-        &mut file,
-        &JsonTranscript {
-            transcription: &result.segments,
-        },
-    )?;
-    file.flush()?;
-    Ok(())
+    write_atomic(path, |file| {
+        serde_json::to_writer_pretty(
+            file,
+            &JsonTranscript {
+                transcription: &result.segments,
+            },
+        )?;
+        Ok(())
+    })
 }
 
 fn write_json_full(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
-    let mut file = BufWriter::new(File::create(path)?);
-    serde_json::to_writer_pretty(&mut file, result)?;
-    file.flush()?;
-    Ok(())
+    write_atomic(path, |file| {
+        serde_json::to_writer_pretty(file, result)?;
+        Ok(())
+    })
 }
 
 fn write_lrc(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
-    let mut file = BufWriter::new(File::create(path)?);
-    for seg in &result.segments {
-        if let Some(start) = seg.start_sec {
-            let total_ms = (start * 1000.0).round() as u64;
-            let m = total_ms / 60_000;
-            let s = (total_ms % 60_000) / 1000;
-            let cs = (total_ms % 1000) / 10;
-            write!(file, "[{m:02}:{s:02}.{cs:02}] ")?;
-            write_speaker_prefix(&mut file, seg)?;
-            writeln!(file, "{}", seg.text)?;
+    write_atomic(path, |mut file| {
+        for seg in &result.segments {
+            if let Some(start) = seg.start_sec {
+                let total_ms = (start * 1000.0).round() as u64;
+                let m = total_ms / 60_000;
+                let s = (total_ms % 60_000) / 1000;
+                let cs = (total_ms % 1000) / 10;
+                write!(file, "[{m:02}:{s:02}.{cs:02}] ")?;
+                write_speaker_prefix(&mut file, seg)?;
+                writeln!(file, "{}", seg.text)?;
+            }
         }
-    }
-    file.flush()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_export_failure_preserves_existing_bytes_and_open_reader() {
+        use std::io::Read;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("transcript.txt");
+        let previous = b"previous complete transcript\n";
+        std::fs::write(&path, previous).expect("write original");
+        let mut reader = File::open(&path).expect("open original reader");
+        let error = write_atomic(&path, |writer| {
+            // Force bytes through BufWriter into the staging file before the
+            // simulated renderer failure; the old destination must stay whole.
+            writer.write_all(&vec![b'x'; 32_768])?;
+            writer.flush()?;
+            assert_eq!(std::fs::read(&path)?, previous);
+            Err(std::io::Error::other("render interrupted after partial output").into())
+        })
+        .expect_err("render failure is propagated");
+        assert_eq!(error.error_code(), "FW-IO");
+        assert!(error.to_string().contains("render interrupted"));
+        assert_eq!(
+            std::fs::read(&path).expect("read preserved output"),
+            previous
+        );
+        let mut observed = Vec::new();
+        reader
+            .read_to_end(&mut observed)
+            .expect("read original handle");
+        assert_eq!(observed, previous);
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("list outputs")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn atomic_export_failure_never_publishes_a_new_partial_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("transcript.srt");
+        write_atomic(&path, |writer| {
+            writer.write_all(b"1\n00:00:00,000 -->")?;
+            writer.flush()?;
+            Err(std::io::Error::other("injected write failure").into())
+        })
+        .expect_err("write failure");
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("list outputs")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn atomic_export_publish_failure_preserves_destination_directory() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("transcript.txt");
+        std::fs::create_dir(&path).expect("conflicting directory");
+        let retained = path.join("keep.txt");
+        std::fs::write(&retained, b"retained").expect("directory contents");
+        write_atomic(&path, |writer| {
+            writer.write_all(b"complete replacement\n")?;
+            Ok(())
+        })
+        .expect_err("cannot replace directory with file");
+        assert_eq!(
+            std::fs::read(&retained).expect("retained contents"),
+            b"retained"
+        );
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("list outputs")
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_export_replaces_each_format_without_mutating_old_hardlinks() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let prefix = directory.path().join("transcript");
+        let result = TranscriptionResult {
+            backend: crate::model::BackendKind::WhisperCpp,
+            transcript: "recovered words".to_owned(),
+            language: Some("en".to_owned()),
+            segments: vec![TranscriptionSegment {
+                start_sec: Some(0.0),
+                end_sec: Some(1.25),
+                text: "recovered words".to_owned(),
+                speaker: Some("SPEAKER_00".to_owned()),
+                confidence: Some(0.9),
+            }],
+            acceleration: None,
+            diarization: None,
+            raw_output: serde_json::json!({}),
+            artifact_paths: Vec::new(),
+        };
+        let formats = [
+            (OutputFormat::Txt, "txt"),
+            (OutputFormat::Vtt, "vtt"),
+            (OutputFormat::Srt, "srt"),
+            (OutputFormat::Csv, "csv"),
+            (OutputFormat::Json, "json"),
+            (OutputFormat::JsonFull, "json_full"),
+            (OutputFormat::Lrc, "lrc"),
+        ];
+        for (format, extension) in formats {
+            let path = prefix.with_extension(extension);
+            let original_link = directory.path().join(format!("original.{extension}"));
+            std::fs::write(&path, b"previous complete transcript\n").expect("write old artifact");
+            std::fs::hard_link(&path, &original_link).expect("retain old inode");
+            let paths = write_artifacts(&[format], &result, &prefix).expect("publish format");
+            assert_eq!(paths, vec![path.clone()]);
+            assert_eq!(
+                std::fs::read(&original_link).expect("old artifact"),
+                b"previous complete transcript\n",
+                "{extension} must replace the file, not truncate its inode"
+            );
+            let replacement = std::fs::read_to_string(&path).expect("new artifact");
+            assert!(replacement.contains("recovered words"), "{extension}");
+        }
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("list outputs")
+                .count(),
+            14
+        );
+    }
 
     fn historical_csv_bytes(result: &TranscriptionResult) -> Vec<u8> {
         let mut bytes = Vec::new();

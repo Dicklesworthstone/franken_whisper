@@ -2331,6 +2331,27 @@ fn optional_stage_skip(
     }
 }
 
+/// Requested formats are independent: retain every successful path and keep
+/// trying later formats when one destination is unavailable. Serialize every
+/// format from the same result snapshot, before updating its artifact list.
+fn export_requested_artifacts(
+    formats: &[crate::model::OutputFormat],
+    result: &crate::model::TranscriptionResult,
+    prefix: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut warnings = Vec::new();
+    for format in formats {
+        match crate::export::write_artifacts(std::slice::from_ref(format), result, prefix) {
+            Ok(published) => {
+                paths.extend(published.into_iter().map(|path| path.display().to_string()))
+            }
+            Err(error) => warnings.push(format!("Failed to export {format:?} artifact: {error}")),
+        }
+    }
+    (paths, warnings)
+}
+
 /// Where a run's `--output-*` files go: `cwd/<input file stem>` (the batch
 /// parser uses this to reject inputs that would overwrite each other's files).
 pub(crate) fn artifact_output_prefix(input: &crate::model::InputSource, cwd: &Path) -> PathBuf {
@@ -2508,17 +2529,9 @@ async fn run_pipeline_body(
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let output_prefix = artifact_output_prefix(&request.input, &cwd);
 
-        match crate::export::write_artifacts(output_formats, &result, &output_prefix) {
-            Ok(paths) => {
-                result.artifact_paths =
-                    paths.into_iter().map(|p| p.display().to_string()).collect();
-            }
-            Err(e) => {
-                inter
-                    .warnings
-                    .push(format!("Failed to export artifacts: {}", e));
-            }
-        }
+        let (paths, warnings) = export_requested_artifacts(output_formats, &result, &output_prefix);
+        result.artifact_paths = paths;
+        inter.warnings.extend(warnings);
     }
 
     let input_path_str = inter
@@ -8701,6 +8714,61 @@ mod tests {
         assert_eq!(
             prefix.file_name().expect("artifact file name").as_bytes(),
             b"recording-\x80"
+        );
+    }
+
+    #[test]
+    fn artifact_exports_retain_successes_and_continue_after_a_failed_format() {
+        use crate::model::{OutputFormat, TranscriptionResult, TranscriptionSegment};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let prefix = directory.path().join("transcript");
+        let blocked = prefix.with_extension("srt");
+        std::fs::create_dir(&blocked).expect("block SRT publication");
+        std::fs::write(blocked.join("keep.txt"), b"original directory contents")
+            .expect("retain destination contents");
+        let result = TranscriptionResult {
+            backend: BackendKind::WhisperCpp,
+            transcript: "exported words".to_owned(),
+            language: Some("en".to_owned()),
+            segments: vec![TranscriptionSegment {
+                start_sec: Some(0.0),
+                end_sec: Some(1.0),
+                text: "exported words".to_owned(),
+                speaker: None,
+                confidence: None,
+            }],
+            acceleration: None,
+            diarization: None,
+            raw_output: json!({}),
+            artifact_paths: Vec::new(),
+        };
+        let (paths, warnings) = super::export_requested_artifacts(
+            &[OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
+            &result,
+            &prefix,
+        );
+        assert_eq!(
+            paths,
+            vec![
+                prefix.with_extension("txt").display().to_string(),
+                prefix.with_extension("json_full").display().to_string(),
+            ]
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Srt"));
+        assert_eq!(
+            std::fs::read_to_string(&paths[0]).expect("TXT"),
+            "exported words\n"
+        );
+        let exported: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&paths[1]).expect("JSON after failed SRT"))
+                .expect("valid JSON");
+        assert_eq!(exported["transcript"], result.transcript);
+        assert_eq!(exported["artifact_paths"], json!([]));
+        assert_eq!(
+            std::fs::read(blocked.join("keep.txt")).expect("retained destination"),
+            b"original directory contents"
         );
     }
 
