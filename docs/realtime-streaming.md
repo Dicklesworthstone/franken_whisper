@@ -247,16 +247,46 @@ Enablement matrix (resolved up front so `session_start` is truthful):
 back to turbo (self-confirmation is meaningless); `none` ⇒ off; explicit spec
 ⇒ honored unless it names the effective fast model.
 
-### 2.6 Crash-durable persistence at utterance granularity
+### 2.6 Crash-durable persistence with bounded pending state
 
 One session = ONE run row (`backend = "native-listen"`), same SQLite store as
-batch runs. Each closed utterance appends its delta segments plus buffered
-stream events inside one savepoint transaction and bumps `runs.finished_at`
+batch runs. Each transaction appends pending delta segments, stream events,
+and newly closed utterance text atomically and bumps `runs.finished_at`
 as "last known alive". A crashed session is recognizable as a listen run
 whose events lack the session-end marker. Mutable `transcript.partial`
 events are deliberately NOT persisted (unlike batch, where every event is
 kept) — the divergence is documented in the storage row-type docs
 (`src/storage.rs`). `--no-persist` disables; `--db` selects the store.
+
+Healthy stats heartbeats flush immediately. Committed deltas and events also
+flush every five seconds, independently of VAD and `--stats-interval-sec`, or
+once the pending batch reaches 64 rows or 256 KiB. A periodic flush can persist
+an open utterance's exact delta/event prefix; it appends transcript text only
+when that utterance actually closes.
+Corrections and later closure therefore do not duplicate an earlier prefix.
+Each write remains one atomic savepoint transaction.
+
+A failed transaction retains the exact pending batch for retry, with a
+five-second backoff for automatic retries. The buffer is limited to 1,024
+combined segment/event rows and 4 MiB of accounted pending data. Before
+admitting an item that would cross either bound, the sink retries
+the write; if storage still fails, the session ends with a storage `run_error`.
+It neither drops earlier pending rows to make room nor publishes a successful
+session close. The existing durable prefix remains readable. The final warning
+summary keeps up to 64 distinct bounded-length reasons and a
+`warning_summary_truncated` marker when needed; exact warning events continue
+through the ordinary event stream and persistence path.
+
+#### Bounded latency statistics
+
+Step-latency and confirmation-lag summaries retain the latest 2,048 observations
+per lane for rolling percentiles. Mean step latency and maximum confirmation
+lag continue to describe the entire session. Stats events and the robot schema
+declare these scopes in `latency_contract`, including the percentile window
+size. Consumers of older streams must allow that metadata to be absent.
+
+The endpoint controller uses the latest 31 exact step timings from this bounded
+history, preserving its responsiveness to recent load after the ring wraps.
 
 ### 2.7 Persistent live speaker evidence
 
@@ -469,7 +499,7 @@ never stderr prose. Taxonomy:
 | `diarization_cancelled` / `diarization_drain_timeout` | cancellation or terminal speaker-drain deadline | no further speaker updates; the uncovered suffix remains unknown |
 | `forced_trim` | the rolling buffer evicted older audio outside the current utterance | use `dropped_sec` to track how much history the cap removed |
 | `decode_behind` | step decodes lagging real time | reduce encode cost (quiet host, fewer threads competing); larger `--step-ms` |
-| `persist_degraded` | storage sink fell behind or failed a flush retry | check disk/space; `--no-persist` if history is optional |
+| `persist_degraded` | storage sink failed an atomic flush; its exact pending batch is retained within a bounded buffer | check disk/space; continued failure at the buffer limit ends the session with a storage error; use `--no-persist` if history is optional |
 | `endpoint_flush_timeout` | final fast decode reached its deadline at an inference checkpoint | the utterance closes with its committed words; the warning identifies the unfinished audio interval and budget |
 
 Device discovery is metadata-only (`enumerate_input_devices`): opening a

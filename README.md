@@ -1135,9 +1135,20 @@ shown above.
 With live persistence enabled, the session retains only newly closed utterance
 text awaiting a successful transaction; the durable transcript stays in SQLite.
 A failed flush retains its pending text, segments, and events for an atomic
-retry. Quality corrections rebuild the authoritative history, and closing the
+retry. Healthy stats heartbeats flush immediately. Events and committed deltas
+also flush every five seconds, independently of speech and stats heartbeats,
+or when the batch reaches 64 rows or 256 KiB.
+The pending buffer is capped at 1,024 rows / 4 MiB; if a final retry cannot make
+room, the session stops with an explicit storage error before admitting more
+data. Quality corrections rebuild the authoritative history, and closing the
 session combines the stored prefix with any remaining suffix. Those correction
 and terminal operations still temporarily materialize the full transcript.
+
+Latency percentiles cover the latest 2,048 observations per lane; mean step
+latency and maximum confirmation lag cover the entire session. Stats events and
+the robot schema declare those scopes in `latency_contract`. Durable warning
+summaries retain up to 64 distinct bounded-length reasons plus an overflow
+marker; individual warning events remain unchanged.
 
 ### The event contract (schema `1.1.0`)
 

@@ -3207,15 +3207,49 @@ pub(crate) fn resolve_confirm_lane(
 // bd-rt-persist-a66y: utterance-granular SQLite persistence for live runs
 // ---------------------------------------------------------------------------
 
+const LISTEN_PERSIST_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const LISTEN_PERSIST_FLUSH_ROWS: usize = 64;
+const LISTEN_PERSIST_FLUSH_BYTES: usize = 256 * 1024;
+const LISTEN_PERSIST_MAX_PENDING_ROWS: usize = 1024;
+const LISTEN_PERSIST_MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+const LISTEN_WARNING_SUMMARY_LIMIT: usize = 64;
+const LISTEN_WARNING_REASON_MAX_BYTES: usize = 256;
+const LISTEN_WARNING_SUMMARY_OVERFLOW: &str = "warning_summary_truncated";
+
+/// Serialize into a bounded temporary, before admitting either an event or
+/// its segment. A malformed/oversized producer cannot allocate another
+/// unbounded transcript copy merely by reaching the persistence boundary.
+fn serialized_listen_event(value: &serde_json::Value) -> FwResult<String> {
+    struct EventBuffer(Vec<u8>);
+    impl std::io::Write for EventBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > LISTEN_PERSIST_MAX_PENDING_BYTES.saturating_sub(self.0.len()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "live persistence event exceeds the 4 MiB pending limit",
+                ));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = EventBuffer(Vec::new());
+    serde_json::to_writer(&mut output, value)
+        .map_err(|error| FwError::Storage(error.to_string()))?;
+    String::from_utf8(output.0).map_err(|error| FwError::Storage(error.to_string()))
+}
+
 /// Crash-durable sink for one live session. One session = ONE run row
-/// (`backend = "native-listen"`); durability advances at UTTERANCE
-/// granularity — each closed utterance appends its delta segments plus all
-/// buffered stream events inside one savepoint transaction and bumps
+/// (`backend = "native-listen"`). Closed utterances append their complete
+/// text atomically; periodic/size flushes also preserve exact event prefixes
+/// and any open-utterance deltas. Every successful flush advances
 /// `finished_at` to a "last known alive" wall time (runs.finished_at is NOT
-/// NULL; a crashed session is recognizable as a listen run whose events lack
-/// the session-end marker). `transcript.partial` events are deliberately NOT
-/// persisted — ephemeral preview garnish, unlike batch where every event is
-/// kept; the divergence is documented in the storage row-type docs.
+/// NULL; an interrupted session lacks its session-end marker).
+/// `transcript.partial` events remain ephemeral and are never persisted.
 pub(crate) struct ListenPersistSink {
     store: crate::storage::RunStore,
     run_id: String,
@@ -3225,6 +3259,11 @@ pub(crate) struct ListenPersistSink {
     /// history lives in SQLite; retaining its full prefix here would grow
     /// memory for the lifetime of a microphone session.
     pending_transcript: String,
+    /// Owned string bytes plus row storage, bounded even if writes keep
+    /// failing. Rejected admission leaves the exact retryable prefix intact.
+    pending_bytes: usize,
+    last_flush_attempt: std::time::Instant,
+    last_flush_failed: bool,
     /// Streamed SHA-256 over the concatenated session PCM (16 kHz mono f32,
     /// little-endian), fed as audio arrives. Schema-coherent integrity
     /// metadata ONLY: the audio itself is not retained, so nothing can
@@ -3256,6 +3295,9 @@ impl ListenPersistSink {
             pending_segments: Vec::new(),
             pending_events: Vec::new(),
             pending_transcript: String::new(),
+            pending_bytes: 0,
+            last_flush_attempt: std::time::Instant::now(),
+            last_flush_failed: false,
             pcm_hasher: sha2::Digest::new(),
             next_segment_idx: 0,
         })
@@ -3269,33 +3311,172 @@ impl ListenPersistSink {
         }
     }
 
-    /// Buffer one stream event for the next flush (partials skipped).
+    fn pending_rows(&self) -> usize {
+        self.pending_segments.len() + self.pending_events.len()
+    }
+
+    fn flush_due(&self, now: std::time::Instant) -> bool {
+        self.pending_rows() > 0
+            && (now.saturating_duration_since(self.last_flush_attempt)
+                >= LISTEN_PERSIST_FLUSH_INTERVAL
+                || (!self.last_flush_failed
+                    && (self.pending_rows() >= LISTEN_PERSIST_FLUSH_ROWS
+                        || self.pending_bytes >= LISTEN_PERSIST_FLUSH_BYTES)))
+    }
+
+    fn reserve_pending(&mut self, rows: usize, bytes: usize, timestamp: &str) -> FwResult<()> {
+        if rows > LISTEN_PERSIST_MAX_PENDING_ROWS || bytes > LISTEN_PERSIST_MAX_PENDING_BYTES {
+            return Err(FwError::Storage(
+                "live persistence item exceeds the bounded pending buffer; stopped before admission"
+                    .to_owned(),
+            ));
+        }
+        if rows > LISTEN_PERSIST_MAX_PENDING_ROWS.saturating_sub(self.pending_rows())
+            || bytes > LISTEN_PERSIST_MAX_PENDING_BYTES.saturating_sub(self.pending_bytes)
+        {
+            // One final real write attempt may make room after a transient
+            // outage. Never drop old rows or continue a supposedly durable
+            // session after this exact prefix can no longer be retained.
+            self.flush_utterance(timestamp).map_err(|error| {
+                FwError::Storage(format!(
+                    "live persistence backlog reached its bound; stopped before admitting more data \
+                     (retained {} rows, {} bytes): {error}",
+                    self.pending_rows(),
+                    self.pending_bytes,
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Buffer one stream event and, for a delta, its segment in a single
+    /// admission decision. A flush/capacity error cannot separate the row
+    /// from the exact event that owns it.
+    fn record_stream_event(
+        &mut self,
+        seq: u64,
+        timestamp: &str,
+        event_name: &str,
+        value: &serde_json::Value,
+        closed_transcript: Option<&str>,
+    ) -> FwResult<()> {
+        if closed_transcript.is_some() && event_name != "utterance_end" {
+            return Err(FwError::ContractViolation(
+                "closed live transcript requires its utterance_end event".to_owned(),
+            ));
+        }
+        if event_name == "transcript.partial" {
+            return Ok(());
+        }
+        let payload_json = serialized_listen_event(value)?;
+        let delta = if event_name == "transcript.delta" {
+            let invalid =
+                || FwError::ContractViolation("invalid live delta persistence fields".to_owned());
+            Some((
+                value
+                    .get("t0_sec")
+                    .and_then(serde_json::Value::as_f64)
+                    .ok_or_else(invalid)?,
+                value
+                    .get("t1_sec")
+                    .and_then(serde_json::Value::as_f64)
+                    .ok_or_else(invalid)?,
+                value
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(invalid)?,
+                value.get("confidence").and_then(serde_json::Value::as_f64),
+            ))
+        } else {
+            None
+        };
+        let bytes = payload_json.len()
+            + timestamp.len()
+            + event_name.len()
+            + std::mem::size_of::<crate::storage::ListenEventRow>()
+            + delta.map_or(0, |(_, _, text, _)| {
+                text.len() + std::mem::size_of::<crate::storage::ListenSegmentRow>()
+            });
+        let suffix = closed_transcript.filter(|text| !text.is_empty());
+        // Reserve the optional separator conservatively: a capacity flush
+        // may clear the older suffix before this complete close is admitted.
+        self.reserve_pending(
+            1 + usize::from(delta.is_some()),
+            bytes + suffix.map_or(0, |text| text.len() + 1),
+            timestamp,
+        )?;
+        if let Some((start_sec, end_sec, text, confidence)) = delta {
+            let next = self
+                .next_segment_idx
+                .checked_add(1)
+                .ok_or_else(|| FwError::Storage("live segment index exceeded usize".to_owned()))?;
+            self.pending_segments
+                .push(crate::storage::ListenSegmentRow {
+                    idx: self.next_segment_idx,
+                    start_sec,
+                    end_sec,
+                    text: text.to_owned(),
+                    confidence,
+                });
+            self.next_segment_idx = next;
+        }
+        self.pending_events.push(crate::storage::ListenEventRow {
+            seq,
+            ts_rfc3339: timestamp.to_owned(),
+            code: event_name.to_owned(),
+            payload_json,
+        });
+        self.pending_bytes += bytes;
+        if let Some(text) = suffix {
+            if !self.pending_transcript.is_empty() {
+                self.pending_transcript.push(' ');
+                self.pending_bytes += 1;
+            }
+            self.pending_transcript.push_str(text);
+            self.pending_bytes += text.len();
+        }
+        Ok(())
+    }
+
+    /// Buffer an event without deriving a delta (terminal events and the
+    /// lower-level transaction fixtures use this path).
     pub(crate) fn record_event(
         &mut self,
         seq: u64,
         ts_rfc3339: &str,
         event_name: &str,
         value: &serde_json::Value,
-    ) {
+    ) -> FwResult<()> {
         if event_name == "transcript.partial" {
-            return;
+            return Ok(());
         }
+        let payload_json = serialized_listen_event(value)?;
+        let bytes = payload_json.len()
+            + ts_rfc3339.len()
+            + event_name.len()
+            + std::mem::size_of::<crate::storage::ListenEventRow>();
+        self.reserve_pending(1, bytes, ts_rfc3339)?;
         self.pending_events.push(crate::storage::ListenEventRow {
             seq,
             ts_rfc3339: ts_rfc3339.to_owned(),
             code: event_name.to_owned(),
-            payload_json: value.to_string(),
+            payload_json,
         });
+        self.pending_bytes += bytes;
+        Ok(())
     }
 
     /// Buffer one committed delta slice of the open utterance.
+    #[cfg(test)]
     pub(crate) fn record_delta(
         &mut self,
         start_sec: f64,
         end_sec: f64,
         text: &str,
         confidence: Option<f64>,
-    ) {
+    ) -> FwResult<()> {
+        let bytes = text.len() + std::mem::size_of::<crate::storage::ListenSegmentRow>();
+        self.reserve_pending(1, bytes, "")?;
         let idx = self.next_segment_idx;
         self.next_segment_idx += 1;
         self.pending_segments
@@ -3306,21 +3487,33 @@ impl ListenPersistSink {
                 text: text.to_owned(),
                 confidence,
             });
+        self.pending_bytes += bytes;
+        Ok(())
     }
 
     /// Buffer closed-utterance text for the next atomic append to SQLite.
-    pub(crate) fn append_transcript(&mut self, utterance_text: &str) {
+    #[cfg(test)]
+    pub(crate) fn append_transcript(&mut self, utterance_text: &str) -> FwResult<()> {
         if utterance_text.is_empty() {
-            return;
+            return Ok(());
         }
+        let bytes = utterance_text.len() + usize::from(!self.pending_transcript.is_empty());
+        let timestamp = self
+            .pending_events
+            .last()
+            .map(|event| event.ts_rfc3339.clone());
+        self.reserve_pending(0, bytes, timestamp.as_deref().unwrap_or_default())?;
         if !self.pending_transcript.is_empty() {
             self.pending_transcript.push(' ');
         }
         self.pending_transcript.push_str(utterance_text);
+        self.pending_bytes += bytes;
+        Ok(())
     }
 
-    /// Durability point: append the closed utterance's segments + buffered
-    /// events atomically and advance the last-known-alive timestamp.
+    /// Durability point: append pending segments, events, and complete closed
+    /// text atomically, then advance the last-known-alive timestamp. Open
+    /// deltas may flush without being appended to the transcript summary.
     pub(crate) fn flush_utterance(&mut self, now_rfc3339: &str) -> FwResult<()> {
         if self.pending_segments.is_empty()
             && self.pending_events.is_empty()
@@ -3328,13 +3521,16 @@ impl ListenPersistSink {
         {
             return Ok(());
         }
-        if let Some(projection) = self.store.listen_flush_utterance(
+        self.last_flush_attempt = std::time::Instant::now();
+        let result = self.store.listen_flush_utterance(
             &self.run_id,
             &self.pending_segments,
             &self.pending_events,
             &self.pending_transcript,
             now_rfc3339,
-        )? {
+        );
+        self.last_flush_failed = result.is_err();
+        if let Some(projection) = result? {
             self.next_segment_idx = projection.next_segment_idx;
         }
         self.pending_segments.clear();
@@ -3343,6 +3539,7 @@ impl ListenPersistSink {
         // its allocation too, instead of retaining its high-water capacity
         // for the rest of a long session.
         self.pending_transcript = String::new();
+        self.pending_bytes = 0;
         Ok(())
     }
 
@@ -3428,6 +3625,59 @@ fn listen_event_identity(value: &serde_json::Value, expected_seq: u64) -> FwResu
     Ok((event_name, timestamp))
 }
 
+fn record_warning_summary(warnings: &mut Vec<String>, reason: &str) {
+    if warnings.iter().any(|known| known == reason) {
+        return;
+    }
+    if reason.len() <= LISTEN_WARNING_REASON_MAX_BYTES
+        && warnings.len() < LISTEN_WARNING_SUMMARY_LIMIT
+    {
+        warnings.push(reason.to_owned());
+    } else if !warnings
+        .iter()
+        .any(|known| known == LISTEN_WARNING_SUMMARY_OVERFLOW)
+    {
+        warnings.push(LISTEN_WARNING_SUMMARY_OVERFLOW.to_owned());
+    }
+}
+
+/// Flush silence/heartbeat history independently of utterance endings. A
+/// transient error retains the exact batch and emits a normal warning; a
+/// later admission that cannot fit after its final flush attempt is fatal.
+fn flush_listen_events_if_due(
+    run_id: &str,
+    timestamp: &str,
+    seq: &mut u64,
+    emit: &mut dyn FnMut(serde_json::Value) -> FwResult<()>,
+    sink: &mut Option<ListenPersistSink>,
+    persist_warnings: &mut Vec<String>,
+) -> FwResult<()> {
+    let result = sink
+        .as_mut()
+        .filter(|sink| sink.flush_due(std::time::Instant::now()))
+        .map(|sink| sink.flush_utterance(timestamp));
+    if let Some(Err(error)) = result {
+        record_and_emit_listen_value(
+            robot::listen_warning_value(
+                run_id,
+                *seq,
+                timestamp,
+                "persist_degraded",
+                serde_json::json!({
+                    "detail": format!("periodic live flush failed; exact pending data retained for retry: {error}"),
+                    "pending_row_limit": LISTEN_PERSIST_MAX_PENDING_ROWS,
+                    "pending_byte_limit": LISTEN_PERSIST_MAX_PENDING_BYTES,
+                }),
+            ),
+            seq,
+            emit,
+            sink,
+            persist_warnings,
+        )?;
+    }
+    Ok(())
+}
+
 /// Inspect, persist, and emit one already-owned event value. The constructor
 /// runs before this function exactly once; persistence serializes this same
 /// value, including its timestamp, before ownership moves to the emitter.
@@ -3438,21 +3688,49 @@ fn record_and_emit_listen_value(
     sink: &mut Option<ListenPersistSink>,
     persist_warnings: &mut Vec<String>,
 ) -> FwResult<()> {
+    record_and_emit_listen_value_with_transcript(value, None, seq, emit, sink, persist_warnings)
+}
+
+/// An utterance's full text can exceed its capped public end-event field.
+/// Carry that text beside the owned event so admission and persistence stay
+/// atomic without reconstructing it from a truncated summary.
+fn record_and_emit_listen_value_with_transcript(
+    value: serde_json::Value,
+    closed_transcript: Option<&str>,
+    seq: &mut u64,
+    emit: &mut dyn FnMut(serde_json::Value) -> FwResult<()>,
+    sink: &mut Option<ListenPersistSink>,
+    persist_warnings: &mut Vec<String>,
+) -> FwResult<()> {
     let (event_name, timestamp) = listen_event_identity(&value, *seq)?;
     let next_seq = (*seq).checked_add(1).ok_or_else(|| {
         FwError::ContractViolation("listen event sequence overflowed u64".to_owned())
     })?;
+    // The close seam flushes its admitted end event and full text together.
+    // Persistence warnings avoid recursively retrying their own failed flush.
+    let deferred_flush = event_name == "utterance_end"
+        || (event_name == "listen.warning"
+            && value.get("reason").and_then(serde_json::Value::as_str) == Some("persist_degraded"));
+    let run_id = value
+        .get("run_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let timestamp = timestamp.to_owned();
+    if let Some(sink) = sink.as_mut() {
+        sink.record_stream_event(*seq, &timestamp, event_name, &value, closed_transcript)?;
+    }
     if event_name == "listen.warning"
         && let Some(reason) = value.get("reason").and_then(serde_json::Value::as_str)
         && !persist_warnings.iter().any(|recorded| recorded == reason)
     {
-        persist_warnings.push(reason.to_owned());
-    }
-    if let Some(sink) = sink.as_mut() {
-        sink.record_event(*seq, timestamp, event_name, &value);
+        record_warning_summary(persist_warnings, reason);
     }
     emit(value)?;
     *seq = next_seq;
+    if !deferred_flush {
+        flush_listen_events_if_due(&run_id, &timestamp, seq, emit, sink, persist_warnings)?;
+    }
     Ok(())
 }
 
@@ -3477,7 +3755,7 @@ fn stop_close_and_emit_final_listen_value(
     capture.stop()?;
     let (event_name, timestamp) = listen_event_identity(&value, seq)?;
     if let Some(sink) = sink.as_mut() {
-        sink.record_event(seq, timestamp, event_name, &value);
+        sink.record_event(seq, timestamp, event_name, &value)?;
     }
     let persist_close_error = match sink.take() {
         Some(sink) => {
@@ -3627,8 +3905,8 @@ pub fn run_listen_session(
             let (model, label) = match loaded.as_ref() {
                 Some(pair) => pair.clone(),
                 None => {
-                    let resolved = resolve_listen_model_source(&spec_owned, is_abort)
-                        .and_then(|source| {
+                    let resolved =
+                        resolve_listen_model_source(&spec_owned, is_abort).and_then(|source| {
                             let checkpoint = || {
                                 if is_abort() {
                                     Err(FwError::Cancelled(
@@ -3885,11 +4163,22 @@ pub fn run_listen_session(
     // Utterance-granular durability point (bd-rt-persist-a66y): called at
     // every utterance close. Flush failure emits `persist_degraded` and the
     // session continues — live output is the product.
+    macro_rules! emit_utterance_end {
+        ($value:expr) => {{
+            let value = $value;
+            record_and_emit_listen_value_with_transcript(
+                value,
+                Some(&committed_text),
+                &mut seq,
+                emit,
+                &mut persist_sink,
+                &mut persist_warnings,
+            )?;
+        }};
+    }
+
     macro_rules! persist_flush {
         () => {{
-            if let Some(sink) = persist_sink.as_mut() {
-                sink.append_transcript(&committed_text);
-            }
             let flush_result =
                 persist_sink.as_mut().map(|sink| sink.flush_utterance(&now_ts()));
             if let Some(Err(error)) = flush_result {
@@ -4045,6 +4334,16 @@ pub fn run_listen_session(
         }};
     }
     'session: loop {
+        // This clock runs even with no speech, no speaker lane, and disabled
+        // stats heartbeats. Silence cannot retain event JSON indefinitely.
+        flush_listen_events_if_due(
+            &run_id,
+            &now_ts(),
+            &mut seq,
+            emit,
+            &mut persist_sink,
+            &mut persist_warnings,
+        )?;
         while let Some(event) = diarization_lane.as_ref().and_then(|lane| lane.try_recv()) {
             emit_speaker_event!(event);
         }
@@ -4103,9 +4402,6 @@ pub fn run_listen_session(
                     let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
                     delta_count += 1;
                     stats.deltas += 1;
-                    if let Some(sink) = persist_sink.as_mut() {
-                        sink.record_delta(delta_start, t1, delta_text, decision.commit_confidence);
-                    }
                     emit_seq!(robot::transcript_delta_value(
                         &run_id,
                         seq,
@@ -4119,7 +4415,7 @@ pub fn run_listen_session(
                     ));
                 }
                 stats.utterances += 1;
-                emit_seq!(robot::utterance_end_value(
+                emit_utterance_end!(robot::utterance_end_value(
                     &run_id,
                     seq,
                     &now_ts(),
@@ -4130,8 +4426,8 @@ pub fn run_listen_session(
                     &committed_text,
                     delta_count,
                 ));
-                submit_confirm!(t1);
                 persist_flush!();
+                submit_confirm!(t1);
             }
             break 'session;
         }
@@ -4255,14 +4551,6 @@ pub fn run_listen_session(
                                     stats.ttft_ms =
                                         Some(session_started.elapsed().as_secs_f64() * 1000.0);
                                 }
-                                if let Some(sink) = persist_sink.as_mut() {
-                                    sink.record_delta(
-                                        delta_start,
-                                        t_sec,
-                                        delta_text,
-                                        decision.commit_confidence,
-                                    );
-                                }
                                 emit_seq!(robot::transcript_delta_value(
                                     &run_id,
                                     seq,
@@ -4276,7 +4564,7 @@ pub fn run_listen_session(
                                 ));
                             }
                             stats.utterances += 1;
-                            emit_seq!(robot::utterance_end_value(
+                            emit_utterance_end!(robot::utterance_end_value(
                                 &run_id,
                                 seq,
                                 &now_ts(),
@@ -4296,8 +4584,8 @@ pub fn run_listen_session(
                                 reason = "endpoint",
                                 "utterance closed"
                             );
-                            submit_confirm!(t_sec);
                             persist_flush!();
+                            submit_confirm!(t_sec);
                             // Trim + prompt carry.
                             buffer.append_committed_text(&decision.commit_text);
                             buffer.set_committed_through(t_sec);
@@ -4326,9 +4614,6 @@ pub fn run_listen_session(
                 let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
                 delta_count += 1;
                 stats.deltas += 1;
-                if let Some(sink) = persist_sink.as_mut() {
-                    sink.record_delta(delta_start, t1, delta_text, decision.commit_confidence);
-                }
                 emit_seq!(robot::transcript_delta_value(
                     &run_id,
                     seq,
@@ -4342,7 +4627,7 @@ pub fn run_listen_session(
                 ));
             }
             stats.utterances += 1;
-            emit_seq!(robot::utterance_end_value(
+            emit_utterance_end!(robot::utterance_end_value(
                 &run_id,
                 seq,
                 &now_ts(),
@@ -4353,8 +4638,8 @@ pub fn run_listen_session(
                 &committed_text,
                 delta_count,
             ));
-            submit_confirm!(t1);
             persist_flush!();
+            submit_confirm!(t1);
             buffer.append_committed_text(&decision.commit_text);
             buffer.set_committed_through(t1);
             buffer.trim_to_committed();
@@ -4438,9 +4723,6 @@ pub fn run_listen_session(
                 stats.deltas += 1;
                 if stats.ttft_ms.is_none() {
                     stats.ttft_ms = Some(session_started.elapsed().as_secs_f64() * 1000.0);
-                }
-                if let Some(sink) = persist_sink.as_mut() {
-                    sink.record_delta(delta_t0, delta_t1, delta_text, decision.commit_confidence);
                 }
                 emit_seq!(robot::transcript_delta_value(
                     &run_id,
@@ -4546,8 +4828,12 @@ pub fn run_listen_session(
             // Silence may last indefinitely. Persist the heartbeat and any open
             // deltas now instead of retaining events until another utterance
             // ends. Do not append committed_text here: the close path owns it.
-            let flush_result =
-                persist_sink.as_mut().map(|sink| sink.flush_utterance(&now_ts()));
+            // A failed write keeps its exact prefix; frequent heartbeats must
+            // respect the retry interval while the bounded buffer fills.
+            let flush_result = persist_sink
+                .as_mut()
+                .filter(|sink| !sink.last_flush_failed || sink.flush_due(std::time::Instant::now()))
+                .map(|sink| sink.flush_utterance(&now_ts()));
             if let Some(Err(error)) = flush_result {
                 emit_seq!(robot::listen_warning_value(
                     &run_id,
@@ -4810,6 +5096,50 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn warning_summary_is_bounded_without_suppressing_warning_events() {
+        let mut summary = Vec::new();
+        let mut seq = 0;
+        let mut delivered = 0;
+        for index in 0..2_000 {
+            record_and_emit_listen_value(
+                robot::listen_warning_value(
+                    "warning-summary",
+                    seq,
+                    "2026-12-01T00:00:00Z",
+                    "confirm_lag",
+                    serde_json::json!({"utterance_id": index}),
+                ),
+                &mut seq,
+                &mut |value| {
+                    assert_eq!(value["detail"]["utterance_id"], index);
+                    delivered += 1;
+                    Ok(())
+                },
+                &mut None,
+                &mut summary,
+            )
+            .unwrap();
+        }
+        assert_eq!(delivered, 2_000);
+        assert_eq!(seq, 2_000);
+        assert_eq!(summary, ["confirm_lag"]);
+        for index in 0..100 {
+            record_warning_summary(&mut summary, &format!("reason_{index}"));
+        }
+        record_warning_summary(
+            &mut summary,
+            &"x".repeat(LISTEN_WARNING_REASON_MAX_BYTES + 1),
+        );
+        assert_eq!(summary.len(), LISTEN_WARNING_SUMMARY_LIMIT + 1);
+        assert_eq!(summary.last().unwrap(), LISTEN_WARNING_SUMMARY_OVERFLOW);
+        assert!(
+            summary
+                .iter()
+                .all(|reason| reason.len() <= LISTEN_WARNING_REASON_MAX_BYTES)
+        );
+    }
 
     fn cfg() -> SessionBufferConfig {
         SessionBufferConfig::default()
@@ -5292,10 +5622,6 @@ mod tests {
         }
 
         fn delta(&mut self, utterance: u32, start: f64, end: f64, text: &str) {
-            self.sink
-                .as_mut()
-                .unwrap()
-                .record_delta(start, end, text, Some(0.75));
             self.emit(robot::transcript_delta_value(
                 &self.run_id,
                 self.seq,
@@ -5310,18 +5636,28 @@ mod tests {
         }
 
         fn end(&mut self, utterance: u32, text: &str, deltas: u64) {
-            self.emit(robot::utterance_end_value(
-                &self.run_id,
-                self.seq,
-                Self::TS,
-                utterance,
-                UtteranceEndReason::Endpoint,
-                0.0,
-                100.0,
-                text,
-                deltas,
-            ));
-            self.sink.as_mut().unwrap().append_transcript(text);
+            record_and_emit_listen_value_with_transcript(
+                robot::utterance_end_value(
+                    &self.run_id,
+                    self.seq,
+                    Self::TS,
+                    utterance,
+                    UtteranceEndReason::Endpoint,
+                    0.0,
+                    100.0,
+                    text,
+                    deltas,
+                ),
+                Some(text),
+                &mut self.seq,
+                &mut |value| {
+                    self.emitted.push(value);
+                    Ok(())
+                },
+                &mut self.sink,
+                &mut self.warnings,
+            )
+            .expect("admit a complete utterance close");
             self.flush();
         }
 
@@ -5331,6 +5667,16 @@ mod tests {
                 .unwrap()
                 .flush_utterance(Self::TS)
                 .expect("flush pending live data");
+        }
+
+        fn heartbeat(&mut self) {
+            self.emit(robot::listen_session_stats_value(
+                &self.run_id,
+                self.seq,
+                Self::TS,
+                &self.stats,
+                false,
+            ));
         }
 
         fn correct(
@@ -5457,6 +5803,341 @@ mod tests {
     }
 
     #[test]
+    fn periodic_live_flush_persists_silence_without_an_utterance_or_new_event() {
+        let mut fixture = QualityPersistenceFixture::new("silent-periodic-flush");
+        fixture.heartbeat();
+        assert_eq!(fixture.sink.as_ref().unwrap().pending_events.len(), 1);
+        fixture.sink.as_mut().unwrap().last_flush_attempt = Instant::now()
+            .checked_sub(LISTEN_PERSIST_FLUSH_INTERVAL)
+            .unwrap();
+        // This is the driver's independent timer path, with neither an
+        // utterance endpoint nor another stats heartbeat to trigger it.
+        flush_listen_events_if_due(
+            &fixture.run_id,
+            "2026-12-01T00:00:05Z",
+            &mut fixture.seq,
+            &mut |value| {
+                fixture.emitted.push(value);
+                Ok(())
+            },
+            &mut fixture.sink,
+            &mut fixture.warnings,
+        )
+        .unwrap();
+        assert_eq!(fixture.emitted.len(), 1);
+        assert!(fixture.sink.as_ref().unwrap().pending_events.is_empty());
+        assert_eq!(fixture.sink.as_ref().unwrap().pending_bytes, 0);
+        fixture.assert_exact_events();
+        let store = crate::storage::RunStore::open(&fixture.db_path).unwrap();
+        let details = store.load_run_details(&fixture.run_id).unwrap().unwrap();
+        assert!(details.transcript.is_empty());
+        assert!(details.segments.is_empty());
+        assert_eq!(details.finished_at_rfc3339, "2026-12-01T00:00:05Z");
+    }
+
+    #[test]
+    fn size_flush_then_quality_correction_preserves_an_open_utterance_exactly_once() {
+        let mut fixture = QualityPersistenceFixture::new("size-flush-open-utterance");
+        fixture.delta(1, 0.0, 1.0, "old words");
+        fixture.end(1, "old words", 1);
+        fixture.delta(2, 1.0, 1.5, "pending");
+        // A delta owns both a segment and an event. The remaining heartbeat
+        // rows reach the exact automatic flush threshold during open speech.
+        for _ in 2..LISTEN_PERSIST_FLUSH_ROWS {
+            fixture.heartbeat();
+        }
+        let sink = fixture.sink.as_ref().unwrap();
+        assert!(sink.pending_events.is_empty());
+        assert!(sink.pending_segments.is_empty());
+        assert!(sink.pending_transcript.is_empty());
+        let pending = quality_history_segment(Some(1.0), Some(1.5), "pending", None, Some(0.75));
+        fixture.assert_history(
+            "old words",
+            &[
+                quality_history_segment(Some(0.0), Some(1.0), "old words", None, Some(0.75)),
+                pending.clone(),
+            ],
+        );
+        fixture.assert_exact_events();
+
+        let corrected =
+            quality_history_segment(Some(0.0), Some(1.0), "corrected", None, Some(0.95));
+        fixture.correct(1, 1, vec![corrected.clone()]);
+        fixture.assert_history("corrected", &[corrected.clone(), pending.clone()]);
+        fixture.delta(2, 1.5, 2.0, " tail");
+        fixture.end(2, "pending tail", 2);
+        let expected = [
+            corrected,
+            pending,
+            quality_history_segment(Some(1.5), Some(2.0), " tail", None, Some(0.75)),
+        ];
+        fixture.assert_history("corrected pending tail", &expected);
+        fixture.close();
+        fixture.assert_history("corrected pending tail", &expected);
+        fixture.assert_exact_events();
+    }
+
+    #[test]
+    fn automatic_live_flush_retains_failed_exact_batch_then_recovers() {
+        let mut fixture = QualityPersistenceFixture::new("automatic-flush-retry");
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_automatic_live_flush BEFORE INSERT ON events \
+             WHEN NEW.run_id = 'automatic-flush-retry' AND NEW.seq = 1 \
+             BEGIN SELECT RAISE(ABORT, 'injected automatic flush failure'); END;",
+            )
+            .unwrap();
+        for _ in 0..LISTEN_PERSIST_FLUSH_ROWS {
+            fixture.heartbeat();
+        }
+        assert_eq!(fixture.warnings, ["persist_degraded"]);
+        assert_eq!(fixture.emitted.len(), LISTEN_PERSIST_FLUSH_ROWS + 1);
+        let sink = fixture.sink.as_ref().unwrap();
+        assert_eq!(sink.pending_events.len(), fixture.emitted.len());
+        assert!(sink.last_flush_failed);
+        assert!(
+            !sink.flush_due(Instant::now()),
+            "failed size flushes must back off"
+        );
+        for (pending, emitted) in sink.pending_events.iter().zip(&fixture.emitted) {
+            assert_eq!(pending.payload_json, emitted.to_string());
+        }
+        let store = crate::storage::RunStore::open(&fixture.db_path).unwrap();
+        assert!(
+            store
+                .load_run_details(&fixture.run_id)
+                .unwrap()
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        sink.store
+            .connection()
+            .execute("DROP TRIGGER fail_automatic_live_flush;")
+            .unwrap();
+        fixture.sink.as_mut().unwrap().last_flush_attempt = Instant::now()
+            .checked_sub(LISTEN_PERSIST_FLUSH_INTERVAL)
+            .unwrap();
+        flush_listen_events_if_due(
+            &fixture.run_id,
+            QualityPersistenceFixture::TS,
+            &mut fixture.seq,
+            &mut |value| {
+                fixture.emitted.push(value);
+                Ok(())
+            },
+            &mut fixture.sink,
+            &mut fixture.warnings,
+        )
+        .unwrap();
+        assert!(fixture.sink.as_ref().unwrap().pending_events.is_empty());
+        assert_eq!(fixture.sink.as_ref().unwrap().pending_bytes, 0);
+        fixture.assert_exact_events();
+        fixture.flush();
+        fixture.assert_exact_events();
+    }
+
+    #[test]
+    fn persistent_write_failure_stops_before_pending_prefix_overflow() {
+        let mut fixture = QualityPersistenceFixture::new("bounded-persist-failure");
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_bounded_live_flush BEFORE INSERT ON events \
+             WHEN NEW.run_id = 'bounded-persist-failure' \
+             BEGIN SELECT RAISE(ABORT, 'injected permanent write failure'); END;",
+            )
+            .unwrap();
+        let mut failure = None;
+        for _ in 0..=LISTEN_PERSIST_MAX_PENDING_ROWS {
+            let result = record_and_emit_listen_value(
+                robot::listen_session_stats_value(
+                    &fixture.run_id,
+                    fixture.seq,
+                    QualityPersistenceFixture::TS,
+                    &fixture.stats,
+                    false,
+                ),
+                &mut fixture.seq,
+                &mut |value| {
+                    fixture.emitted.push(value);
+                    Ok(())
+                },
+                &mut fixture.sink,
+                &mut fixture.warnings,
+            );
+            if let Err(error) = result {
+                failure = Some(error);
+                break;
+            }
+        }
+        let error = failure.expect("an indefinite write outage must stop at the buffer bound");
+        assert!(matches!(&error, FwError::Storage(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("stopped before admitting more data")
+        );
+        let sink = fixture.sink.as_ref().unwrap();
+        assert_eq!(sink.pending_rows(), LISTEN_PERSIST_MAX_PENDING_ROWS);
+        assert!(sink.pending_bytes <= LISTEN_PERSIST_MAX_PENDING_BYTES);
+        assert_eq!(sink.pending_events.len(), fixture.emitted.len());
+        assert_eq!(fixture.seq, fixture.emitted.len() as u64);
+        for (pending, emitted) in sink.pending_events.iter().zip(&fixture.emitted) {
+            assert_eq!(pending.payload_json, emitted.to_string());
+            assert_ne!(
+                emitted["final"], true,
+                "failed sessions cannot publish success"
+            );
+        }
+        // Admission did not drop or mutate the retained batch. If storage
+        // returns before teardown, exactly that prefix can still be retried.
+        sink.store
+            .connection()
+            .execute("DROP TRIGGER fail_bounded_live_flush;")
+            .unwrap();
+        fixture.flush();
+        fixture.assert_exact_events();
+    }
+
+    #[test]
+    fn oversized_live_delta_rejects_both_segment_and_event_before_emission() {
+        let mut fixture = QualityPersistenceFixture::new("oversized-live-delta");
+        let error = record_and_emit_listen_value(
+            robot::transcript_delta_value(
+                &fixture.run_id,
+                fixture.seq,
+                QualityPersistenceFixture::TS,
+                1,
+                &"x".repeat(LISTEN_PERSIST_MAX_PENDING_BYTES),
+                0.0,
+                1.0,
+                1,
+                None,
+            ),
+            &mut fixture.seq,
+            &mut |value| {
+                fixture.emitted.push(value);
+                Ok(())
+            },
+            &mut fixture.sink,
+            &mut fixture.warnings,
+        )
+        .expect_err("oversized input must fail before admitting half a delta/event pair");
+        assert!(matches!(error, FwError::Storage(_)));
+        let sink = fixture.sink.as_ref().unwrap();
+        assert!(sink.pending_events.is_empty());
+        assert!(sink.pending_segments.is_empty());
+        assert_eq!(sink.pending_bytes, 0);
+        assert_eq!(sink.next_segment_idx, 0);
+        assert_eq!(fixture.seq, 0);
+        assert!(fixture.emitted.is_empty());
+    }
+
+    #[test]
+    fn capacity_recovery_keeps_full_utterance_text_with_its_end_event() {
+        let mut fixture = QualityPersistenceFixture::new("atomic-capacity-close");
+        let text = "word ".repeat(80_000);
+        fixture.delta(1, 0.0, 1.0, &text);
+        // This large delta is durable, while its still-open utterance is
+        // absent from the transcript until its complete close is committed.
+        assert!(fixture.sink.as_ref().unwrap().pending_events.is_empty());
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_capacity_close BEFORE INSERT ON events \
+             WHEN NEW.run_id = 'atomic-capacity-close' AND NEW.seq > 0 \
+             BEGIN SELECT RAISE(ABORT, 'injected close backlog'); END;",
+            )
+            .unwrap();
+        fixture.emit(robot::listen_warning_value(
+            &fixture.run_id,
+            fixture.seq,
+            QualityPersistenceFixture::TS,
+            "fixture_backlog",
+            serde_json::json!({"detail": "x".repeat(15 * LISTEN_PERSIST_MAX_PENDING_BYTES / 16)}),
+        ));
+        assert!(fixture.sink.as_ref().unwrap().last_flush_failed);
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute("DROP TRIGGER fail_capacity_close;")
+            .unwrap();
+        let previously_emitted = fixture.emitted.len();
+        record_and_emit_listen_value_with_transcript(
+            robot::utterance_end_value(
+                &fixture.run_id,
+                fixture.seq,
+                QualityPersistenceFixture::TS,
+                1,
+                UtteranceEndReason::Endpoint,
+                0.0,
+                1.0,
+                &text,
+                1,
+            ),
+            Some(&text),
+            &mut fixture.seq,
+            &mut |value| {
+                fixture.emitted.push(value);
+                Ok(())
+            },
+            &mut fixture.sink,
+            &mut fixture.warnings,
+        )
+        .unwrap();
+        let sink = fixture.sink.as_ref().unwrap();
+        assert_eq!(
+            sink.pending_events.len(),
+            1,
+            "only the earlier prefix should make room"
+        );
+        assert_eq!(sink.pending_events[0].code, "utterance_end");
+        assert_eq!(sink.pending_transcript, text);
+        let store = crate::storage::RunStore::open(&fixture.db_path).unwrap();
+        let before_close = store.load_run_details(&fixture.run_id).unwrap().unwrap();
+        assert_eq!(before_close.events.len(), previously_emitted);
+        assert!(before_close.transcript.is_empty());
+        assert!(
+            before_close
+                .events
+                .iter()
+                .all(|event| event.code != "utterance_end")
+        );
+
+        fixture.flush();
+        fixture.assert_history(
+            &text,
+            &[quality_history_segment(
+                Some(0.0),
+                Some(1.0),
+                &text,
+                None,
+                Some(0.75),
+            )],
+        );
+        fixture.assert_exact_events();
+        fixture.flush();
+        fixture.assert_exact_events();
+    }
+
+    #[test]
     fn live_heartbeats_flush_idle_events_and_open_deltas_without_duplicate_text() {
         let mut fixture = QualityPersistenceFixture::new("heartbeat-durability");
         // A quiet microphone has no utterance boundary to flush its heartbeats.
@@ -5578,7 +6259,7 @@ mod tests {
             1,
         ));
         let sink = fixture.sink.as_mut().unwrap();
-        sink.append_transcript("retry suffix");
+        sink.append_transcript("retry suffix").unwrap();
         sink.flush_utterance(QualityPersistenceFixture::TS)
             .expect_err("failure after segment/event inserts must roll back the entire append");
         assert_eq!(sink.pending_transcript, "retry suffix");
@@ -5622,7 +6303,8 @@ mod tests {
             .sink
             .as_mut()
             .unwrap()
-            .append_transcript("terminal suffix");
+            .append_transcript("terminal suffix")
+            .unwrap();
         expected.push(quality_history_segment(
             Some(2.0),
             Some(3.0),
@@ -5922,21 +6604,23 @@ mod tests {
         let inspection = crate::storage::BlockingConnection::open(db_path.display().to_string())
             .expect("open inspection connection");
 
-        sink.record_delta(0.0, 0.5, "alpha", None);
-        sink.record_delta(0.5, 1.0, "bravo", None);
+        sink.record_delta(0.0, 0.5, "alpha", None).unwrap();
+        sink.record_delta(0.5, 1.0, "bravo", None).unwrap();
         sink.record_event(
             7,
             "2026-08-26T00:00:01Z",
             "transcript.delta",
             &serde_json::json!({"text": "alpha"}),
-        );
+        )
+        .unwrap();
         sink.record_event(
             8,
             "2026-08-26T00:00:02Z",
             "utterance_end",
             &serde_json::json!({"text": "alpha bravo"}),
-        );
-        sink.append_transcript("alpha bravo");
+        )
+        .unwrap();
+        sink.append_transcript("alpha bravo").unwrap();
 
         // Fail after both segment inserts and the first event insert. The
         // savepoint must roll back the partial database work, while the sink
@@ -6041,14 +6725,15 @@ mod tests {
         // Recreate the same failure on a later batch, then finish the session
         // without another ordinary flush. Final close must carry the retained
         // segment into its terminal transaction with the event and envelope.
-        sink.record_delta(1.0, 1.5, "charlie", None);
+        sink.record_delta(1.0, 1.5, "charlie", None).unwrap();
         sink.record_event(
             9,
             "2026-08-26T00:00:04Z",
             "transcript.delta",
             &serde_json::json!({"text": "charlie"}),
-        );
-        sink.append_transcript("charlie");
+        )
+        .unwrap();
+        sink.append_transcript("charlie").unwrap();
         sink.store
             .connection()
             .execute(
@@ -6348,17 +7033,17 @@ mod tests {
         }
         assert_eq!(history.recent_ms.len(), 2_048);
         assert_eq!(history.count, 100_001);
-        assert_eq!(history.max_ms, 1_000_000.0, "eviction must not erase the maximum");
+        assert_eq!(
+            history.max_ms, 1_000_000.0,
+            "eviction must not erase the maximum"
+        );
         assert_eq!(
             history.mean_ms(),
             (1_000_000.0 + 100_000.0 * 100_001.0 / 2.0) / 100_001.0
         );
         assert_eq!(history.recent_ms.front(), Some(&97_953.0));
         assert_eq!(history.recent_ms.back(), Some(&100_000.0));
-        assert_eq!(
-            history.rolling_percentiles_ms(),
-            Some((98_977.0, 99_898.0))
-        );
+        assert_eq!(history.rolling_percentiles_ms(), Some((98_977.0, 99_898.0)));
     }
 
     #[test]
@@ -6388,7 +7073,10 @@ mod tests {
         let mut stats = ListenSessionStats::default();
         let buffer = SessionBuffer::new(cfg());
         fill_step_stats(&mut stats, &steps, &confirms, Instant::now(), &buffer);
-        assert_eq!(stats.mean_step_latency_ms, (1_000_000.0 + 2_048.0 * 40.0) / 2_049.0);
+        assert_eq!(
+            stats.mean_step_latency_ms,
+            (1_000_000.0 + 2_048.0 * 40.0) / 2_049.0
+        );
         assert_eq!(stats.p95_step_latency_ms, 40.0);
         assert_eq!(stats.confirm_lag_p50_ms, Some(75.0));
         assert_eq!(stats.confirm_lag_p95_ms, Some(75.0));
@@ -6414,7 +7102,11 @@ mod tests {
         let mut emitted = Vec::new();
         let mut sink = None;
         for count in 0..100 {
-            let reason = if count % 2 == 0 { "confirm_lag" } else { "forced_trim" };
+            let reason = if count % 2 == 0 {
+                "confirm_lag"
+            } else {
+                "forced_trim"
+            };
             record_and_emit_listen_value(
                 robot::listen_warning_value(
                     "warning-session",
@@ -7594,18 +8286,14 @@ mod tests {
 
     #[test]
     fn explicit_missing_quality_model_warns_once_and_keeps_fast_transcript() {
-        let missing = std::env::temp_dir().join(format!(
-            "fw-missing-confirm-{}.bin",
-            uuid::Uuid::new_v4()
-        ));
+        let missing =
+            std::env::temp_dir().join(format!("fw-missing-confirm-{}.bin", uuid::Uuid::new_v4()));
         let spec = missing.to_string_lossy().into_owned();
         assert!(!missing.exists());
         for backpressure in [ConfirmBackpressure::DropOldest, ConfirmBackpressure::Block] {
-            let selected = resolve_confirm_lane(
-                &QualityModelSetting::Explicit(spec.clone()),
-                "tiny.en",
-            )
-            .expect("an explicit missing model must reach the lazy-load warning path");
+            let selected =
+                resolve_confirm_lane(&QualityModelSetting::Explicit(spec.clone()), "tiny.en")
+                    .expect("an explicit missing model must reach the lazy-load warning path");
             assert_eq!(selected, spec);
             let decoder: QualityDecoder = Box::new(move |_job, _previous, is_abort| {
                 match resolve_listen_model_source(&selected, is_abort) {
@@ -7636,7 +8324,10 @@ mod tests {
             assert!(!lane.submit(fake_job(2, "later fast words"), &|| false));
             let (extra, abandoned) = lane.drain(0.05, &|| false);
             assert_eq!(abandoned, 0, "a disabled lane must not leave phantom jobs");
-            assert!(extra.is_empty(), "disabled lane must not emit later verdicts");
+            assert!(
+                extra.is_empty(),
+                "disabled lane must not emit later verdicts"
+            );
         }
     }
 

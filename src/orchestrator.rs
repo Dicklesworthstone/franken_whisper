@@ -4647,11 +4647,7 @@ fn postprocess_vad_regions(
             .unwrap_or(0),
     );
     if config.speech_pad_ms > 0 {
-        apply_padding(
-            regions,
-            u64::from(config.speech_pad_ms),
-            audio_duration_ms,
-        );
+        apply_padding(regions, u64::from(config.speech_pad_ms), audio_duration_ms);
         merge_regions_by_gap(regions, 0);
     }
 
@@ -19128,7 +19124,10 @@ mod tests {
             assert!(report.frames_voiced > 0);
             assert!(report.voice_ratio > 0.0 && report.voice_ratio < 0.05);
             assert_eq!(report.regions, vec![(4.0, 4.2)]);
-            assert!(!report.silence_only, "retained speech must reach the backend");
+            assert!(
+                !report.silence_only,
+                "retained speech must reach the backend"
+            );
 
             let mut inter = super::PipelineIntermediate::new();
             super::apply_vad_state(&mut inter, &report, analysis);
