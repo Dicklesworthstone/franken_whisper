@@ -15,6 +15,9 @@ const FRAME_MS: u32 = 20;
 const MIN_THRESHOLD: f32 = 0.003;
 const GAP_BRIDGE_MAX_FRAMES: usize = 2;
 const MIN_REGION_FRAMES: usize = 2;
+/// PCM scratch stays fixed even for a high sample rate or a long recording.
+/// Only one RMS value per analysis frame is retained after each read.
+const PCM_ANALYSIS_READ_BYTES: usize = 8 * 1024;
 /// Hard bound on private valley candidates retained for one alignment stage.
 ///
 /// The inclusive local-minimum predicate admits every interior frame of a
@@ -99,9 +102,10 @@ impl NativeAudioAnalysis {
 }
 
 #[derive(Debug, Clone)]
-struct WavPcm16Mono {
+struct WavFrameRms {
     sample_rate_hz: u32,
-    samples: Vec<i16>,
+    sample_count: usize,
+    frame_rms: Vec<f32>,
 }
 
 #[cfg(test)]
@@ -136,7 +140,7 @@ pub(crate) fn analyze_wav_with_checkpoint(
 ) -> FwResult<NativeAudioAnalysis> {
     let wav = parse_pcm16_mono_wav_with_checkpoint(path, checkpoint)?;
 
-    if wav.samples.is_empty() {
+    if wav.sample_count == 0 {
         return Ok(NativeAudioAnalysis {
             duration_ms: duration_override_ms.unwrap_or(0),
             sample_rate_hz: wav.sample_rate_hz,
@@ -149,12 +153,7 @@ pub(crate) fn analyze_wav_with_checkpoint(
         });
     }
 
-    let frame_samples = (((wav.sample_rate_hz as u64) * (FRAME_MS as u64)) / 1_000)
-        .max(1)
-        .try_into()
-        .unwrap_or(1usize);
-
-    let frame_rms = compute_frame_rms_with_checkpoint(&wav.samples, frame_samples, checkpoint)?;
+    let frame_rms = wav.frame_rms;
     let frame_count = frame_rms.len();
     let (avg_rms, max_rms) = summarize_frame_rms_with_checkpoint(&frame_rms, |_| checkpoint())?;
 
@@ -174,8 +173,7 @@ pub(crate) fn analyze_wav_with_checkpoint(
         active.push(*rms >= activity_threshold);
     }
 
-    let computed_duration_ms = (((wav.samples.len() as f64) / (wav.sample_rate_hz as f64))
-        * 1_000.0)
+    let computed_duration_ms = (((wav.sample_count as f64) / (wav.sample_rate_hz as f64)) * 1_000.0)
         .round()
         .max(0.0) as u64;
     bridge_short_gaps_with_checkpoint(&mut active, GAP_BRIDGE_MAX_FRAMES, checkpoint)?;
@@ -215,12 +213,7 @@ pub(crate) fn energy_valleys_from_wav(
 ) -> FwResult<EnergyValleyProfile> {
     token.checkpoint()?;
     let wav = parse_pcm16_mono_wav_with_checkpoint(path, &mut || token.checkpoint())?;
-    let frame_samples = (((wav.sample_rate_hz as u64) * (FRAME_MS as u64)) / 1_000)
-        .max(1)
-        .try_into()
-        .unwrap_or(1usize);
-    let frame_rms =
-        compute_frame_rms_with_checkpoint(&wav.samples, frame_samples, &mut || token.checkpoint())?;
+    let frame_rms = wav.frame_rms;
     if frame_rms.len() < 3 {
         return Ok(EnergyValleyProfile {
             frame_ms: FRAME_MS,
@@ -310,7 +303,7 @@ where
 fn parse_pcm16_mono_wav_with_checkpoint(
     path: &Path,
     checkpoint: &mut impl FnMut() -> FwResult<()>,
-) -> FwResult<WavPcm16Mono> {
+) -> FwResult<WavFrameRms> {
     checkpoint()?;
     let file = crate::audio::open_regular_wav(path)?;
     let file_len = file.metadata().map_err(FwError::Io)?.len();
@@ -320,7 +313,7 @@ fn parse_pcm16_mono_wav_with_checkpoint(
         )));
     }
 
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(PCM_ANALYSIS_READ_BYTES, file);
 
     let mut header = [0u8; 12];
     reader.read_exact(&mut header).map_err(FwError::Io)?;
@@ -466,13 +459,65 @@ fn parse_pcm16_mono_wav_with_checkpoint(
 
     let data_len_usize = usize::try_from(data_len)
         .map_err(|_| FwError::InvalidRequest("wav data length exceeds usize".to_owned()))?;
-    let sample_capacity = data_len_usize / 2;
-    let mut samples = Vec::new();
-    samples
-        .try_reserve_exact(sample_capacity)
-        .map_err(|_| FwError::InvalidRequest("wav sample buffer allocation failed".to_owned()))?;
-    let mut remaining = data_len_usize;
-    let mut buf = [0u8; 8192];
+    let frame_samples = (((sample_rate_hz as u64) * (FRAME_MS as u64)) / 1_000)
+        .max(1)
+        .try_into()
+        .unwrap_or(1usize);
+    let frame_rms = read_pcm16_frame_rms_with_checkpoint(
+        &mut reader,
+        data_len_usize,
+        frame_samples,
+        checkpoint,
+    )?;
+    let final_file_len = reader.get_ref().metadata().map_err(FwError::Io)?.len();
+    if final_file_len != file_len {
+        return Err(FwError::InvalidRequest(
+            "wav size changed during parse".to_owned(),
+        ));
+    }
+
+    Ok(WavFrameRms {
+        sample_rate_hz,
+        sample_count: data_len_usize / 2,
+        frame_rms,
+    })
+}
+
+/// Decode directly into the original scalar RMS accumulation order. Read and
+/// frame boundaries are independent: odd short reads carry one PCM byte, and
+/// a frame can span any number of fixed-size buffers without retaining PCM.
+fn read_pcm16_frame_rms_with_checkpoint(
+    reader: &mut impl Read,
+    data_len: usize,
+    frame_samples: usize,
+    checkpoint: &mut impl FnMut() -> FwResult<()>,
+) -> FwResult<Vec<f32>> {
+    if !data_len.is_multiple_of(2) {
+        return Err(FwError::InvalidRequest(
+            "wav data chunk ends inside a PCM frame".to_owned(),
+        ));
+    }
+    let frame_samples = frame_samples.max(1);
+    let mut frame_rms = Vec::new();
+    frame_rms
+        .try_reserve_exact((data_len / 2).div_ceil(frame_samples))
+        .map_err(|_| {
+            FwError::InvalidRequest("wav frame RMS buffer allocation failed".to_owned())
+        })?;
+    let mut frame_len = 0usize;
+    let mut sum_sq = 0.0_f64;
+    let mut accumulate = |sample: i16| {
+        let normalized = f64::from(sample) / 32768.0;
+        sum_sq += normalized * normalized;
+        frame_len += 1;
+        if frame_len == frame_samples {
+            frame_rms.push((sum_sq / frame_len as f64).sqrt() as f32);
+            frame_len = 0;
+            sum_sq = 0.0;
+        }
+    };
+    let mut remaining = data_len;
+    let mut buf = [0u8; PCM_ANALYSIS_READ_BYTES];
     let mut leftover: Option<u8> = None;
 
     while remaining > 0 {
@@ -488,18 +533,14 @@ fn parse_pcm16_mono_wav_with_checkpoint(
 
         let mut start = 0usize;
         if let Some(prev) = leftover.take() {
-            if read > 0 {
-                samples.push(i16::from_le_bytes([prev, buf[0]]));
-                start = 1;
-            } else {
-                leftover = Some(prev);
-            }
+            accumulate(i16::from_le_bytes([prev, buf[0]]));
+            start = 1;
         }
 
         let chunk = &buf[start..read];
         let (pairs, remainder) = chunk.as_chunks::<2>();
         for pair in pairs {
-            samples.push(i16::from_le_bytes(*pair));
+            accumulate(i16::from_le_bytes(*pair));
         }
         if let Some(remainder) = remainder.first() {
             leftover = Some(*remainder);
@@ -511,20 +552,16 @@ fn parse_pcm16_mono_wav_with_checkpoint(
             "wav data chunk ends inside a PCM frame".to_owned(),
         ));
     }
-    checkpoint()?;
-    let final_file_len = reader.get_ref().metadata().map_err(FwError::Io)?.len();
-    if final_file_len != file_len {
-        return Err(FwError::InvalidRequest(
-            "wav size changed during parse".to_owned(),
-        ));
+    if frame_len > 0 {
+        frame_rms.push((sum_sq / frame_len as f64).sqrt() as f32);
     }
+    checkpoint()?;
 
-    Ok(WavPcm16Mono {
-        sample_rate_hz,
-        samples,
-    })
+    Ok(frame_rms)
 }
 
+/// Retained scalar reference for exact streaming-equivalence tests.
+#[cfg(test)]
 fn compute_frame_rms_with_checkpoint(
     samples: &[i16],
     frame_samples: usize,
@@ -730,6 +767,249 @@ mod tests {
         }
 
         std::fs::write(path, bytes).expect("write wav");
+    }
+
+    struct MeteredReader<R> {
+        inner: R,
+        max_chunk: usize,
+        max_requested: usize,
+        bytes_read: usize,
+        calls: usize,
+        fail_on_call: Option<usize>,
+    }
+
+    impl<R: std::io::Read> std::io::Read for MeteredReader<R> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            self.max_requested = self.max_requested.max(bytes.len());
+            assert!(bytes.len() <= super::PCM_ANALYSIS_READ_BYTES);
+            if self.fail_on_call == Some(self.calls) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected PCM read failure",
+                ));
+            }
+            let limit = bytes.len().min(self.max_chunk);
+            let read = self.inner.read(&mut bytes[..limit])?;
+            self.bytes_read += read;
+            Ok(read)
+        }
+    }
+
+    fn metered_reader<R: std::io::Read>(inner: R, max_chunk: usize) -> MeteredReader<R> {
+        MeteredReader {
+            inner,
+            max_chunk,
+            max_requested: 0,
+            bytes_read: 0,
+            calls: 0,
+            fail_on_call: None,
+        }
+    }
+
+    #[test]
+    fn streamed_frame_rms_is_bit_exact_across_read_and_frame_boundaries() {
+        let mut samples = (i16::MIN..=i16::MAX).collect::<Vec<_>>();
+        samples.extend([0, -1, 1]);
+        let bytes = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect::<Vec<_>>();
+
+        for frame_samples in [1, 3, 319, 320, 441, 4096, 16 * 1024 + 3] {
+            let expected = super::compute_frame_rms(&samples, frame_samples)
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>();
+            for max_chunk in [1, 3, 1023, 8191, 8192] {
+                let mut reader = metered_reader(std::io::Cursor::new(&bytes), max_chunk);
+                let actual = super::read_pcm16_frame_rms_with_checkpoint(
+                    &mut reader,
+                    bytes.len(),
+                    frame_samples,
+                    &mut || Ok(()),
+                )
+                .expect("streamed frame energies");
+                assert_eq!(
+                    actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                    expected,
+                    "frame_samples={frame_samples}, max_chunk={max_chunk}"
+                );
+                assert_eq!(reader.bytes_read, bytes.len());
+                assert!(reader.max_requested <= super::PCM_ANALYSIS_READ_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_frame_rms_bounds_reads_without_recording_sized_pcm_storage() {
+        // Generate a long recording at the Read boundary without allocating
+        // its PCM in the fixture. Every read must fit the fixed scratch buffer,
+        // and only the compact per-frame energies are returned.
+        let data_len = 16 * 1024 * 1024 + 2;
+        let mut reader = metered_reader(std::io::repeat(0), usize::MAX);
+        let rms =
+            super::read_pcm16_frame_rms_with_checkpoint(&mut reader, data_len, 320, &mut || Ok(()))
+                .expect("bounded streaming analysis");
+        assert_eq!(reader.max_requested, super::PCM_ANALYSIS_READ_BYTES);
+        assert_eq!(reader.bytes_read, data_len);
+        assert_eq!(
+            reader.calls,
+            data_len.div_ceil(super::PCM_ANALYSIS_READ_BYTES)
+        );
+        assert_eq!(rms.len(), (data_len / 2).div_ceil(320));
+        assert!(rms.iter().all(|value| value.to_bits() == 0));
+    }
+
+    #[test]
+    fn streamed_frame_rms_checks_cancellation_before_reads_and_after_tail() {
+        let data_len = 2 * super::PCM_ANALYSIS_READ_BYTES + 2;
+        for (cancel_at, expected_bytes) in
+            [(1, 0), (2, super::PCM_ANALYSIS_READ_BYTES), (4, data_len)]
+        {
+            let mut reader = metered_reader(std::io::repeat(1), usize::MAX);
+            let mut checkpoints = 0;
+            let error = super::read_pcm16_frame_rms_with_checkpoint(
+                &mut reader,
+                data_len,
+                // Even one unusually large frame must check between reads.
+                usize::MAX,
+                &mut || {
+                    checkpoints += 1;
+                    if checkpoints == cancel_at {
+                        if cancel_at == 2 {
+                            return Err(FwError::StageTimeout {
+                                stage: "backend".to_owned(),
+                                budget_ms: 19,
+                            });
+                        }
+                        return Err(FwError::Cancelled("stream stopped".to_owned()));
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err("cancellation must not return partial or completed energy evidence");
+            if cancel_at == 2 {
+                assert!(matches!(
+                    error,
+                    FwError::StageTimeout { stage, budget_ms: 19 } if stage == "backend"
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    FwError::Cancelled(message) if message == "stream stopped"
+                ));
+            }
+            assert_eq!(reader.bytes_read, expected_bytes);
+            assert_eq!(checkpoints, cancel_at);
+        }
+    }
+
+    #[test]
+    fn streamed_frame_rms_rejects_truncated_data_and_preserves_io_errors() {
+        let mut truncated = metered_reader(std::io::Cursor::new([0_u8]), 1);
+        let error =
+            super::read_pcm16_frame_rms_with_checkpoint(&mut truncated, 2, 320, &mut || Ok(()))
+                .expect_err("a final unmatched PCM byte cannot become silence");
+        assert!(matches!(
+            error,
+            FwError::InvalidRequest(message) if message == "wav data chunk truncated during read"
+        ));
+
+        let mut failed = metered_reader(std::io::repeat(0), 3);
+        failed.fail_on_call = Some(2);
+        let error =
+            super::read_pcm16_frame_rms_with_checkpoint(&mut failed, 20, 320, &mut || Ok(()))
+                .expect_err("I/O failures must remain I/O failures");
+        assert!(matches!(
+            error,
+            FwError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(failed.bytes_read, 3);
+
+        let mut odd = metered_reader(std::io::repeat(0), 1);
+        let error = super::read_pcm16_frame_rms_with_checkpoint(&mut odd, 1, 320, &mut || Ok(()))
+            .expect_err("an odd data length is not PCM16");
+        assert!(matches!(
+            error,
+            FwError::InvalidRequest(message) if message == "wav data chunk ends inside a PCM frame"
+        ));
+        assert_eq!(odd.bytes_read, 0);
+    }
+
+    #[test]
+    fn streamed_wav_analysis_preserves_regions_valleys_and_duration_at_all_rates() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("streamed-analysis.wav");
+        let token = crate::orchestrator::CancellationToken::no_deadline();
+        // Low rates exercise the one-sample frame floor, 44.1 kHz exercises
+        // frames crossing input buffers, and the final rate puts one frame
+        // across multiple reads. Include one- and two-frame bridged gaps and
+        // a longer gap that must remain separate.
+        for sample_rate in [
+            1_u32, 49, 50, 100, 8_000, 16_000, 22_050, 44_100, 192_000, 1_000_000,
+        ] {
+            let frame_samples = ((u64::from(sample_rate) * 20) / 1_000).max(1) as usize;
+            let mut samples = Vec::new();
+            for amplitude in [0, 0, 8192, -8192, 0, 8192, 0, 0, -16384, 0, 0, 0, 16384, 0] {
+                samples.extend(std::iter::repeat_n(amplitude, frame_samples));
+            }
+            samples.push(-1);
+            write_pcm16_mono_wav(&path, sample_rate, &samples);
+
+            // The previous in-memory scalar reducer is the independent
+            // numerical reference; the VAD/valley algorithms are unchanged.
+            let rms = super::compute_frame_rms(&samples, frame_samples);
+            let mean = rms.iter().copied().sum::<f32>() / rms.len() as f32;
+            let max = rms.iter().copied().fold(0.0_f32, f32::max);
+            let threshold =
+                ((mean * 1.5).max(super::MIN_THRESHOLD)).min((max * 0.8).max(super::MIN_THRESHOLD));
+            let duration_ms =
+                (samples.len() as f64 / f64::from(sample_rate) * 1_000.0).round() as u64;
+            let mut active = rms
+                .iter()
+                .map(|&value| value >= threshold)
+                .collect::<Vec<_>>();
+            super::bridge_short_gaps(&mut active, super::GAP_BRIDGE_MAX_FRAMES);
+            let regions = super::active_regions_from_frames(
+                &rms,
+                &active,
+                super::FRAME_MS,
+                super::MIN_REGION_FRAMES,
+                duration_ms,
+            );
+            for duration_override in [None, Some(0), Some(9)] {
+                let expected = super::NativeAudioAnalysis {
+                    duration_ms: duration_override
+                        .filter(|&value| value > 0)
+                        .unwrap_or(duration_ms),
+                    sample_rate_hz: sample_rate,
+                    frame_ms: super::FRAME_MS,
+                    frame_count: rms.len(),
+                    avg_rms: mean,
+                    max_rms: max,
+                    activity_threshold: threshold,
+                    active_regions: regions.clone(),
+                };
+                let actual =
+                    super::analyze_wav_with_checkpoint(&path, duration_override, &mut || Ok(()))
+                        .expect("streamed WAV analysis");
+                assert_eq!(
+                    actual.as_json(),
+                    expected.as_json(),
+                    "sample_rate={sample_rate}"
+                );
+                assert_eq!(actual.avg_rms.to_bits(), mean.to_bits());
+                assert_eq!(actual.max_rms.to_bits(), max.to_bits());
+                assert!(!actual.is_digital_silence());
+            }
+            let valleys = energy_valleys_from_wav(&path, &token).expect("streamed valleys");
+            assert_eq!(valleys.activity_threshold.to_bits(), threshold.to_bits());
+            assert_eq!(
+                valleys.valleys,
+                collect_energy_valleys(&rms, threshold, &token).expect("scalar valleys")
+            );
+        }
     }
 
     #[test]
