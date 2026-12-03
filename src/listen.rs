@@ -3547,13 +3547,15 @@ impl ListenPersistSink {
     /// end time + final stats/warnings + finalized replay envelope with the
     /// PCM hash.
     pub(crate) fn close(
-        mut self,
+        &mut self,
         warnings_json: &str,
         finished_at_rfc3339: &str,
         language: Option<&str>,
     ) -> FwResult<String> {
         use sha2::Digest as _;
-        let pcm_sha256 = format!("{:x}", std::mem::take(&mut self.pcm_hasher).finalize());
+        // A failed terminal transaction must leave the exact retryable prefix
+        // intact. Failure recovery still owns this sink and may flush it.
+        let pcm_sha256 = format!("{:x}", self.pcm_hasher.clone().finalize());
         let replay_json = serde_json::json!({
             "kind": "live-session",
             "pcm_sha256": pcm_sha256,
@@ -3575,19 +3577,21 @@ impl ListenPersistSink {
             "artifact_paths": [],
         })
         .to_string();
-        let segments = std::mem::take(&mut self.pending_segments);
-        let events = std::mem::take(&mut self.pending_events);
         self.store
             .listen_close_run(&crate::storage::ListenCloseRow {
                 run_id: &self.run_id,
-                segments: &segments,
-                events: &events,
+                segments: &self.pending_segments,
+                events: &self.pending_events,
                 result_json: &result_json,
                 warnings_json,
                 replay_json: &replay_json,
                 pending_transcript: &self.pending_transcript,
                 finished_at_rfc3339,
             })?;
+        self.pending_segments.clear();
+        self.pending_events.clear();
+        self.pending_transcript = String::new();
+        self.pending_bytes = 0;
         Ok(pcm_sha256)
     }
 }
@@ -3726,8 +3730,10 @@ fn record_and_emit_listen_value_with_transcript(
     {
         record_warning_summary(persist_warnings, reason);
     }
-    emit(value)?;
+    // Admission owns this sequence even if the output pipe fails. Recovery
+    // must append after the admitted event, never overwrite it with an error.
     *seq = next_seq;
+    emit(value)?;
     if !deferred_flush {
         flush_listen_events_if_due(&run_id, &timestamp, seq, emit, sink, persist_warnings)?;
     }
@@ -3745,7 +3751,7 @@ fn record_and_emit_listen_value_with_transcript(
 fn stop_close_and_emit_final_listen_value(
     capture: &mut dyn crate::capture::CaptureSource,
     value: serde_json::Value,
-    seq: u64,
+    seq: &mut u64,
     emit: &mut dyn FnMut(serde_json::Value) -> FwResult<()>,
     sink: &mut Option<ListenPersistSink>,
     persist_warnings: &[String],
@@ -3753,12 +3759,29 @@ fn stop_close_and_emit_final_listen_value(
     language: Option<&str>,
 ) -> FwResult<()> {
     capture.stop()?;
-    let (event_name, timestamp) = listen_event_identity(&value, seq)?;
-    if let Some(sink) = sink.as_mut() {
-        sink.record_event(seq, timestamp, event_name, &value)?;
+    let (event_name, timestamp) = listen_event_identity(&value, *seq)?;
+    if event_name != "listen.session_stats"
+        || value.get("final") != Some(&serde_json::Value::Bool(true))
+    {
+        return Err(FwError::ContractViolation(
+            "listen success boundary requires final session stats".to_owned(),
+        ));
     }
-    let persist_close_error = match sink.take() {
-        Some(sink) => {
+    let next_seq = seq.checked_add(1).ok_or_else(|| {
+        FwError::ContractViolation("listen terminal event sequence overflowed u64".to_owned())
+    })?;
+    if let Some(sink) = sink.as_mut() {
+        sink.record_event(*seq, timestamp, event_name, &value)?;
+    }
+    if let Some(sink) = sink.as_mut() {
+        let provisional = sink.pending_events.last().ok_or_else(|| {
+            FwError::ContractViolation("listen terminal event was not admitted".to_owned())
+        })?;
+        let provisional_bytes = provisional.payload_json.len()
+            + provisional.ts_rfc3339.len()
+            + provisional.code.len()
+            + std::mem::size_of::<crate::storage::ListenEventRow>();
+        let close_result = {
             let finished_at_rfc3339 = finished_at_rfc3339();
             sink.close(
                 &serde_json::Value::Array(
@@ -3771,17 +3794,93 @@ fn stop_close_and_emit_final_listen_value(
                 &finished_at_rfc3339,
                 language,
             )
-            .err()
+        };
+        if let Err(error) = close_result {
+            // This success marker has not been emitted or committed. Keep
+            // every earlier data event for the ordinary failure boundary.
+            sink.pending_events.pop();
+            sink.pending_bytes -= provisional_bytes;
+            return Err(FwError::Storage(format!(
+                "listen persistence failed on final close: {error}"
+            )));
         }
-        None => None,
-    };
-    emit(value)?;
-    if let Some(error) = persist_close_error {
-        return Err(FwError::Storage(format!(
-            "listen persistence failed on final close: {error}"
-        )));
     }
+    *seq = next_seq;
+    emit(value)?;
+    // Keep the handle until delivery succeeds: a broken output pipe after a
+    // durable close still needs a failed-session marker in local history.
+    sink.take();
     Ok(())
+}
+
+/// Preserve admitted live data on every ordinary error exit. The CLI owns
+/// terminal error delivery; this boundary writes its durable counterpart
+/// without trying to use a possibly broken output stream for the data itself.
+#[allow(clippy::too_many_arguments)]
+fn finish_listen_session_outcome(
+    outcome: FwResult<bool>,
+    capture: &mut dyn crate::capture::CaptureSource,
+    run_id: &str,
+    seq: &mut u64,
+    emit: &mut dyn FnMut(serde_json::Value) -> FwResult<()>,
+    sink: &mut Option<ListenPersistSink>,
+    now_rfc3339: &str,
+) -> FwResult<bool> {
+    let Err(original) = outcome else {
+        return outcome;
+    };
+    let cleanup_error = capture.stop().err();
+    if let Some(error) = &cleanup_error {
+        tracing::error!(%error, %original, "capture cleanup after failed live session");
+    }
+    let recovery = (|| -> FwResult<()> {
+        let Some(sink) = sink.as_mut() else {
+            return Ok(());
+        };
+        // Save the exact admitted prefix before allocating or admitting a
+        // failure marker. A marker failure must not strand recoverable words.
+        sink.flush_utterance(now_rfc3339)?;
+        let next_seq = seq.checked_add(1).ok_or_else(|| {
+            FwError::ContractViolation("listen failure event sequence overflowed u64".to_owned())
+        })?;
+        let failure = serde_json::json!({
+            "event": "run_error",
+            "schema_version": robot::ROBOT_SCHEMA_VERSION,
+            "run_id": run_id,
+            "seq": *seq,
+            "ts": now_rfc3339,
+            "code": original.error_code(),
+            "message": original.to_string(),
+            "capture_cleanup_error": cleanup_error.as_ref().map(ToString::to_string),
+        });
+        sink.record_event(*seq, now_rfc3339, "run_error", &failure)?;
+        *seq = next_seq;
+        sink.flush_utterance(now_rfc3339)
+    })();
+    if let Err(error) = recovery {
+        // Keep the initiating typed error (including cancellation and I/O)
+        // while making a failed recovery visible to both logs and any live
+        // consumer whose output stream still works.
+        tracing::error!(%error, %original, "failed to persist live session recovery");
+        let warning = robot::listen_warning_value(
+            run_id,
+            *seq,
+            now_rfc3339,
+            "persist_recovery_failed",
+            serde_json::json!({
+                "detail": error.to_string(),
+                "original_code": original.error_code(),
+                "detail_contract": "the last durable prefix is retained; pending live data could not be saved",
+            }),
+        );
+        if let Some(next_seq) = seq.checked_add(1) {
+            *seq = next_seq;
+            if let Err(output_error) = emit(warning) {
+                tracing::warn!(%output_error, "could not deliver live recovery warning");
+            }
+        }
+    }
+    Err(original)
 }
 
 /// Run one live session, emitting NDJSON event values through `emit`.
@@ -4029,25 +4128,29 @@ pub fn run_listen_session(
     // this summary for the lifetime of a microphone session.
     let mut persist_warnings: Vec<String> = Vec::new();
 
-    // Every constructor expression is bound once before the same owned value
-    // is inspected, persisted, and moved to the emitter.
-    macro_rules! emit_seq {
-        ($value:expr) => {{
-            let value = $value;
-            record_and_emit_listen_value(
-                value,
-                &mut seq,
-                emit,
-                &mut persist_sink,
-                &mut persist_warnings,
-            )?;
-        }};
-    }
+    // Every post-open error, including session_start/output, decode, lane,
+    // and terminal-close errors, returns through the same recovery boundary.
+    // No fallible work is deferred to Drop.
+    let outcome = (|| -> FwResult<bool> {
+        // Every constructor expression is bound once before the same owned value
+        // is inspected, persisted, and moved to the emitter.
+        macro_rules! emit_seq {
+            ($value:expr) => {{
+                let value = $value;
+                record_and_emit_listen_value(
+                    value,
+                    &mut seq,
+                    emit,
+                    &mut persist_sink,
+                    &mut persist_warnings,
+                )?;
+            }};
+        }
 
-    // Speaker coverage can advance during silence or long open utterances.
-    // Flush its exact event with any preceding deltas now, so durability does
-    // not depend on another VAD boundary eventually arriving.
-    macro_rules! emit_speaker_event {
+        // Speaker coverage can advance during silence or long open utterances.
+        // Flush its exact event with any preceding deltas now, so durability does
+        // not depend on another VAD boundary eventually arriving.
+        macro_rules! emit_speaker_event {
         ($event:expr) => {{
             emit_seq!(listen_diarization_event_value(&run_id, seq, &now_ts(), $event));
             let flush_result = persist_sink.as_mut().map(|sink| sink.flush_utterance(&now_ts()));
@@ -4065,119 +4168,119 @@ pub fn run_listen_session(
         }};
     }
 
-    let info = ListenSessionInfo {
-        source: source_label.to_owned(),
-        capture_backend: capture_backend.to_owned(),
-        device: device_label,
-        sample_rate_hz: capture.sample_rate(),
-        fast_model: fast_model_label.clone(),
-        quality_model: confirm_label.clone(),
-        diarization: diarization_lane.as_ref().map(|lane| lane.info()),
-        policy: policy.name().to_owned(),
-        step_ms: config.step_ms,
-        partials: config.emit_partials,
-        vad: serde_json::json!({
-            "enabled": config.vad_enabled,
-            "min_speech_ms": config.vad.min_speech_ms,
-            "endpoint_ms": config.vad.endpoint_ms,
-            "gate_db": config.vad.gate_db,
-        }),
-    };
-    emit_seq!(robot::listen_session_start_value(
-        &run_id,
-        seq,
-        &now_ts(),
-        &info
-    ));
-    if let Some(message) = &fallback_warning {
-        emit_seq!(robot::listen_warning_value(
-            &run_id,
-            seq,
-            &now_ts(),
-            "fast_model_fallback",
-            serde_json::json!({"detail": message, "confirm_lane_disabled": confirm_disabled_by_fallback}),
-        ));
-    }
-    if let Some(message) = capture_warning {
-        emit_seq!(robot::listen_warning_value(
-            &run_id,
-            seq,
-            &now_ts(),
-            "fallback_capture_backend",
-            serde_json::json!({"detail": message}),
-        ));
-    }
-    if let Some(detail) = persist_open_error {
-        emit_seq!(robot::listen_warning_value(
-            &run_id,
-            seq,
-            &now_ts(),
-            "persist_degraded",
-            serde_json::json!({
-                "detail": format!("persistence disabled for this session: {detail}"),
+        let info = ListenSessionInfo {
+            source: source_label.to_owned(),
+            capture_backend: capture_backend.to_owned(),
+            device: device_label,
+            sample_rate_hz: capture.sample_rate(),
+            fast_model: fast_model_label.clone(),
+            quality_model: confirm_label.clone(),
+            diarization: diarization_lane.as_ref().map(|lane| lane.info()),
+            policy: policy.name().to_owned(),
+            step_ms: config.step_ms,
+            partials: config.emit_partials,
+            vad: serde_json::json!({
+                "enabled": config.vad_enabled,
+                "min_speech_ms": config.vad.min_speech_ms,
+                "endpoint_ms": config.vad.endpoint_ms,
+                "gate_db": config.vad.gate_db,
             }),
+        };
+        emit_seq!(robot::listen_session_start_value(
+            &run_id,
+            seq,
+            &now_ts(),
+            &info
         ));
-    }
+        if let Some(message) = &fallback_warning {
+            emit_seq!(robot::listen_warning_value(
+                &run_id,
+                seq,
+                &now_ts(),
+                "fast_model_fallback",
+                serde_json::json!({"detail": message, "confirm_lane_disabled": confirm_disabled_by_fallback}),
+            ));
+        }
+        if let Some(message) = capture_warning {
+            emit_seq!(robot::listen_warning_value(
+                &run_id,
+                seq,
+                &now_ts(),
+                "fallback_capture_backend",
+                serde_json::json!({"detail": message}),
+            ));
+        }
+        if let Some(detail) = persist_open_error {
+            emit_seq!(robot::listen_warning_value(
+                &run_id,
+                seq,
+                &now_ts(),
+                "persist_degraded",
+                serde_json::json!({
+                    "detail": format!("persistence disabled for this session: {detail}"),
+                }),
+            ));
+        }
 
-    let mut buffer = SessionBuffer::new(config.buffer.clone());
-    let mut vad = StreamingVad::new(config.vad.clone());
-    let mut watchdog = crate::capture::SilentInputWatchdog::new(
-        3.0,
-        crate::native_engine::mel::SAMPLE_RATE as u32,
-    );
-    let mut pinned_language = config.language.clone();
+        let mut buffer = SessionBuffer::new(config.buffer.clone());
+        let mut vad = StreamingVad::new(config.vad.clone());
+        let mut watchdog = crate::capture::SilentInputWatchdog::new(
+            3.0,
+            crate::native_engine::mel::SAMPLE_RATE as u32,
+        );
+        let mut pinned_language = config.language.clone();
 
-    // Session state.
-    let mut utterance_id: u32 = 0;
-    let mut in_speech = false;
-    let mut utterance_t0: f64 = 0.0;
-    let mut committed_text = String::new();
-    let mut utterance_committed_through: f64 = 0.0;
-    let mut delta_count: u64 = 0;
-    let mut partial_generation: u64 = 0;
-    let mut gap_warnings = DecodeGapWarnings::default();
-    let mut stats = ListenSessionStats::default();
-    let mut pending_confirm_since: std::collections::HashMap<u32, std::time::Instant> =
-        std::collections::HashMap::new();
-    let mut confirm_lag_ms = ListenLatencySummary::default();
-    let mut step_latencies_ms = ListenLatencySummary::default();
-    let mut last_stats_emit = std::time::Instant::now();
-    let mut step_schedule = LiveStepSchedule::default();
-    let mut raw = vec![0f32; 48_000];
-    let mut resampled: Vec<f32> = Vec::new();
-    let mut source_ended = false;
-    let mut source_error = None;
-    let mut received_capture_frames = false;
-    let mut cancelled = false;
-    // `--max-seconds` bounds the listening itself: it starts when capture
-    // reading begins, not at process start, so a slow model load (e.g. the
-    // turbo fast-lane fallback) cannot consume the whole budget and end the
-    // session before a single frame is read.
-    let capture_started = std::time::Instant::now();
-    let step_time = |buffer: &SessionBuffer| {
-        config
-            .source
-            .step_elapsed(capture_started.elapsed(), buffer.session_duration_sec())
-    };
+        // Session state.
+        let mut utterance_id: u32 = 0;
+        let mut in_speech = false;
+        let mut utterance_t0: f64 = 0.0;
+        let mut committed_text = String::new();
+        let mut utterance_committed_through: f64 = 0.0;
+        let mut delta_count: u64 = 0;
+        let mut partial_generation: u64 = 0;
+        let mut gap_warnings = DecodeGapWarnings::default();
+        let mut stats = ListenSessionStats::default();
+        let mut pending_confirm_since: std::collections::HashMap<u32, std::time::Instant> =
+            std::collections::HashMap::new();
+        let mut confirm_lag_ms = ListenLatencySummary::default();
+        let mut step_latencies_ms = ListenLatencySummary::default();
+        let mut last_stats_emit = std::time::Instant::now();
+        let mut step_schedule = LiveStepSchedule::default();
+        let mut raw = vec![0f32; 48_000];
+        let mut resampled: Vec<f32> = Vec::new();
+        let mut source_ended = false;
+        let mut source_error = None;
+        let mut received_capture_frames = false;
+        let mut cancelled = false;
+        // `--max-seconds` bounds the listening itself: it starts when capture
+        // reading begins, not at process start, so a slow model load (e.g. the
+        // turbo fast-lane fallback) cannot consume the whole budget and end the
+        // session before a single frame is read.
+        let capture_started = std::time::Instant::now();
+        let step_time = |buffer: &SessionBuffer| {
+            config
+                .source
+                .step_elapsed(capture_started.elapsed(), buffer.session_duration_sec())
+        };
 
-    // Utterance-granular durability point (bd-rt-persist-a66y): called at
-    // every utterance close. Flush failure emits `persist_degraded` and the
-    // session continues — live output is the product.
-    macro_rules! emit_utterance_end {
-        ($value:expr) => {{
-            let value = $value;
-            record_and_emit_listen_value_with_transcript(
-                value,
-                Some(&committed_text),
-                &mut seq,
-                emit,
-                &mut persist_sink,
-                &mut persist_warnings,
-            )?;
-        }};
-    }
+        // Utterance-granular durability point (bd-rt-persist-a66y): called at
+        // every utterance close. Flush failure emits `persist_degraded` and the
+        // session continues — live output is the product.
+        macro_rules! emit_utterance_end {
+            ($value:expr) => {{
+                let value = $value;
+                record_and_emit_listen_value_with_transcript(
+                    value,
+                    Some(&committed_text),
+                    &mut seq,
+                    emit,
+                    &mut persist_sink,
+                    &mut persist_warnings,
+                )?;
+            }};
+        }
 
-    macro_rules! persist_flush {
+        macro_rules! persist_flush {
         () => {{
             let flush_result =
                 persist_sink.as_mut().map(|sink| sink.flush_utterance(&now_ts()));
@@ -4193,90 +4296,90 @@ pub fn run_listen_session(
         }};
     }
 
-    macro_rules! submit_confirm {
-        ($through_sec:expr) => {{
-            if source_error.is_none()
-                && let Some(lane) = confirm_lane.as_ref()
-            {
-                match ConfirmJob::from_buffer(
-                    &buffer,
-                    utterance_id,
-                    utterance_t0,
-                    $through_sec,
-                    &committed_text,
-                    &pinned_language,
-                ) {
-                    Ok(job) => {
-                        let submitted_at = std::time::Instant::now();
-                        if lane.submit(job, &|| is_cancelled()) {
-                            pending_confirm_since.insert(utterance_id, submitted_at);
+        macro_rules! submit_confirm {
+            ($through_sec:expr) => {{
+                if source_error.is_none()
+                    && let Some(lane) = confirm_lane.as_ref()
+                {
+                    match ConfirmJob::from_buffer(
+                        &buffer,
+                        utterance_id,
+                        utterance_t0,
+                        $through_sec,
+                        &committed_text,
+                        &pinned_language,
+                    ) {
+                        Ok(job) => {
+                            let submitted_at = std::time::Instant::now();
+                            if lane.submit(job, &|| is_cancelled()) {
+                                pending_confirm_since.insert(utterance_id, submitted_at);
+                            }
+                            cancelled |= is_cancelled();
                         }
-                        cancelled |= is_cancelled();
+                        Err(event) => handle_confirm_event(
+                            event,
+                            &run_id,
+                            &mut seq,
+                            &now_ts,
+                            emit,
+                            &mut stats,
+                            &mut confirm_lag_ms,
+                            &mut pending_confirm_since,
+                            &mut persist_sink,
+                            &mut persist_warnings,
+                        )?,
                     }
-                    Err(event) => handle_confirm_event(
-                        event,
-                        &run_id,
-                        &mut seq,
-                        &now_ts,
-                        emit,
-                        &mut stats,
-                        &mut confirm_lag_ms,
-                        &mut pending_confirm_since,
-                        &mut persist_sink,
-                        &mut persist_warnings,
-                    )?,
                 }
-            }
-        }};
-    }
+            }};
+        }
 
-    macro_rules! report_decode_gaps {
-        ($decoded:expr, $finalizing:expr) => {{
-            if let Some(detail) = gap_warnings.observe(utterance_id, $decoded, $finalizing) {
-                emit_seq!(robot::listen_warning_value(
-                    &run_id,
-                    seq,
-                    &now_ts(),
-                    "fast_decode_incomplete",
-                    detail,
-                ));
-            }
-        }};
-    }
+        macro_rules! report_decode_gaps {
+            ($decoded:expr, $finalizing:expr) => {{
+                if let Some(detail) = gap_warnings.observe(utterance_id, $decoded, $finalizing) {
+                    emit_seq!(robot::listen_warning_value(
+                        &run_id,
+                        seq,
+                        &now_ts(),
+                        "fast_decode_incomplete",
+                        detail,
+                    ));
+                }
+            }};
+        }
 
-    // One decode over the CURRENT UTTERANCE's audio (sliced from the
-    // rolling buffer at the utterance start so previous-utterance
-    // keep-back audio is never re-transcribed; linguistic continuity
-    // comes from the prompt carry instead).
-    let mut fast_params = DecodeParams {
-        timestamps: true,
-        // Auto tracks Full's text on JFK slices with a smaller encoder
-        // context (see audio_ctx_auto_probe and bd-rt-audio-ctx-auto-empty-4c2i).
-        audio_ctx: AudioCtxPolicy::Auto,
-        // Suppress bracketed noise markers on trailing silence in live captions.
-        suppress_nst: true,
-        bypass_transcript_cache: true,
-        custom_vocab: config.custom_vocab.clone(),
-        n_threads: fast_lane_threads,
-        ..DecodeParams::default()
-    };
-    let mut decode_utterance = |buffer: &SessionBuffer,
-                                from_sec: f64,
-                                through_sec: f64,
-                                pinned_language: &Option<String>,
-                                phase: ListenDecodePhase,
-                                check: &(dyn Fn() -> FwResult<()> + Sync)|
-     -> FwResult<DecodedListenWindow> {
-        fast_params.language.clone_from(pinned_language);
-        fast_params.initial_prompt = buffer.prompt();
-        phase.configure_alignment(&mut fast_params, record_token_attn, word_timestamps);
-        decode_listen_window(buffer, from_sec, through_sec, |samples| {
-            model.transcribe(samples, &fast_params, check)
-        })
-    };
-    // All three close paths share the same deadline, loss report, and
-    // language/finalization policy. The caller always emits utterance_end.
-    macro_rules! finalize_tail {
+        // One decode over the CURRENT UTTERANCE's audio (sliced from the
+        // rolling buffer at the utterance start so previous-utterance
+        // keep-back audio is never re-transcribed; linguistic continuity
+        // comes from the prompt carry instead).
+        let mut fast_params = DecodeParams {
+            timestamps: true,
+            // Auto tracks Full's text on JFK slices with a smaller encoder
+            // context (see audio_ctx_auto_probe and bd-rt-audio-ctx-auto-empty-4c2i).
+            audio_ctx: AudioCtxPolicy::Auto,
+            // Suppress bracketed noise markers on trailing silence in live captions.
+            suppress_nst: true,
+            bypass_transcript_cache: true,
+            custom_vocab: config.custom_vocab.clone(),
+            n_threads: fast_lane_threads,
+            ..DecodeParams::default()
+        };
+        let mut decode_utterance = |buffer: &SessionBuffer,
+                                    from_sec: f64,
+                                    through_sec: f64,
+                                    pinned_language: &Option<String>,
+                                    phase: ListenDecodePhase,
+                                    check: &(dyn Fn() -> FwResult<()> + Sync)|
+         -> FwResult<DecodedListenWindow> {
+            fast_params.language.clone_from(pinned_language);
+            fast_params.initial_prompt = buffer.prompt();
+            phase.configure_alignment(&mut fast_params, record_token_attn, word_timestamps);
+            decode_listen_window(buffer, from_sec, through_sec, |samples| {
+                model.transcribe(samples, &fast_params, check)
+            })
+        };
+        // All three close paths share the same deadline, loss report, and
+        // language/finalization policy. The caller always emits utterance_end.
+        macro_rules! finalize_tail {
         ($through:expr, $phase:expr, $session:lifetime) => {{
             let from = utterance_t0 + utterance_committed_through;
             let phase = $phase;
@@ -4333,71 +4436,287 @@ pub fn run_listen_session(
             }
         }};
     }
-    'session: loop {
-        // This clock runs even with no speech, no speaker lane, and disabled
-        // stats heartbeats. Silence cannot retain event JSON indefinitely.
-        flush_listen_events_if_due(
-            &run_id,
-            &now_ts(),
-            &mut seq,
-            emit,
-            &mut persist_sink,
-            &mut persist_warnings,
-        )?;
-        while let Some(event) = diarization_lane.as_ref().and_then(|lane| lane.try_recv()) {
-            emit_speaker_event!(event);
-        }
-        // -- collect finished confirm-lane verdicts (non-blocking) --------
-        // bd-rt-adaptive-contract-yw68: the holdback controller scores the
-        // verdict batch (corrections drive holdback growth — committed-text
-        // stability is sacred) and re-applies the frame width to the
-        // emission policy when it changes.
-        let confirm_before = stats.confirmations_emitted;
-        let correct_before = stats.corrections_emitted;
-        while let Some(event) = confirm_lane.as_ref().and_then(|lane| lane.try_recv()) {
-            handle_confirm_event(
-                event,
+        'session: loop {
+            // This clock runs even with no speech, no speaker lane, and disabled
+            // stats heartbeats. Silence cannot retain event JSON indefinitely.
+            flush_listen_events_if_due(
                 &run_id,
+                &now_ts(),
                 &mut seq,
-                &now_ts,
                 emit,
-                &mut stats,
-                &mut confirm_lag_ms,
-                &mut pending_confirm_since,
                 &mut persist_sink,
                 &mut persist_warnings,
             )?;
-        }
-        if let Some(controller) = hold_ctrl.as_mut() {
-            let predicted = controller.begin_batch();
-            let entry = controller.resolve_verdicts(
-                predicted,
-                stats.confirmations_emitted - confirm_before,
-                stats.corrections_emitted - correct_before,
-            );
-            if let Some(entry) = entry {
-                policy.set_holdback_frames(u32::try_from(entry.to).unwrap_or(10));
-                emit_seq!(robot::listen_controller_value(
-                    &run_id,
-                    seq,
-                    &now_ts(),
-                    &entry,
-                ));
+            while let Some(event) = diarization_lane.as_ref().and_then(|lane| lane.try_recv()) {
+                emit_speaker_event!(event);
             }
-        }
+            // -- collect finished confirm-lane verdicts (non-blocking) --------
+            // bd-rt-adaptive-contract-yw68: the holdback controller scores the
+            // verdict batch (corrections drive holdback growth — committed-text
+            // stability is sacred) and re-applies the frame width to the
+            // emission policy when it changes.
+            let confirm_before = stats.confirmations_emitted;
+            let correct_before = stats.corrections_emitted;
+            while let Some(event) = confirm_lane.as_ref().and_then(|lane| lane.try_recv()) {
+                handle_confirm_event(
+                    event,
+                    &run_id,
+                    &mut seq,
+                    &now_ts,
+                    emit,
+                    &mut stats,
+                    &mut confirm_lag_ms,
+                    &mut pending_confirm_since,
+                    &mut persist_sink,
+                    &mut persist_warnings,
+                )?;
+            }
+            if let Some(controller) = hold_ctrl.as_mut() {
+                let predicted = controller.begin_batch();
+                let entry = controller.resolve_verdicts(
+                    predicted,
+                    stats.confirmations_emitted - confirm_before,
+                    stats.corrections_emitted - correct_before,
+                );
+                if let Some(entry) = entry {
+                    policy.set_holdback_frames(u32::try_from(entry.to).unwrap_or(10));
+                    emit_seq!(robot::listen_controller_value(
+                        &run_id,
+                        seq,
+                        &now_ts(),
+                        &entry,
+                    ));
+                }
+            }
 
-        // -- termination checks ------------------------------------------
-        if is_cancelled() {
-            cancelled = true;
-        }
-        let out_of_time = config.max_seconds > 0.0
-            && capture_started.elapsed().as_secs_f64() >= config.max_seconds;
-        if cancelled || out_of_time || source_ended {
-            // Final flush when speech is open.
-            if in_speech {
+            // -- termination checks ------------------------------------------
+            if is_cancelled() {
+                cancelled = true;
+            }
+            let out_of_time = config.max_seconds > 0.0
+                && capture_started.elapsed().as_secs_f64() >= config.max_seconds;
+            if cancelled || out_of_time || source_ended {
+                // Final flush when speech is open.
+                if in_speech {
+                    let t1 = buffer.session_duration_sec();
+                    let (delta_start, decision) =
+                        finalize_tail!(t1, ListenDecodePhase::SessionEnd, 'session);
+                    if !decision.commit_text.is_empty() {
+                        let delta_text =
+                            append_live_commit(&mut committed_text, &decision.commit_text);
+                        delta_count += 1;
+                        stats.deltas += 1;
+                        emit_seq!(robot::transcript_delta_value(
+                            &run_id,
+                            seq,
+                            &now_ts(),
+                            utterance_id,
+                            delta_text,
+                            delta_start,
+                            t1,
+                            decision.commit_tokens,
+                            decision.commit_confidence,
+                        ));
+                    }
+                    stats.utterances += 1;
+                    emit_utterance_end!(robot::utterance_end_value(
+                        &run_id,
+                        seq,
+                        &now_ts(),
+                        utterance_id,
+                        UtteranceEndReason::SessionEnd,
+                        utterance_t0,
+                        t1,
+                        &committed_text,
+                        delta_count,
+                    ));
+                    persist_flush!();
+                    submit_confirm!(t1);
+                }
+                break 'session;
+            }
+
+            // -- pull audio up to the next step deadline ----------------------
+            let wait = step_schedule.capture_wait(step_time(&buffer), buffer.end_sample());
+            let frames = match capture.read(&mut raw, wait) {
+                Ok(read) => {
+                    source_ended = read.ended;
+                    if read.overrun_frames_dropped > stats.capture_overruns
+                        && let Some(lane) = &diarization_lane
+                    {
+                        lane.capture_gap(read.overrun_frames_dropped);
+                    }
+                    stats.capture_overruns = read.overrun_frames_dropped;
+                    received_capture_frames |= read.frames > 0;
+                    read.frames
+                }
+                Err(error) => {
+                    // The source drained its valid frames before reporting the
+                    // failure. Finish the resampler and the pending utterance
+                    // over exactly that audio, then return the original error.
+                    source_error = Some(error);
+                    source_ended = true;
+                    0
+                }
+            };
+            let fresh: &[f32] = &raw[..frames * usize::from(capture.channels())];
+            let fresh_16k: &[f32] = if let Some(rs) = resampler.as_mut() {
+                resampled.clear();
+                rs.process(fresh, &mut resampled)?;
+                if source_ended && received_capture_frames {
+                    rs.flush(&mut resampled);
+                }
+                &resampled
+            } else {
+                fresh
+            };
+            if !fresh_16k.is_empty() {
+                if let Some(lane) = &diarization_lane {
+                    // Use the same received-audio sample clock as the ASR buffer,
+                    // before pushing this block. Feed all audio, including silence.
+                    lane.submit_with_events(
+                        buffer.end_sample(),
+                        fresh_16k,
+                        is_cancelled,
+                        &mut |event| {
+                            emit_speaker_event!(event);
+                            Ok(())
+                        },
+                    )?;
+                }
+                if watchdog.observe(fresh_16k) {
+                    emit_seq!(robot::listen_warning_value(
+                        &run_id,
+                        seq,
+                        &now_ts(),
+                        "silent_input",
+                        serde_json::json!({
+                            "detail": crate::capture::MIC_PERMISSION_REMEDIATION,
+                            "leading_silent_sec": 3.0,
+                        }),
+                    ));
+                }
+                // Streamed session-PCM integrity hash (bd-rt-persist-a66y):
+                // fed with the resampled 16 kHz mono stream exactly as heard.
+                if let Some(sink) = persist_sink.as_mut() {
+                    sink.feed_pcm(fresh_16k);
+                }
+                buffer.push(fresh_16k);
+                stats.audio_sec = buffer.session_duration_sec();
+
+                // -- VAD edges -------------------------------------------------
+                let edges = if config.vad_enabled {
+                    vad.push(fresh_16k)
+                } else if !in_speech {
+                    vec![VadEdge::SpeechStarted {
+                        t_sec: buffer.session_offset_sec(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                for edge in edges {
+                    match edge {
+                        VadEdge::SpeechStarted { t_sec } => {
+                            if !in_speech {
+                                in_speech = true;
+                                utterance_id += 1;
+                                // A pre-pad following a forced split cannot reclaim
+                                // audio already finalized in the previous utterance.
+                                let t_sec = t_sec.max(samples_to_seconds(buffer.committed_through));
+                                utterance_t0 = t_sec;
+                                committed_text.clear();
+                                utterance_committed_through = 0.0;
+                                delta_count = 0;
+                                partial_generation = 0;
+                                policy.reset();
+                                emit_seq!(robot::speech_started_value(
+                                    &run_id,
+                                    seq,
+                                    &now_ts(),
+                                    utterance_id,
+                                    t_sec,
+                                ));
+                            }
+                        }
+                        VadEdge::Endpoint { t_sec } => {
+                            if in_speech {
+                                // The VAD backdates an endpoint to its last voiced
+                                // frame. A recent length split can already own that frame.
+                                let t_sec = t_sec.max(utterance_t0);
+                                let flush_started = std::time::Instant::now();
+                                let (delta_start, decision) =
+                                    finalize_tail!(t_sec, ListenDecodePhase::Endpoint, 'session);
+                                if !decision.commit_text.is_empty() {
+                                    let delta_text = append_live_commit(
+                                        &mut committed_text,
+                                        &decision.commit_text,
+                                    );
+                                    delta_count += 1;
+                                    stats.deltas += 1;
+                                    if stats.ttft_ms.is_none() {
+                                        stats.ttft_ms =
+                                            Some(session_started.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                    emit_seq!(robot::transcript_delta_value(
+                                        &run_id,
+                                        seq,
+                                        &now_ts(),
+                                        utterance_id,
+                                        delta_text,
+                                        delta_start,
+                                        t_sec,
+                                        decision.commit_tokens,
+                                        decision.commit_confidence,
+                                    ));
+                                }
+                                stats.utterances += 1;
+                                emit_utterance_end!(robot::utterance_end_value(
+                                    &run_id,
+                                    seq,
+                                    &now_ts(),
+                                    utterance_id,
+                                    UtteranceEndReason::Endpoint,
+                                    utterance_t0,
+                                    t_sec,
+                                    &committed_text,
+                                    delta_count,
+                                ));
+                                tracing::info!(
+                                    utterance_id,
+                                    speech_sec = t_sec - utterance_t0,
+                                    deltas = delta_count,
+                                    chars = committed_text.len(),
+                                    endpoint_flush_ms = flush_started.elapsed().as_millis() as u64,
+                                    reason = "endpoint",
+                                    "utterance closed"
+                                );
+                                persist_flush!();
+                                submit_confirm!(t_sec);
+                                // Trim + prompt carry.
+                                buffer.append_committed_text(&decision.commit_text);
+                                buffer.set_committed_through(t_sec);
+                                buffer.trim_to_committed();
+                                buffer.end_utterance();
+                                in_speech = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // EOF owns the last flush. Preserve the final block until that flush
+            // and avoid opening an empty successor at a coincident length limit.
+            if source_ended {
+                continue 'session;
+            }
+
+            // -- utterance duration / retention limit --------------------------
+            if in_speech
+                && let Some(reason) = buffer.utterance_limit(utterance_t0, config.max_utterance_sec)
+            {
                 let t1 = buffer.session_duration_sec();
                 let (delta_start, decision) =
-                    finalize_tail!(t1, ListenDecodePhase::SessionEnd, 'session);
+                    finalize_tail!(t1, ListenDecodePhase::Endpoint, 'session);
                 if !decision.commit_text.is_empty() {
                     let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
                     delta_count += 1;
@@ -4420,7 +4739,7 @@ pub fn run_listen_session(
                     seq,
                     &now_ts(),
                     utterance_id,
-                    UtteranceEndReason::SessionEnd,
+                    reason,
                     utterance_t0,
                     t1,
                     &committed_text,
@@ -4428,519 +4747,321 @@ pub fn run_listen_session(
                 ));
                 persist_flush!();
                 submit_confirm!(t1);
+                buffer.append_committed_text(&decision.commit_text);
+                buffer.set_committed_through(t1);
+                buffer.trim_to_committed();
+                buffer.end_utterance();
+                // Forced end mid-speech: next utterance opens immediately.
+                utterance_id += 1;
+                utterance_t0 = t1;
+                committed_text.clear();
+                utterance_committed_through = 0.0;
+                delta_count = 0;
+                partial_generation = 0;
+                policy.reset();
+                emit_seq!(robot::speech_started_value(
+                    &run_id,
+                    seq,
+                    &now_ts(),
+                    utterance_id,
+                    t1
+                ));
             }
-            break 'session;
-        }
 
-        // -- pull audio up to the next step deadline ----------------------
-        let wait = step_schedule.capture_wait(step_time(&buffer), buffer.end_sample());
-        let frames = match capture.read(&mut raw, wait) {
-            Ok(read) => {
-                source_ended = read.ended;
-                if read.overrun_frames_dropped > stats.capture_overruns
-                    && let Some(lane) = &diarization_lane
-                {
-                    lane.capture_gap(read.overrun_frames_dropped);
-                }
-                stats.capture_overruns = read.overrun_frames_dropped;
-                received_capture_frames |= read.frames > 0;
-                read.frames
-            }
-            Err(error) => {
-                // The source drained its valid frames before reporting the
-                // failure. Finish the resampler and the pending utterance
-                // over exactly that audio, then return the original error.
-                source_error = Some(error);
-                source_ended = true;
-                0
-            }
-        };
-        let fresh: &[f32] = &raw[..frames * usize::from(capture.channels())];
-        let fresh_16k: &[f32] = if let Some(rs) = resampler.as_mut() {
-            resampled.clear();
-            rs.process(fresh, &mut resampled)?;
-            if source_ended && received_capture_frames {
-                rs.flush(&mut resampled);
-            }
-            &resampled
-        } else {
-            fresh
-        };
-        if !fresh_16k.is_empty() {
-            if let Some(lane) = &diarization_lane {
-                // Use the same received-audio sample clock as the ASR buffer,
-                // before pushing this block. Feed all audio, including silence.
-                lane.submit_with_events(
-                    buffer.end_sample(),
-                    fresh_16k,
-                    is_cancelled,
-                    &mut |event| {
-                        emit_speaker_event!(event);
-                        Ok(())
-                    },
-                )?;
-            }
-            if watchdog.observe(fresh_16k) {
+            // -- buffer cap ----------------------------------------------------
+            if let Some(forced) = buffer.enforce_cap() {
+                // The decode origin just moved without a commit: history a policy
+                // kept across steps (LocalAgreement's previous hypothesis)
+                // describes audio that is no longer decoded, so agreeing against
+                // it could commit text for the wrong window.
+                policy.reset();
                 emit_seq!(robot::listen_warning_value(
                     &run_id,
                     seq,
                     &now_ts(),
-                    "silent_input",
+                    "forced_trim",
+                    serde_json::json!({"dropped_sec": forced.dropped_sec}),
+                ));
+            }
+
+            // -- step decode (mid-utterance partials) ---------------------------
+            if in_speech && step_schedule.due(step_time(&buffer), buffer.end_sample()) {
+                let step_started = std::time::Instant::now();
+                if let Some(controller) = step_ctrl.as_mut() {
+                    controller.begin_step();
+                }
+                let slice_from = utterance_t0 + utterance_committed_through;
+                let decoded = match decode_utterance(
+                    &buffer,
+                    slice_from,
+                    buffer.session_duration_sec(),
+                    &pinned_language,
+                    ListenDecodePhase::Step,
+                    &checkpoint,
+                ) {
+                    Err(FwError::Cancelled(_)) => {
+                        cancelled = true;
+                        continue 'session;
+                    }
+                    other => other?,
+                };
+                report_decode_gaps!(&decoded, false);
+                if pinned_language.is_none() {
+                    pinned_language.clone_from(&decoded.output.language);
+                }
+                let decision = policy.step(&decoded.output, decoded.duration_sec());
+                if decision.holdback {
+                    stats.policy_holdbacks += 1;
+                }
+                // Incremental commits (AlignAtt): append-only deltas mid-utterance.
+                // Committing ADVANCES the decode-slice origin past the committed
+                // audio (prefix-advancing): later decodes never re-transcribe it,
+                // so append-only holds by construction; linguistic continuity
+                // rides the prompt (append_committed_text below).
+                if !decision.commit_text.is_empty() {
+                    let delta_t0 = decoded.start_sec;
+                    if let Some(through) = decision.commit_through_sec {
+                        utterance_committed_through = (decoded.start_sec - utterance_t0) + through;
+                    }
+                    let delta_t1 = utterance_t0 + utterance_committed_through;
+                    buffer.append_committed_text(&decision.commit_text);
+                    let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
+                    delta_count += 1;
+                    stats.deltas += 1;
+                    if stats.ttft_ms.is_none() {
+                        stats.ttft_ms = Some(session_started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    emit_seq!(robot::transcript_delta_value(
+                        &run_id,
+                        seq,
+                        &now_ts(),
+                        utterance_id,
+                        delta_text,
+                        delta_t0,
+                        delta_t1,
+                        decision.commit_tokens,
+                        decision.commit_confidence,
+                    ));
+                }
+                let elapsed_ms = step_started.elapsed().as_secs_f64() * 1000.0;
+                step_latencies_ms.record(elapsed_ms);
+                if let Some(entry) = step_ctrl
+                    .as_mut()
+                    .and_then(|controller| controller.resolve_step(elapsed_ms))
+                {
+                    emit_seq!(robot::listen_controller_value(
+                        &run_id,
+                        seq,
+                        &now_ts(),
+                        &entry
+                    ));
+                }
+                tracing::debug!(
+                    step = step_latencies_ms.count,
+                    buffer_sec = buffer.buffer_sec(),
+                    decoded_ms = elapsed_ms as u64,
+                    partial_chars = decision.partial_tail.as_deref().map_or(0, str::len),
+                    "listen step"
+                );
+                if config.emit_partials
+                    && let Some(tail) = decision.partial_tail
+                {
+                    partial_generation += 1;
+                    let segment = crate::model::TranscriptionSegment {
+                        start_sec: Some(
+                            decoded
+                                .start_sec
+                                .max(utterance_t0 + utterance_committed_through),
+                        ),
+                        end_sec: Some(decoded.end_sec),
+                        text: tail,
+                        speaker: None,
+                        confidence: None,
+                    };
+                    let mut value =
+                        robot::transcript_partial_value(&run_id, seq, &now_ts(), &segment);
+                    value["utterance_id"] = serde_json::json!(utterance_id);
+                    value["generation"] = serde_json::json!(partial_generation);
+                    emit_seq!(value);
+                }
+                // Skip logic: schedule from completion (an overrunning decode
+                // skips ticks instead of queueing them). bd-yw68: the adaptive
+                // controller's cadence replaces the configured one mid-session.
+                let effective_step_ms = step_ctrl
+                    .as_ref()
+                    .map_or(config.step_ms, |c| c.current_step_ms());
+                step_schedule.advance(step_time(&buffer), buffer.end_sample(), effective_step_ms);
+            } else if !in_speech {
+                step_schedule.advance(step_time(&buffer), buffer.end_sample(), config.step_ms);
+            }
+
+            // -- periodic stats heartbeat ---------------------------------------
+            if config.stats_interval_sec > 0.0
+                && last_stats_emit.elapsed().as_secs_f64() >= config.stats_interval_sec
+            {
+                // bd-yw68: surface live controller state in every heartbeat so
+                // post-hoc audit never depends on process-internal state.
+                stats.controllers = Some(serde_json::json!({
+                    "step_ms": step_ctrl.as_ref().map_or(
+                        serde_json::json!({ "enabled": false }),
+                        |c| {
+                            let mut snap = c.snapshot();
+                            snap["enabled"] = serde_json::json!(true);
+                            snap
+                        },
+                    ),
+                    "holdback_frames": hold_ctrl.as_ref().map_or(
+                        serde_json::json!({ "enabled": false }),
+                        |c| {
+                            let mut snap = c.snapshot();
+                            snap["enabled"] = serde_json::json!(true);
+                            snap
+                        },
+                    ),
+                }));
+                fill_step_stats(
+                    &mut stats,
+                    &step_latencies_ms,
+                    &confirm_lag_ms,
+                    session_started,
+                    &buffer,
+                );
+                emit_seq!(robot::listen_session_stats_value(
+                    &run_id,
+                    seq,
+                    &now_ts(),
+                    &stats,
+                    false
+                ));
+                // Silence may last indefinitely. Persist the heartbeat and any open
+                // deltas now instead of retaining events until another utterance
+                // ends. Do not append committed_text here: the close path owns it.
+                // A failed write keeps its exact prefix; frequent heartbeats must
+                // respect the retry interval while the bounded buffer fills.
+                let flush_result = persist_sink
+                    .as_mut()
+                    .filter(|sink| {
+                        !sink.last_flush_failed || sink.flush_due(std::time::Instant::now())
+                    })
+                    .map(|sink| sink.flush_utterance(&now_ts()));
+                if let Some(Err(error)) = flush_result {
+                    emit_seq!(robot::listen_warning_value(
+                        &run_id,
+                        seq,
+                        &now_ts(),
+                        "persist_degraded",
+                        serde_json::json!({"detail": error.to_string()}),
+                    ));
+                }
+                last_stats_emit = std::time::Instant::now();
+            }
+        }
+
+        // Finalize the short speaker tail before the terminal event and before a
+        // potentially long quality drain. Already finalized speaker coverage is
+        // still published when the input ends with an error or cancellation.
+        if let Some(lane) = &diarization_lane {
+            let drain_until_idle = diarization_mode
+                == crate::listen_diarization::ListenDiarizationMode::Replay
+                && source_ended
+                && source_error.is_none()
+                && !cancelled;
+            lane.finish_and_drain_with_events(is_cancelled, drain_until_idle, &mut |event| {
+                emit_speaker_event!(event);
+                Ok(())
+            })?;
+            cancelled |= is_cancelled();
+        }
+
+        if let Some(error) = source_error {
+            return Err(error);
+        }
+
+        // Terminal: confirm-lane drain (bd-rt-confirm-lane-3okr) — a bounded
+        // wait so in-flight quality decodes land before history freezes; then
+        // the final stats. Unpaced file replay that ended on its own drains to
+        // idle instead (bd-fdk6: the verdict stream must not depend on host
+        // speed); an interrupted session keeps the bounded wait. run_error is
+        // the fatal terminal and is emitted by the CLI wrapper when this
+        // function errors.
+        if let Some(lane) = confirm_lane.as_ref() {
+            let drain_until_idle = !cancelled && lane.backpressure == ConfirmBackpressure::Block;
+            let (events, abandoned) = if drain_until_idle {
+                lane.drain_until_idle(&|| is_cancelled())
+            } else {
+                lane.drain(config.confirm_drain_sec, &|| is_cancelled())
+            };
+            // Ctrl-C can arrive during the final quality pass, after the capture
+            // loop has already finished. Preserve its interrupted exit status.
+            cancelled |= is_cancelled();
+            for event in events {
+                handle_confirm_event(
+                    event,
+                    &run_id,
+                    &mut seq,
+                    &now_ts,
+                    emit,
+                    &mut stats,
+                    &mut confirm_lag_ms,
+                    &mut pending_confirm_since,
+                    &mut persist_sink,
+                    &mut persist_warnings,
+                )?;
+            }
+            if abandoned > 0 {
+                emit_seq!(robot::listen_warning_value(
+                    &run_id,
+                    seq,
+                    &now_ts(),
+                    "confirm_drain_timeout",
                     serde_json::json!({
-                        "detail": crate::capture::MIC_PERMISSION_REMEDIATION,
-                        "leading_silent_sec": 3.0,
+                        "detail": "session ended before the quality lane drained",
+                        "abandoned_utterances": abandoned,
+                        "drain": if drain_until_idle { "until_idle" } else { "bounded" },
+                        "drain_sec": (!drain_until_idle).then_some(config.confirm_drain_sec),
                     }),
                 ));
             }
-            // Streamed session-PCM integrity hash (bd-rt-persist-a66y):
-            // fed with the resampled 16 kHz mono stream exactly as heard.
-            if let Some(sink) = persist_sink.as_mut() {
-                sink.feed_pcm(fresh_16k);
-            }
-            buffer.push(fresh_16k);
-            stats.audio_sec = buffer.session_duration_sec();
-
-            // -- VAD edges -------------------------------------------------
-            let edges = if config.vad_enabled {
-                vad.push(fresh_16k)
-            } else if !in_speech {
-                vec![VadEdge::SpeechStarted {
-                    t_sec: buffer.session_offset_sec(),
-                }]
-            } else {
-                Vec::new()
-            };
-            for edge in edges {
-                match edge {
-                    VadEdge::SpeechStarted { t_sec } => {
-                        if !in_speech {
-                            in_speech = true;
-                            utterance_id += 1;
-                            // A pre-pad following a forced split cannot reclaim
-                            // audio already finalized in the previous utterance.
-                            let t_sec = t_sec.max(samples_to_seconds(buffer.committed_through));
-                            utterance_t0 = t_sec;
-                            committed_text.clear();
-                            utterance_committed_through = 0.0;
-                            delta_count = 0;
-                            partial_generation = 0;
-                            policy.reset();
-                            emit_seq!(robot::speech_started_value(
-                                &run_id,
-                                seq,
-                                &now_ts(),
-                                utterance_id,
-                                t_sec,
-                            ));
-                        }
-                    }
-                    VadEdge::Endpoint { t_sec } => {
-                        if in_speech {
-                            // The VAD backdates an endpoint to its last voiced
-                            // frame. A recent length split can already own that frame.
-                            let t_sec = t_sec.max(utterance_t0);
-                            let flush_started = std::time::Instant::now();
-                            let (delta_start, decision) =
-                                finalize_tail!(t_sec, ListenDecodePhase::Endpoint, 'session);
-                            if !decision.commit_text.is_empty() {
-                                let delta_text =
-                                    append_live_commit(&mut committed_text, &decision.commit_text);
-                                delta_count += 1;
-                                stats.deltas += 1;
-                                if stats.ttft_ms.is_none() {
-                                    stats.ttft_ms =
-                                        Some(session_started.elapsed().as_secs_f64() * 1000.0);
-                                }
-                                emit_seq!(robot::transcript_delta_value(
-                                    &run_id,
-                                    seq,
-                                    &now_ts(),
-                                    utterance_id,
-                                    delta_text,
-                                    delta_start,
-                                    t_sec,
-                                    decision.commit_tokens,
-                                    decision.commit_confidence,
-                                ));
-                            }
-                            stats.utterances += 1;
-                            emit_utterance_end!(robot::utterance_end_value(
-                                &run_id,
-                                seq,
-                                &now_ts(),
-                                utterance_id,
-                                UtteranceEndReason::Endpoint,
-                                utterance_t0,
-                                t_sec,
-                                &committed_text,
-                                delta_count,
-                            ));
-                            tracing::info!(
-                                utterance_id,
-                                speech_sec = t_sec - utterance_t0,
-                                deltas = delta_count,
-                                chars = committed_text.len(),
-                                endpoint_flush_ms = flush_started.elapsed().as_millis() as u64,
-                                reason = "endpoint",
-                                "utterance closed"
-                            );
-                            persist_flush!();
-                            submit_confirm!(t_sec);
-                            // Trim + prompt carry.
-                            buffer.append_committed_text(&decision.commit_text);
-                            buffer.set_committed_through(t_sec);
-                            buffer.trim_to_committed();
-                            buffer.end_utterance();
-                            in_speech = false;
-                        }
-                    }
-                }
-            }
         }
-
-        // EOF owns the last flush. Preserve the final block until that flush
-        // and avoid opening an empty successor at a coincident length limit.
-        if source_ended {
-            continue 'session;
-        }
-
-        // -- utterance duration / retention limit --------------------------
-        if in_speech
-            && let Some(reason) = buffer.utterance_limit(utterance_t0, config.max_utterance_sec)
-        {
-            let t1 = buffer.session_duration_sec();
-            let (delta_start, decision) = finalize_tail!(t1, ListenDecodePhase::Endpoint, 'session);
-            if !decision.commit_text.is_empty() {
-                let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
-                delta_count += 1;
-                stats.deltas += 1;
-                emit_seq!(robot::transcript_delta_value(
-                    &run_id,
-                    seq,
-                    &now_ts(),
-                    utterance_id,
-                    delta_text,
-                    delta_start,
-                    t1,
-                    decision.commit_tokens,
-                    decision.commit_confidence,
-                ));
-            }
-            stats.utterances += 1;
-            emit_utterance_end!(robot::utterance_end_value(
-                &run_id,
-                seq,
-                &now_ts(),
-                utterance_id,
-                reason,
-                utterance_t0,
-                t1,
-                &committed_text,
-                delta_count,
-            ));
-            persist_flush!();
-            submit_confirm!(t1);
-            buffer.append_committed_text(&decision.commit_text);
-            buffer.set_committed_through(t1);
-            buffer.trim_to_committed();
-            buffer.end_utterance();
-            // Forced end mid-speech: next utterance opens immediately.
-            utterance_id += 1;
-            utterance_t0 = t1;
-            committed_text.clear();
-            utterance_committed_through = 0.0;
-            delta_count = 0;
-            partial_generation = 0;
-            policy.reset();
-            emit_seq!(robot::speech_started_value(
-                &run_id,
-                seq,
-                &now_ts(),
-                utterance_id,
-                t1
-            ));
-        }
-
-        // -- buffer cap ----------------------------------------------------
-        if let Some(forced) = buffer.enforce_cap() {
-            // The decode origin just moved without a commit: history a policy
-            // kept across steps (LocalAgreement's previous hypothesis)
-            // describes audio that is no longer decoded, so agreeing against
-            // it could commit text for the wrong window.
-            policy.reset();
-            emit_seq!(robot::listen_warning_value(
-                &run_id,
-                seq,
-                &now_ts(),
-                "forced_trim",
-                serde_json::json!({"dropped_sec": forced.dropped_sec}),
-            ));
-        }
-
-        // -- step decode (mid-utterance partials) ---------------------------
-        if in_speech && step_schedule.due(step_time(&buffer), buffer.end_sample()) {
-            let step_started = std::time::Instant::now();
-            if let Some(controller) = step_ctrl.as_mut() {
-                controller.begin_step();
-            }
-            let slice_from = utterance_t0 + utterance_committed_through;
-            let decoded = match decode_utterance(
-                &buffer,
-                slice_from,
-                buffer.session_duration_sec(),
-                &pinned_language,
-                ListenDecodePhase::Step,
-                &checkpoint,
-            ) {
-                Err(FwError::Cancelled(_)) => {
-                    cancelled = true;
-                    continue 'session;
-                }
-                other => other?,
-            };
-            report_decode_gaps!(&decoded, false);
-            if pinned_language.is_none() {
-                pinned_language.clone_from(&decoded.output.language);
-            }
-            let decision = policy.step(&decoded.output, decoded.duration_sec());
-            if decision.holdback {
-                stats.policy_holdbacks += 1;
-            }
-            // Incremental commits (AlignAtt): append-only deltas mid-utterance.
-            // Committing ADVANCES the decode-slice origin past the committed
-            // audio (prefix-advancing): later decodes never re-transcribe it,
-            // so append-only holds by construction; linguistic continuity
-            // rides the prompt (append_committed_text below).
-            if !decision.commit_text.is_empty() {
-                let delta_t0 = decoded.start_sec;
-                if let Some(through) = decision.commit_through_sec {
-                    utterance_committed_through = (decoded.start_sec - utterance_t0) + through;
-                }
-                let delta_t1 = utterance_t0 + utterance_committed_through;
-                buffer.append_committed_text(&decision.commit_text);
-                let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
-                delta_count += 1;
-                stats.deltas += 1;
-                if stats.ttft_ms.is_none() {
-                    stats.ttft_ms = Some(session_started.elapsed().as_secs_f64() * 1000.0);
-                }
-                emit_seq!(robot::transcript_delta_value(
-                    &run_id,
-                    seq,
-                    &now_ts(),
-                    utterance_id,
-                    delta_text,
-                    delta_t0,
-                    delta_t1,
-                    decision.commit_tokens,
-                    decision.commit_confidence,
-                ));
-            }
-            let elapsed_ms = step_started.elapsed().as_secs_f64() * 1000.0;
-            step_latencies_ms.record(elapsed_ms);
-            if let Some(entry) = step_ctrl
-                .as_mut()
-                .and_then(|controller| controller.resolve_step(elapsed_ms))
-            {
-                emit_seq!(robot::listen_controller_value(
-                    &run_id,
-                    seq,
-                    &now_ts(),
-                    &entry
-                ));
-            }
-            tracing::debug!(
-                step = step_latencies_ms.count,
-                buffer_sec = buffer.buffer_sec(),
-                decoded_ms = elapsed_ms as u64,
-                partial_chars = decision.partial_tail.as_deref().map_or(0, str::len),
-                "listen step"
-            );
-            if config.emit_partials
-                && let Some(tail) = decision.partial_tail
-            {
-                partial_generation += 1;
-                let segment = crate::model::TranscriptionSegment {
-                    start_sec: Some(
-                        decoded
-                            .start_sec
-                            .max(utterance_t0 + utterance_committed_through),
-                    ),
-                    end_sec: Some(decoded.end_sec),
-                    text: tail,
-                    speaker: None,
-                    confidence: None,
-                };
-                let mut value = robot::transcript_partial_value(&run_id, seq, &now_ts(), &segment);
-                value["utterance_id"] = serde_json::json!(utterance_id);
-                value["generation"] = serde_json::json!(partial_generation);
-                emit_seq!(value);
-            }
-            // Skip logic: schedule from completion (an overrunning decode
-            // skips ticks instead of queueing them). bd-yw68: the adaptive
-            // controller's cadence replaces the configured one mid-session.
-            let effective_step_ms = step_ctrl
-                .as_ref()
-                .map_or(config.step_ms, |c| c.current_step_ms());
-            step_schedule.advance(step_time(&buffer), buffer.end_sample(), effective_step_ms);
-        } else if !in_speech {
-            step_schedule.advance(step_time(&buffer), buffer.end_sample(), config.step_ms);
-        }
-
-        // -- periodic stats heartbeat ---------------------------------------
-        if config.stats_interval_sec > 0.0
-            && last_stats_emit.elapsed().as_secs_f64() >= config.stats_interval_sec
-        {
-            // bd-yw68: surface live controller state in every heartbeat so
-            // post-hoc audit never depends on process-internal state.
-            stats.controllers = Some(serde_json::json!({
-                "step_ms": step_ctrl.as_ref().map_or(
-                    serde_json::json!({ "enabled": false }),
-                    |c| {
-                        let mut snap = c.snapshot();
-                        snap["enabled"] = serde_json::json!(true);
-                        snap
-                    },
-                ),
-                "holdback_frames": hold_ctrl.as_ref().map_or(
-                    serde_json::json!({ "enabled": false }),
-                    |c| {
-                        let mut snap = c.snapshot();
-                        snap["enabled"] = serde_json::json!(true);
-                        snap
-                    },
-                ),
-            }));
-            fill_step_stats(
-                &mut stats,
-                &step_latencies_ms,
-                &confirm_lag_ms,
-                session_started,
-                &buffer,
-            );
-            emit_seq!(robot::listen_session_stats_value(
-                &run_id,
-                seq,
-                &now_ts(),
-                &stats,
-                false
-            ));
-            // Silence may last indefinitely. Persist the heartbeat and any open
-            // deltas now instead of retaining events until another utterance
-            // ends. Do not append committed_text here: the close path owns it.
-            // A failed write keeps its exact prefix; frequent heartbeats must
-            // respect the retry interval while the bounded buffer fills.
-            let flush_result = persist_sink
-                .as_mut()
-                .filter(|sink| !sink.last_flush_failed || sink.flush_due(std::time::Instant::now()))
-                .map(|sink| sink.flush_utterance(&now_ts()));
-            if let Some(Err(error)) = flush_result {
-                emit_seq!(robot::listen_warning_value(
-                    &run_id,
-                    seq,
-                    &now_ts(),
-                    "persist_degraded",
-                    serde_json::json!({"detail": error.to_string()}),
-                ));
-            }
-            last_stats_emit = std::time::Instant::now();
-        }
-    }
-
-    // Finalize the short speaker tail before the terminal event and before a
-    // potentially long quality drain. Already finalized speaker coverage is
-    // still published when the input ends with an error or cancellation.
-    if let Some(lane) = &diarization_lane {
-        let drain_until_idle = diarization_mode
-            == crate::listen_diarization::ListenDiarizationMode::Replay
-            && source_ended
-            && source_error.is_none()
-            && !cancelled;
-        lane.finish_and_drain_with_events(is_cancelled, drain_until_idle, &mut |event| {
-            emit_speaker_event!(event);
-            Ok(())
-        })?;
-        cancelled |= is_cancelled();
-    }
-
-    if let Some(error) = source_error {
-        if let Err(stop_error) = capture.stop() {
-            tracing::warn!(%stop_error, "capture cleanup after input failure");
-        }
-        return Err(error);
-    }
-
-    // Terminal: confirm-lane drain (bd-rt-confirm-lane-3okr) — a bounded
-    // wait so in-flight quality decodes land before history freezes; then
-    // the final stats. Unpaced file replay that ended on its own drains to
-    // idle instead (bd-fdk6: the verdict stream must not depend on host
-    // speed); an interrupted session keeps the bounded wait. run_error is
-    // the fatal terminal and is emitted by the CLI wrapper when this
-    // function errors.
-    if let Some(lane) = confirm_lane.as_ref() {
-        let drain_until_idle = !cancelled && lane.backpressure == ConfirmBackpressure::Block;
-        let (events, abandoned) = if drain_until_idle {
-            lane.drain_until_idle(&|| is_cancelled())
-        } else {
-            lane.drain(config.confirm_drain_sec, &|| is_cancelled())
-        };
-        // Ctrl-C can arrive during the final quality pass, after the capture
-        // loop has already finished. Preserve its interrupted exit status.
-        cancelled |= is_cancelled();
-        for event in events {
-            handle_confirm_event(
-                event,
-                &run_id,
-                &mut seq,
-                &now_ts,
-                emit,
-                &mut stats,
-                &mut confirm_lag_ms,
-                &mut pending_confirm_since,
-                &mut persist_sink,
-                &mut persist_warnings,
-            )?;
-        }
-        if abandoned > 0 {
-            emit_seq!(robot::listen_warning_value(
-                &run_id,
-                seq,
-                &now_ts(),
-                "confirm_drain_timeout",
-                serde_json::json!({
-                    "detail": "session ended before the quality lane drained",
-                    "abandoned_utterances": abandoned,
-                    "drain": if drain_until_idle { "until_idle" } else { "bounded" },
-                    "drain_sec": (!drain_until_idle).then_some(config.confirm_drain_sec),
-                }),
-            ));
-        }
-    }
-    fill_step_stats(
-        &mut stats,
-        &step_latencies_ms,
-        &confirm_lag_ms,
-        session_started,
-        &buffer,
-    );
-    // Final stats event is recorded into the sink BEFORE close so the
-    // persisted event trail ends exactly like the stdout stream.
-    let final_stats_value =
-        robot::listen_session_stats_value(&run_id, seq, &now_ts(), &stats, true);
-    // Close the run: true end time + final stats/warnings + finalized
-    // replay envelope. Failure here surfaces as run_error AFTER the session
-    // events were emitted (never silently lost).
-    stop_close_and_emit_final_listen_value(
+        fill_step_stats(
+            &mut stats,
+            &step_latencies_ms,
+            &confirm_lag_ms,
+            session_started,
+            &buffer,
+        );
+        // Final stats event is recorded into the sink BEFORE close so the
+        // persisted event trail ends exactly like the stdout stream.
+        let final_stats_value =
+            robot::listen_session_stats_value(&run_id, seq, &now_ts(), &stats, true);
+        // Close the run: true end time + final stats/warnings + finalized
+        // replay envelope. Failure here surfaces as run_error AFTER the session
+        // events were emitted (never silently lost).
+        stop_close_and_emit_final_listen_value(
+            capture.as_mut(),
+            final_stats_value,
+            &mut seq,
+            emit,
+            &mut persist_sink,
+            &persist_warnings,
+            &now_ts,
+            pinned_language.as_deref(),
+        )?;
+        Ok(cancelled)
+    })();
+    // Cancel worker owners before writing failure recovery. No more lane
+    // corrections or speaker events are admitted after this boundary.
+    drop(confirm_lane);
+    drop(diarization_lane);
+    finish_listen_session_outcome(
+        outcome,
         capture.as_mut(),
-        final_stats_value,
-        seq,
+        &run_id,
+        &mut seq,
         emit,
         &mut persist_sink,
-        &persist_warnings,
-        &now_ts,
-        pinned_language.as_deref(),
-    )?;
-    Ok(cancelled)
+        &now_ts(),
+    )
 }
 
 fn listen_diarization_event_value(
@@ -5340,7 +5461,7 @@ mod tests {
         let error = stop_close_and_emit_final_listen_value(
             &mut capture,
             final_stats,
-            0,
+            &mut 0,
             &mut emit,
             &mut sink,
             &[],
@@ -5509,7 +5630,7 @@ mod tests {
             stop_close_and_emit_final_listen_value(
                 &mut capture,
                 final_stats_value,
-                seq,
+                &mut seq,
                 &mut emit,
                 &mut sink,
                 &warnings,
@@ -5770,7 +5891,7 @@ mod tests {
             stop_close_and_emit_final_listen_value(
                 &mut capture,
                 final_stats,
-                self.seq,
+                &mut self.seq,
                 &mut |value| {
                     self.emitted.push(value);
                     Ok(())
@@ -5799,6 +5920,386 @@ mod tests {
             text: text.to_owned(),
             speaker: speaker.map(str::to_owned),
             confidence,
+        }
+    }
+
+    #[test]
+    fn failed_live_decode_recovers_open_deltas_without_success_marker() {
+        let mut fixture = QualityPersistenceFixture::new("failed-live-decode");
+        fixture.delta(1, 0.0, 0.5, "recover");
+        fixture.delta(1, 0.5, 1.0, " these words");
+        let original_events = fixture.emitted.clone();
+        let mut capture = TerminalCapture {
+            fail_stop: false,
+            stop_calls: 0,
+        };
+        let error = finish_listen_session_outcome(
+            Err(FwError::ContractViolation(
+                "injected decoder failure".to_owned(),
+            )),
+            &mut capture,
+            &fixture.run_id,
+            &mut fixture.seq,
+            &mut |_| panic!("the CLI owns terminal error emission"),
+            &mut fixture.sink,
+            QualityPersistenceFixture::TS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, FwError::ContractViolation(ref message) if message == "injected decoder failure")
+        );
+        assert_eq!(capture.stop_calls, 1);
+        let details = fixture.assert_history(
+            "",
+            &[
+                quality_history_segment(Some(0.0), Some(0.5), "recover", None, Some(0.75)),
+                quality_history_segment(Some(0.5), Some(1.0), " these words", None, Some(0.75)),
+            ],
+        );
+        assert_eq!(details.events.len(), 3);
+        for (event, original) in details.events.iter().zip(&original_events) {
+            assert_eq!(&event.payload, original);
+        }
+        let terminal = &details.events[2];
+        assert_eq!(terminal.code, "run_error");
+        assert_eq!(terminal.payload["code"], "FW-CONTRACT-VIOLATION");
+        assert_eq!(terminal.payload["seq"], 2);
+        assert!(
+            details
+                .events
+                .iter()
+                .all(|event| event.payload["final"] != true)
+        );
+        let store = crate::storage::RunStore::open(&fixture.db_path).unwrap();
+        let replay: serde_json::Value =
+            serde_json::from_str(&store.stored_replay_json(&fixture.run_id).unwrap().unwrap())
+                .unwrap();
+        assert!(replay["pcm_sha256"].is_null());
+        assert!(fixture.sink.as_ref().unwrap().pending_events.is_empty());
+        assert_eq!(fixture.seq, 3);
+    }
+
+    #[test]
+    fn failed_live_emitter_preserves_admitted_event_and_error_sequence() {
+        let mut fixture = QualityPersistenceFixture::new("failed-live-emitter");
+        fixture.delta(1, 0.0, 0.5, "durable");
+        let last_delta = robot::transcript_delta_value(
+            &fixture.run_id,
+            fixture.seq,
+            QualityPersistenceFixture::TS,
+            1,
+            " despite broken pipe",
+            0.5,
+            1.0,
+            3,
+            Some(0.9),
+        );
+        let output = record_and_emit_listen_value(
+            last_delta.clone(),
+            &mut fixture.seq,
+            &mut |_| {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "consumer exited").into())
+            },
+            &mut fixture.sink,
+            &mut fixture.warnings,
+        );
+        assert_eq!(fixture.seq, 2, "admitted delta retains its own sequence");
+        let mut capture = TerminalCapture {
+            fail_stop: false,
+            stop_calls: 0,
+        };
+        let error = finish_listen_session_outcome(
+            output.map(|()| false),
+            &mut capture,
+            &fixture.run_id,
+            &mut fixture.seq,
+            &mut |_| panic!("recovery must not require a working output pipe"),
+            &mut fixture.sink,
+            QualityPersistenceFixture::TS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, FwError::Io(ref error) if error.kind() == std::io::ErrorKind::BrokenPipe)
+        );
+        let details = fixture.assert_history(
+            "",
+            &[
+                quality_history_segment(Some(0.0), Some(0.5), "durable", None, Some(0.75)),
+                quality_history_segment(
+                    Some(0.5),
+                    Some(1.0),
+                    " despite broken pipe",
+                    None,
+                    Some(0.9),
+                ),
+            ],
+        );
+        assert_eq!(details.events.len(), 3);
+        assert_eq!(details.events[1].payload, last_delta);
+        assert_eq!(details.events[2].code, "run_error");
+        assert_eq!(details.events[2].payload["seq"], 2);
+        assert_eq!(details.events[2].payload["code"], "FW-IO");
+    }
+
+    #[test]
+    fn failed_live_close_keeps_exact_prefix_and_emits_no_success() {
+        let mut fixture = QualityPersistenceFixture::new("failed-live-close");
+        fixture.delta(1, 0.0, 1.0, "keep the final words");
+        let before = fixture.sink.as_ref().unwrap().pending_events[0]
+            .payload_json
+            .clone();
+        let before_bytes = fixture.sink.as_ref().unwrap().pending_bytes;
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_terminal_summary BEFORE UPDATE OF result_json ON runs \
+             WHEN NEW.id = 'failed-live-close' \
+             BEGIN SELECT RAISE(ABORT, 'injected terminal summary failure'); END;",
+            )
+            .unwrap();
+        let mut capture = TerminalCapture {
+            fail_stop: false,
+            stop_calls: 0,
+        };
+        let final_stats = robot::listen_session_stats_value(
+            &fixture.run_id,
+            fixture.seq,
+            QualityPersistenceFixture::TS,
+            &fixture.stats,
+            true,
+        );
+        let close = stop_close_and_emit_final_listen_value(
+            &mut capture,
+            final_stats,
+            &mut fixture.seq,
+            &mut |_| panic!("failed close must not emit success"),
+            &mut fixture.sink,
+            &fixture.warnings,
+            &|| QualityPersistenceFixture::TS.to_owned(),
+            Some("en"),
+        );
+        assert!(close.is_err());
+        let retained = fixture.sink.as_ref().unwrap();
+        assert_eq!(retained.pending_events.len(), 1);
+        assert_eq!(retained.pending_events[0].payload_json, before);
+        assert_eq!(retained.pending_segments.len(), 1);
+        assert_eq!(retained.pending_bytes, before_bytes);
+        assert_eq!(fixture.seq, 1);
+        let error = finish_listen_session_outcome(
+            close.map(|()| false),
+            &mut capture,
+            &fixture.run_id,
+            &mut fixture.seq,
+            &mut |_| panic!("error recovery must not emit success"),
+            &mut fixture.sink,
+            QualityPersistenceFixture::TS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, FwError::Storage(ref message) if message.contains("injected terminal summary failure"))
+        );
+        let details = fixture.assert_history(
+            "",
+            &[quality_history_segment(
+                Some(0.0),
+                Some(1.0),
+                "keep the final words",
+                None,
+                Some(0.75),
+            )],
+        );
+        assert_eq!(details.events.len(), 2);
+        assert_eq!(details.events[0].payload.to_string(), before);
+        assert_eq!(details.events[1].code, "run_error");
+        assert!(
+            details
+                .events
+                .iter()
+                .all(|event| event.payload["final"] != true)
+        );
+    }
+
+    #[test]
+    fn failed_live_final_delivery_keeps_completed_capture_and_records_delivery_error() {
+        let mut fixture = QualityPersistenceFixture::new("failed-live-final-delivery");
+        fixture.delta(1, 0.0, 1.0, "completed capture");
+        fixture.end(1, "completed capture", 1);
+        fixture.sink.as_mut().unwrap().feed_pcm(&[0.25, -0.75]);
+        let final_seq = fixture.seq;
+        let final_stats = robot::listen_session_stats_value(
+            &fixture.run_id,
+            fixture.seq,
+            QualityPersistenceFixture::TS,
+            &fixture.stats,
+            true,
+        );
+        let mut capture = TerminalCapture {
+            fail_stop: false,
+            stop_calls: 0,
+        };
+        let close = stop_close_and_emit_final_listen_value(
+            &mut capture,
+            final_stats.clone(),
+            &mut fixture.seq,
+            &mut |_| {
+                Err(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "final delivery failed")
+                        .into(),
+                )
+            },
+            &mut fixture.sink,
+            &fixture.warnings,
+            &|| QualityPersistenceFixture::TS.to_owned(),
+            Some("en"),
+        );
+        assert_eq!(fixture.seq, final_seq + 1);
+        assert!(fixture.sink.is_some());
+        let error = finish_listen_session_outcome(
+            close.map(|()| false),
+            &mut capture,
+            &fixture.run_id,
+            &mut fixture.seq,
+            &mut |_| panic!("recovery must not depend on the broken output pipe"),
+            &mut fixture.sink,
+            QualityPersistenceFixture::TS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, FwError::Io(ref error) if error.kind() == std::io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(capture.stop_calls, 2, "capture stop is idempotent");
+        let details = fixture.assert_history(
+            "completed capture",
+            &[quality_history_segment(
+                Some(0.0),
+                Some(1.0),
+                "completed capture",
+                None,
+                Some(0.75),
+            )],
+        );
+        // The capture completed and was committed before delivery failed.
+        // Keep that evidence and its valid PCM hash, then append the failure
+        // as the final event instead of rewriting the successful transaction.
+        assert_eq!(details.events[final_seq as usize].payload, final_stats);
+        let terminal = details.events.last().unwrap();
+        assert_eq!(terminal.code, "run_error");
+        assert_eq!(terminal.seq, final_seq + 1);
+        assert_eq!(terminal.payload["code"], "FW-IO");
+        let store = crate::storage::RunStore::open(&fixture.db_path).unwrap();
+        let replay: serde_json::Value =
+            serde_json::from_str(&store.stored_replay_json(&fixture.run_id).unwrap().unwrap())
+                .unwrap();
+        use sha2::Digest as _;
+        let bytes: Vec<u8> = [0.25_f32, -0.75_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            replay["pcm_sha256"],
+            format!("{:x}", sha2::Sha256::digest(bytes))
+        );
+    }
+
+    #[test]
+    fn failed_live_recovery_reports_storage_failure_and_preserves_typed_cancellation() {
+        let mut fixture = QualityPersistenceFixture::new("failed-live-recovery");
+        fixture.delta(1, 0.0, 1.0, "pending words");
+        fixture
+            .sink
+            .as_ref()
+            .unwrap()
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_recovery_segment BEFORE INSERT ON segments \
+             WHEN NEW.run_id = 'failed-live-recovery' \
+             BEGIN SELECT RAISE(ABORT, 'injected recovery write failure'); END;",
+            )
+            .unwrap();
+        let mut capture = TerminalCapture {
+            fail_stop: true,
+            stop_calls: 0,
+        };
+        let mut emitted = Vec::new();
+        let error = finish_listen_session_outcome(
+            Err(FwError::Cancelled(
+                "cancelled while publishing speaker coverage".to_owned(),
+            )),
+            &mut capture,
+            &fixture.run_id,
+            &mut fixture.seq,
+            &mut |value| {
+                emitted.push(value);
+                Ok(())
+            },
+            &mut fixture.sink,
+            QualityPersistenceFixture::TS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, FwError::Cancelled(ref message) if message == "cancelled while publishing speaker coverage")
+        );
+        assert_eq!(capture.stop_calls, 1);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["reason"], "persist_recovery_failed");
+        assert_eq!(emitted[0]["detail"]["original_code"], "FW-CANCELLED");
+        assert!(
+            emitted[0]["detail"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("injected recovery write failure")
+        );
+        let retained = fixture.sink.as_mut().unwrap();
+        assert_eq!(retained.pending_events.len(), 1);
+        assert_eq!(retained.pending_segments.len(), 1);
+        retained
+            .store
+            .connection()
+            .execute("DROP TRIGGER fail_recovery_segment;")
+            .unwrap();
+        retained
+            .flush_utterance(QualityPersistenceFixture::TS)
+            .unwrap();
+        fixture.assert_history(
+            "",
+            &[quality_history_segment(
+                Some(0.0),
+                Some(1.0),
+                "pending words",
+                None,
+                Some(0.75),
+            )],
+        );
+    }
+
+    #[test]
+    fn failed_live_boundary_leaves_clean_and_interrupted_success_unchanged() {
+        for cancelled in [false, true] {
+            let mut capture = TerminalCapture {
+                fail_stop: true,
+                stop_calls: 0,
+            };
+            let mut seq = 5;
+            assert_eq!(
+                finish_listen_session_outcome(
+                    Ok(cancelled),
+                    &mut capture,
+                    "already-closed",
+                    &mut seq,
+                    &mut |_| panic!("successful path was already finalized"),
+                    &mut None,
+                    QualityPersistenceFixture::TS,
+                )
+                .unwrap(),
+                cancelled,
+            );
+            assert_eq!(capture.stop_calls, 0);
+            assert_eq!(seq, 5);
         }
     }
 
