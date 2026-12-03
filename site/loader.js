@@ -12,8 +12,9 @@
 // * Warm: size + head/tail endpoint digests against the marker written by a
 //   past FULL verification (reads ~16 MB instead of 2 GB). `?fullverify`
 //   forces the full digest on every cached asset.
-// * Resume: an unverified partial file re-hashes its existing bytes, then
-//   Range-fetches the remainder — an interrupted 1.5 GB pull loses nothing.
+// * Resume: a failed network read commits the unverified prefix. A retry
+//   re-hashes its saved bytes, then Range-fetches the remainder. Abrupt worker
+//   termination can still discard bytes in its open OPFS transaction.
 //
 // Runs inside the engine worker (OPFS sync handles are worker-only anyway).
 
@@ -47,8 +48,17 @@ async function readMarker(dir, name) {
 async function writeMarker(dir, name, marker) {
   const handle = await dir.getFileHandle(markerName(name), { create: true });
   const writable = await handle.createWritable();
-  await writable.write(JSON.stringify(marker));
-  await writable.close();
+  try {
+    await writable.write(JSON.stringify(marker));
+    await writable.close();
+  } catch (error) {
+    try {
+      await writable.abort();
+    } catch {
+      /* already errored */
+    }
+    throw error;
+  }
 }
 
 function yieldToEventLoop() {
@@ -103,6 +113,11 @@ async function downloadVerified(dir, modelId, spec, onProgress) {
     return downloadVerified(dir, modelId, spec, onProgress);
   }
 
+  // A certificate belongs to the bytes it verified. Invalidate any old marker
+  // before replacing/appending bytes, including when a failed last read leaves
+  // a complete-sized file whose full digest has not yet been checked.
+  await writeMarker(dir, spec.name, { sha256: null, bytes: spec.bytes });
+
   // Re-hash whatever a previous attempt already banked, so the incremental
   // digest covers the WHOLE file even across resumes.
   let hasher = new Sha256();
@@ -121,38 +136,100 @@ async function downloadVerified(dir, modelId, spec, onProgress) {
   if (existing < spec.bytes) {
     const headers = existing > 0 ? { range: `bytes=${existing}-` } : {};
     const resp = await fetch(assetUrl(modelId, spec.name), { headers });
-    if (!resp.ok && resp.status !== 206) {
-      throw new Error(`${spec.name}: HTTP ${resp.status}`);
-    }
-    if (existing > 0 && resp.status !== 206) {
-      // Server ignored the range: restart the hash and overwrite from zero.
-      existing = 0;
-      hasher = new Sha256();
-    }
-    const writable = await handle.createWritable({ keepExistingData: existing > 0 });
-    if (existing > 0) await writable.seek(existing);
-    const reader = resp.body.getReader();
+    let writable = null;
+    let reader = null;
     let loaded = existing;
     try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (loaded + value.byteLength > spec.bytes) {
-          throw new Error(`${spec.name}: stream exceeded pinned ${spec.bytes} bytes`);
+      if (resp.status !== 200 && resp.status !== 206) {
+        throw new Error(`${spec.name}: HTTP ${resp.status}`);
+      }
+      let responseEnd = spec.bytes;
+      if (resp.status === 206) {
+        const encoding = resp.headers.get("content-encoding")?.trim().toLowerCase();
+        if (encoding && encoding !== "identity") {
+          throw new Error(`${spec.name}: encoded partial response cannot resume model bytes`);
         }
-        hasher.update(value);
+        const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
+          resp.headers.get("content-range") ?? "",
+        );
+        const [start, end, total] = range ? range.slice(1).map(Number) : [];
+        if (
+          ![start, end, total].every(Number.isSafeInteger) ||
+          start !== existing ||
+          end < start ||
+          end >= total ||
+          total !== spec.bytes
+        ) {
+          throw new Error(`${spec.name}: invalid Content-Range for resume at ${existing}`);
+        }
+        responseEnd = end + 1;
+        const length = resp.headers.get("content-length");
+        if (
+          length !== null &&
+          (!/^\d+$/.test(length) || Number(length) !== responseEnd - existing)
+        ) {
+          throw new Error(`${spec.name}: Content-Length does not match the requested model bytes`);
+        }
+      } else if (existing > 0) {
+        // Server ignored the range: restart the hash and overwrite from zero.
+        existing = 0;
+        loaded = 0;
+        hasher = new Sha256();
+      }
+      // Full responses may be transparently decompressed by fetch; their
+      // Content-Length need not equal the decoded model size. Count the body
+      // bytes below and require the full pin before publishing a certificate.
+      if (!resp.body) throw new Error(`${spec.name}: response has no download body`);
+      reader = resp.body.getReader();
+      writable = await handle.createWritable({ keepExistingData: existing > 0 });
+      if (existing > 0) await writable.seek(existing);
+      for (;;) {
+        let chunk;
+        try {
+          chunk = await reader.read();
+        } catch (error) {
+          // OPFS writes are transactional: abort() discards this attempt's
+          // bytes. Closing here banks the successfully written, UNVERIFIED
+          // prefix so retries can re-hash it and request only the remainder.
+          // Storage, validation, and progress-callback failures still abort.
+          await writable.close();
+          writable = null;
+          if (error?.name === "AbortError") throw error;
+          throw new Error(
+            `${spec.name}: download interrupted at ${loaded} of ${spec.bytes} bytes (will resume)`,
+            { cause: error },
+          );
+        }
+        const { done, value } = chunk;
+        if (done) break;
+        if (loaded + value.byteLength > responseEnd) {
+          throw new Error(`${spec.name}: stream exceeded declared model byte range`);
+        }
         await writable.write(value);
+        hasher.update(value);
         loaded += value.byteLength;
         onProgress?.({ file: spec.name, loaded, total: spec.bytes, phase: "download" });
       }
       await writable.close();
+      writable = null;
     } catch (err) {
-      try {
-        await writable.abort();
-      } catch {
-        /* already errored */
+      if (writable) {
+        try {
+          await writable.abort();
+        } catch {
+          /* already errored */
+        }
       }
       throw err;
+    } finally {
+      try {
+        if (reader) await reader.cancel();
+        else await resp.body?.cancel();
+      } catch {
+        /* an errored response still needs its reader lock released */
+      } finally {
+        reader?.releaseLock();
+      }
     }
     if (loaded !== spec.bytes) {
       throw new Error(`${spec.name}: got ${loaded} of ${spec.bytes} bytes (will resume)`);
@@ -200,6 +277,7 @@ export async function ensureModel(modelId, onProgress) {
         await downloadVerified(dir, modelId, spec, onProgress);
         break;
       } catch (err) {
+        if (err?.name === "AbortError") throw err;
         const message = String(err?.message ?? err);
         const transient = /HTTP (429|5\d\d)|network|fetch|load failed|will resume/i.test(message);
         if (!transient || attempt >= BACKOFF_MS.length) throw err;

@@ -1,0 +1,378 @@
+// Run the production loader and SHA-256 implementation with transactional
+// OPFS and HTTP boundaries. The writable fixture publishes only on close;
+// abort discards staged bytes, as required by the File System Standard.
+// These model-free tests do not certify a browser's OPFS implementation.
+//   node --experimental-vm-modules --test site/harness/loader-resume.test.mjs
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+const MODEL = Uint8Array.from({ length: 47 }, (_, index) => (index * 17 + 5) % 256);
+const NAME = "model.bin";
+const MARKER = `${NAME}.verified.json`;
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const SPEC = { name: NAME, bytes: MODEL.length, sha256: sha256(MODEL) };
+
+function storage(initial = []) {
+  const files = new Map(initial.map(([name, bytes]) => [name, Uint8Array.from(bytes)]));
+  const operations = [];
+  let fail = null;
+  const rejectAt = (name, action) => {
+    if (name === NAME && fail === action) {
+      fail = null;
+      throw new Error(`fixture storage ${action} failed`);
+    }
+  };
+  const directory = {
+    async getFileHandle(name, { create = false } = {}) {
+      if (!files.has(name)) {
+        if (!create) throw new Error(`missing ${name}`);
+        files.set(name, new Uint8Array());
+      }
+      return {
+        async getFile() {
+          return new Blob([files.get(name)]);
+        },
+        async createWritable({ keepExistingData = false } = {}) {
+          rejectAt(name, "open");
+          let staged = keepExistingData ? files.get(name).slice() : new Uint8Array();
+          let position = 0;
+          let open = true;
+          const requireOpen = () => assert.equal(open, true, "closed OPFS writer was reused");
+          operations.push({ name, action: "open", keepExistingData });
+          return {
+            async seek(offset) {
+              requireOpen();
+              rejectAt(name, "seek");
+              position = offset;
+              operations.push({ name, action: "seek", offset });
+            },
+            async write(value) {
+              requireOpen();
+              rejectAt(name, "write");
+              const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+              const next = new Uint8Array(Math.max(staged.length, position + bytes.length));
+              next.set(staged);
+              next.set(bytes, position);
+              staged = next;
+              position += bytes.length;
+              operations.push({ name, action: "write", bytes: bytes.length });
+            },
+            async close() {
+              requireOpen();
+              rejectAt(name, "close");
+              files.set(name, staged.slice());
+              open = false;
+              operations.push({ name, action: "close", size: staged.length });
+            },
+            async abort() {
+              requireOpen();
+              open = false;
+              operations.push({ name, action: "abort" });
+            },
+          };
+        },
+      };
+    },
+    async removeEntry(name) {
+      files.delete(name);
+      operations.push({ name, action: "remove" });
+    },
+  };
+  return {
+    files,
+    operations,
+    directory,
+    root: { async getDirectoryHandle() { return directory; } },
+    failNext(action) { fail = action; },
+    marker() { return JSON.parse(new TextDecoder().decode(files.get(MARKER))); },
+  };
+}
+
+function response(chunks, { status = 200, headers = {}, error = null, body = true } = {}) {
+  const state = { reads: 0, cancels: 0, releases: 0, locked: false };
+  const queue = chunks.map((chunk) => Uint8Array.from(chunk));
+  const stream = {
+    getReader() {
+      assert.equal(state.locked, false);
+      state.locked = true;
+      return {
+        async read() {
+          state.reads += 1;
+          if (queue.length) return { done: false, value: queue.shift() };
+          if (error) throw error;
+          return { done: true };
+        },
+        async cancel() {
+          state.cancels += 1;
+          if (error) throw error;
+        },
+        releaseLock() { state.locked = false; state.releases += 1; },
+      };
+    },
+    async cancel() { state.cancels += 1; },
+  };
+  return {
+    state,
+    status,
+    headers: new Headers(headers),
+    body: body ? stream : null,
+  };
+}
+
+function remaining(start, options = {}) {
+  return response([MODEL.subarray(start)], {
+    status: 206,
+    headers: {
+      "content-range": `bytes ${start}-${MODEL.length - 1}/${MODEL.length}`,
+      "content-length": String(MODEL.length - start),
+    },
+    ...options,
+  });
+}
+
+async function loader(responses, store = storage()) {
+  assert.equal(typeof vm.SourceTextModule, "function", "enable --experimental-vm-modules");
+  const requests = [];
+  const delays = [];
+  const progress = [];
+  const context = vm.createContext({
+    Uint8Array,
+    Uint32Array,
+    DataView,
+    TextEncoder,
+    URLSearchParams,
+    navigator: { storage: { async getDirectory() { return store.root; } } },
+    async fetch(url, { headers }) {
+      requests.push({ url, headers, stored: store.files.get(NAME)?.slice(), marker: store.marker() });
+      assert.ok(responses.length, "unexpected download attempt");
+      const next = responses.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    },
+    setTimeout(callback, delay) { delays.push(delay); queueMicrotask(callback); },
+  });
+  const hashModule = new vm.SourceTextModule(
+    readFileSync(new URL("../sha256.js", import.meta.url), "utf8"), { context },
+  );
+  const manifest = new vm.SyntheticModule(["MODELS", "CHUNK_BYTES", "ENDPOINT_BYTES"], function () {
+    this.setExport("MODELS", { whisper: { weights: SPEC, sidecars: [] } });
+    this.setExport("CHUNK_BYTES", 5);
+    this.setExport("ENDPOINT_BYTES", 4);
+  }, { context });
+  const production = new vm.SourceTextModule(
+    readFileSync(new URL("../loader.js", import.meta.url), "utf8"), { context },
+  );
+  await production.link((specifier) => {
+    if (specifier.startsWith("./sha256.js")) return hashModule;
+    if (specifier.startsWith("./model-manifest.js")) return manifest;
+    throw new Error(`unexpected production import: ${specifier}`);
+  });
+  await production.evaluate();
+  return {
+    store, requests, delays, progress,
+    ensure: () => production.namespace.ensureModel("whisper", (event) => progress.push(event)),
+  };
+}
+
+function assertVerified(store) {
+  assert.deepEqual(store.files.get(NAME), MODEL);
+  assert.equal(sha256(store.files.get(NAME)), SPEC.sha256);
+  assert.equal(store.marker().sha256, SPEC.sha256);
+  assert.equal(store.marker().bytes, MODEL.length);
+}
+
+function assertReleased(reply, acquired = true) {
+  assert.equal(reply.state.cancels, 1, "response is canceled when no longer needed");
+  assert.equal(reply.state.releases, acquired ? 1 : 0);
+  assert.equal(reply.state.locked, false);
+}
+
+test("interrupted cold downloads bank exact prefixes and resume across consecutive retries", async () => {
+  const first = response([MODEL.subarray(0, 3), MODEL.subarray(3, 11)], {
+    error: new TypeError("socket disconnected"),
+  });
+  const middle = response([MODEL.subarray(11, 18)], {
+    status: 206,
+    headers: { "content-range": "bytes 11-46/47", "content-length": "36" },
+    error: new TypeError("connection reset"),
+  });
+  const last = remaining(18);
+  const app = await loader([first, middle, last]);
+  await app.ensure();
+  assert.deepEqual(app.requests.map((request) => request.headers.range), [undefined, "bytes=11-", "bytes=18-"]);
+  assert.deepEqual(app.requests.map((request) => request.stored), [new Uint8Array(), MODEL.slice(0, 11), MODEL.slice(0, 18)]);
+  assert.ok(app.requests.every((request) => request.marker.sha256 === null));
+  assert.deepEqual(app.delays.filter((delay) => delay > 0), [2000, 8000]);
+  assertVerified(app.store);
+  for (const reply of [first, middle, last]) assertReleased(reply);
+  await app.ensure();
+  assert.equal(app.requests.length, 3, "verified warm cache needs no network request");
+  assert.equal(app.progress.at(-1).phase, "cached");
+});
+
+test("explicit abort preserves the prefix without retry and a fresh worker resumes it", async () => {
+  const abort = Object.assign(new Error("load failed: canceled"), { name: "AbortError" });
+  const first = response([MODEL.subarray(0, 13)], { error: abort });
+  const app = await loader([first]);
+  await assert.rejects(app.ensure(), (error) => error === abort);
+  assert.deepEqual(app.store.files.get(NAME), MODEL.slice(0, 13));
+  assert.equal(app.store.marker().sha256, null);
+  assert.equal(app.requests.length, 1);
+  assertReleased(first);
+  const retry = await loader([remaining(13)], app.store);
+  await retry.ensure();
+  assert.equal(retry.requests[0].headers.range, "bytes=13-");
+  assertVerified(app.store);
+});
+
+test("a server ignoring Range safely replaces the prefix and restarts the digest", async () => {
+  const app = await loader([
+    response([MODEL.subarray(0, 17), MODEL.subarray(17)], {
+      headers: { "content-length": String(MODEL.length) },
+    }),
+  ], storage([[NAME, MODEL.subarray(0, 9)]]));
+  await app.ensure();
+  assert.equal(app.requests[0].headers.range, "bytes=9-");
+  assertVerified(app.store);
+  assert.equal(app.store.operations.find((op) => op.name === NAME && op.action === "open").keepExistingData, false);
+});
+
+test("transparent compression of full responses is verified using decoded bytes", async (t) => {
+  for (const encoding of ["gzip", "br"]) {
+    await t.test(encoding, async () => {
+      // Fetch exposes a decoded body while Content-Length still describes
+      // the wire representation. The model pin describes the decoded file.
+      const reply = response([MODEL.subarray(0, 17), MODEL.subarray(17)], {
+        headers: { "content-encoding": encoding, "content-length": "31" },
+      });
+      const app = await loader([reply], storage([[NAME, MODEL.subarray(0, 9)]]));
+      await app.ensure();
+      assertVerified(app.store);
+      assertReleased(reply);
+    });
+  }
+});
+
+test("truncated and shorter valid range responses retain bytes for subsequent requests", async () => {
+  const first = response([MODEL.subarray(0, 10)]);
+  const second = response([MODEL.subarray(10, 20)], {
+    status: 206,
+    headers: { "content-range": `bytes 10-19/${MODEL.length}`, "content-length": "10" },
+  });
+  const last = remaining(20);
+  const app = await loader([first, second, last]);
+  await app.ensure();
+  assert.deepEqual(app.requests.map((request) => request.headers.range), [undefined, "bytes=10-", "bytes=20-"]);
+  assertVerified(app.store);
+  for (const reply of [first, second, last]) assertReleased(reply);
+});
+
+test("malformed range, length, status, and missing-body replies cannot change a saved prefix", async (t) => {
+  for (const [label, options, pattern] of [
+    ["missing range", { status: 206 }, /Content-Range/],
+    ["wrong offset", { status: 206, headers: { "content-range": "bytes 0-46/47" } }, /Content-Range/],
+    ["wrong total", { status: 206, headers: { "content-range": "bytes 7-45/46" } }, /Content-Range/],
+    ["inverted range", { status: 206, headers: { "content-range": "bytes 7-6/47" } }, /Content-Range/],
+    ["unknown total", { status: 206, headers: { "content-range": "bytes 7-46/*" } }, /Content-Range/],
+    ["unsafe integer", { status: 206, headers: { "content-range": "bytes 7-9007199254740993/9007199254740994" } }, /Content-Range/],
+    ["wrong range length", { status: 206, headers: { "content-range": "bytes 7-46/47", "content-length": "39" } }, /Content-Length/],
+    ["noninteger range length", { status: 206, headers: { "content-range": "bytes 7-46/47", "content-length": "4e1" } }, /Content-Length/],
+    ["encoded range", { status: 206, headers: { "content-range": "bytes 7-46/47", "content-encoding": "gzip" } }, /encoded partial response/],
+    ["unexpected success", { status: 204 }, /HTTP 204/],
+    ["missing body", { body: false }, /no download body/],
+  ]) {
+    await t.test(label, async () => {
+      const reply = response([MODEL], options);
+      const app = await loader([reply], storage([[NAME, MODEL.subarray(0, 7)]]));
+      await assert.rejects(app.ensure(), pattern);
+      assert.deepEqual(app.store.files.get(NAME), MODEL.slice(0, 7));
+      assert.equal(app.store.operations.filter((op) => op.name === NAME).length, 0);
+      assert.equal(app.requests.length, 1);
+      if (options.body !== false) assertReleased(reply, false);
+    });
+  }
+});
+
+test("HTTP failures release their bodies and transient statuses retry from the saved prefix", async () => {
+  const unavailable = response([], { status: 503 });
+  const last = remaining(7);
+  const app = await loader([unavailable, last], storage([[NAME, MODEL.subarray(0, 7)]]));
+  await app.ensure();
+  assertReleased(unavailable, false);
+  assertReleased(last);
+  assert.ok(app.requests.every((request) => request.headers.range === "bytes=7-"));
+  assertVerified(app.store);
+});
+
+test("a response exceeding its declared range aborts its transaction and cancels the download", async () => {
+  const reply = response([MODEL.subarray(7, 10), MODEL.subarray(10, 12)], {
+    status: 206,
+    headers: { "content-range": "bytes 7-10/47" },
+  });
+  const app = await loader([reply], storage([[NAME, MODEL.subarray(0, 7)]]));
+  await assert.rejects(app.ensure(), /exceeded declared model byte range/);
+  assert.deepEqual(app.store.files.get(NAME), MODEL.slice(0, 7));
+  assert.ok(app.store.operations.some((op) => op.name === NAME && op.action === "abort"));
+  assertReleased(reply);
+});
+
+test("storage failures preserve the previous prefix and release both stream resources", async (t) => {
+  for (const action of ["open", "seek", "write", "close"]) {
+    await t.test(action, async () => {
+      const saved = storage([[NAME, MODEL.subarray(0, 7)]]);
+      saved.failNext(action);
+      const reply = remaining(7);
+      const app = await loader([reply], saved);
+      await assert.rejects(app.ensure(), new RegExp(`storage ${action} failed`));
+      assert.deepEqual(saved.files.get(NAME), MODEL.slice(0, 7));
+      assert.equal(app.requests.length, 1);
+      assertReleased(reply);
+      if (action !== "open") assert.ok(saved.operations.some((op) => op.name === NAME && op.action === "abort"));
+    });
+  }
+});
+
+test("retry exhaustion leaves the latest committed prefix available to a later session", async () => {
+  const replies = Array.from({ length: 4 }, (_, index) => response(
+    [MODEL.subarray(index * 5, (index + 1) * 5)],
+    index === 0 ? { error: new Error("offline") } : {
+      status: 206,
+      headers: { "content-range": `bytes ${index * 5}-46/47` },
+      error: new Error("offline"),
+    },
+  ));
+  const app = await loader([...replies]);
+  await assert.rejects(app.ensure(), /interrupted at 20 of 47 bytes/);
+  assert.deepEqual(app.store.files.get(NAME), MODEL.slice(0, 20));
+  assert.equal(app.store.marker().sha256, null);
+  assert.deepEqual(app.delays.filter((delay) => delay > 0), [2000, 8000, 30000]);
+  for (const reply of replies) assertReleased(reply);
+  const later = await loader([remaining(20)], app.store);
+  await later.ensure();
+  assertVerified(app.store);
+});
+
+test("a full-sized interrupted corrupt file cannot reuse an old warm-cache certificate", async () => {
+  const corrupt = MODEL.slice();
+  corrupt[20] ^= 255; // keep the endpoint proofs identical to the pinned model
+  const priorMarker = new TextEncoder().encode(JSON.stringify({
+    ...SPEC,
+    head: sha256(MODEL.subarray(0, 4)),
+    tail: sha256(MODEL.subarray(MODEL.length - 4)),
+  }));
+  const reply = response([corrupt.subarray(7)], {
+    status: 206,
+    headers: { "content-range": "bytes 7-46/47" },
+    error: new TypeError("connection reset after last chunk"),
+  });
+  const app = await loader([reply], storage([[NAME, MODEL.subarray(0, 7)], [MARKER, priorMarker]]));
+  await assert.rejects(app.ensure(), /does not match pin/);
+  assert.equal(app.requests.length, 1, "retry rehashes the full local file before another fetch");
+  assert.equal(app.store.files.has(NAME), false);
+  assert.equal(app.store.marker().sha256, null);
+  assert.ok(!app.progress.some((event) => event.phase === "verified" || event.phase === "cached"));
+  assertReleased(reply);
+});
