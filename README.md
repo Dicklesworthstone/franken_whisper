@@ -5328,6 +5328,19 @@ Each integration is essentially "spawn the binary, parse one JSON line at a time
 
 ## Output Format Reference
 
+The artifact exporter renders and syncs every requested format into temporary
+files before replacing any destination. A rendering failure leaves existing
+artifacts unchanged. Each completed file is then published atomically; if a
+later file cannot be published, the error reports how many files were already
+published. Those complete files remain in place, so a multi-format export is
+not a transaction across all output files. Existing symlink, directory, and
+other nonregular destinations are rejected. Duplicate formats produce one
+artifact. Full JSON records the new output paths and is published last.
+
+During transcription, formats are exported independently so an unavailable
+destination does not prevent other requested formats from completing. The
+full JSON inventory includes only the successfully published artifacts.
+
 `franken_whisper transcribe` can emit several text formats in parallel by combining flags. The same `RunReport` drives every formatter, so a single transcription can produce a `.txt`, a `.vtt`, an `.srt`, a `.csv`, an extended `.json`, and an `.lrc` together. Sample shapes:
 
 **`--output-txt`** is a plain text dump, one segment per line (whisper.cpp side-output style). Diarized segments are prefixed with their speaker label; undiarized output is the bare text:

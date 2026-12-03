@@ -2332,8 +2332,8 @@ fn optional_stage_skip(
 }
 
 /// Requested formats are independent: retain every successful path and keep
-/// trying later formats when one destination is unavailable. Serialize every
-/// format from the same result snapshot, before updating its artifact list.
+/// trying later formats when one destination is unavailable. Publish full JSON
+/// last with an inventory of the sibling artifacts that actually succeeded.
 fn export_requested_artifacts(
     formats: &[crate::model::OutputFormat],
     result: &crate::model::TranscriptionResult,
@@ -2341,12 +2341,30 @@ fn export_requested_artifacts(
 ) -> (Vec<String>, Vec<String>) {
     let mut paths = Vec::new();
     let mut warnings = Vec::new();
+    let mut attempted = Vec::new();
     for format in formats {
+        if *format == crate::model::OutputFormat::JsonFull || attempted.contains(format) {
+            continue;
+        }
+        attempted.push(*format);
         match crate::export::write_artifacts(std::slice::from_ref(format), result, prefix) {
             Ok(published) => {
                 paths.extend(published.into_iter().map(|path| path.display().to_string()))
             }
             Err(error) => warnings.push(format!("Failed to export {format:?} artifact: {error}")),
+        }
+    }
+    if formats.contains(&crate::model::OutputFormat::JsonFull) {
+        match crate::export::write_artifacts_with_inventory(
+            &[crate::model::OutputFormat::JsonFull],
+            result,
+            prefix,
+            &paths,
+        ) {
+            Ok(published) => {
+                paths.extend(published.into_iter().map(|path| path.display().to_string()))
+            }
+            Err(error) => warnings.push(format!("Failed to export JsonFull artifact: {error}")),
         }
     }
     (paths, warnings)
@@ -8765,7 +8783,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&paths[1]).expect("JSON after failed SRT"))
                 .expect("valid JSON");
         assert_eq!(exported["transcript"], result.transcript);
-        assert_eq!(exported["artifact_paths"], json!([]));
+        assert_eq!(exported["artifact_paths"], json!(paths));
         assert_eq!(
             std::fs::read(blocked.join("keep.txt")).expect("retained destination"),
             b"original directory contents"

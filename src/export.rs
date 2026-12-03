@@ -1,25 +1,39 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::error::FwResult;
+use crate::error::{FwError, FwResult};
 use crate::model::{OutputFormat, TranscriptionResult, TranscriptionSegment};
 
-/// Write the transcription result into the requested output formats.
-///
-/// Each artifact replaces its destination atomically only after all of its
-/// bytes have been written and synced. Formats are independent publications;
-/// an error in a later format does not roll back earlier successful files.
+/// Render and sync every requested format before replacing any destination.
+/// Each replacement is atomic; a later publication error reports how many
+/// complete files were already published. Rendering errors preserve all
+/// existing destinations.
 pub fn write_artifacts(
     formats: &[OutputFormat],
     result: &TranscriptionResult,
     output_prefix: &Path,
 ) -> FwResult<Vec<PathBuf>> {
-    let mut artifacts = Vec::new();
+    write_artifacts_with_inventory(formats, result, output_prefix, &[])
+}
+
+/// Include successfully published sibling artifacts when the pipeline exports
+/// formats independently. Public exports start a new inventory instead of
+/// retaining paths from a previous transcription or history export.
+pub(crate) fn write_artifacts_with_inventory(
+    formats: &[OutputFormat],
+    result: &TranscriptionResult,
+    output_prefix: &Path,
+    already_published: &[String],
+) -> FwResult<Vec<PathBuf>> {
+    let mut artifacts: Vec<(OutputFormat, PathBuf)> = Vec::new();
 
     for fmt in formats {
+        if artifacts.iter().any(|(previous, _)| previous == fmt) {
+            continue;
+        }
         let ext = match fmt {
             OutputFormat::Txt => "txt",
             OutputFormat::Vtt => "vtt",
@@ -34,20 +48,107 @@ pub fn write_artifacts(
         candidate.push(ext);
         let candidate = PathBuf::from(candidate);
 
-        match fmt {
-            OutputFormat::Txt => write_txt(&candidate, result)?,
-            OutputFormat::Vtt => write_vtt(&candidate, result)?,
-            OutputFormat::Srt => write_srt(&candidate, result)?,
-            OutputFormat::Csv => write_csv(&candidate, result)?,
-            OutputFormat::Json => write_json(&candidate, result)?,
-            OutputFormat::JsonFull => write_json_full(&candidate, result)?,
-            OutputFormat::Lrc => write_lrc(&candidate, result)?,
-        }
-
-        artifacts.push(candidate);
+        artifacts.push((*fmt, candidate));
     }
 
-    Ok(artifacts)
+    let export_result = formats.contains(&OutputFormat::JsonFull).then(|| {
+        let mut exported = result.clone();
+        exported.artifact_paths = already_published
+            .iter()
+            .cloned()
+            .chain(artifacts.iter().map(|(_, path)| path.display().to_string()))
+            .collect();
+        exported
+    });
+    let result = export_result.as_ref().unwrap_or(result);
+
+    write_artifact_set(&artifacts, |format, path| match format {
+        OutputFormat::Txt => write_txt(path, result),
+        OutputFormat::Vtt => write_vtt(path, result),
+        OutputFormat::Srt => write_srt(path, result),
+        OutputFormat::Csv => write_csv(path, result),
+        OutputFormat::Json => write_json(path, result),
+        OutputFormat::JsonFull => write_json_full(path, result),
+        OutputFormat::Lrc => write_lrc(path, result),
+    })
+}
+
+fn write_artifact_set(
+    artifacts: &[(OutputFormat, PathBuf)],
+    mut render: impl FnMut(OutputFormat, &Path) -> FwResult<()>,
+) -> FwResult<Vec<PathBuf>> {
+    let Some((_, first_path)) = artifacts.first() else {
+        return Ok(Vec::new());
+    };
+    let parent = first_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    for (_, destination) in artifacts {
+        match fs::symlink_metadata(destination) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(FwError::InvalidRequest(format!(
+                    "artifact destination is not a regular file: {}",
+                    destination.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    fs::create_dir_all(parent)?;
+    let mut staged = Vec::with_capacity(artifacts.len());
+    for (format, destination) in artifacts {
+        let temporary = tempfile::Builder::new()
+            .prefix(".fw-export-")
+            .tempfile_in(parent)?
+            .into_temp_path();
+        // Renderers can replace the staging path atomically. Close the reserved
+        // descriptor first, then sync the rendered file at its current path.
+        render(*format, &temporary)?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&temporary)?
+            .sync_all()?;
+        staged.push((*format, temporary, destination.clone()));
+    }
+
+    // Publish the inventory last, so a failed earlier replacement cannot leave
+    // a new full JSON document advertising files that were never published.
+    staged.sort_by_key(|(format, _, _)| *format == OutputFormat::JsonFull);
+    for (published, (_, temporary, destination)) in staged.into_iter().enumerate() {
+        temporary.persist(&destination).map_err(|error| {
+            FwError::Io(std::io::Error::new(
+                error.error.kind(),
+                format!(
+                    "could not publish artifact {} after {published} artifact(s) were already \
+                     published; published files remain complete: {}",
+                    destination.display(),
+                    error.error
+                ),
+            ))
+        })?;
+    }
+
+    #[cfg(unix)]
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| {
+            FwError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "all {} artifact(s) were published, but syncing directory {} failed: {error}",
+                    artifacts.len(),
+                    parent.display()
+                ),
+            ))
+        })?;
+
+    Ok(artifacts.iter().map(|(_, path)| path.clone()).collect())
 }
 
 /// Stage beside the destination so a failed render, write, or sync never
@@ -357,6 +458,197 @@ fn write_lrc(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_failure_preserves_every_previous_artifact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let txt = dir.path().join("meeting.txt");
+        let vtt = dir.path().join("meeting.vtt");
+        fs::write(&txt, "previous TXT").expect("previous TXT");
+        fs::write(&vtt, "previous VTT").expect("previous VTT");
+        let artifacts = vec![
+            (OutputFormat::Txt, txt.clone()),
+            (OutputFormat::Vtt, vtt.clone()),
+        ];
+
+        let error = write_artifact_set(&artifacts, |format, path| {
+            fs::write(path, "replacement")?;
+            if format == OutputFormat::Vtt {
+                return Err(std::io::Error::other("injected render failure").into());
+            }
+            Ok(())
+        })
+        .expect_err("later render must fail");
+
+        assert!(error.to_string().contains("injected render failure"));
+        assert_eq!(fs::read_to_string(txt).expect("read TXT"), "previous TXT");
+        assert_eq!(fs::read_to_string(vtt).expect("read VTT"), "previous VTT");
+        assert_eq!(fs::read_dir(dir.path()).expect("read directory").count(), 2);
+    }
+
+    #[test]
+    fn nonregular_destination_is_rejected_before_any_rendering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let txt = dir.path().join("meeting.txt");
+        let vtt = dir.path().join("meeting.vtt");
+        fs::write(&txt, "previous TXT").expect("previous TXT");
+        fs::create_dir(&vtt).expect("conflicting directory");
+        let artifacts = vec![(OutputFormat::Txt, txt.clone()), (OutputFormat::Vtt, vtt)];
+        let mut calls = 0;
+
+        let error = write_artifact_set(&artifacts, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect_err("directory is not an artifact file");
+
+        assert!(error.to_string().contains("not a regular file"));
+        assert_eq!(calls, 0);
+        assert_eq!(fs::read_to_string(txt).expect("read TXT"), "previous TXT");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_artifact_symlink_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let destination = dir.path().join("meeting.txt");
+        let target = dir.path().join("unrelated.txt");
+        std::os::unix::fs::symlink(&target, &destination).expect("dangling symlink");
+        let mut calls = 0;
+
+        write_artifact_set(&[(OutputFormat::Txt, destination.clone())], |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect_err("symlink is not an artifact file");
+
+        assert_eq!(calls, 0);
+        assert!(
+            fs::symlink_metadata(destination)
+                .expect("link remains")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn publication_failure_reports_complete_files_already_published() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let txt = dir.path().join("meeting.txt");
+        let vtt = dir.path().join("meeting.vtt");
+        fs::write(&txt, "previous TXT").expect("previous TXT");
+        let artifacts = vec![
+            (OutputFormat::Txt, txt.clone()),
+            (OutputFormat::Vtt, vtt.clone()),
+        ];
+
+        let error = write_artifact_set(&artifacts, |format, path| {
+            fs::write(path, "complete replacement")?;
+            // Simulate a conflicting destination appearing after preflight.
+            if format == OutputFormat::Vtt {
+                fs::create_dir(&vtt)?;
+            }
+            Ok(())
+        })
+        .expect_err("late publication conflict");
+
+        assert!(
+            error
+                .to_string()
+                .contains("after 1 artifact(s) were already published")
+        );
+        assert_eq!(
+            fs::read_to_string(txt).expect("read TXT"),
+            "complete replacement"
+        );
+        assert!(vtt.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).expect("read directory").count(), 2);
+    }
+
+    #[test]
+    fn full_json_describes_the_new_complete_artifact_set() {
+        let result = TranscriptionResult {
+            backend: crate::model::BackendKind::WhisperCpp,
+            transcript: "hello".to_owned(),
+            language: Some("en".to_owned()),
+            segments: vec![TranscriptionSegment {
+                start_sec: Some(0.0),
+                end_sec: Some(1.0),
+                text: "hello".to_owned(),
+                speaker: None,
+                confidence: Some(0.9),
+            }],
+            acceleration: None,
+            diarization: None,
+            raw_output: serde_json::json!({"language": "en", "metadata": "preserved"}),
+            artifact_paths: vec!["original/meeting.srt".to_owned()],
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("new-directory/meeting");
+        let paths = write_artifacts(
+            &[OutputFormat::JsonFull, OutputFormat::Txt, OutputFormat::Txt],
+            &result,
+            &prefix,
+        )
+        .expect("publish new artifact set");
+
+        assert_eq!(
+            paths,
+            vec![
+                prefix.with_extension("json_full"),
+                prefix.with_extension("txt")
+            ]
+        );
+        let exported: TranscriptionResult =
+            serde_json::from_slice(&fs::read(&paths[0]).expect("read full JSON"))
+                .expect("parse full JSON");
+        assert_eq!(
+            exported.artifact_paths,
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(exported.language, result.language);
+        assert_eq!(exported.raw_output, result.raw_output);
+        assert_eq!(exported.segments, result.segments);
+        assert_eq!(result.artifact_paths, vec!["original/meeting.srt"]);
+        assert_eq!(fs::read_to_string(&paths[1]).expect("read TXT"), "hello\n");
+        assert_eq!(
+            fs::read_dir(prefix.parent().expect("parent"))
+                .expect("read output directory")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn full_json_inventory_is_not_published_before_other_artifacts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let full = dir.path().join("meeting.json_full");
+        let txt = dir.path().join("meeting.txt");
+        fs::write(&full, "previous full JSON").expect("previous inventory");
+        let artifacts = vec![
+            (OutputFormat::JsonFull, full.clone()),
+            (OutputFormat::Txt, txt.clone()),
+        ];
+
+        write_artifact_set(&artifacts, |format, path| {
+            fs::write(path, "replacement")?;
+            if format == OutputFormat::Txt {
+                fs::create_dir(&txt)?;
+            }
+            Ok(())
+        })
+        .expect_err("late TXT publication conflict");
+
+        assert_eq!(
+            fs::read_to_string(full).expect("read inventory"),
+            "previous full JSON"
+        );
+        assert!(txt.is_dir());
+    }
 
     #[test]
     fn atomic_export_failure_preserves_existing_bytes_and_open_reader() {
