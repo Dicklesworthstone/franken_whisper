@@ -199,15 +199,19 @@ unconfirmed jobs drops the OLDEST with a `confirm_lag` warning; session end
 waits at most `--confirm-drain-sec` (default 10 s) before abandoning in-flight
 jobs with a `confirm_drain_timeout` warning.
 
-Unpaced `--source file-replay` (no `--realtime-pace`) is the deterministic
-evaluation mode and has no real-time deadline, so there the lane is lossless
-(bd-fdk6): a full queue makes the fast lane wait instead of dropping the
-oldest job, and a session that ends on its own drains every queued and
-in-flight confirm with no wall-clock cap. Queue waits and both terminal drain
-modes observe Ctrl-C; cancellation stops waiting for quality work while
-retaining the fast transcript. The verdict stream of an unpaced
-replay therefore no longer depends on host speed. The `confirm_drain_timeout`
-detail records which drain ran (`"drain": "bounded" | "until_idle"`).
+Unlimited unpaced `--source file-replay` (no `--realtime-pace`,
+`--max-seconds 0`) is the deterministic evaluation mode: a full queue makes
+the fast lane wait instead of dropping the oldest job, and normal EOF drains
+every queued and in-flight confirm with no wall-clock cap (bd-fdk6). Its
+verdict stream therefore does not depend on host speed. An explicit
+`--max-seconds` keeps queue admission nonblocking so slow quality inference
+cannot prevent the capture loop from reaching its listening deadline; its
+final drain obeys `--confirm-drain-sec`, even if EOF arrives before the time
+limit. Queue waits and both terminal drain modes observe Ctrl-C; cancellation
+stops waiting for quality work while retaining the fast transcript. A bounded
+drain releases queued audio and cancels active quality inference at its next
+checkpoint. The `confirm_drain_timeout` detail records which drain ran
+(`"drain": "bounded" | "until_idle"`).
 
 The fast lane gives the last decode of a live utterance twice the median
 latency of its most recent 31 step decodes, with a one-second minimum.

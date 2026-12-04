@@ -2543,7 +2543,7 @@ pub(crate) enum ConfirmBackpressure {
     /// Live capture: never block the fast lane; drop the OLDEST unconfirmed
     /// job and report it (`confirm_lag`).
     DropOldest,
-    /// Unpaced file replay (bd-fdk6): there is no real-time deadline, so the
+    /// Unlimited unpaced file replay (bd-fdk6): there is no real-time deadline, so the
     /// fast lane waits for a free slot instead of dropping work. Together with
     /// [`ConfirmLane::drain_until_idle`] this makes the verdict stream
     /// independent of host speed.
@@ -2551,11 +2551,12 @@ pub(crate) enum ConfirmBackpressure {
 }
 
 impl ConfirmBackpressure {
-    /// `Block` exactly for as-fast-as-possible file replay — the deterministic
-    /// evaluation mode. Every real-time source (mic, stdin PCM, paced replay)
-    /// keeps the never-block live contract.
-    pub(crate) fn for_source(source: &ListenSource) -> Self {
-        if source.is_unpaced_replay() {
+    /// Only unlimited as-fast-as-possible replay may wait for queue space.
+    /// An explicit listening budget must retain nonblocking admission so the
+    /// driver can observe its wall-clock deadline even when quality inference
+    /// cannot keep up. Real-time sources always keep that same contract.
+    pub(crate) fn for_session(source: &ListenSource, max_seconds: f64) -> Self {
+        if source.is_unpaced_replay() && max_seconds == 0.0 {
             Self::Block
         } else {
             Self::DropOldest
@@ -4146,7 +4147,7 @@ pub fn run_listen_session(
         });
         ConfirmLane::spawn(
             config.confirm_queue_bound,
-            ConfirmBackpressure::for_source(&config.source),
+            ConfirmBackpressure::for_session(&config.source, config.max_seconds),
             decoder,
         )
     });
@@ -5287,11 +5288,15 @@ fn run_prepared_listen_session(
         // wait so in-flight quality decodes land before history freezes; then
         // the final stats. Unpaced file replay that ended on its own drains to
         // idle instead (bd-fdk6: the verdict stream must not depend on host
-        // speed); an interrupted session keeps the bounded wait. run_error is
+        // speed), provided it has no explicit listening budget. Timed or
+        // interrupted sessions keep the bounded wait. run_error is
         // the fatal terminal and is emitted by the CLI wrapper when this
         // function errors.
         if let Some(lane) = confirm_lane.as_ref() {
-            let drain_until_idle = !cancelled && lane.backpressure == ConfirmBackpressure::Block;
+            let drain_until_idle = source_ended
+                && !cancelled
+                && config.max_seconds == 0.0
+                && lane.backpressure == ConfirmBackpressure::Block;
             let (events, abandoned) = if drain_until_idle {
                 lane.drain_until_idle(&|| is_cancelled())
             } else {
@@ -9299,26 +9304,188 @@ mod tests {
     }
 
     #[test]
-    fn backpressure_blocks_only_for_unpaced_file_replay() {
+    fn backpressure_blocks_only_for_unlimited_unpaced_file_replay() {
         let replay = |realtime_pace| ListenSource::FileReplay {
             path: std::path::PathBuf::from("fixture.wav"),
             realtime_pace,
         };
         assert_eq!(
-            ConfirmBackpressure::for_source(&replay(false)),
+            ConfirmBackpressure::for_session(&replay(false), 0.0),
             ConfirmBackpressure::Block
         );
+        for max_seconds in [0.0, 1.0] {
+            for source in [
+                replay(true),
+                ListenSource::StdinPcm {
+                    format: crate::capture::PcmFormat::S16le,
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                ListenSource::Mic {
+                    device: None,
+                    backend: CaptureBackend::Auto,
+                },
+            ] {
+                assert_eq!(
+                    ConfirmBackpressure::for_session(&source, max_seconds),
+                    ConfirmBackpressure::DropOldest
+                );
+            }
+        }
         assert_eq!(
-            ConfirmBackpressure::for_source(&replay(true)),
+            ConfirmBackpressure::for_session(&replay(false), 1.0),
             ConfirmBackpressure::DropOldest
         );
-        assert_eq!(
-            ConfirmBackpressure::for_source(&ListenSource::Mic {
-                device: None,
-                backend: CaptureBackend::Auto,
-            }),
-            ConfirmBackpressure::DropOldest
-        );
+    }
+
+    #[test]
+    fn timed_replay_confirmation_admission_does_not_wait_for_a_saturated_worker() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let decoder: QualityDecoder = Box::new(move |_job, _previous, abort| {
+            started_tx.send(()).unwrap();
+            while !abort() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stopped_tx.send(()).unwrap();
+            DecodeOutcome::Aborted
+        });
+        let source = ListenSource::FileReplay {
+            path: "injected.wav".into(),
+            realtime_pace: false,
+        };
+        let lane = ConfirmLane::spawn(1, ConfirmBackpressure::for_session(&source, 1.0), decoder);
+        assert!(lane.submit(fake_job(1, "in flight"), &|| false));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(lane.submit(fake_job(2, "queued"), &|| false));
+
+        // The quality decoder cannot complete. Admission must replace the
+        // queued job without waiting for this emergency test cancellation.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        assert!(lane.submit(fake_job(3, "newest"), &|| Instant::now() >= deadline));
+        assert!(matches!(
+            lane.try_recv(),
+            Some(ConfirmLaneEvent::DroppedOldest {
+                utterance_id: 2,
+                queue_bound: 1,
+            })
+        ));
+        let (events, abandoned) = lane.drain(0.0, &|| false);
+        assert_eq!(abandoned, 2);
+        assert!(events.is_empty());
+        stopped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("bounded drain must cancel the active decoder");
+    }
+
+    #[test]
+    fn timed_replay_drains_quality_with_a_bound_at_eof_and_capture_deadline() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct IdleReplay {
+            eof: bool,
+            stopped: Arc<AtomicBool>,
+        }
+
+        impl crate::capture::CaptureSource for IdleReplay {
+            fn sample_rate(&self) -> u32 {
+                SAMPLE_RATE as u32
+            }
+
+            fn channels(&self) -> u16 {
+                1
+            }
+
+            fn read(
+                &mut self,
+                _out: &mut [f32],
+                _max_wait: Duration,
+            ) -> FwResult<crate::capture::CaptureRead> {
+                if !self.eof {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(crate::capture::CaptureRead {
+                    frames: 0,
+                    ended: self.eof,
+                    overrun_frames_dropped: 0,
+                    discontinuity: None,
+                })
+            }
+
+            fn stop(&mut self) -> FwResult<()> {
+                self.stopped.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        for eof in [true, false] {
+            let config = ListenConfig {
+                max_seconds: if eof { 60.0 } else { 0.02 },
+                confirm_drain_sec: 0.01,
+                ..capture_gap_config()
+            };
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+            let decoder: QualityDecoder = Box::new(move |_job, _previous, abort| {
+                started_tx.send(()).unwrap();
+                while !abort() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                stopped_tx.send(()).unwrap();
+                DecodeOutcome::Aborted
+            });
+            // Inject a blocking lane deliberately: terminal safety must not
+            // depend only on selecting the correct admission policy at startup.
+            let lane = ConfirmLane::spawn(1, ConfirmBackpressure::Block, decoder);
+            assert!(lane.submit(fake_job(1, "in flight"), &|| false));
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(lane.submit(fake_job(2, "queued"), &|| false));
+            let capture_stopped = Arc::new(AtomicBool::new(false));
+            let mut prepared = prepared_capture_fixture(16_000, vec![]);
+            prepared.capture.0 = Box::new(IdleReplay {
+                eof,
+                stopped: Arc::clone(&capture_stopped),
+            });
+            prepared.confirm_label = Some("injected-quality".to_owned());
+            prepared.confirm_lane = Some(lane);
+            let mut events = Vec::new();
+            let emergency_deadline = Instant::now() + Duration::from_secs(2);
+            let interrupted = run_prepared_listen_session(
+                &config,
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+                &|| Instant::now() >= emergency_deadline,
+                prepared,
+                &mut |_, _, _| panic!("silent capture must not invoke fast decoding"),
+            )
+            .unwrap();
+            assert!(
+                !interrupted,
+                "timed replay waited for emergency cancellation"
+            );
+            assert!(capture_stopped.load(Ordering::Acquire));
+            stopped_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("terminal drain must stop the quality worker");
+            let warning = events
+                .iter()
+                .find(|event| event["reason"] == "confirm_drain_timeout")
+                .expect("unfinished quality work must be reported");
+            assert_eq!(warning["detail"]["drain"], "bounded");
+            assert_eq!(warning["detail"]["abandoned_utterances"], 2);
+            assert_eq!(warning["detail"]["drain_sec"], 0.01);
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal["event"], "listen.session_stats");
+            assert_eq!(terminal["final"], true);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["event"] != "transcript.confirm")
+            );
+        }
     }
 
     #[test]
