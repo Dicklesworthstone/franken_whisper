@@ -6458,6 +6458,63 @@ pub(crate) fn diarize_segments(
     })
 }
 
+/// Native file diarization shares the authenticated descriptor with bounded
+/// frame and ECAPA-window reads. Browser callers retain their resident PCM.
+struct DiarizationWaveform {
+    #[cfg(not(target_arch = "wasm32"))]
+    source: audio::NativePcmSource,
+    #[cfg(target_arch = "wasm32")]
+    samples: Vec<f32>,
+}
+
+impl DiarizationWaveform {
+    fn open_with_hash(
+        path: &Path,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<(Self, String)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (source, hash) = audio::NativePcmSource::open_with_hash(path, checkpoint)?;
+            Ok((Self { source }, hash))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (samples, hash) =
+                audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(path, checkpoint)?;
+            Ok((Self { samples }, hash))
+        }
+    }
+
+    fn n_samples(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.source.n_samples()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.samples.len()
+        }
+    }
+
+    fn pcm<'a>(
+        &'a mut self,
+        checkpoint: &'a (dyn Fn() -> FwResult<()> + Sync),
+    ) -> diarization::NativeDiarizationPcm<'a> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            diarization::NativeDiarizationPcm::Source {
+                source: &mut self.source,
+                checkpoint,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = checkpoint;
+            diarization::NativeDiarizationPcm::Samples(&self.samples)
+        }
+    }
+}
+
 async fn execute_diarize(
     pcx: &mut PipelineCx,
     log: &mut EventLog,
@@ -6647,11 +6704,10 @@ async fn execute_diarize(
                 }
                 DiarizationEngine::Auto | DiarizationEngine::Acoustic => {
                     let segments_total = result.segments.len();
-                    let (samples, normalized_input_sha256) =
-                        audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
-                            &normalized_wav,
-                            &|| diarize_token.checkpoint(),
-                        )?;
+                    let (mut waveform, normalized_input_sha256) =
+                        DiarizationWaveform::open_with_hash(&normalized_wav, &|| {
+                            diarize_token.checkpoint()
+                        })?;
                     acoustic_request
                         .validate_recording_input(&normalized_input_sha256)
                         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
@@ -6674,9 +6730,9 @@ async fn execute_diarize(
                         tiny_diarize_boundaries_ms,
                     };
                     let (diarization_report, projection) =
-                        diarization::diarize_acoustic_pcm_with_checkpoint(
-                            diarization::AcousticDiarizationInput {
-                                samples: &samples,
+                        diarization::diarize_acoustic_input_with_checkpoint(
+                            diarization::NativeDiarizationInput {
+                                pcm: waveform.pcm(&|| diarize_token.checkpoint()),
                                 normalized_input_sha256: &normalized_input_sha256,
                                 segments: &result.segments,
                                 word_aligned,
@@ -6839,11 +6895,10 @@ async fn execute_diarize(
                 }
                 DiarizationEngine::Ecapa | DiarizationEngine::EcapaFused => {
                     let segments_total = result.segments.len();
-                    let (samples, normalized_input_sha256) =
-                        audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
-                            &normalized_wav,
-                            &|| diarize_token.checkpoint(),
-                        )?;
+                    let (mut waveform, normalized_input_sha256) =
+                        DiarizationWaveform::open_with_hash(&normalized_wav, &|| {
+                            diarize_token.checkpoint()
+                        })?;
                     acoustic_request
                         .validate_recording_input(&normalized_input_sha256)
                         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
@@ -6871,9 +6926,9 @@ async fn execute_diarize(
                             load_cached_ecapa_model(model_path, &|| diarize_token.checkpoint())
                         },
                         |model| {
-                            diarization::diarize_ecapa_pcm(
-                                diarization::AcousticDiarizationInput {
-                                    samples: &samples,
+                            diarization::diarize_ecapa_input_with_checkpoint(
+                                diarization::NativeDiarizationInput {
+                                    pcm: waveform.pcm(&|| diarize_token.checkpoint()),
                                     normalized_input_sha256: &normalized_input_sha256,
                                     segments: &result.segments,
                                     word_aligned,
@@ -6885,6 +6940,12 @@ async fn execute_diarize(
                             )
                         },
                     );
+                    // A failed source read is not model unavailability. Do
+                    // not let an unknown/external fallback hide a changed
+                    // recording after partial feature or ECAPA-window reads.
+                    waveform
+                        .pcm(&|| diarize_token.checkpoint())
+                        .validate_snapshot()?;
                     match neural_attempt {
                         Ok((diarization_report, projection)) => {
                             if acoustic_request.fallback == DiarizationFallbackPolicy::Acoustic
@@ -6893,8 +6954,8 @@ async fn execute_diarize(
                             {
                                 let (acoustic_report, acoustic_projection) =
                                     run_native_acoustic_fallback(
-                                        diarization::AcousticDiarizationInput {
-                                            samples: &samples,
+                                        diarization::NativeDiarizationInput {
+                                            pcm: waveform.pcm(&|| diarize_token.checkpoint()),
                                             normalized_input_sha256: &normalized_input_sha256,
                                             segments: &result.segments,
                                             word_aligned,
@@ -6950,7 +7011,7 @@ async fn execute_diarize(
                                 external_report
                                     .validate_against_request(
                                         &acoustic_request,
-                                        Some(normalized_pcm_duration_ms(samples.len())?),
+                                        Some(normalized_pcm_duration_ms(waveform.n_samples())?),
                                     )
                                     .map_err(FwError::ContractViolation)?;
                                 let speakers_detected = usize::try_from(
@@ -7045,8 +7106,8 @@ async fn execute_diarize(
                                 DiarizationFallbackPolicy::Acoustic => {
                                     let (acoustic_report, acoustic_projection) =
                                         run_native_acoustic_fallback(
-                                            diarization::AcousticDiarizationInput {
-                                                samples: &samples,
+                                            diarization::NativeDiarizationInput {
+                                                pcm: waveform.pcm(&|| diarize_token.checkpoint()),
                                                 normalized_input_sha256: &normalized_input_sha256,
                                                 segments: &result.segments,
                                                 word_aligned,
@@ -7108,7 +7169,7 @@ async fn execute_diarize(
                                     external_report
                                         .validate_against_request(
                                             &acoustic_request,
-                                            Some(normalized_pcm_duration_ms(samples.len())?),
+                                            Some(normalized_pcm_duration_ms(waveform.n_samples())?),
                                         )
                                         .map_err(FwError::ContractViolation)?;
                                     let speakers_detected = usize::try_from(
@@ -7152,7 +7213,7 @@ async fn execute_diarize(
                                             &acoustic_request,
                                             &result.segments,
                                             word_aligned,
-                                            normalized_pcm_duration_ms(samples.len())?,
+                                            normalized_pcm_duration_ms(waveform.n_samples())?,
                                             neural_representation,
                                         )?;
                                     let speakers_detected = usize::try_from(
@@ -7562,16 +7623,18 @@ fn run_native_sortformer_diarization(
     Ok((report, projection))
 }
 
-fn run_native_acoustic_fallback(
-    input: diarization::AcousticDiarizationInput<'_>,
+fn run_native_acoustic_fallback<'a>(
+    input: impl Into<diarization::NativeDiarizationInput<'a>>,
     neural_representation: Option<NeuralSpeakerRepresentationSummary>,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<(DiarizationReport, diarization::DiarizationProjection)> {
+    let mut input = input.into();
+    let audio_duration_ms = normalized_pcm_duration_ms(input.pcm.n_samples())?;
     let mut request = input.request.clone();
     request.engine = DiarizationEngine::Acoustic;
-    let (mut report, projection) = diarization::diarize_acoustic_pcm_with_checkpoint(
-        diarization::AcousticDiarizationInput {
-            samples: input.samples,
+    let (mut report, projection) = diarization::diarize_acoustic_input_with_checkpoint(
+        diarization::NativeDiarizationInput {
+            pcm: input.pcm.reborrow(),
             normalized_input_sha256: input.normalized_input_sha256,
             segments: input.segments,
             word_aligned: input.word_aligned,
@@ -7585,10 +7648,7 @@ fn run_native_acoustic_fallback(
         .diagnostics
         .push(crate::model::DIARIZATION_DIAGNOSTIC_NATIVE_ACOUSTIC_FALLBACK.to_owned());
     report
-        .validate_against_request(
-            input.request,
-            Some(normalized_pcm_duration_ms(input.samples.len())?),
-        )
+        .validate_against_request(input.request, Some(audio_duration_ms))
         .map_err(FwError::ContractViolation)?;
     Ok((report, projection))
 }
@@ -15017,6 +15077,70 @@ mod tests {
         assert_eq!(
             projection.overlap_suspected_segment_indices,
             repeated_projection.overlap_suspected_segment_indices
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn file_backed_native_acoustic_fallback_matches_resident() {
+        let directory = tempdir().expect("temporary waveform directory");
+        let path = directory.path().join("diarization.wav");
+        let samples: Vec<_> = (0..32_019)
+            .map(|index| (index as f32 * 120.0 * 2.0 * std::f32::consts::PI / 16_000.0).sin() * 0.3)
+            .collect();
+        crate::audio::write_normalized_wav_16k_mono_with_checkpoint(&path, &samples, &|| Ok(()))
+            .expect("write waveform");
+        let (samples, resident_hash) =
+            crate::audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(&path, &|| Ok(()))
+                .expect("resident input");
+        let (mut waveform, source_hash) =
+            super::DiarizationWaveform::open_with_hash(&path, &|| Ok(())).expect("source input");
+        assert_eq!(source_hash, resident_hash);
+        assert_eq!(waveform.n_samples(), samples.len());
+        let request = DiarizationRequest {
+            engine: DiarizationEngine::EcapaFused,
+            fallback: crate::model::DiarizationFallbackPolicy::Acoustic,
+            ..DiarizationRequest::default()
+        };
+        let boundaries = crate::diarization::AcousticBoundaryHints::default();
+        let summary = super::unavailable_neural_representation_summary(
+            crate::model::NeuralSpeakerRepresentationReason::ModelUnavailable,
+            None,
+        )
+        .expect("unavailable ECAPA summary");
+        let (resident, resident_projection) = super::run_native_acoustic_fallback(
+            crate::diarization::AcousticDiarizationInput {
+                samples: &samples,
+                normalized_input_sha256: &resident_hash,
+                segments: &[],
+                word_aligned: false,
+                request: &request,
+                boundary_hints: &boundaries,
+            },
+            Some(summary.clone()),
+            &|| Ok(()),
+        )
+        .expect("resident fallback");
+        let (source, source_projection) = super::run_native_acoustic_fallback(
+            crate::diarization::NativeDiarizationInput {
+                pcm: waveform.pcm(&|| Ok(())),
+                normalized_input_sha256: &source_hash,
+                segments: &[],
+                word_aligned: false,
+                request: &request,
+                boundary_hints: &boundaries,
+            },
+            Some(summary),
+            &|| Ok(()),
+        )
+        .expect("source fallback");
+        assert_eq!(
+            serde_json::to_value(source).expect("source report"),
+            serde_json::to_value(resident).expect("resident report")
+        );
+        assert_eq!(
+            serde_json::to_value(source_projection.segments).expect("source segments"),
+            serde_json::to_value(resident_projection.segments).expect("resident segments")
         );
     }
 

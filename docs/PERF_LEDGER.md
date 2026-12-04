@@ -4,6 +4,49 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-04 — source-backed acoustic and ECAPA diarization
+
+**Result class: SELF-SPEEDUP / MAINTENANCE.** This removes whole-recording
+WAV-container and PCM retention from the native acoustic/ECAPA stage without
+claiming measured RSS, elapsed-time, or diarization-quality improvements.
+
+Acoustic and ECAPA file requests now share an opened, validated WAV descriptor
+with their existing resident-input algorithms. Complete-container SHA-256 is
+computed with a 64 KiB buffer on that descriptor; feature extraction reads
+8,192 samples at a time into the existing chunk-equivalent acoustic stream.
+ECAPA reads only the same discovery/validation windows used previously, each
+at most 48,000 samples, retaining identical short-window padding and evidence
+weights. Source size/modification checks and typed cancellation cover reads,
+and a final snapshot check prevents publishing a report after input mutation
+during clustering. Public slice-based APIs remain available.
+
+Five focused tests passed against the complete working-tree diarization,
+model, projection, mel, SIMD, and error modules: serialized report/projection
+equality with supervised speaker hints; empty, short, and silent parity;
+bounded and identical ECAPA inference windows, evidence weights, and summary;
+mid-read stage-timeout propagation; and a changed-source publication fence.
+Unrelated model runtimes in that harness are scaffolded and fail if invoked;
+the ECAPA window test checks the real input/evidence path using an injected
+inference callback, not trained-model quality. Seven actual-source PCM tests
+also passed, including full-container hash identity, exact i16-domain sample
+conversion, concurrent range views, cancellation, changed files, and keeping
+hash/read identity after path replacement. That PCM harness passed Clippy with
+warnings denied; only its unrelated error shell is scaffolded.
+
+The actual orchestrator waveform adapter and acoustic-fallback helper also
+passed their file-backed/resident integration test with the real WAV
+reader/writer and diarization core. Five existing streaming-feature,
+segmentation, supervision, cancellation, and ECAPA-padding regressions passed
+in the same focused harness.
+
+The application-wide `cargo check --all-targets --locked` was attempted with
+Rust 1.95.0, one build job, incremental compilation disabled, and debug
+information disabled. Asupersync 0.7.0's compiler was killed by SIGKILL before
+project code, so this evidence does not replace full application qualification.
+Tracklets, clustering state, and returned output retain their existing size
+contracts. Sortformer and optional source separation still have their own
+waveform-retention behavior; no default engine or numerical policy changed.
+
 ## 2026-12-03 — streaming built-in audio normalization
 
 **Result class: SELF-SPEEDUP / MAINTENANCE.** This removes full-recording

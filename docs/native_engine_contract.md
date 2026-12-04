@@ -160,6 +160,18 @@ normalizer's commit point; subsequent cancellation belongs to the next stage.
 Standard RIFF size overflow is rejected before writing an invalid batch. The external ffmpeg fallback and
 explicit WAV pass-through policy retain their existing behavior.
 
+Native acoustic and ECAPA diarization also use the opened WAV as a bounded
+PCM source. Hashing covers the exact complete container on the same descriptor
+with a 64 KiB buffer; acoustic feature extraction reads 8,192 samples per block.
+The shared resident/source implementation preserves acoustic frame arithmetic,
+speaker supervision, clustering, report identity, and transcript projection.
+ECAPA reads only its existing discovery and validation windows, each capped at
+48,000 samples, with unchanged padding and evidence weights. A final descriptor
+check after clustering rejects an input that changed before report publication.
+These bounds apply to waveform access; tracklets, clustering state, and output
+keep their existing resource contracts. Sortformer, source separation, and
+browser resident input remain separate paths.
+
 ## 2. Conformance Invariants
 
 All invariants from `docs/engine_compatibility_spec.md` apply. Key enforcement points:

@@ -455,6 +455,58 @@ pub(crate) struct NativePcmSource {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl NativePcmSource {
+    /// Open raw diarization PCM and identify the complete WAV container without
+    /// retaining either the container or the waveform. Hashing and subsequent
+    /// sample reads share the validated descriptor, even if its path changes.
+    pub(crate) fn open_with_hash(
+        path: &Path,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<(Self, String)> {
+        let (source, _) = Self::open(path, None, checkpoint)?.ok_or_else(|| {
+            FwError::InvalidRequest("normalized WAV has no full-recording view".to_owned())
+        })?;
+        let digest = source.hash_container_with_checkpoint(checkpoint)?;
+        Ok((source, digest))
+    }
+
+    fn hash_container_with_checkpoint(
+        &self,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<String> {
+        use sha2::{Digest as _, Sha256};
+
+        checkpoint()?;
+        let mut file = self
+            .input
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.input.check_snapshot(&file)?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut remaining = self.input.file_bytes;
+        let mut chunk = [0_u8; 64 * 1024];
+        while remaining > 0 {
+            checkpoint()?;
+            let limit = remaining.min(chunk.len() as u64) as usize;
+            let read = match file.read(&mut chunk[..limit]) {
+                Ok(0) => {
+                    return Err(FwError::InvalidRequest(
+                        "normalized WAV size changed while being read".to_owned(),
+                    ));
+                }
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            hasher.update(&chunk[..read]);
+            remaining -= read as u64;
+        }
+        checkpoint()?;
+        self.input.check_snapshot(&file)?;
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+
     fn open(
         path: &Path,
         window: Option<(u64, Option<u64>)>,
@@ -5379,6 +5431,128 @@ mod tests {
             ),
             Err(FwError::InvalidRequest(_))
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn diarization_pcm_source_hashes_metadata_and_preserves_exact_samples() {
+        use crate::native_engine::mel::PcmSource as _;
+        use sha2::{Digest as _, Sha256};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source-with-metadata.wav");
+        let pcm = (i16::MIN..=i16::MAX).collect::<Vec<_>>();
+        write_test_wav(&path, &pcm, 16_000);
+        let mut container = std::fs::read(&path).unwrap();
+        container.extend_from_slice(b"JUNK");
+        container.extend_from_slice(&6_u32.to_le_bytes());
+        container.extend_from_slice(b"source");
+        let riff_bytes = u32::try_from(container.len() - 8).unwrap();
+        container[4..8].copy_from_slice(&riff_bytes.to_le_bytes());
+        std::fs::write(&path, &container).unwrap();
+
+        let (mut source, digest) =
+            super::NativePcmSource::open_with_hash(&path, &|| Ok(())).unwrap();
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&container)));
+        assert_eq!(source.n_samples(), pcm.len());
+        let mut position = 0;
+        let mut samples = [0.0; 137];
+        while position < pcm.len() {
+            let count = samples.len().min(pcm.len() - position);
+            source
+                .read_samples(position, &mut samples[..count], &|| Ok(()))
+                .unwrap();
+            for (actual, expected) in samples[..count]
+                .iter()
+                .zip(&pcm[position..position + count])
+            {
+                assert_eq!(actual.to_bits(), (f32::from(*expected) / 32768.0).to_bits());
+            }
+            position += count;
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), unix))]
+    #[test]
+    fn diarization_pcm_source_keeps_hash_and_reads_on_opened_descriptor() {
+        use crate::native_engine::mel::PcmSource as _;
+        use sha2::{Digest as _, Sha256};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.wav");
+        write_test_wav(&path, &[1_234; 100], 16_000);
+        let container = std::fs::read(&path).unwrap();
+        let (mut source, _) = super::NativePcmSource::open(&path, None, &|| Ok(()))
+            .unwrap()
+            .unwrap();
+        std::fs::rename(&path, directory.path().join("original.wav")).unwrap();
+        write_test_wav(&path, &[-4_321; 100], 16_000);
+
+        let digest = source.hash_container_with_checkpoint(&|| Ok(())).unwrap();
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&container)));
+        let mut samples = [0.0; 100];
+        source.read_samples(0, &mut samples, &|| Ok(())).unwrap();
+        assert_eq!(samples, [1_234.0 / 32768.0; 100]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn diarization_pcm_source_hash_is_cancellable_and_rejects_changed_input() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("absent.wav");
+        assert!(matches!(
+            super::NativePcmSource::open_with_hash(&missing, &|| {
+                Err(FwError::Cancelled("before hash open".to_owned()))
+            }),
+            Err(FwError::Cancelled(message)) if message == "before hash open"
+        ));
+
+        for mutation in ["cancel", "grow", "truncate", "same_size"] {
+            let path = directory.path().join(format!("hash-{mutation}.wav"));
+            write_test_wav(&path, &vec![1_234; 100_000], 16_000);
+            let (source, _) = super::NativePcmSource::open(&path, None, &|| Ok(()))
+                .unwrap()
+                .unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let metadata = file.metadata().unwrap();
+            let calls = AtomicUsize::new(0);
+            let result = source.hash_container_with_checkpoint(&|| {
+                // Inject after the first bounded hash read, while the same
+                // descriptor remains open for subsequent sample access.
+                if calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                    match mutation {
+                        "cancel" => {
+                            return Err(FwError::StageTimeout {
+                                stage: "diarize".to_owned(),
+                                budget_ms: 17,
+                            });
+                        }
+                        "grow" => file.set_len(metadata.len() + 2)?,
+                        "truncate" => file.set_len(44)?,
+                        "same_size" => file.set_times(
+                            std::fs::FileTimes::new()
+                                .set_modified(metadata.modified()? + Duration::from_secs(1)),
+                        )?,
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            });
+            if mutation == "cancel" {
+                assert!(matches!(
+                    result,
+                    Err(FwError::StageTimeout { budget_ms: 17, .. })
+                ));
+                assert_eq!(calls.load(Ordering::Relaxed), 3);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(FwError::InvalidRequest(message)) if message.contains("changed while being read")
+                ));
+            }
+        }
     }
 
     #[test]

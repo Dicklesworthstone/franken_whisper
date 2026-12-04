@@ -7117,6 +7117,19 @@ impl AcousticFeatureStream {
         S: FnMut(AcousticFrameFeatures) -> FwResult<()>,
         C: FnMut() -> bool,
     {
+        self.push_chunk_with_frames(samples, is_cancelled, &mut |_, frame, _| sink(frame))
+    }
+
+    fn push_chunk_with_frames<S, C>(
+        &mut self,
+        samples: &[f32],
+        is_cancelled: &mut C,
+        sink: &mut S,
+    ) -> FwResult<()>
+    where
+        S: FnMut(&[f32; ACOUSTIC_FRAME_SAMPLES], AcousticFrameFeatures, &mut C) -> FwResult<()>,
+        C: FnMut() -> bool,
+    {
         if !self.cancellation_checked {
             self.cancellation_checked = true;
             if is_cancelled() {
@@ -7156,7 +7169,7 @@ impl AcousticFeatureStream {
             let features = self
                 .state
                 .process_frame(self.frame_count, &self.frame_buffer)?;
-            sink(features)?;
+            sink(&self.frame_buffer, features, is_cancelled)?;
             self.frame_count += 1;
             self.frame_buffer
                 .copy_within(ACOUSTIC_HOP_SAMPLES..ACOUSTIC_FRAME_SAMPLES, 0);
@@ -12168,6 +12181,145 @@ pub struct AcousticDiarizationInput<'a> {
     pub boundary_hints: &'a AcousticBoundaryHints,
 }
 
+/// Waveform access for the shared native diarizer. File inputs keep only one
+/// extraction block and the independently bounded ECAPA inference windows.
+pub(crate) enum NativeDiarizationPcm<'a> {
+    Samples(&'a [f32]),
+    #[cfg(not(target_arch = "wasm32"))]
+    Source {
+        source: &'a mut dyn crate::native_engine::mel::PcmSource,
+        checkpoint: &'a (dyn Fn() -> FwResult<()> + Sync),
+    },
+}
+
+impl NativeDiarizationPcm<'_> {
+    pub(crate) fn reborrow(&mut self) -> NativeDiarizationPcm<'_> {
+        match self {
+            Self::Samples(samples) => NativeDiarizationPcm::Samples(samples),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source { source, checkpoint } => NativeDiarizationPcm::Source {
+                source: &mut **source,
+                checkpoint: *checkpoint,
+            },
+        }
+    }
+
+    pub(crate) fn n_samples(&self) -> usize {
+        match self {
+            Self::Samples(samples) => samples.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source { source, .. } => source.n_samples(),
+        }
+    }
+
+    fn extract_features_with_frames<S, C>(
+        &mut self,
+        is_cancelled: &mut C,
+        sink: S,
+    ) -> FwResult<FeatureExtractionSummary>
+    where
+        S: FnMut(&[f32; ACOUSTIC_FRAME_SAMPLES], AcousticFrameFeatures, &mut C) -> FwResult<()>,
+        C: FnMut() -> bool,
+    {
+        match self {
+            Self::Samples(samples) => {
+                extract_acoustic_features_with_frames(samples, is_cancelled, sink)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source { source, checkpoint } => {
+                let mut sink = sink;
+                let mut stream = AcousticFeatureStream::new();
+                let mut block = [0.0_f32; 8_192];
+                let sample_count = source.n_samples();
+                let mut offset = 0;
+                while offset < sample_count {
+                    let count = block.len().min(sample_count - offset);
+                    source.read_samples(offset, &mut block[..count], *checkpoint)?;
+                    stream.push_chunk_with_frames(&block[..count], is_cancelled, &mut sink)?;
+                    offset += count;
+                }
+                // Empty clips still observe cancellation and descriptor
+                // integrity without requesting an out-of-range sample.
+                source.read_samples(0, &mut [], *checkpoint)?;
+                stream.push_chunk_with_frames(&[], is_cancelled, &mut sink)?;
+                Ok(stream.finish())
+            }
+        }
+    }
+
+    fn ecapa_windows(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> FwResult<Option<EcapaTrackletWindows>> {
+        match self {
+            Self::Samples(samples) => Ok(prepare_ecapa_tracklet_windows(&samples[start..end])),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source { source, checkpoint } => {
+                let samples = end - start;
+                if samples == 0 {
+                    return Ok(None);
+                }
+                if samples >= ECAPA_HELDOUT_MINIMUM_SOURCE_SAMPLES {
+                    let window_samples = (samples / 2).min(ECAPA_MAXIMUM_RUNTIME_SAMPLES);
+                    let mut discovery = vec![0.0; window_samples];
+                    let mut validation = vec![0.0; window_samples];
+                    source.read_samples(start, &mut discovery, *checkpoint)?;
+                    source.read_samples(end - window_samples, &mut validation, *checkpoint)?;
+                    return Ok(Some(EcapaTrackletWindows {
+                        discovery,
+                        validation: Some(validation),
+                        zero_padded: false,
+                    }));
+                }
+                let zero_padded = samples < ECAPA_MINIMUM_RUNTIME_SAMPLES;
+                let mut discovery = vec![0.0; samples.max(ECAPA_MINIMUM_RUNTIME_SAMPLES)];
+                let offset = (discovery.len() - samples) / 2;
+                source.read_samples(
+                    start,
+                    &mut discovery[offset..offset + samples],
+                    *checkpoint,
+                )?;
+                Ok(Some(EcapaTrackletWindows {
+                    discovery,
+                    validation: None,
+                    zero_padded,
+                }))
+            }
+        }
+    }
+
+    pub(crate) fn validate_snapshot(&mut self) -> FwResult<()> {
+        match self {
+            Self::Samples(_) => Ok(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source { source, checkpoint } => source.read_samples(0, &mut [], *checkpoint),
+        }
+    }
+}
+
+pub(crate) struct NativeDiarizationInput<'a> {
+    pub pcm: NativeDiarizationPcm<'a>,
+    pub normalized_input_sha256: &'a str,
+    pub segments: &'a [TranscriptionSegment],
+    pub word_aligned: bool,
+    pub request: &'a DiarizationRequest,
+    pub boundary_hints: &'a AcousticBoundaryHints,
+}
+
+impl<'a> From<AcousticDiarizationInput<'a>> for NativeDiarizationInput<'a> {
+    fn from(input: AcousticDiarizationInput<'a>) -> Self {
+        Self {
+            pcm: NativeDiarizationPcm::Samples(input.samples),
+            normalized_input_sha256: input.normalized_input_sha256,
+            segments: input.segments,
+            word_aligned: input.word_aligned,
+            request: input.request,
+            boundary_hints: input.boundary_hints,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SpeakerRepresentationProvider<'a> {
     AcousticV2,
@@ -12234,6 +12386,14 @@ pub fn diarize_ecapa_pcm(
     model: &EcapaModel,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<(DiarizationReport, DiarizationProjection)> {
+    diarize_ecapa_input_with_checkpoint(input.into(), model, checkpoint)
+}
+
+pub(crate) fn diarize_ecapa_input_with_checkpoint(
+    input: NativeDiarizationInput<'_>,
+    model: &EcapaModel,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<(DiarizationReport, DiarizationProjection)> {
     let evidence_mode = match input.request.engine {
         DiarizationEngine::Ecapa => DiarizationSpeakerEvidenceMode::EcapaOnly,
         DiarizationEngine::EcapaFused => DiarizationSpeakerEvidenceMode::EcapaWithAcousticChannel,
@@ -12291,7 +12451,7 @@ pub(crate) fn diarize_ecapa_pcm_with_detector_evidence(
     };
     let cancellation = CheckpointCancellationAdapter::new(checkpoint);
     let outcome = diarize_acoustic_pcm_with_detector_evidence_internal(
-        input,
+        input.into(),
         AcousticFeatureAblation::FullV2,
         detector_mode,
         AcousticClusteringMode::ProbabilisticV1,
@@ -13689,8 +13849,12 @@ pub(crate) fn prepare_ecapa_diarization_evaluation(
         checkpoint()?;
         let (tracklets, segmentation_summary, _, _, normalization_transform) =
             segmenter.finish_with_normalization()?;
-        let (mut neural_representation, neural_embeddings) =
-            apply_ecapa_speaker_representations(input.samples, &tracklets, model, checkpoint)?;
+        let (mut neural_representation, neural_embeddings) = apply_ecapa_speaker_representations(
+            &mut NativeDiarizationPcm::Samples(input.samples),
+            &tracklets,
+            model,
+            checkpoint,
+        )?;
         let mut enrollment = enroll_known_speaker_profiles_with_authority(
             &tracklets,
             input.request,
@@ -14778,13 +14942,13 @@ fn clamp_ecapa_pcm(window: &mut [f32]) {
 }
 
 fn apply_ecapa_speaker_representations(
-    samples: &[f32],
+    pcm: &mut NativeDiarizationPcm<'_>,
     tracklets: &[AcousticTracklet],
     model: &EcapaModel,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<(NeuralSpeakerRepresentationSummary, EcapaTrackletEmbeddings)> {
     apply_ecapa_speaker_representations_with_infer(
-        samples,
+        pcm,
         tracklets,
         &model.info().package_sha256,
         checkpoint,
@@ -14803,7 +14967,7 @@ fn apply_ecapa_speaker_representations(
 }
 
 fn apply_ecapa_speaker_representations_with_infer<Infer>(
-    samples: &[f32],
+    pcm: &mut NativeDiarizationPcm<'_>,
     tracklets: &[AcousticTracklet],
     loaded_model_package_sha256: &str,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
@@ -14819,6 +14983,7 @@ where
         ));
     }
 
+    let sample_count = pcm.n_samples();
     let mut embedded_tracklet_count = 0usize;
     let mut zero_padded_tracklet_count = 0usize;
     let mut skipped_tracklet_count = 0usize;
@@ -14835,18 +15000,18 @@ where
 
         let start_sample = usize::try_from(tracklet.start_ms.saturating_mul(16))
             .unwrap_or(usize::MAX)
-            .min(samples.len());
+            .min(sample_count);
         let end_sample = usize::try_from(tracklet.end_ms.saturating_mul(16))
             .unwrap_or(usize::MAX)
-            .min(samples.len());
+            .min(sample_count);
         if end_sample <= start_sample {
             skipped_tracklet_count = skipped_tracklet_count.saturating_add(1);
             saw_short_tracklet = true;
             continue;
         }
 
-        let source = &samples[start_sample..end_sample];
-        let Some(mut windows) = prepare_ecapa_tracklet_windows(source) else {
+        let source_samples = end_sample - start_sample;
+        let Some(mut windows) = pcm.ecapa_windows(start_sample, end_sample)? else {
             skipped_tracklet_count = skipped_tracklet_count.saturating_add(1);
             saw_short_tracklet = true;
             continue;
@@ -14866,10 +15031,14 @@ where
         let discovery_weight = represented_ecapa_weight(
             tracklet.voiced_frame_count,
             windows.discovery.len(),
-            source.len(),
+            source_samples,
         );
         let validation_weight = windows.validation.as_ref().map_or(0.0, |validation| {
-            represented_ecapa_weight(tracklet.voiced_frame_count, validation.len(), source.len())
+            represented_ecapa_weight(
+                tracklet.voiced_frame_count,
+                validation.len(),
+                source_samples,
+            )
         });
         embeddings.insert(
             tracklet.tracklet_index,
@@ -14951,8 +15120,12 @@ pub(crate) fn ecapa_tracklet_evaluation_observations(
     })?;
     checkpoint()?;
     let (tracklets, _, _, _) = segmenter.finish()?;
-    let (_, embeddings) =
-        apply_ecapa_speaker_representations(samples, &tracklets, model, checkpoint)?;
+    let (_, embeddings) = apply_ecapa_speaker_representations(
+        &mut NativeDiarizationPcm::Samples(samples),
+        &tracklets,
+        model,
+        checkpoint,
+    )?;
     Ok(tracklets
         .into_iter()
         .filter_map(|tracklet| {
@@ -14999,9 +15172,26 @@ pub fn diarize_acoustic_pcm_with_checkpoint(
     input: AcousticDiarizationInput<'_>,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<(DiarizationReport, DiarizationProjection)> {
+    diarize_acoustic_input_with_checkpoint(input.into(), checkpoint)
+}
+
+pub(crate) fn diarize_acoustic_input_with_checkpoint(
+    input: NativeDiarizationInput<'_>,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<(DiarizationReport, DiarizationProjection)> {
     let cancellation = CheckpointCancellationAdapter::new(checkpoint);
-    let outcome = diarize_acoustic_pcm(input, || cancellation.is_cancelled());
-    cancellation.restore(outcome)
+    let outcome = diarize_acoustic_pcm_with_detector_evidence_internal(
+        input,
+        AcousticFeatureAblation::FullV2,
+        AcousticChangeDetectorMode::FixedSafeV1,
+        AcousticClusteringMode::FixedSafeV1,
+        None,
+        false,
+        SpeakerRepresentationProvider::AcousticV2,
+        || cancellation.is_cancelled(),
+    );
+    let (report, projection, _, _, _) = cancellation.restore(outcome)?;
+    Ok((report, projection))
 }
 
 /// Run one frozen representation ablation through the otherwise identical
@@ -15038,7 +15228,7 @@ where
     C: FnMut() -> bool,
 {
     let (report, projection, _, _, _) = diarize_acoustic_pcm_with_detector_evidence_internal(
-        input,
+        input.into(),
         feature_ablation,
         detector_mode,
         AcousticClusteringMode::FixedSafeV1,
@@ -15068,7 +15258,7 @@ where
 {
     let (report, projection, change_evidence, clustering_evidence, _) =
         diarize_acoustic_pcm_with_detector_evidence_internal(
-            input,
+            input.into(),
             feature_ablation,
             detector_mode,
             clustering_mode,
@@ -15103,7 +15293,7 @@ where
     C: FnMut() -> bool,
 {
     diarize_acoustic_pcm_with_detector_evidence_internal(
-        input,
+        input.into(),
         AcousticFeatureAblation::FullV2,
         detector_mode,
         clustering_mode,
@@ -15119,7 +15309,7 @@ where
     reason = "the evaluation harness passes independent algorithm ablation levers"
 )]
 fn diarize_acoustic_pcm_with_detector_evidence_internal<C>(
-    input: AcousticDiarizationInput<'_>,
+    input: NativeDiarizationInput<'_>,
     feature_ablation: AcousticFeatureAblation,
     detector_mode: AcousticChangeDetectorMode,
     clustering_mode: AcousticClusteringMode,
@@ -15137,8 +15327,8 @@ fn diarize_acoustic_pcm_with_detector_evidence_internal<C>(
 where
     C: FnMut() -> bool,
 {
-    let AcousticDiarizationInput {
-        samples,
+    let NativeDiarizationInput {
+        mut pcm,
         normalized_input_sha256,
         segments,
         word_aligned,
@@ -15180,7 +15370,7 @@ where
                 .to_owned(),
         ));
     }
-    let audio_duration_ms = samples_to_ms(samples.len());
+    let audio_duration_ms = samples_to_ms(pcm.n_samples());
     request
         .validate(audio_duration_ms)
         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
@@ -15202,8 +15392,7 @@ where
         segmenter.enable_sidecar_fusion()?;
     }
     let _extraction = if let Some(adapter) = sidecar_adapter.as_mut() {
-        extract_acoustic_features_with_frames(
-            samples,
+        pcm.extract_features_with_frames(
             &mut is_cancelled,
             |frame_samples, frame, is_cancelled| {
                 let signal = adapter.observe(frame_samples, &frame, is_cancelled)?;
@@ -15211,7 +15400,7 @@ where
             },
         )?
     } else {
-        extract_acoustic_features(samples, &mut is_cancelled, |frame| segmenter.push(frame))?
+        pcm.extract_features_with_frames(&mut is_cancelled, |_, frame, _| segmenter.push(frame))?
     };
     if is_cancelled() {
         return Err(FwError::Cancelled(
@@ -15238,7 +15427,7 @@ where
                 evidence_mode,
             } => {
                 let (summary, embeddings) =
-                    apply_ecapa_speaker_representations(samples, &tracklets, model, checkpoint)?;
+                    apply_ecapa_speaker_representations(&mut pcm, &tracklets, model, checkpoint)?;
                 (Some(summary), embeddings, evidence_mode)
             }
         };
@@ -15483,6 +15672,7 @@ where
         audio_duration_ms,
         neural_identity_unavailable,
     )?;
+    pcm.validate_snapshot()?;
     Ok((
         report,
         projection,
@@ -35851,6 +36041,254 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    struct CheckedDiarizationSource<'a> {
+        samples: &'a [f32],
+        largest_read: usize,
+        reads: usize,
+        empty_reads: usize,
+        reject_empty_read: Option<usize>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<'a> CheckedDiarizationSource<'a> {
+        fn new(samples: &'a [f32]) -> Self {
+            Self {
+                samples,
+                largest_read: 0,
+                reads: 0,
+                empty_reads: 0,
+                reject_empty_read: None,
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl crate::native_engine::mel::PcmSource for CheckedDiarizationSource<'_> {
+        fn n_samples(&self) -> usize {
+            self.samples.len()
+        }
+
+        fn read_samples(
+            &mut self,
+            start: usize,
+            output: &mut [f32],
+            checkpoint: &(dyn Fn() -> crate::FwResult<()> + Sync),
+        ) -> crate::FwResult<()> {
+            checkpoint()?;
+            self.largest_read = self.largest_read.max(output.len());
+            if output.is_empty() {
+                self.empty_reads += 1;
+                if self.reject_empty_read == Some(self.empty_reads) {
+                    return Err(FwError::InvalidRequest(
+                        "test PCM snapshot changed".to_owned(),
+                    ));
+                }
+            } else {
+                self.reads += 1;
+            }
+            output.copy_from_slice(&self.samples[start..start + output.len()]);
+            checkpoint()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn source_backed_acoustic_pipeline_matches_resident_with_supervision() {
+        let mut samples = sine_wave(120.0, 2.0, 0.35);
+        samples.extend([0.0; 3_680]);
+        samples.extend(sine_wave(205.0, 2.0, 0.30));
+        samples.extend([0.125; 19]);
+        let segments = vec![
+            transcript_segment(Some(0.2), Some(1.6), "first turn", Some(0.91)),
+            transcript_segment(Some(2.4), Some(3.9), "second turn", Some(0.82)),
+        ];
+        let request = DiarizationRequest {
+            engine: DiarizationEngine::Acoustic,
+            known_intervals: vec![
+                known_interval("known-a", 0, 1_500, KnownSpeakerPolicy::HardMustLink),
+                known_interval("known-b", 2_400, 3_900, KnownSpeakerPolicy::SoftEnrollment),
+            ],
+            enrollment_edge_guard_ms: 0,
+            max_prototypes: 16,
+            ..DiarizationRequest::default()
+        };
+        let boundaries = AcousticBoundaryHints {
+            speech_regions_ms: vec![(0, 2_000), (2_230, 4_230)],
+            word_boundaries_ms: vec![200, 1_600, 2_400, 3_900],
+            tiny_diarize_boundaries_ms: vec![2_230],
+        };
+        let hash = "a".repeat(64);
+        let (expected, expected_projection) = super::diarize_acoustic_pcm_with_checkpoint(
+            AcousticDiarizationInput {
+                samples: &samples,
+                normalized_input_sha256: &hash,
+                segments: &segments,
+                word_aligned: true,
+                request: &request,
+                boundary_hints: &boundaries,
+            },
+            &|| Ok(()),
+        )
+        .expect("resident diarization");
+        let mut source = CheckedDiarizationSource::new(&samples);
+        let (actual, actual_projection) = super::diarize_acoustic_input_with_checkpoint(
+            super::NativeDiarizationInput {
+                pcm: super::NativeDiarizationPcm::Source {
+                    source: &mut source,
+                    checkpoint: &|| Ok(()),
+                },
+                normalized_input_sha256: &hash,
+                segments: &segments,
+                word_aligned: true,
+                request: &request,
+                boundary_hints: &boundaries,
+            },
+            &|| Ok(()),
+        )
+        .expect("source diarization");
+        assert_eq!(
+            serde_json::to_value(&actual).expect("source report"),
+            serde_json::to_value(&expected).expect("resident report")
+        );
+        assert_eq!(
+            serde_json::to_value(&actual_projection.segments).expect("source segments"),
+            serde_json::to_value(&expected_projection.segments).expect("resident segments")
+        );
+        assert_eq!(
+            actual_projection.mixed_speaker_segment_indices,
+            expected_projection.mixed_speaker_segment_indices
+        );
+        assert_eq!(
+            actual_projection.overlap_suspected_segment_indices,
+            expected_projection.overlap_suspected_segment_indices
+        );
+        assert_eq!(source.largest_read, 8_192);
+        assert_eq!(source.reads, samples.len().div_ceil(8_192));
+        assert_eq!(source.empty_reads, 2, "extraction and final report fences");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn source_backed_acoustic_pipeline_matches_empty_short_and_silent_resident_inputs() {
+        let request = DiarizationRequest {
+            engine: DiarizationEngine::Acoustic,
+            ..DiarizationRequest::default()
+        };
+        let boundaries = AcousticBoundaryHints::default();
+        let hash = "a".repeat(64);
+        for length in [0, 399, 400, 8_193] {
+            let samples = vec![0.0; length];
+            let (expected, _) = super::diarize_acoustic_pcm_with_checkpoint(
+                AcousticDiarizationInput {
+                    samples: &samples,
+                    normalized_input_sha256: &hash,
+                    segments: &[],
+                    word_aligned: false,
+                    request: &request,
+                    boundary_hints: &boundaries,
+                },
+                &|| Ok(()),
+            )
+            .expect("resident edge case");
+            let mut source = CheckedDiarizationSource::new(&samples);
+            let (actual, _) = super::diarize_acoustic_input_with_checkpoint(
+                super::NativeDiarizationInput {
+                    pcm: super::NativeDiarizationPcm::Source {
+                        source: &mut source,
+                        checkpoint: &|| Ok(()),
+                    },
+                    normalized_input_sha256: &hash,
+                    segments: &[],
+                    word_aligned: false,
+                    request: &request,
+                    boundary_hints: &boundaries,
+                },
+                &|| Ok(()),
+            )
+            .expect("source edge case");
+            assert_eq!(
+                serde_json::to_value(actual).expect("source report"),
+                serde_json::to_value(expected).expect("resident report"),
+                "sample count {length}"
+            );
+            assert!(source.largest_read <= 8_192);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn source_backed_acoustic_pipeline_rejects_changed_snapshot_after_clustering() {
+        let samples = sine_wave(120.0, 1.0, 0.35);
+        let mut source = CheckedDiarizationSource::new(&samples);
+        source.reject_empty_read = Some(2);
+        let request = DiarizationRequest {
+            engine: DiarizationEngine::Acoustic,
+            ..DiarizationRequest::default()
+        };
+        let error = super::diarize_acoustic_input_with_checkpoint(
+            super::NativeDiarizationInput {
+                pcm: super::NativeDiarizationPcm::Source {
+                    source: &mut source,
+                    checkpoint: &|| Ok(()),
+                },
+                normalized_input_sha256: &"a".repeat(64),
+                segments: &[],
+                word_aligned: false,
+                request: &request,
+                boundary_hints: &AcousticBoundaryHints::default(),
+            },
+            &|| Ok(()),
+        )
+        .expect_err("a changed source cannot publish an assembled report");
+        assert!(error.to_string().contains("snapshot changed"));
+        assert_eq!(source.empty_reads, 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn source_backed_acoustic_pipeline_preserves_mid_read_stage_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let samples = sine_wave(120.0, 2.0, 0.35);
+        let mut source = CheckedDiarizationSource::new(&samples);
+        let calls = AtomicUsize::new(0);
+        let checkpoint = || {
+            if calls.fetch_add(1, Ordering::Relaxed) >= 5 {
+                Err(FwError::StageTimeout {
+                    stage: "diarize".to_owned(),
+                    budget_ms: 123,
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let request = DiarizationRequest {
+            engine: DiarizationEngine::Acoustic,
+            ..DiarizationRequest::default()
+        };
+        let error = super::diarize_acoustic_input_with_checkpoint(
+            super::NativeDiarizationInput {
+                pcm: super::NativeDiarizationPcm::Source {
+                    source: &mut source,
+                    checkpoint: &checkpoint,
+                },
+                normalized_input_sha256: &"a".repeat(64),
+                segments: &[],
+                word_aligned: false,
+                request: &request,
+                boundary_hints: &AcousticBoundaryHints::default(),
+            },
+            &checkpoint,
+        )
+        .expect_err("source cancellation must stop before result publication");
+        assert!(source.reads > 0, "the timeout follows at least one read");
+        assert!(matches!(
+            error,
+            FwError::StageTimeout { ref stage, budget_ms: 123 } if stage == "diarize"
+        ));
+    }
+
     #[test]
     fn streaming_feature_state_is_bounded_and_cancel_correct() {
         let samples = sine_wave(120.0, 1.0, 0.25);
@@ -40145,6 +40583,69 @@ mod tests {
         assert!(represented < 3_000.0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn source_backed_ecapa_reads_exact_bounded_discovery_and_validation_windows() {
+        let samples: Vec<_> = (0..16_000 * 12)
+            .map(|index| (index % 4_096) as f32 / 4_096.0 - 0.5)
+            .collect();
+        let tracklets = [
+            profile_tracklet(0, 0, 499, 0.0, 0.0, 49),
+            profile_tracklet(1, 1_000, 2_500, 0.0, 0.0, 150),
+            profile_tracklet(2, 3_000, 11_500, 0.0, 0.0, 850),
+            profile_tracklet(3, 12_000, 13_000, 0.0, 0.0, 100),
+            profile_tracklet(4, 0, 100, 0.0, 0.0, 10),
+        ];
+        let mut expected_windows = Vec::new();
+        let (expected_summary, expected_embeddings) =
+            super::apply_ecapa_speaker_representations_with_infer(
+                &mut super::NativeDiarizationPcm::Samples(&samples),
+                &tracklets,
+                crate::ecapa_conformance::ECAPA_PACKAGE_SHA256,
+                &|| Ok(()),
+                |window| {
+                    expected_windows.push(window.to_vec());
+                    let mut embedding = [0.0; crate::ecapa_conformance::ECAPA_EMBEDDING_DIMENSIONS];
+                    embedding[0] = window[0];
+                    embedding[1] = window[window.len() - 1];
+                    Ok(embedding)
+                },
+            )
+            .expect("resident ECAPA windows");
+        let mut source = CheckedDiarizationSource::new(&samples);
+        let mut actual_windows = Vec::new();
+        let (actual_summary, actual_embeddings) =
+            super::apply_ecapa_speaker_representations_with_infer(
+                &mut super::NativeDiarizationPcm::Source {
+                    source: &mut source,
+                    checkpoint: &|| Ok(()),
+                },
+                &tracklets,
+                crate::ecapa_conformance::ECAPA_PACKAGE_SHA256,
+                &|| Ok(()),
+                |window| {
+                    actual_windows.push(window.to_vec());
+                    let mut embedding = [0.0; crate::ecapa_conformance::ECAPA_EMBEDDING_DIMENSIONS];
+                    embedding[0] = window[0];
+                    embedding[1] = window[window.len() - 1];
+                    Ok(embedding)
+                },
+            )
+            .expect("source ECAPA windows");
+        assert_eq!(actual_windows, expected_windows);
+        assert_eq!(actual_embeddings, expected_embeddings);
+        assert_eq!(
+            serde_json::to_value(actual_summary).expect("source summary"),
+            serde_json::to_value(expected_summary).expect("resident summary")
+        );
+        assert_eq!(source.reads, 4);
+        assert_eq!(source.largest_read, super::ECAPA_MAXIMUM_RUNTIME_SAMPLES);
+        assert_eq!(
+            actual_windows.iter().map(Vec::len).collect::<Vec<_>>(),
+            [8_000, 24_000, 48_000, 48_000]
+        );
+    }
+
     #[test]
     fn ecapa_short_tracklet_padding_emits_typed_provenance() {
         let mut embedding = [0.0_f32; crate::ecapa_conformance::ECAPA_EMBEDDING_DIMENSIONS];
@@ -40158,7 +40659,7 @@ mod tests {
         let mut short_calls = Vec::new();
         let (short_summary, short_embeddings) =
             super::apply_ecapa_speaker_representations_with_infer(
-                &short_source,
+                &mut super::NativeDiarizationPcm::Samples(&short_source),
                 std::slice::from_ref(&tracklet),
                 crate::ecapa_conformance::ECAPA_PACKAGE_SHA256,
                 &|| Ok(()),
@@ -40219,7 +40720,7 @@ mod tests {
         let mut exact_calls = Vec::new();
         let (exact_summary, exact_embeddings) =
             super::apply_ecapa_speaker_representations_with_infer(
-                &exact_source,
+                &mut super::NativeDiarizationPcm::Samples(&exact_source),
                 std::slice::from_ref(&tracklet),
                 crate::ecapa_conformance::ECAPA_PACKAGE_SHA256,
                 &|| Ok(()),
