@@ -328,19 +328,21 @@ pub(crate) fn read_normalized_wav_16k_mono_raw_with_checkpoint(
 /// Unlike the optional model-stage reader, this applies no denoiser and no
 /// Sortformer duration limit. The opened file's initial size bounds the
 /// snapshot; I/O and PCM conversion both honor the caller's checkpoint.
+/// Only the decoded mono samples and one bounded conversion chunk are held
+/// in memory. RIFF metadata is validated and skipped without copying it.
 pub(crate) fn read_native_transcription_wav_with_checkpoint(
     path: &Path,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<Vec<f32>> {
-    let bytes = read_normalized_wav_bytes_with_checkpoint(path, None, checkpoint, |_| {})?;
-    crate::native_engine::decode::read_wav_16k_mono_with_checkpoint(&bytes, checkpoint)
+    read_native_transcription_pcm_with_checkpoint(path, |frames| (0, frames), checkpoint)
+        .map(Option::unwrap_or_default)
 }
 
 /// Read native ASR input with optional source-time excerpt bounds.
 ///
 /// A windowed request seeks over unselected PCM instead of holding the full
-/// recording as both container bytes and decoded samples. The unwindowed path
-/// retains its existing snapshot behavior. Neither path applies a denoiser.
+/// recording as both container bytes and decoded samples. Both paths decode
+/// directly from the opened file and apply no denoiser.
 /// Normalization and optional full-recording pipeline stages have their own
 /// resource contracts; this bound applies to the native transcription read.
 pub(crate) fn read_native_transcription_window_with_checkpoint(
@@ -352,13 +354,29 @@ pub(crate) fn read_native_transcription_window_with_checkpoint(
         return read_native_transcription_wav_with_checkpoint(path, checkpoint)
             .map(|samples| Some((samples, 0)));
     };
+    read_native_transcription_pcm_with_checkpoint(
+        path,
+        |frames| crate::backend::window_sample_bounds(frames, offset_ms, duration_ms),
+        checkpoint,
+    )
+    .map(|samples| samples.map(|samples| (samples, offset_ms)))
+}
+
+/// Share complete-layout validation and descriptor-size checks between full
+/// native reads and excerpts. Even an empty selection validates every chunk;
+/// the only data buffered beyond the selected samples is a conversion chunk.
+fn read_native_transcription_pcm_with_checkpoint(
+    path: &Path,
+    select_frames: impl FnOnce(usize) -> (usize, usize),
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<Vec<f32>>> {
     checkpoint()?;
     let mut file = open_regular_wav(path)?;
     let file_bytes = file.metadata()?.len();
     let samples = crate::native_engine::decode::read_wav_16k_mono_window_with_checkpoint(
         &mut file,
         file_bytes,
-        |frames| crate::backend::window_sample_bounds(frames, offset_ms, duration_ms),
+        select_frames,
         checkpoint,
     )?;
     checkpoint()?;
@@ -367,7 +385,7 @@ pub(crate) fn read_native_transcription_window_with_checkpoint(
             "normalized WAV size changed while being read".to_owned(),
         ));
     }
-    Ok(samples.map(|samples| (samples, offset_ms)))
+    Ok(samples)
 }
 
 /// Open only a regular WAV input without waiting for a FIFO writer on Unix.
@@ -4501,6 +4519,124 @@ mod tests {
     }
 
     #[test]
+    fn native_transcription_wav_skips_large_metadata_without_buffering_it() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("metadata-heavy.wav");
+        // A sparse RIFF metadata chunk exercises the production file reader
+        // without allocating or writing a recording-sized fixture. The I/O
+        // checkpoint budget catches the former full-container read: that path
+        // scans 1,024 chunks before it can decode these three PCM samples.
+        const METADATA_BYTES: u32 = 64 * 1024 * 1024;
+        let pcm = [i16::MIN, 1_001, i16::MAX];
+        for metadata_first in [false, true] {
+            write_test_wav(&path, &pcm, 16_000);
+            let compact = std::fs::read(&path).expect("compact WAV fixture");
+            let mut file = std::fs::File::create(&path).expect("metadata WAV");
+            file.write_all(&compact[..12]).unwrap();
+            if !metadata_first {
+                file.write_all(&compact[12..]).unwrap();
+            }
+            file.write_all(b"JUNK").unwrap();
+            file.write_all(&METADATA_BYTES.to_le_bytes()).unwrap();
+            file.seek(SeekFrom::Current(i64::from(METADATA_BYTES)))
+                .unwrap();
+            if metadata_first {
+                file.write_all(&compact[12..]).unwrap();
+            }
+            let length = file.stream_position().unwrap();
+            file.set_len(length).unwrap();
+            file.seek(SeekFrom::Start(4)).unwrap();
+            file.write_all(&u32::try_from(length - 8).unwrap().to_le_bytes())
+                .unwrap();
+            drop(file);
+
+            let checkpoints = AtomicUsize::new(0);
+            let actual = super::read_native_transcription_wav_with_checkpoint(&path, &|| {
+                if checkpoints.fetch_add(1, Ordering::Relaxed) >= 32 {
+                    Err(FwError::Cancelled(
+                        "metadata read budget exceeded".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect("metadata should be skipped, not scanned into a container buffer");
+            let expected = pcm.map(|sample| f32::from(sample) / 32768.0);
+            assert_eq!(actual, expected, "metadata_first={metadata_first}");
+        }
+    }
+
+    #[test]
+    fn native_transcription_wav_preserves_empty_input_semantics() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("empty.wav");
+        write_test_wav(&path, &[], 16_000);
+        assert!(
+            super::read_native_transcription_wav_with_checkpoint(&path, &|| Ok(()))
+                .expect("empty WAV is structurally valid")
+                .is_empty()
+        );
+        assert_eq!(
+            super::read_native_transcription_window_with_checkpoint(&path, None, &|| Ok(()))
+                .unwrap(),
+            Some((Vec::new(), 0))
+        );
+        assert!(
+            super::read_native_transcription_window_with_checkpoint(
+                &path,
+                Some((0, None)),
+                &|| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn native_transcription_wav_rejects_resize_after_layout_validation() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("changing-native.wav");
+        for grow in [false, true] {
+            write_test_wav(&path, &[i16::MIN, 1_001, i16::MAX], 16_000);
+            // Resize only unconsumed metadata: PCM conversion must succeed,
+            // leaving the descriptor-size check responsible for rejection.
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::End(0)).unwrap();
+            file.write_all(b"JUNK\x04\x00\x00\x00test").unwrap();
+            let original_bytes = file.stream_position().unwrap();
+            file.seek(SeekFrom::Start(4)).unwrap();
+            file.write_all(&(original_bytes as u32 - 8).to_le_bytes())
+                .unwrap();
+            drop(file);
+            let checkpoints = AtomicUsize::new(0);
+            let error = super::read_native_transcription_wav_with_checkpoint(&path, &|| {
+                if checkpoints.fetch_add(1, Ordering::Relaxed) == 5 {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)?
+                        .set_len(if grow {
+                            original_bytes + 2
+                        } else {
+                            original_bytes - 2
+                        })?;
+                }
+                Ok(())
+            })
+            .expect_err("a resized recording cannot be accepted");
+            assert!(matches!(
+                error,
+                FwError::InvalidRequest(message) if message.contains("size changed")
+            ));
+        }
+    }
+
+    #[test]
     fn native_transcription_wav_preserves_cancellation_and_stage_timeout() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let absent = directory.path().join("absent.wav");
@@ -4587,26 +4723,40 @@ mod tests {
 
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("long-native-recording.wav");
-        let file = std::fs::File::create(&path).expect("sparse WAV placeholder");
+        write_test_wav(&path, &[], 16_000);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("sparse WAV fixture");
         let pcm_bytes = u64::try_from(
             crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES * std::mem::size_of::<i16>(),
         )
-        .expect("two-hour PCM payload fits u64");
-        file.set_len(pcm_bytes + 1024 * 1024 + 1)
-            .expect("extend sparse WAV placeholder");
+        .expect("two-hour PCM payload fits u64")
+            + 2 * 1024 * 1024;
+        use std::io::{Seek, SeekFrom, Write};
+        file.seek(SeekFrom::Start(4)).unwrap();
+        file.write_all(&u32::try_from(36 + pcm_bytes).unwrap().to_le_bytes())
+            .unwrap();
+        file.seek(SeekFrom::Start(40)).unwrap();
+        file.write_all(&u32::try_from(pcm_bytes).unwrap().to_le_bytes())
+            .unwrap();
+        file.set_len(44 + pcm_bytes).expect("extend sparse WAV");
+        drop(file);
         let checkpoints = AtomicUsize::new(0);
         let error = super::read_native_transcription_wav_with_checkpoint(&path, &|| {
+            // Valid long-recording admission reaches layout parsing without
+            // applying the optional Sortformer duration cap or allocating PCM.
             if checkpoints.fetch_add(1, Ordering::SeqCst) >= 2 {
                 Err(FwError::Cancelled(
-                    "cancel after one native WAV chunk".to_owned(),
+                    "cancel during native WAV layout".to_owned(),
                 ))
             } else {
                 Ok(())
             }
         })
-        .expect_err("cancellation must precede decoding the sparse placeholder");
+        .expect_err("cancellation must precede allocating the long recording");
         assert!(
-            matches!(error, FwError::Cancelled(message) if message == "cancel after one native WAV chunk")
+            matches!(error, FwError::Cancelled(message) if message == "cancel during native WAV layout")
         );
         assert_eq!(checkpoints.load(Ordering::SeqCst), 3);
     }
