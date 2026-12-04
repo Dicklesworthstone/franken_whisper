@@ -689,6 +689,8 @@ fn fft_twoforone(input: &[f32], out: &mut [f32], levels: &[LevelTwiddle], base: 
 /// with AVX2 — and the FFT is the dominant mel cost once the projection is
 /// sparse (L3).
 const FFT_LANES: usize = 8;
+/// PCM span covered by one frame batch, including overlap between its windows.
+const FFT_BATCH_SAMPLES: usize = (FFT_LANES - 1) * HOP + N_FFT;
 
 /// Frame-batched naive DFT base case (8 frames, one per lane). Twiddles are
 /// scalar (shared across frames) and splatted across lanes — bit-exact stand-in
@@ -1094,6 +1096,7 @@ fn fft_simd8_twoforone(
 /// Returns `(padded, valid_len)` where `valid_len = n_samples + stage_2_pad` is
 /// the prefix the worker actually FFTs (frames past it are pure noise floor and
 /// whisper.cpp writes `log10(1e-10)` directly without an FFT).
+#[cfg(test)]
 fn build_padded(
     samples: &[f32],
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
@@ -1516,6 +1519,140 @@ fn zeroed_mel_buffer(
     Ok(data)
 }
 
+/// Borrow a window of the conceptual padded signal. Interior spans use the
+/// caller's PCM directly; only the leading reflection and trailing zeros need
+/// the fixed-size scratch. Absolute padded offsets preserve the original
+/// 200-sample reflection even when a worker begins between FFT batch boundaries.
+fn padded_sample_window<'a>(
+    samples: &'a [f32],
+    offset: usize,
+    length: usize,
+    scratch: &'a mut [f32; FFT_BATCH_SAMPLES],
+) -> &'a [f32] {
+    const PAD: usize = N_FFT / 2;
+    if let Some(start) = offset.checked_sub(PAD)
+        && let Some(end) = start.checked_add(length)
+        && let Some(window) = samples.get(start..end)
+    {
+        return window;
+    }
+
+    let window = &mut scratch[..length];
+    window.fill(0.0);
+    let leading = PAD.saturating_sub(offset).min(length);
+    for (index, slot) in window[..leading].iter_mut().enumerate() {
+        // The legacy pad is samples[1..=200] reversed, shortened on tiny
+        // signals. Reflection excludes sample zero and abuts the real audio.
+        if let Some(&sample) = samples.get(PAD - offset - index) {
+            *slot = sample;
+        }
+    }
+    let start = offset.saturating_sub(PAD);
+    let count = samples.len().saturating_sub(start).min(length - leading);
+    if count > 0 {
+        window[leading..leading + count].copy_from_slice(&samples[start..start + count]);
+    }
+    window
+}
+
+/// Scratch depends on the model's mel width, never on the recording length or
+/// the number of frames assigned to this worker. The final mel-major buffer is
+/// partitioned into disjoint row slices, so no second full spectrogram is kept.
+struct MelFrameScratch {
+    columns: Vec<f32>,
+    padding: [f32; FFT_BATCH_SAMPLES],
+    fft: Option<MelFftScratch>,
+}
+
+impl MelFrameScratch {
+    fn new(n_mel: usize, checkpoint: &(dyn Fn() -> FwResult<()> + Sync)) -> FwResult<Self> {
+        let values = n_mel.checked_mul(FFT_LANES).ok_or_else(|| {
+            FwError::InvalidRequest("mel worker scratch size overflow".to_owned())
+        })?;
+        Ok(Self {
+            columns: zeroed_mel_buffer(values, checkpoint)?,
+            padding: [0.0; FFT_BATCH_SAMPLES],
+            fft: (!mel_scratch_noreuse()).then(MelFftScratch::new),
+        })
+    }
+}
+
+/// Fill one worker's frame range directly into its disjoint portion of each
+/// output row. FFT arithmetic and the scalar partial-frame tail are identical
+/// to the full-padded frontend; normalization remains a single whole-clip pass.
+fn compute_mel_frames(
+    samples: &[f32],
+    filters: &SparseMelFilters<'_>,
+    frame_start: usize,
+    rows: &mut [&mut [f32]],
+    scratch: &mut MelFrameScratch,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<()> {
+    checkpoint()?;
+    let n_mel = filters.fb.n_mel;
+    let frames = rows[0].len();
+    debug_assert_eq!(rows.len(), n_mel);
+    debug_assert!(rows.iter().all(|row| row.len() == frames));
+    let frame_end = frame_start + frames;
+    let valid_len = samples.len() + N_FFT / 2;
+    let n_full = if valid_len >= N_FFT {
+        (valid_len - N_FFT) / HOP + 1
+    } else {
+        0
+    };
+    let full_end = frame_end.min(n_full);
+    let hann = cached_hann_window();
+    let twiddles = cached_fft_twiddles();
+    let mut frame = frame_start;
+    while frame + FFT_LANES <= full_end {
+        checkpoint()?;
+        let pcm = padded_sample_window(
+            samples,
+            frame * HOP,
+            FFT_BATCH_SAMPLES,
+            &mut scratch.padding,
+        );
+        let mut per_batch;
+        let fft = match scratch.fft.as_mut() {
+            Some(fft) => fft,
+            None => {
+                per_batch = MelFftScratch::new();
+                &mut per_batch
+            }
+        };
+        compute_8_columns(0, pcm, hann, filters, twiddles, &mut scratch.columns, fft);
+        let local = frame - frame_start;
+        for (mel, row) in rows.iter_mut().enumerate() {
+            for (lane, value) in row[local..local + FFT_LANES].iter_mut().enumerate() {
+                *value = scratch.columns[lane * n_mel + mel];
+            }
+        }
+        frame += FFT_LANES;
+    }
+    while frame < frame_end {
+        let local = frame - frame_start;
+        if local.is_multiple_of(FFT_LANES) {
+            checkpoint()?;
+        }
+        let offset = frame * HOP;
+        let pcm = padded_sample_window(samples, offset, N_FFT, &mut scratch.padding);
+        compute_frame_column(
+            0,
+            pcm,
+            valid_len.saturating_sub(offset),
+            hann,
+            filters,
+            twiddles,
+            &mut scratch.columns[..n_mel],
+        );
+        for (mel, row) in rows.iter_mut().enumerate() {
+            row[local] = scratch.columns[mel];
+        }
+        frame += 1;
+    }
+    checkpoint()
+}
+
 /// Compute the log-mel spectrogram for the full padded input.
 ///
 /// `samples` is raw 16 kHz mono f32 PCM. The returned [`Mel`] covers the
@@ -1523,6 +1660,8 @@ fn zeroed_mel_buffer(
 /// 30 s windows (3000 frames) out of it with [`chunk_frames`]. Frames are
 /// partitioned across the scoped compute pool, with identical results for
 /// every thread count. Use [`log_mel_with_checkpoint`] for cancellable work.
+/// The PCM remains borrowed and each worker retains only eight mel columns,
+/// boundary padding, and fixed FFT scratch in addition to the final output.
 ///
 /// # Errors
 /// Returns [`FwError::InvalidRequest`] for invalid filterbank dimensions or
@@ -1557,12 +1696,13 @@ pub fn log_mel_with_checkpoint(
         ));
     }
 
-    let hann = cached_hann_window();
-    let twiddles = cached_fft_twiddles();
     // Precompute each mel filter's nonzero range once (real banks are sparse).
     let sparse_filters = SparseMelFilters::new(filters);
-    let (padded, valid_len) = build_padded(samples, checkpoint)?;
-    let n_frames = (padded.len() - N_FFT) / HOP;
+    let padded_len = samples
+        .len()
+        .checked_add(N_SAMPLES_30S + N_FFT)
+        .ok_or_else(|| FwError::InvalidRequest("mel padded sample count overflow".to_owned()))?;
+    let n_frames = (padded_len - N_FFT) / HOP;
     let n_mel = filters.n_mel;
 
     let values = n_mel
@@ -1578,117 +1718,56 @@ pub fn log_mel_with_checkpoint(
         .max(1)
         .min(n_frames.max(1));
 
-    // The output is mel-major (data[mel * n_frames + frame]), so disjoint frame
-    // ranges still map to interleaved backing indices and the slice can't be
-    // split cleanly. Each worker instead computes its contiguous frame range
-    // into a private frame-major buffer; we stitch those into the mel-major
-    // global buffer single-threaded afterwards. The frame partition is disjoint
-    // and deterministic, so the result is identical for any thread count.
+    // Split every mel-major row by the same frame partition. Each worker owns
+    // one disjoint slice of every row and can scatter its eight-frame scratch
+    // directly into the final output without synchronization or a second full
+    // spectrogram. Ownership of the row slices proves writes cannot overlap.
     let frames_per_thread = n_frames.div_ceil(n_threads);
+    let worker_count = n_frames.div_ceil(frames_per_thread);
+    let mut worker_rows: Vec<Vec<&mut [f32]>> = (0..worker_count)
+        .map(|_| Vec::with_capacity(n_mel))
+        .collect();
+    for row in data.chunks_exact_mut(n_frames) {
+        checkpoint()?;
+        for (worker, slice) in worker_rows
+            .iter_mut()
+            .zip(row.chunks_mut(frames_per_thread))
+        {
+            worker.push(slice);
+        }
+    }
 
-    let worker_results: Vec<FwResult<(usize, usize, Vec<f32>)>> =
-        crate::native_engine::plat::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for t in 0..n_threads {
-                let start = t * frames_per_thread;
-                if start >= n_frames {
-                    break;
-                }
-                let end = (start + frames_per_thread).min(n_frames);
-                let padded_ref = &padded;
-                // `hann` and `twiddles` are already `&'static`; copy the references
-                // into the worker closure. `sparse_filters` is built above and shared
-                // read-only across workers.
-                let hann_ref = hann;
-                let twiddles_ref = twiddles;
-                let filters_ref = &sparse_filters;
-                handles.push(scope.spawn(move || {
-                    let len = end - start;
-                    // frame-major local buffer: local[frame_local * n_mel + mel]
-                    let mut local = zeroed_mel_buffer(len * n_mel, checkpoint)?;
-                    // Frames whose full N_FFT window fits inside valid_len can be
-                    // FFT'd 8-at-a-time via the frame-batched SIMD path; the
-                    // partial-window tail + noise-floor frames take the scalar path.
-                    let n_full = if valid_len >= N_FFT {
-                        (valid_len - N_FFT) / HOP + 1
-                    } else {
-                        0
-                    };
-                    let full_end = end.min(n_full);
-                    let mut frame = start;
-                    let mut fl = 0usize;
-                    // Reuse one FFT scratch across this worker's batches (the win);
-                    // FW_MEL_NOREUSE falls back to a fresh scratch per batch for A/B.
-                    let mut worker_scratch = (!mel_scratch_noreuse()).then(MelFftScratch::new);
-                    while frame + FFT_LANES <= full_end {
-                        checkpoint()?;
-                        let col8 = &mut local[fl * n_mel..(fl + FFT_LANES) * n_mel];
-                        let mut per_batch;
-                        let scratch = match worker_scratch.as_mut() {
-                            Some(s) => s,
-                            None => {
-                                per_batch = MelFftScratch::new();
-                                &mut per_batch
-                            }
-                        };
-                        compute_8_columns(
-                            frame,
-                            padded_ref,
-                            hann_ref,
-                            filters_ref,
-                            twiddles_ref,
-                            col8,
-                            scratch,
-                        );
-                        frame += FFT_LANES;
-                        fl += FFT_LANES;
-                    }
-                    while frame < end {
-                        if (frame - start).is_multiple_of(FFT_LANES) {
-                            checkpoint()?;
-                        }
-                        let col = &mut local[fl * n_mel..fl * n_mel + n_mel];
-                        compute_frame_column(
-                            frame,
-                            padded_ref,
-                            valid_len,
-                            hann_ref,
-                            filters_ref,
-                            twiddles_ref,
-                            col,
-                        );
-                        frame += 1;
-                        fl += 1;
-                    }
-                    checkpoint()?;
-                    Ok((start, end, local))
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| match h.join() {
-                    Ok(v) => v,
-                    // Preserve a callback or kernel panic on the owning thread
-                    // rather than silently dropping frames.
-                    Err(payload) => std::panic::resume_unwind(payload),
-                })
-                .collect()
-        });
+    let worker_results: Vec<FwResult<()>> = crate::native_engine::plat::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for (worker, mut rows) in worker_rows.into_iter().enumerate() {
+            let filters_ref = &sparse_filters;
+            handles.push(scope.spawn(move || {
+                let mut scratch = MelFrameScratch::new(n_mel, checkpoint)?;
+                compute_mel_frames(
+                    samples,
+                    filters_ref,
+                    worker * frames_per_thread,
+                    &mut rows,
+                    &mut scratch,
+                    checkpoint,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(result) => result,
+                // Preserve a callback or kernel panic on the owning thread
+                // rather than silently dropping frames.
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
+    });
     // Join every handle before propagating any error. In particular, an early
     // failed worker must not leave sibling work running after the caller sees
     // cancellation (including the platform's deferred-scope implementation).
-    let columns = worker_results.into_iter().collect::<FwResult<Vec<_>>>()?;
-
-    // Stitch frame-major locals into the mel-major global buffer.
-    for (start, end, local) in columns {
-        for (fl, frame) in (start..end).enumerate() {
-            if fl.is_multiple_of(FFT_LANES) {
-                checkpoint()?;
-            }
-            for m in 0..n_mel {
-                data[m * n_frames + frame] = local[fl * n_mel + m];
-            }
-        }
+    for result in worker_results {
+        result?;
     }
 
     normalize_mel(&mut data, checkpoint)?;
@@ -2432,8 +2511,9 @@ mod tests {
         assert_eq!(a.data, b.data, "thread-count nondeterminism");
     }
 
-    /// Scalar frame assembly and scalar normalization deliberately bypass the
-    /// cancellable buffer construction, worker batches, stitching, and scans.
+    /// Scalar frame assembly and scalar normalization deliberately materialize
+    /// the former full padded PCM and bypass borrowed windows, direct worker
+    /// writes, and SIMD normalization.
     fn scalar_mel_reference(samples: &[f32], filters: &MelFilterbank) -> Mel {
         let pad = N_FFT / 2;
         let mut padded = vec![0.0; samples.len() + N_SAMPLES_30S + 2 * pad];
@@ -2482,12 +2562,22 @@ mod tests {
         let tone: Vec<f32> = (0..SAMPLE_RATE)
             .map(|n| (2.0 * PI * 440.0 * n as f64 / SAMPLE_RATE as f64).sin() as f32)
             .collect();
-        let inputs = [Vec::new(), vec![0.0; 80], vec![0.25; 200], noise, tone];
+        let inputs = [
+            Vec::new(),
+            vec![0.25; 1],
+            vec![0.25; 2],
+            vec![0.0; 80],
+            vec![0.25; 199],
+            vec![0.25; 200],
+            vec![0.25; 201],
+            noise,
+            tone,
+        ];
         for n_mel in [80, 128] {
             let filters = dummy_filters(n_mel);
             for samples in &inputs {
                 let reference = scalar_mel_reference(samples, &filters);
-                for threads in [1, 4] {
+                for threads in [1, 3, 16] {
                     let calls = AtomicUsize::new(0);
                     let actual = log_mel_with_checkpoint(samples, &filters, threads, &|| {
                         calls.fetch_add(1, Ordering::Relaxed);
@@ -2513,6 +2603,132 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_pcm_windows_match_legacy_padding_at_every_boundary() {
+        const PAD: usize = N_FFT / 2;
+        for length in [0, 1, 2, 80, PAD - 1, PAD, PAD + 1, 1537, 5283] {
+            let samples: Vec<f32> = (0..length).map(|i| i as f32 + 0.25).collect();
+            let (reference, _) = build_padded(&samples, &|| Ok(())).expect("legacy padding");
+            let offsets = [
+                0,
+                1,
+                HOP - 1,
+                HOP,
+                PAD - 1,
+                PAD,
+                PAD + 1,
+                PAD + length / 2,
+                PAD + length - 1,
+                PAD + length,
+                PAD + length + 1,
+            ];
+            let mut scratch = [f32::NAN; FFT_BATCH_SAMPLES];
+            for offset in offsets {
+                for span in [N_FFT, FFT_BATCH_SAMPLES] {
+                    let actual = padded_sample_window(&samples, offset, span, &mut scratch);
+                    assert_eq!(
+                        actual
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        reference[offset..offset + span]
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        "samples={length}, padded offset={offset}, span={span}",
+                    );
+                    if offset >= PAD && offset - PAD + span <= samples.len() {
+                        assert_eq!(
+                            actual.as_ptr(),
+                            samples[offset - PAD..].as_ptr(),
+                            "interior FFT windows must borrow the original PCM"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_mel_workers_preserve_the_whole_recording_normalization_peak() {
+        let filters = dummy_filters(8);
+        let mut lcg = Lcg::new(0xB01D_AA31);
+        let samples: Vec<f32> = (0..SAMPLE_RATE * 4 + 17)
+            .map(|index| {
+                let scale = if index < SAMPLE_RATE * 3 { 1e-5 } else { 0.75 };
+                lcg.next_f32() * scale
+            })
+            .collect();
+        let reference = scalar_mel_reference(&samples, &filters);
+        for threads in [1, 3, 16] {
+            let actual = log_mel(&samples, &filters, threads).expect("bounded mel");
+            assert_eq!(
+                actual
+                    .data
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                reference
+                    .data
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "late loud frames must set the clamp for every worker; threads={threads}",
+            );
+        }
+        let quiet_only = scalar_mel_reference(&samples[..SAMPLE_RATE * 2], &filters);
+        assert!(
+            (0..filters.n_mel).any(|mel| {
+                reference.data[mel * reference.n_frames + 30]
+                    != quiet_only.data[mel * quiet_only.n_frames + 30]
+            }),
+            "fixture must detect a mistaken per-worker normalization floor"
+        );
+    }
+
+    #[test]
+    fn mel_worker_retained_scratch_is_independent_of_assigned_frame_count() {
+        fn fft_capacities(scratch: &MelFrameScratch) -> Vec<usize> {
+            let Some(fft) = &scratch.fft else {
+                return Vec::new();
+            };
+            let mut capacities = vec![
+                fft.fft_in.capacity(),
+                fft.fft_out.capacity(),
+                fft.zf.capacity(),
+            ];
+            for level in &fft.cfft {
+                capacities.extend([
+                    level.even.capacity(),
+                    level.odd.capacity(),
+                    level.even_fft.capacity(),
+                    level.odd_fft.capacity(),
+                ]);
+            }
+            capacities
+        }
+
+        let filters = dummy_filters(80);
+        let sparse = SparseMelFilters::new(&filters);
+        let samples = vec![0.25; HOP * (FFT_LANES * 129 + 3) + 73];
+        let mut scratch = MelFrameScratch::new(filters.n_mel, &|| Ok(())).expect("worker scratch");
+        let column_capacity = scratch.columns.capacity();
+        let column_pointer = scratch.columns.as_ptr();
+        let fft_capacity = fft_capacities(&scratch);
+        assert_eq!(scratch.columns.len(), FFT_LANES * filters.n_mel);
+        assert_eq!(scratch.padding.len(), 1520);
+        for frames in [FFT_LANES + 1, n_frames_for(samples.len())] {
+            let mut output = vec![f32::NAN; frames * filters.n_mel];
+            let mut rows: Vec<_> = output.chunks_exact_mut(frames).collect();
+            compute_mel_frames(&samples, &sparse, 0, &mut rows, &mut scratch, &|| Ok(()))
+                .expect("compute the assigned frame range");
+            assert!(output.iter().all(|value| value.is_finite()));
+            assert_eq!(scratch.columns.capacity(), column_capacity);
+            assert_eq!(scratch.columns.as_ptr(), column_pointer);
+            assert_eq!(fft_capacities(&scratch), fft_capacity);
+        }
+    }
+
+    #[test]
     fn checkpointed_mel_checks_before_accessing_filter_data() {
         // This deliberately unusable filter payload would panic in sparse
         // filter preparation if pre-cancellation failed to take precedence.
@@ -2534,23 +2750,33 @@ mod tests {
     }
 
     #[test]
-    fn padded_pcm_copy_observes_mid_copy_cancellation() {
+    fn mel_frame_worker_cancellation_stops_before_the_next_fft_batch() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let samples = vec![0.25; MEL_CHECKPOINT_VALUES * 4];
+        let filters = dummy_filters(4);
+        let sparse = SparseMelFilters::new(&filters);
+        let frames = FFT_LANES * 4;
+        let samples = vec![0.25; frames * HOP + N_FFT];
+        let mut output = vec![f32::NAN; frames * filters.n_mel];
+        let mut rows: Vec<_> = output.chunks_exact_mut(frames).collect();
+        let mut scratch = MelFrameScratch::new(filters.n_mel, &|| Ok(())).expect("worker scratch");
         let calls = AtomicUsize::new(0);
-        let result = build_padded(&samples, &|| {
+        let result = compute_mel_frames(&samples, &sparse, 0, &mut rows, &mut scratch, &|| {
             if calls.fetch_add(1, Ordering::Relaxed) == 2 {
-                Err(FwError::Cancelled("PCM preparation stopped".to_owned()))
+                Err(FwError::Cancelled("mel worker stopped".to_owned()))
             } else {
                 Ok(())
             }
         });
         assert!(matches!(
             result,
-            Err(FwError::Cancelled(message)) if message == "PCM preparation stopped"
+            Err(FwError::Cancelled(message)) if message == "mel worker stopped"
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+        for row in output.chunks_exact(frames) {
+            assert!(row[..FFT_LANES].iter().all(|value| value.is_finite()));
+            assert!(row[FFT_LANES..].iter().all(|value| value.is_nan()));
+        }
     }
 
     #[test]

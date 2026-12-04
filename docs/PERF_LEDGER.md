@@ -4,6 +4,51 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-03 — native audio frontend allocation bounds
+
+**Result class: SELF-SPEEDUP / MAINTENANCE.** This is an allocation-bound
+change, with no elapsed-time, peak-RSS, model-quality, or incumbent-ratio
+claim.
+
+The native WAV reader now decodes directly from its opened file using the
+strict seekable PCM parser. It retains the mono sample vector and one
+frame-aligned conversion chunk, without first retaining the complete WAV
+container. Complete RIFF layout validation, exact sample arithmetic,
+cancellation, and descriptor-size checks remain in place.
+
+The mel frontend borrows interior PCM windows and uses 1,520 samples of
+boundary scratch per worker instead of allocating the full padded recording.
+Workers write into disjoint slices of the final mel-major output, retaining
+only eight mel columns each instead of a second full spectrogram. The global
+maximum/clamp/normalization still runs over the entire recording, preserving
+the late-loud-frame behavior that independent chunk normalization would lose.
+No FFT or decode policy default changed.
+
+Focused evidence on Rust 1.95.0:
+
+- The actual-source PCM harness passed all 12 native transcription reader
+  tests, including every i16 value, empty input, source resizing, cancellation,
+  FIFO admission, and a sparse 64 MiB metadata chunk. The unchanged metadata
+  regression fails against the exact old reader from `0f1a49af` with
+  `Cancelled("metadata read budget exceeded")`.
+- The actual `mel.rs`, `simd.rs`, and `plat.rs` source harness passed 34 tests
+  on both the baseline target and the production `x86-64-v3` target, and again
+  with `FW_RFFT_OFF=1 FW_FFT_FULL=1 FW_FFT_ZEROINIT=1 FW_MEL_NOREUSE=1`.
+  These include bit-exact scalar-reference comparisons at 80/128 mel bins
+  and 1/3/16 worker partitions, reflection/EOF boundaries, global-peak
+  normalization, fixed scratch capacity, cancellation, and worker quiescence.
+  One model-required analytic-filter test was explicitly excluded.
+- `cargo fmt --check` and `git diff --check` passed. The isolated harnesses
+  use minimal unrelated type/error scaffolding; they are not full-crate
+  qualification. Full Cargo checks/tests were blocked by dependency compiler
+  SIGKILL, shared-volume exhaustion, and executor restarts. No full-crate
+  Clippy or model-backed transcript/performance result is claimed.
+
+The full input PCM and final spectrogram still scale with recording duration.
+Fully bounded long-form ASR remains separate work requiring a replayable or
+file-backed mel source with the same whole-recording normalization and decode
+context contracts.
+
 ## Result classes (effective 2026-07-27)
 
 A before/after comparison of franken against itself is useful maintenance
