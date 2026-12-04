@@ -4,6 +4,89 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-04 — explicit native Silero VAD and source-time ASR regions
+
+**Result class: FUNCTIONAL CONFORMANCE / NO PERFORMANCE VERDICT.** Explicit
+Silero model selection now evaluates learned speech probabilities and drives
+native ASR over the resulting intervals. No speedup, RSS measurement,
+whole-recording transcript equivalence, or downstream quality improvement is
+claimed. The default energy detector and default ASR model are unchanged.
+
+The new native graph uses the existing neural kernels and FrankenTorch CPU
+primitives, reads 512 PCM samples per step, carries 64 samples of context and
+LSTM state, and keeps only retained intervals. Model reading uses bounded
+blocks, an 8 MiB file limit, strict tensor admission, and cancellation checks.
+State advances atomically after each completed frame. Probability controls are
+never interpreted as RMS thresholds, and explicit model failure cannot recover
+through energy detection. Interval decoding resets ASR context at every
+region; this intentional opt-in policy is recorded in DISC-019.
+
+The independent oracle is the official 16 kHz ONNX model at Silero commit
+`446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4`, evaluated with ONNX Runtime 1.32.0,
+CPUExecutionProvider, and one intra/inter-op thread. The corresponding official
+safetensors SHA-256 is
+`64cf7fecff23d5f1c4053940a94290b21959efae78b32b6e535f69758591797d`;
+ONNX SHA-256 is
+`59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b`.
+`tests/fixtures/native/silero_vad_16k_reference.json` freezes the source/model
+URLs, source hashes, generation recipe, every posterior, complete final
+recurrent states, and interval expectations. The oracle covers 511 frames:
+uneven silence, the existing eight-second JFK fixture, and speech surrounded
+by silence/deterministic noise with a partial final frame.
+
+| Check | Observed maximum | Predefined absolute tolerance |
+|---|---:|---:|
+| Speech posterior difference | `1.624e-6` | `2e-4` |
+| Final recurrent-state difference | `1.4305e-5` | `5e-4` |
+| Retained intervals, three policies per input | Exact agreement in all nine combinations | Exact |
+
+Eighteen targeted detector/stage tests passed: nine module tests, six ordinary
+stage-integration tests, and three explicitly enabled real-weight tests. They
+cover strict model admission, frame-state atomicity, bounded source reads,
+tail handling, independent streams, segmentation controls, cancellation during
+model reads/postprocessing, model failure without fallback, and actual VAD
+worker execution. The real JFK stage produced 153 voiced frames out of 250
+and four intervals; silence produced an empty result with model evidence.
+An intentionally mismatched normalized source hash was rejected before
+applying interval state. The backend request copy consumes locally applied
+controls without modifying the original request.
+
+The focused harness compiles actual neural, tensor-loading, PCM-source,
+native-analysis, VAD, cancellation, and stage-worker functions. Request/context
+envelopes and compute/device setup are scaffolded, with a real one-thread
+Rayon pool and the real stage closure's `Send + 'static` requirements. External
+delegation at that boundary is a seam; it does not certify a subprocess.
+
+Native region execution keeps the original source timebase, one backend,
+one routing outcome, and a shared timeout. It merges the real projection and
+word-unit schemas, recovery gaps, retries, and encoder evidence; late failures
+retract every provisional region. Hash checks bind normalization, learned VAD,
+ASR reads, and the final current path. Source replacement through DTLN reruns
+the same detector before downstream publication. Twenty-three region tests passed,
+including excerpt intersections, adjacent maximum-duration splits, actual
+projection/regroup serializers, mixed alignment evidence, source/model drift,
+failed-prefix retraction, independent language-only detection, English-only
+language authority, non-inference silence hints, common-stage speaker assignment,
+and explicit bridge/native VAD policy. A post-inference deadline regression
+verifies preview retraction and retention of the original 500 ms budget even
+when the enclosing call supplies five seconds. That harness mounts
+the actual region module, projection code, policy/progress wrapper, cancellation
+token, model/conformance schemas, and PCM/hash helpers. Heavy ASR inference,
+availability discovery, and routing-stat sinks are scaffolded; it does not load
+an ASR model or establish end-to-end transcript quality.
+
+Both focused Rust harnesses passed Clippy for library and test code with
+warnings denied and the repository's enabled lint set. Existing equivalent
+boolean/checkpoint expressions exposed by that validation were simplified;
+their conditions and cancellation cadence are unchanged. No lint gate was
+relaxed.
+
+Application-wide `cargo check --all-targets --locked` remains blocked by
+Asupersync 0.7.0's compiler being killed with SIGKILL before project code,
+despite one build job and disabled debug/incremental output. Full application
+test/Clippy qualification and real ASR quality/latency measurement remain open;
+no manifest or gate was weakened to obtain the focused results.
+
 ## 2026-12-04 — source-backed acoustic and ECAPA diarization
 
 **Result class: SELF-SPEEDUP / MAINTENANCE.** This removes whole-recording

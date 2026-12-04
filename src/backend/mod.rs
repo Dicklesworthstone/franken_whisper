@@ -2,11 +2,13 @@ mod insanely_fast;
 mod insanely_fast_native;
 pub(crate) mod native_audio;
 pub mod normalize;
+mod vad_regions;
 mod whisper_cpp;
 mod whisper_cpp_native;
 mod whisper_diarization;
 mod whisper_diarization_native;
 
+pub(crate) use vad_regions::{NativeSpeechRegions, execute_native_speech_regions};
 pub(crate) use whisper_cpp_native::{DIARIZATION_WORD_UNITS_KEY, DiarizationWordUnitPlan};
 
 use std::collections::VecDeque;
@@ -2128,6 +2130,40 @@ fn native_execution_mode(rollout_stage: NativeEngineRolloutStage) -> NativeExecu
     }
 }
 
+/// Only an explicitly selected external whisper.cpp runner owns its legacy
+/// GGML VAD model and probability controls. Native pre-filtering must not
+/// reinterpret those controls as an energy threshold before that runner sees
+/// the audio.
+pub(crate) fn delegates_vad_to_whisper_cpp(request: &TranscribeRequest) -> bool {
+    delegates_vad_to_whisper_cpp_in_mode(request, native_execution_mode(native_rollout_stage()))
+}
+
+fn delegates_vad_to_whisper_cpp_in_mode(
+    request: &TranscribeRequest,
+    mode: NativeExecutionMode,
+) -> bool {
+    request.backend == BackendKind::WhisperCpp
+        && mode == NativeExecutionMode::BridgeOnly
+        && !request
+            .backend_params
+            .vad
+            .as_ref()
+            .and_then(|vad| vad.model_path.as_ref())
+            .and_then(|path| path.extension())
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("safetensors"))
+}
+
+fn validate_native_vad_consumed(request: &TranscribeRequest) -> FwResult<()> {
+    if request.backend_params.vad.is_some() {
+        return Err(FwError::InvalidRequest(
+            "native VAD controls require the pipeline VAD stage; provide an official 16 kHz Silero .safetensors model for model/probability controls, or explicitly select the external whisper.cpp backend for GGML VAD"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl NativeExecutionMode {
     #[must_use]
     fn as_str(self) -> &'static str {
@@ -2347,6 +2383,20 @@ fn observe_backend_attempt<F>(
 where
     F: FnOnce(Option<SegmentSink<'_>>) -> FwResult<TranscriptionResult>,
 {
+    observe_backend_attempt_output(backend, implementation, observer, operation)
+}
+
+/// Keep request-level completion checks inside the same preview ownership
+/// scope, including work performed after a native runner returns its result.
+fn observe_backend_attempt_output<T, F>(
+    backend: BackendKind,
+    implementation: BackendImplementation,
+    observer: Option<BackendStreamSink<'_>>,
+    operation: F,
+) -> FwResult<T>
+where
+    F: FnOnce(Option<SegmentSink<'_>>) -> FwResult<T>,
+{
     let Some(observer) = observer else {
         return operation(None);
     };
@@ -2458,6 +2508,9 @@ where
         if let Some(token) = token {
             token.checkpoint()?;
         }
+        // A bridge failure must not silently recover through native ASR while
+        // discarding VAD controls that only the external runner could apply.
+        validate_native_vad_consumed(request)?;
         match native_runner(request, normalized_wav, work_dir, command_timeout, token) {
             Ok(result) => Ok(BackendExecution {
                 result,

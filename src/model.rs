@@ -52,7 +52,10 @@ pub struct DecodingParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VadParams {
+    /// Official 16 kHz Silero safetensors for native inference, or a GGML model
+    /// when the external whisper.cpp runner is explicitly selected.
     pub model_path: Option<PathBuf>,
+    /// Learned speech probability in [0, 1], never a waveform RMS threshold.
     pub threshold: Option<f32>,
     pub min_speech_duration_ms: Option<u32>,
     pub min_silence_duration_ms: Option<u32>,
@@ -1512,7 +1515,7 @@ impl DiarizationReport {
         validate_fallback_status_binding(self.fallback_status, &self.speaker_count)?;
         validate_diarization_references(self, report_kind)?;
 
-        if self.hint_document_sha256.is_some() != !self.hint_evidence.is_empty() {
+        if self.hint_document_sha256.is_some() == self.hint_evidence.is_empty() {
             return Err(
                 "hint document digest and hint evidence must either both be present or both be absent"
                     .to_owned(),
@@ -3881,7 +3884,7 @@ pub struct BackendParams {
     pub timestamp_level: Option<TimestampLevel>,
     /// Decoding parameters (whisper.cpp).
     pub decoding: Option<DecodingParams>,
-    /// Voice Activity Detection parameters (whisper.cpp).
+    /// Native Silero/energy or explicitly selected external whisper.cpp VAD.
     pub vad: Option<VadParams>,
     /// Diarization-specific pipeline options.
     pub diarization_config: Option<DiarizationConfig>,

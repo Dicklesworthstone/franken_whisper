@@ -435,6 +435,36 @@
   `bd-odj7.13.10`; its calibrated fusion and public-corpus gates remain open.
 - **Review date:** 2026-12-02
 
+## DISC-019: Explicit native Silero VAD changes the ASR input-window policy
+
+- **Previous behavior:** Native VAD accepted model/probability controls without
+  evaluating the supplied learned model. A probability threshold could become
+  an RMS threshold, and nonempty VAD intervals did not drive native ASR input
+  selection. This could classify ordinary speech as silence.
+- **Corrected behavior:** An explicit official-layout 16 kHz Silero safetensors
+  model runs the learned recurrent graph and upstream interval segmentation.
+  Probability thresholds require that model and are never waveform amplitudes.
+  Native ASR decodes the selected source-time intervals independently, resetting
+  decoder context at each interval and using the first inference language.
+  Model/inference errors are fatal to that request; plain energy VAD remains
+  available when no model or probability control is supplied.
+- **Intentional divergence:** Removing nonspeech input and resetting context can
+  change mel normalization, word choice, and timestamps compared with the same
+  ASR model on the whole recording. This is an explicit opt-in feature, not a
+  byte-equivalent optimization. Native learned VAD currently rejects nonzero
+  overlap, speculative streaming, and bridge-only ASR. Explicit external
+  whisper.cpp retains its own GGML VAD behavior without a local energy pre-gate.
+- **Evidence scope:** The pinned official ONNX oracle covers 511 recurrent
+  frames with maximum posterior error `1.624e-6` and maximum final-state error
+  `1.4305e-5`; all retained intervals match upstream across three policies per
+  input. Source identity, stage cancellation, real-model silence/speech handling,
+  and region merging are separately checked. These checks do not establish
+  end-to-end ASR transcript parity, WER, or a performance advantage. See
+  `docs/PERF_LEDGER.md` for the qualification limits.
+- **Resolution:** Explicit native model selection enables this behavior; no
+  default model or energy threshold is changed.
+- **Review date:** 2026-12-04
+
 ## DISC-017: Native compute pools retire excess idle workers after bursts
 
 - **Previous behavior:** Concurrent runs could leave every pool for a shared

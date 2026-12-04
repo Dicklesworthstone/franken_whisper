@@ -172,6 +172,81 @@ These bounds apply to waveform access; tracklets, clustering state, and output
 keep their existing resource contracts. Sortformer, source separation, and
 browser resident input remain separate paths.
 
+### 1.5 Learned voice detection and speech-region decoding
+
+`--vad --vad-model PATH` selects the native 16 kHz Silero graph when `PATH`
+contains the official safetensors tensor layout. The reference is
+[`snakers4/silero-vad` at `446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4`](https://github.com/snakers4/silero-vad/tree/446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4).
+The [official `silero_vad_16k.safetensors` file](https://raw.githubusercontent.com/snakers4/silero-vad/446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4/src/silero_vad/data/silero_vad_16k.safetensors)
+has SHA-256
+`64cf7fecff23d5f1c4053940a94290b21959efae78b32b6e535f69758591797d`.
+Acquisition is explicit; inference never downloads a model. The loader validates
+the complete tensor census, shapes, F32 dtype, finite values, regular-file
+identity, and an 8 MiB size limit, then records the supplied model's hash. The
+reference checksum identifies the validated upstream artifact; the loader also
+admits compatible explicitly supplied weights rather than enforcing that hash.
+
+Inference uses the existing native neural kernels and FrankenTorch primitives:
+learned STFT, four convolutions, a 128-unit LSTM, and a sigmoid posterior. Each
+step reads 512 PCM samples and carries 64 context samples plus recurrent state.
+The final partial frame is zero-padded. State belongs to one recording and
+advances only after the frame and its cancellation checkpoint succeed. PCM
+and inference working buffers are bounded; interval metadata grows with the
+number of detected speech regions.
+
+`--vad-threshold` is a finite speech probability in `[0, 1]`, defaulting to
+`0.5`. Segmentation applies the upstream hysteresis, minimum speech/silence
+durations, maximum-duration silence splitting, and padding. Defaults are
+250 ms minimum speech, 100 ms minimum silence, 30 ms padding, and no maximum
+duration. A probability threshold without a native model fails explicitly;
+it is never reinterpreted as RMS amplitude. Nonzero `samples_overlap` is
+unsupported. Plain `--vad` keeps the existing energy detector and silence-skip
+policy. Invalid explicit weights or failed inference never fall back to energy.
+
+The learned detector examines the normalized source. Native ASR then intersects
+its intervals with the requested excerpt and decodes each remaining nonempty
+interval in order. Adjacent maximum-duration splits stay separate. Reads use
+the original WAV with absolute `offset_ms` and positive `duration_ms`; audio is
+not concatenated. Segment timestamps, decoder windows, recovery gaps, word-unit
+plans, and TinyDiarize boundaries keep the source timebase. The first interval
+that performs inference establishes the reported language; automatic requests
+reuse it for subsequent intervals. This preserves English-only models' use of
+English even when a valid different language hint was supplied. Silence results
+that load no model cannot pin or overwrite an inference language. Language-only
+requests independently detect the first selected voiced interval alone.
+
+Decoder context resets at each interval. The aggregate records this policy,
+the exact selected/executed intervals, each region's native diagnostics,
+projection evidence, retry counts, and model/runtime identity. This opt-in
+policy can change recognition compared with whole-recording decoding. Numerical
+VAD conformance does not certify downstream WER, speaker quality, or speed.
+
+One native backend and one timeout/cancellation scope own the complete request.
+Completed regions may emit provisional previews; any later region, final
+source-validation failure, or timeout during completion of the backend policy
+retracts the complete preview prefix. The source's
+container hash is bound to normalization and VAD, checked again before ASR,
+and rechecked through the current path after decoding, alongside the original
+descriptor's snapshot. Replacing a waveform through native DTLN clears old VAD
+state and reruns the selected detector against the replacement hash before
+downstream stages can consume it.
+
+The native whisper-diarization adapter's per-region heuristic speaker labels
+are discarded before preview/merge. Text-producing requests using that adapter
+require a planned, enabled common Diarize stage so identities are assigned once
+over the source; language-only requests do not require speaker assignment.
+Other native ASR adapters leave common speaker assignment to the same stage.
+Locally detected speech regions require native ASR and currently reject the
+separate speculative pipeline. Custom pipelines that skip the VAD stage cannot
+silently pass unconsumed VAD controls into a native runner.
+
+Legacy whisper.cpp VAD remains available through explicit
+`FRANKEN_WHISPER_NATIVE_EXECUTION=0` and `--backend whisper-cpp`, with its GGML
+model and controls forwarded to that external runner. Local energy detection
+does not preempt that model. A failed bridge cannot recover through native ASR
+while discarding unconsumed VAD controls; a safetensors selection is always
+treated as a local-model request.
+
 ## 2. Conformance Invariants
 
 All invariants from `docs/engine_compatibility_spec.md` apply. Key enforcement points:

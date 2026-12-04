@@ -2101,6 +2101,8 @@ struct PipelineIntermediate {
     native_audio_analysis: Option<Arc<backend::native_audio::NativeAudioAnalysis>>,
     /// VAD result: regions of voice activity as (start_sec, end_sec) pairs.
     vad_regions: Option<Vec<(f64, f64)>>,
+    /// Exact source bytes used to produce learned VAD intervals.
+    vad_input_sha256: Option<String>,
     /// Whether VAD determined the audio is silence-only (skip transcription).
     vad_silence_only: bool,
     /// Whether source separation has been applied.
@@ -2120,6 +2122,7 @@ impl PipelineIntermediate {
             backend_runtime: None,
             native_audio_analysis: None,
             vad_regions: None,
+            vad_input_sha256: None,
             vad_silence_only: false,
             vocal_isolated: false,
         }
@@ -2518,7 +2521,16 @@ async fn run_pipeline_body(
                     )
                     .await
                 } else {
-                    execute_backend(pcx, log, request, run_tmp_dir, stage_budgets, &mut inter).await
+                    execute_backend(
+                        pcx,
+                        log,
+                        request,
+                        run_tmp_dir,
+                        stage_budgets,
+                        &mut inter,
+                        request.diarize && pipeline_config.has_stage(PipelineStage::Diarize),
+                    )
+                    .await
                 }
             }
             PipelineStage::Accelerate => {
@@ -2917,8 +2929,15 @@ async fn execute_normalize(
 fn backend_request_for_waveform(
     request: &TranscribeRequest,
     native_separation_applied: bool,
+    native_vad_applied: bool,
 ) -> TranscribeRequest {
     let mut backend_request = request.clone();
+    if native_vad_applied {
+        // Local VAD has already consumed these controls. In particular, an
+        // external ASR fallback must not reinterpret a Silero safetensors
+        // checkpoint as its incompatible GGML VAD model.
+        backend_request.backend_params.vad = None;
+    }
     if native_separation_applied {
         backend_request
             .backend_params
@@ -2936,6 +2955,7 @@ async fn execute_backend(
     run_tmp_dir: &tempfile::TempDir,
     stage_budgets: StageBudgetPolicy,
     inter: &mut PipelineIntermediate,
+    common_diarization_planned: bool,
 ) -> FwResult<()> {
     let normalized_wav = inter.normalized_wav.as_ref().ok_or_else(|| {
         FwError::InvalidRequest("Backend requires Normalize to have run first".to_owned())
@@ -3034,7 +3054,15 @@ async fn execute_backend(
         }),
     );
 
-    let backend_request = backend_request_for_waveform(request, inter.vocal_isolated);
+    let backend_request =
+        backend_request_for_waveform(request, inter.vocal_isolated, inter.vad_regions.is_some());
+    let native_vad_regions = request
+        .backend_params
+        .vad
+        .as_ref()
+        .and_then(|vad| vad.model_path.as_ref())
+        .and_then(|_| inter.vad_regions.clone());
+    let vad_input_sha256 = inter.vad_input_sha256.clone();
     let backend_wav = normalized_wav.clone();
     let backend_dir = run_tmp_dir.path().to_path_buf();
     let backend_budget_ms = stage_budgets.backend_ms;
@@ -3049,15 +3077,31 @@ async fn execute_backend(
         move |publish| {
             let observer: Option<&(dyn Fn(backend::BackendStreamEvent) + Sync)> =
                 stream_segments.then_some(publish.as_ref());
-            backend::execute_with_progress(
-                &backend_request,
-                &backend_wav,
-                &backend_dir,
-                budget_duration(backend_budget_ms),
-                backend_order.as_deref(),
-                Some(&cancel_token),
-                observer,
-            )
+            if let Some(regions) = native_vad_regions.as_deref() {
+                backend::execute_native_speech_regions(backend::NativeSpeechRegions {
+                    request: &backend_request,
+                    normalized_wav: &backend_wav,
+                    work_dir: &backend_dir,
+                    command_timeout: budget_duration(backend_budget_ms),
+                    recommended_order: backend_order.as_deref(),
+                    token: Some(&cancel_token),
+                    on_event: observer,
+                    regions,
+                    normalized_duration,
+                    expected_input_sha256: vad_input_sha256.as_deref(),
+                    common_diarization_planned,
+                })
+            } else {
+                backend::execute_with_progress(
+                    &backend_request,
+                    &backend_wav,
+                    &backend_dir,
+                    budget_duration(backend_budget_ms),
+                    backend_order.as_deref(),
+                    Some(&cancel_token),
+                    observer,
+                )
+            }
         },
     );
 
@@ -3390,7 +3434,8 @@ async fn execute_backend_speculative(
     let cancel_token = pcx.named_stage_token("backend", backend_budget_ms); // ubs:ignore — token, not a secret
     let normalized_wav = normalized_wav.clone();
     let backend_dir = run_tmp_dir.path().to_path_buf();
-    let mut base_request = backend_request_for_waveform(request, inter.vocal_isolated);
+    let mut base_request =
+        backend_request_for_waveform(request, inter.vocal_isolated, inter.vad_regions.is_some());
     // The outer schedule owns the requested source interval. Passing these
     // flags through would clip EVERY already-sliced window again, silently
     // losing audio and shifting timestamps twice.
@@ -4595,6 +4640,9 @@ struct VadConfig {
     max_speech_duration_ms: Option<u64>,
     /// Symmetric padding applied to each region.
     speech_pad_ms: u32,
+    /// Preserve the distinct model/probability controls. A learned speech
+    /// posterior is never interchangeable with waveform RMS amplitude.
+    model_params: Option<crate::model::VadParams>,
 }
 
 impl Default for VadConfig {
@@ -4606,6 +4654,7 @@ impl Default for VadConfig {
             min_silence_duration_ms: 40,
             max_speech_duration_ms: None,
             speech_pad_ms: 0,
+            model_params: None,
         }
     }
 }
@@ -4617,12 +4666,7 @@ impl VadConfig {
             return config;
         };
 
-        if let Some(threshold) = vad
-            .threshold
-            .filter(|value| value.is_finite() && *value > 0.0)
-        {
-            config.rms_threshold = f64::from(threshold);
-        }
+        config.model_params = Some(vad.clone());
         if let Some(min_speech_ms) = vad.min_speech_duration_ms {
             config.min_speech_duration_ms = min_speech_ms;
         }
@@ -4651,6 +4695,7 @@ impl VadConfig {
             "min_silence_duration_ms": self.min_silence_duration_ms,
             "max_speech_duration_ms": self.max_speech_duration_ms,
             "speech_pad_ms": self.speech_pad_ms,
+            "model": self.model_params,
         })
     }
 }
@@ -4683,6 +4728,90 @@ struct VadReport {
     activity_threshold: f64,
     /// Additional deterministic diagnostics for evidence/logging.
     notes: Vec<String>,
+    /// Model/input identity and learned posterior range, when neural VAD ran.
+    model_evidence: Option<Value>,
+}
+
+/// Select the requested detector without silently downgrading a model error
+/// or treating a speech posterior threshold as an energy threshold.
+fn vad_detect_with_analysis(
+    normalized_wav: &Path,
+    config: &VadConfig,
+    token: &CancellationToken,
+) -> FwResult<(
+    VadReport,
+    Option<backend::native_audio::NativeAudioAnalysis>,
+)> {
+    token.checkpoint()?;
+    if let Some(params) = config.model_params.as_ref() {
+        if let Some(model_path) = params.model_path.as_deref() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let checkpoint = || token.checkpoint();
+                let model = crate::silero_vad::SileroVadModel::load_with_checkpoint(
+                    model_path,
+                    &checkpoint,
+                )?;
+                let (mut source, input_sha256) =
+                    audio::NativePcmSource::open_with_hash(normalized_wav, &checkpoint)?;
+                let learned =
+                    model.detect_source_with_checkpoint(&mut source, params, &checkpoint)?;
+                let silence_only = learned.regions_ms.is_empty();
+                let voice_ratio = if learned.frames_total == 0 {
+                    0.0
+                } else {
+                    learned.frames_voiced as f64 / learned.frames_total as f64
+                };
+                return Ok((
+                    VadReport {
+                        frames_total: learned.frames_total,
+                        frames_voiced: learned.frames_voiced,
+                        voice_ratio,
+                        silence_only,
+                        regions: learned
+                            .regions_ms
+                            .into_iter()
+                            .map(|(start, end)| (start as f64 / 1_000.0, end as f64 / 1_000.0))
+                            .collect(),
+                        detector: "native_silero_16k",
+                        fallback_triggered: false,
+                        activity_threshold: f64::from(learned.threshold),
+                        notes: Vec::new(),
+                        model_evidence: Some(json!({
+                            "model_sha256": learned.model_sha256,
+                            "normalized_input_sha256": input_sha256,
+                            "duration_samples": learned.duration_samples,
+                            "frame_samples": crate::silero_vad::SILERO_FRAME_SAMPLES,
+                            "probability_min": learned.probability_min,
+                            "probability_max": learned.probability_max,
+                            "probability_mean": learned.probability_mean,
+                        })),
+                    },
+                    None,
+                ));
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = model_path;
+                return Err(FwError::InvalidRequest(
+                    "file-backed Silero VAD is unavailable on wasm32".to_owned(),
+                ));
+            }
+        }
+        if params.threshold.is_some() {
+            return Err(FwError::InvalidRequest(
+                "--vad-threshold is a learned speech-probability threshold and requires --vad-model with an official 16 kHz Silero safetensors checkpoint; energy-only VAD does not accept probability thresholds"
+                    .to_owned(),
+            ));
+        }
+        if params.samples_overlap.is_some_and(|overlap| overlap != 0.0) {
+            return Err(FwError::InvalidRequest(
+                "--vad-samples-overlap is unsupported by native VAD; select external whisper.cpp for this control"
+                    .to_owned(),
+            ));
+        }
+    }
+    vad_energy_detect_with_analysis(normalized_wav, config, token)
 }
 
 /// Analyze audio energy levels to detect voice activity regions.
@@ -4790,6 +4919,7 @@ fn vad_energy_detect_with_analysis(
             fallback_triggered: false,
             activity_threshold: config.rms_threshold,
             notes: Vec::new(),
+            model_evidence: None,
         },
         Some(analysis),
     ))
@@ -4925,6 +5055,7 @@ fn vad_energy_detect_legacy(
             fallback_triggered: false,
             activity_threshold: config.rms_threshold,
             notes: Vec::new(),
+            model_evidence: None,
         });
     }
 
@@ -5021,6 +5152,7 @@ fn vad_energy_detect_legacy(
         fallback_triggered: false,
         activity_threshold: config.rms_threshold,
         notes: Vec::new(),
+        model_evidence: None,
     })
 }
 
@@ -5031,6 +5163,12 @@ fn apply_vad_state(
 ) {
     inter.native_audio_analysis = analysis.map(Arc::new);
     inter.vad_regions = Some(report.regions.clone());
+    inter.vad_input_sha256 = report
+        .model_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.get("normalized_input_sha256"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     inter.vad_silence_only = report.silence_only;
     if report.silence_only {
         inter.result = Some(crate::model::TranscriptionResult {
@@ -5044,10 +5182,28 @@ fn apply_vad_state(
                 "vad": "silence_only",
                 "detector": report.detector,
                 "fallback_triggered": report.fallback_triggered,
+                "model_evidence": report.model_evidence,
             }),
             artifact_paths: Vec::new(),
         });
     }
+}
+
+fn validate_vad_input_identity(report: &VadReport, expected: Option<&str>) -> FwResult<()> {
+    let actual = report
+        .model_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.get("normalized_input_sha256"))
+        .and_then(Value::as_str);
+    if let (Some(expected), Some(actual)) = (expected, actual)
+        && expected != actual
+    {
+        return Err(FwError::InvalidRequest(
+            "normalized audio changed before learned VAD; speech intervals cannot be bound to a different recording"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 async fn execute_vad(
@@ -5077,14 +5233,55 @@ async fn execute_vad(
         }),
     );
 
+    if backend::delegates_vad_to_whisper_cpp(request) {
+        // The external runner owns its GGML model and complete VAD semantics.
+        // An energy pre-gate here could discard speech before it ever runs.
+        log.push(
+            "vad",
+            "vad.ok",
+            "voice activity detection delegated to external whisper.cpp",
+            json!({
+                "detector": "whisper_cpp_bridge",
+                "delegated": true,
+                "fallback_triggered": false,
+            }),
+        );
+        return Ok(());
+    }
+
+    if request.backend_params.speculative.is_some()
+        && vad_config
+            .model_params
+            .as_ref()
+            .is_some_and(|params| params.model_path.is_some())
+    {
+        let error = FwError::InvalidRequest(
+            "native Silero VAD speech-region decoding cannot be combined with speculative streaming; use an ordinary native transcription request"
+                .to_owned(),
+        );
+        log.push(
+            "vad",
+            "vad.error",
+            "unsupported VAD execution combination",
+            json!({"error": error.to_string()}),
+        );
+        return Err(error);
+    }
+
     let vad_wav = normalized_wav.clone();
     let vad_budget_ms = stage_budgets.vad_ms;
-    let vad_token = pcx.stage_token(vad_budget_ms); // ubs:ignore — cancellation token is not a secret
+    let vad_token = pcx.named_stage_token("vad", vad_budget_ms); // ubs:ignore — cancellation token is not a secret
     let config_for_run = vad_config.clone();
+    let compute_threads = crate::backend::request_compute_threads(request);
 
-    let (report, analysis) = match run_stage_with_budget("vad", vad_budget_ms, move || {
-        vad_energy_detect_with_analysis(&vad_wav, &config_for_run, &vad_token)
-    }) {
+    let (report, analysis) = match run_compute_stage_with_token_budget(
+        "vad",
+        vad_budget_ms,
+        vad_token,
+        compute_threads,
+        crate::native_engine::ComputeDevicePolicy::from_no_gpu(request.backend_params.no_gpu),
+        move || vad_detect_with_analysis(&vad_wav, &config_for_run, &vad_token),
+    ) {
         Ok(report) => report,
         Err(error) => {
             let code = stage_failure_code("vad", &error);
@@ -5098,6 +5295,18 @@ async fn execute_vad(
         }
     };
 
+    checkpoint_or_emit("vad", pcx, log)?;
+    if let Err(error) =
+        validate_vad_input_identity(&report, inter.normalized_input_sha256.as_deref())
+    {
+        log.push(
+            "vad",
+            "vad.error",
+            "learned VAD source identity changed",
+            json!({"error": error.to_string(), "budget_ms": vad_budget_ms}),
+        );
+        return Err(error);
+    }
     apply_vad_state(inter, &report, analysis);
     let vad_code = if report.silence_only {
         "vad.silence"
@@ -5126,6 +5335,7 @@ async fn execute_vad(
             "fallback_triggered": report.fallback_triggered,
             "activity_threshold": report.activity_threshold,
             "notes": report.notes,
+            "model_evidence": report.model_evidence,
         }),
     );
 
@@ -5368,6 +5578,7 @@ fn apply_separate_report(
             // the VAD stage actually ran before this stage.
             inter.native_audio_analysis = None;
             inter.vad_regions = None;
+            inter.vad_input_sha256 = None;
             inter.vad_silence_only = false;
             Ok(())
         }
@@ -5434,13 +5645,16 @@ async fn execute_separate(
                 &sep_token,
             )?;
             let post_vad = match (post_vad_config.as_ref(), report.output_wav.as_deref()) {
-                (Some(config), Some(replacement_wav)) => Some(vad_energy_detect_with_analysis(
+                (Some(config), Some(replacement_wav)) => Some(vad_detect_with_analysis(
                     replacement_wav,
                     config,
                     &sep_token,
                 )?),
                 _ => None,
             };
+            if let Some((vad_report, _)) = post_vad.as_ref() {
+                validate_vad_input_identity(vad_report, report.output_sha256.as_deref())?;
+            }
             // Final worker-side fence after every transform-derived operation,
             // including post-DTLN VAD. A deadline crossed during native analysis
             // must not return an apparently successful replacement bundle.
@@ -5487,6 +5701,7 @@ async fn execute_separate(
             "fallback_triggered": post_vad_report.fallback_triggered,
             "activity_threshold": post_vad_report.activity_threshold,
             "notes": post_vad_report.notes.clone(),
+            "model_evidence": post_vad_report.model_evidence,
         })
     });
     if let Some((post_vad_report, post_vad_analysis)) = post_vad {
@@ -16905,7 +17120,8 @@ mod tests {
         };
 
         let config = VadConfig::from_request(&request);
-        assert!((config.rms_threshold - 0.42).abs() < 1e-6);
+        assert_eq!(config.rms_threshold, VadConfig::default().rms_threshold);
+        assert_eq!(config.model_params.as_ref().unwrap().threshold, Some(0.42));
         assert_eq!(config.min_speech_duration_ms, 120);
         assert_eq!(config.min_silence_duration_ms, 80);
         assert_eq!(config.max_speech_duration_ms, Some(3_500));
@@ -16928,6 +17144,111 @@ mod tests {
         assert_eq!(report.detector, "native_audio_waveform");
         assert!(!report.fallback_triggered);
         assert!(report.activity_threshold > 0.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vad_model_failure_never_falls_back_to_energy() {
+        let directory = tempdir().unwrap();
+        let audio_path = directory.path().join("quiet.wav");
+        write_pcm16_mono_wav_for_vad(&audio_path, 16_000, &[0; 1_025]);
+        let model_path = directory.path().join("invalid.safetensors");
+        std::fs::write(&model_path, b"not a Silero checkpoint").unwrap();
+        let mut request = vad_test_request();
+        request.backend_params.vad = Some(VadParams {
+            model_path: Some(model_path),
+            threshold: Some(0.5),
+            ..VadParams::default()
+        });
+        let error = super::vad_detect_with_analysis(
+            &audio_path,
+            &VadConfig::from_request(&request),
+            &CancellationToken::no_deadline(),
+        )
+        .expect_err("a broken explicit model cannot become successful energy-only silence");
+        assert!(matches!(error, FwError::InvalidRequest(_)));
+        assert!(error.to_string().contains("safetensors"));
+    }
+
+    #[test]
+    fn native_vad_is_consumed_only_in_backend_copy() {
+        let mut request = vad_test_request();
+        request.backend_params.vad = Some(VadParams {
+            model_path: Some(PathBuf::from("silero_vad_16k.safetensors")),
+            threshold: Some(0.5),
+            ..VadParams::default()
+        });
+        let delegated = super::backend_request_for_waveform(&request, false, false);
+        assert!(delegated.backend_params.vad.is_some());
+        let applied = super::backend_request_for_waveform(&request, true, true);
+        assert!(applied.backend_params.vad.is_none());
+        assert!(applied.backend_params.diarization_config.unwrap().no_stem);
+        assert!(request.backend_params.vad.is_some());
+        assert!(request.backend_params.diarization_config.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires pinned official model; set FW_TEST_SILERO_VAD_WEIGHTS"]
+    fn native_silero_vad_stage_preserves_source_identity_and_reports() {
+        use sha2::{Digest as _, Sha256};
+
+        let weights = std::env::var_os("FW_TEST_SILERO_VAD_WEIGHTS")
+            .expect("official Silero safetensors path");
+        let mut request = vad_test_request();
+        request.backend_params.vad = Some(VadParams {
+            model_path: Some(PathBuf::from(weights)),
+            threshold: Some(0.5),
+            ..VadParams::default()
+        });
+        let config = VadConfig::from_request(&request);
+        let directory = tempdir().unwrap();
+        let token = CancellationToken::no_deadline();
+        for silence in [false, true] {
+            let path = directory.path().join(format!("source-{silence}.wav"));
+            if silence {
+                write_pcm16_mono_wav_for_vad(&path, 16_000, &[0; 1_025]);
+            } else {
+                std::fs::write(
+                    &path,
+                    include_bytes!("../tests/fixtures/native/jfk_cut8.bin"),
+                )
+                .unwrap();
+            }
+            let expected_hash = format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
+            let (report, analysis) =
+                super::vad_detect_with_analysis(&path, &config, &token).unwrap();
+            assert_eq!(report.detector, "native_silero_16k");
+            assert_eq!(report.silence_only, silence);
+            assert!(!report.fallback_triggered);
+            assert_eq!(report.activity_threshold, 0.5);
+            assert!(analysis.is_none());
+            let evidence = report.model_evidence.as_ref().unwrap();
+            assert_eq!(evidence["normalized_input_sha256"], expected_hash);
+            assert_eq!(
+                evidence["model_sha256"],
+                "64cf7fecff23d5f1c4053940a94290b21959efae78b32b6e535f69758591797d"
+            );
+            assert!(evidence["probability_max"].as_f64().unwrap() <= 1.0);
+            super::validate_vad_input_identity(&report, Some(&expected_hash)).unwrap();
+            assert!(super::validate_vad_input_identity(&report, Some(&"0".repeat(64))).is_err());
+            let mut inter = super::PipelineIntermediate::new();
+            super::apply_vad_state(&mut inter, &report, analysis);
+            assert_eq!(inter.vad_silence_only, silence);
+            assert_eq!(
+                inter.vad_input_sha256.as_deref(),
+                Some(expected_hash.as_str())
+            );
+            assert_eq!(inter.vad_regions.as_ref(), Some(&report.regions));
+            if silence {
+                assert!(inter.result.unwrap().transcript.is_empty());
+            } else {
+                assert_eq!(report.regions.len(), 4);
+                assert_eq!(report.frames_total, 250);
+                assert_eq!(report.frames_voiced, 153);
+                assert!(inter.result.is_none());
+            }
+        }
     }
 
     #[test]
@@ -17521,9 +17842,9 @@ mod tests {
             backend_params: BackendParams::default(),
         };
 
-        let passthrough = super::backend_request_for_waveform(&request, false);
+        let passthrough = super::backend_request_for_waveform(&request, false, false);
         assert!(passthrough.backend_params.diarization_config.is_none());
-        let separated = super::backend_request_for_waveform(&request, true);
+        let separated = super::backend_request_for_waveform(&request, true, false);
         assert!(
             separated
                 .backend_params
@@ -17558,6 +17879,7 @@ mod tests {
             expected.activity_threshold.to_bits()
         );
         assert_eq!(actual.notes, expected.notes);
+        assert_eq!(actual.model_evidence, expected.model_evidence);
     }
 
     fn assert_separate_reports_equal(actual: &SeparateReport, expected: &SeparateReport) {
@@ -21189,7 +21511,7 @@ mod tests {
     }
 
     #[test]
-    fn vad_config_from_request_threshold_override() {
+    fn vad_config_keeps_probability_threshold_separate_from_rms() {
         use crate::model::VadParams;
         let mut request = vad_test_request();
         request.backend_params.vad = Some(VadParams {
@@ -21202,7 +21524,15 @@ mod tests {
             samples_overlap: None,
         });
         let config = VadConfig::from_request(&request);
-        assert!((config.rms_threshold - 0.25).abs() < 1e-9);
+        assert_eq!(config.rms_threshold, VadConfig::default().rms_threshold);
+        assert_eq!(config.model_params.as_ref().unwrap().threshold, Some(0.25));
+        let error = super::vad_detect_with_analysis(
+            std::path::Path::new("not-opened-without-vad-model.wav"),
+            &config,
+            &CancellationToken::no_deadline(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("requires --vad-model"));
     }
 
     #[test]
@@ -21239,8 +21569,26 @@ mod tests {
             samples_overlap: None,
         });
         let config = VadConfig::from_request(&request);
-        // Should fall back to default since NaN is not finite
+        // Preserve the invalid control for a structured execution error;
+        // it must never change the independent energy detector's threshold.
         assert!((config.rms_threshold - 0.01).abs() < 1e-9);
+        assert!(
+            config
+                .model_params
+                .as_ref()
+                .unwrap()
+                .threshold
+                .unwrap()
+                .is_nan()
+        );
+        assert!(
+            super::vad_detect_with_analysis(
+                std::path::Path::new("not-opened-with-invalid-probability.wav"),
+                &config,
+                &CancellationToken::no_deadline(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -21257,8 +21605,17 @@ mod tests {
             samples_overlap: None,
         });
         let config = VadConfig::from_request(&request);
-        // Should fall back to default since 0.0 is not > 0.0
+        // Zero is a valid learned threshold but still needs a learned model.
         assert!((config.rms_threshold - 0.01).abs() < 1e-9);
+        assert_eq!(config.model_params.as_ref().unwrap().threshold, Some(0.0));
+        assert!(
+            super::vad_detect_with_analysis(
+                std::path::Path::new("not-opened-without-vad-model.wav"),
+                &config,
+                &CancellationToken::no_deadline(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

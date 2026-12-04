@@ -1959,36 +1959,40 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub no_speech_threshold: Option<f32>,
 
-    // -- Phase 3: whisper.cpp VAD controls --
-    /// Enable Voice Activity Detection (whisper.cpp).
+    // -- Voice activity detection --
+    /// Enable voice activity detection before transcription. Uses an energy
+    /// detector unless --vad-model selects native Silero or external whisper.cpp VAD.
     #[arg(long)]
     pub vad: bool,
 
-    /// VAD model path (whisper.cpp).
+    /// VAD model path: official 16 kHz Silero .safetensors for native speech-region
+    /// decoding, or a GGML VAD model with explicitly selected external whisper.cpp.
     #[arg(long)]
     pub vad_model: Option<PathBuf>,
 
-    /// VAD speech probability threshold (whisper.cpp).
+    /// Learned speech probability threshold in [0, 1]. Native execution requires
+    /// --vad-model; this is never interpreted as an audio-amplitude threshold.
     #[arg(long)]
     pub vad_threshold: Option<f32>,
 
-    /// VAD minimum speech duration in ms (whisper.cpp).
+    /// VAD minimum speech duration in ms.
     #[arg(long)]
     pub vad_min_speech_ms: Option<u32>,
 
-    /// VAD minimum silence duration in ms (whisper.cpp).
+    /// VAD minimum silence duration in ms.
     #[arg(long)]
     pub vad_min_silence_ms: Option<u32>,
 
-    /// VAD maximum speech duration in seconds (whisper.cpp).
+    /// VAD maximum speech-region duration in seconds. Native Silero regions
+    /// are decoded separately while retaining timestamps in the original audio.
     #[arg(long)]
     pub vad_max_speech_s: Option<f32>,
 
-    /// VAD speech padding in ms (whisper.cpp).
+    /// VAD speech padding in ms.
     #[arg(long)]
     pub vad_speech_pad_ms: Option<u32>,
 
-    /// VAD samples overlap factor (whisper.cpp).
+    /// VAD samples overlap factor (external whisper.cpp only; native accepts zero).
     #[arg(long)]
     pub vad_samples_overlap: Option<f32>,
 

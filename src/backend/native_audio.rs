@@ -604,7 +604,7 @@ fn bridge_short_gaps_with_checkpoint(
 
     let mut idx = 0usize;
     while idx < active.len() {
-        if idx % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+        if idx.is_multiple_of(ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE) {
             checkpoint()?;
         }
         if active[idx] {
@@ -614,7 +614,7 @@ fn bridge_short_gaps_with_checkpoint(
 
         let gap_start = idx;
         while idx < active.len() && !active[idx] {
-            if idx % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+            if idx.is_multiple_of(ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE) {
                 checkpoint()?;
             }
             idx += 1;
@@ -646,7 +646,7 @@ fn active_regions_from_frames_with_checkpoint(
     let mut idx = 0usize;
 
     while idx < active.len() {
-        if idx % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+        if idx.is_multiple_of(ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE) {
             checkpoint()?;
         }
         if !active[idx] {
@@ -656,7 +656,7 @@ fn active_regions_from_frames_with_checkpoint(
 
         let start = idx;
         while idx < active.len() && active[idx] {
-            if idx % ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE == 0 {
+            if idx.is_multiple_of(ENERGY_VALLEY_SCAN_CHECKPOINT_STRIDE) {
                 checkpoint()?;
             }
             idx += 1;

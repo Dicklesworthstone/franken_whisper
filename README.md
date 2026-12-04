@@ -1468,14 +1468,32 @@ Word-level timestamp *extraction* (max-len, token-threshold, token-sum-threshold
 
 | Flag | Description |
 |------|-------------|
-| `--vad` | Enable Voice Activity Detection |
-| `--vad-model <PATH>` | Custom VAD model path |
-| `--vad-threshold <F>` | Speech detection threshold |
+| `--vad` | Enable voice detection; the existing energy detector is used unless a model is selected |
+| `--vad-model <PATH>` | Official 16 kHz Silero `.safetensors` for native speech-region decoding, or GGML VAD with explicitly selected external whisper.cpp |
+| `--vad-threshold <F>` | Learned speech probability in `[0, 1]` (native Silero default `0.5`); native execution requires a model |
 | `--vad-min-speech-ms <N>` | Minimum speech duration (ms) |
 | `--vad-min-silence-ms <N>` | Minimum silence duration (ms) |
-| `--vad-max-speech-s <F>` | Maximum speech duration (seconds) |
+| `--vad-max-speech-s <F>` | Maximum speech-region duration (seconds); native Silero decodes each region separately |
 | `--vad-speech-pad-ms <N>` | Speech padding (ms) |
-| `--vad-samples-overlap <N>` | Sample overlap between windows |
+| `--vad-samples-overlap <N>` | External whisper.cpp overlap control; native Silero accepts zero only |
+
+Native Silero detects speech with trained model probabilities and sends only
+the resulting intervals to native ASR. Supply the model explicitly:
+
+```bash
+fw transcribe --input meeting.wav --vad \
+  --vad-model /path/to/silero_vad_16k.safetensors --vad-threshold 0.5 --json
+```
+
+The [native VAD contract](docs/native_engine_contract.md#15-learned-voice-detection-and-speech-region-decoding)
+links the pinned official model and checksum. Timestamps remain relative to the
+original recording, and `--offset-ms` / `--duration-ms` restrict which speech
+intervals are decoded. Decoder context resets between intervals; this is an
+explicit transcription policy, with no claim of transcript equivalence to
+decoding the whole recording. Model loading or inference failures are reported;
+they never switch the request to the energy detector. Native learned VAD cannot
+currently be combined with `--speculative` or bridge-only ASR. Plain `--vad`
+retains its existing energy detection and silence-skip behavior.
 
 **Batching (insanely-fast-whisper):**
 
