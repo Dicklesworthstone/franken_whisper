@@ -330,6 +330,7 @@ pub(crate) fn read_normalized_wav_16k_mono_raw_with_checkpoint(
 /// snapshot; I/O and PCM conversion both honor the caller's checkpoint.
 /// Only the decoded mono samples and one bounded conversion chunk are held
 /// in memory. RIFF metadata is validated and skipped without copying it.
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn read_native_transcription_wav_with_checkpoint(
     path: &Path,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
@@ -345,6 +346,7 @@ pub(crate) fn read_native_transcription_wav_with_checkpoint(
 /// directly from the opened file and apply no denoiser.
 /// Normalization and optional full-recording pipeline stages have their own
 /// resource contracts; this bound applies to the native transcription read.
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn read_native_transcription_window_with_checkpoint(
     path: &Path,
     window: Option<(u64, Option<u64>)>,
@@ -362,9 +364,199 @@ pub(crate) fn read_native_transcription_window_with_checkpoint(
     .map(|samples| samples.map(|samples| (samples, offset_ms)))
 }
 
+/// Native ASR keeps cache-sized clips resident and reads longer recordings
+/// through bounded PCM windows. The latter never retains the full waveform.
+pub(crate) enum NativeTranscriptionInput {
+    Samples(Vec<f32>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Source(NativePcmSource),
+}
+
+impl NativeTranscriptionInput {
+    pub(crate) fn n_samples(&self) -> usize {
+        match self {
+            Self::Samples(samples) => samples.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source(source) => source.n_samples(),
+        }
+    }
+}
+
+/// Admit a native transcription input without allocating a recording-sized
+/// buffer for long files. Excerpts keep their own reflective mel boundary and
+/// normalization, and retain the requested source-time offset.
+pub(crate) fn read_native_transcription_input_with_checkpoint(
+    path: &Path,
+    window: Option<(u64, Option<u64>)>,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<(NativeTranscriptionInput, u64)>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        read_native_transcription_window_with_checkpoint(path, window, checkpoint).map(|selected| {
+            selected.map(|(samples, offset)| (NativeTranscriptionInput::Samples(samples), offset))
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::native_engine::mel::PcmSource as _;
+
+        let Some((mut source, offset)) = NativePcmSource::open(path, window, checkpoint)? else {
+            return Ok(None);
+        };
+        if source.n_samples()
+            > crate::native_engine::decode::TRANSCRIPTION_CACHE_MAX_ENTRY_SAMPLE_BYTES
+                / std::mem::size_of::<f32>()
+        {
+            return Ok(Some((NativeTranscriptionInput::Source(source), offset)));
+        }
+        let mut samples = vec![0.0; source.n_samples()];
+        source.read_samples(0, &mut samples, checkpoint)?;
+        Ok(Some((NativeTranscriptionInput::Samples(samples), offset)))
+    }
+}
+
+/// A validated open WAV descriptor shared by independently positioned source
+/// spans. The lock covers bounded PCM reads, never FFT or model computation.
+#[cfg(not(target_arch = "wasm32"))]
+struct NativePcmFile {
+    file: std::sync::Mutex<std::fs::File>,
+    layout: crate::native_engine::decode::Pcm16WavLayout,
+    file_bytes: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativePcmFile {
+    fn check_snapshot(&self, file: &std::fs::File) -> FwResult<()> {
+        let metadata = file.metadata()?;
+        if metadata.len() != self.file_bytes {
+            return Err(FwError::InvalidRequest(
+                "normalized WAV size changed while being read".to_owned(),
+            ));
+        }
+        if self.modified.is_some() && metadata.modified().ok() != self.modified {
+            return Err(FwError::InvalidRequest(
+                "normalized WAV contents changed while being read".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A sample-relative view of a normalized WAV, including a requested excerpt
+/// or one InsanelyFast worker range. Cloning shares the descriptor, not audio.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct NativePcmSource {
+    input: std::sync::Arc<NativePcmFile>,
+    start: usize,
+    samples: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativePcmSource {
+    fn open(
+        path: &Path,
+        window: Option<(u64, Option<u64>)>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Option<(Self, u64)>> {
+        checkpoint()?;
+        let mut file = open_regular_wav(path)?;
+        let metadata = file.metadata()?;
+        let layout = crate::native_engine::decode::read_pcm16_wav_layout(
+            &mut file,
+            metadata.len(),
+            checkpoint,
+        )?;
+        let (start, end) = window.map_or((0, layout.frames()), |(offset, duration)| {
+            crate::backend::window_sample_bounds(layout.frames(), offset, duration)
+        });
+        let input = NativePcmFile {
+            file: std::sync::Mutex::new(file),
+            layout,
+            file_bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        };
+        checkpoint()?;
+        input.check_snapshot(
+            &input
+                .file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )?;
+        if window.is_some() && start == end {
+            return Ok(None);
+        }
+        Ok(Some((
+            Self {
+                input: std::sync::Arc::new(input),
+                start,
+                samples: end - start,
+            },
+            window.map_or(0, |(offset, _)| offset),
+        )))
+    }
+
+    pub(crate) fn n_samples(&self) -> usize {
+        self.samples
+    }
+
+    pub(crate) fn subrange(&self, start: usize, end: usize) -> FwResult<Self> {
+        if start > end || end > self.samples {
+            return Err(FwError::InvalidRequest(
+                "native PCM source range is outside the selected audio".to_owned(),
+            ));
+        }
+        Ok(Self {
+            input: std::sync::Arc::clone(&self.input),
+            start: self.start + start,
+            samples: end - start,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::native_engine::mel::PcmSource for NativePcmSource {
+    fn n_samples(&self) -> usize {
+        self.samples
+    }
+
+    fn read_samples(
+        &mut self,
+        start: usize,
+        output: &mut [f32],
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<()> {
+        checkpoint()?;
+        if start
+            .checked_add(output.len())
+            .is_none_or(|end| end > self.samples)
+        {
+            return Err(FwError::InvalidRequest(
+                "native PCM read is outside the selected audio".to_owned(),
+            ));
+        }
+        let mut file = self
+            .input
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.input.check_snapshot(&file)?;
+        self.input.layout.read_samples_with_checkpoint(
+            &mut *file,
+            self.start + start,
+            output,
+            checkpoint,
+        )?;
+        self.input.check_snapshot(&file)?;
+        checkpoint()
+    }
+}
+
 /// Share complete-layout validation and descriptor-size checks between full
 /// native reads and excerpts. Even an empty selection validates every chunk;
 /// the only data buffered beyond the selected samples is a conversion chunk.
+#[cfg(any(test, target_arch = "wasm32"))]
 fn read_native_transcription_pcm_with_checkpoint(
     path: &Path,
     select_frames: impl FnOnce(usize) -> (usize, usize),
@@ -4375,6 +4567,230 @@ mod tests {
         assert!(!DEFAULT_STATE_DIR.is_empty());
         assert!(!FFMPEG_TOOLS_DIR.is_empty());
         assert!(DOWNLOAD_TIMEOUT.as_secs() > 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_pcm_source_matches_pcm_conversion_for_random_and_concurrent_windows() {
+        use crate::native_engine::mel::PcmSource as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stereo-source.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for value in i16::MIN..=i16::MAX {
+            writer.write_sample(value).unwrap();
+            writer.write_sample(value.wrapping_mul(17)).unwrap();
+        }
+        writer.finalize().unwrap();
+        let full = super::read_native_transcription_wav_with_checkpoint(&path, &|| Ok(())).unwrap();
+        let (source, offset) = super::NativePcmSource::open(&path, Some((101, None)), &|| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(offset, 101);
+        let expected = &full[1_616..];
+        assert_eq!(source.n_samples(), expected.len());
+
+        // Cloned range views interleave absolute seeks on the same descriptor.
+        // Yielding at each checkpoint exercises locking around the entire read.
+        std::thread::scope(|scope| {
+            for (start, end) in [(0, 30_001), (199, 40_000), (20_000, expected.len())] {
+                let mut range = source.subrange(start, end).unwrap();
+                let expected = &expected[start..end];
+                scope.spawn(move || {
+                    for offset in [0, 1, 200, expected.len() - 1, 0] {
+                        let count = (expected.len() - offset).min(20_003);
+                        let mut actual = vec![0.0; count];
+                        range
+                            .read_samples(offset, &mut actual, &|| {
+                                std::thread::yield_now();
+                                Ok(())
+                            })
+                            .unwrap();
+                        assert_eq!(actual, expected[offset..offset + count]);
+                    }
+                });
+            }
+        });
+        let mut tail = source
+            .subrange(source.n_samples(), source.n_samples())
+            .unwrap();
+        tail.read_samples(0, &mut [], &|| Ok(())).unwrap();
+        assert!(source.subrange(10, 9).is_err());
+        assert!(source.subrange(0, usize::MAX).is_err());
+        assert!(tail.read_samples(0, &mut [0.0], &|| Ok(())).is_err());
+        assert!(
+            tail.read_samples(usize::MAX, &mut [0.0], &|| Ok(()))
+                .is_err()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_input_admission_bounds_long_recordings_and_keeps_short_excerpts_resident() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long-source.wav");
+        write_test_wav(&path, &[], 16_000);
+        let frames = crate::native_engine::decode::TRANSCRIPTION_CACHE_MAX_ENTRY_SAMPLE_BYTES
+            / std::mem::size_of::<f32>()
+            + 1;
+        let data_bytes = u32::try_from(frames * 2).unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+        file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        file.seek(SeekFrom::Start(40)).unwrap();
+        file.write_all(&data_bytes.to_le_bytes()).unwrap();
+        file.set_len(44 + u64::from(data_bytes)).unwrap();
+        drop(file);
+
+        let (input, offset) =
+            super::read_native_transcription_input_with_checkpoint(&path, None, &|| Ok(()))
+                .unwrap()
+                .unwrap();
+        assert_eq!(offset, 0);
+        assert_eq!(input.n_samples(), frames);
+        assert!(matches!(input, super::NativeTranscriptionInput::Source(_)));
+        let (input, offset) = super::read_native_transcription_input_with_checkpoint(
+            &path,
+            Some((101, Some(500))),
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(offset, 101);
+        assert_eq!(input.n_samples(), 8_000);
+        assert!(
+            matches!(input, super::NativeTranscriptionInput::Samples(samples) if samples == vec![0.0; 8_000])
+        );
+        assert!(
+            super::read_native_transcription_input_with_checkpoint(
+                &path,
+                Some((u64::MAX, None)),
+                &|| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let empty = directory.path().join("empty-source.wav");
+        write_test_wav(&empty, &[], 16_000);
+        assert!(matches!(
+            super::read_native_transcription_input_with_checkpoint(&empty, None, &|| Ok(())).unwrap(),
+            Some((super::NativeTranscriptionInput::Samples(samples), 0)) if samples.is_empty()
+        ));
+        assert!(
+            super::read_native_transcription_input_with_checkpoint(
+                &empty,
+                Some((0, None)),
+                &|| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_pcm_source_rejects_changed_descriptor_contents_before_and_after_read() {
+        use crate::native_engine::mel::PcmSource as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        for after_read in [false, true] {
+            let path = directory.path().join(format!("modified-{after_read}.wav"));
+            write_test_wav(&path, &[1_234; 100], 16_000);
+            let (mut source, _) = super::NativePcmSource::open(&path, None, &|| Ok(()))
+                .unwrap()
+                .unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let original_bytes = file.metadata().unwrap().len();
+            if !after_read {
+                file.set_len(original_bytes + 2).unwrap();
+            }
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let result = source.read_samples(0, &mut [0.0; 100], &|| {
+                if after_read && calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 3 {
+                    file.set_len(original_bytes + 2)?;
+                }
+                Ok(())
+            });
+            assert!(
+                matches!(result, Err(FwError::InvalidRequest(message)) if message.contains("size changed"))
+            );
+        }
+
+        let path = directory.path().join("same-size-modified.wav");
+        write_test_wav(&path, &[1; 100], 16_000);
+        let (mut source, _) = super::NativePcmSource::open(&path, None, &|| Ok(()))
+            .unwrap()
+            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let changed = file.metadata().unwrap().modified().unwrap() + Duration::from_secs(1);
+        file.set_times(std::fs::FileTimes::new().set_modified(changed))
+            .unwrap();
+        assert!(matches!(
+            source.read_samples(0, &mut [0.0; 1], &|| Ok(())),
+            Err(FwError::InvalidRequest(message)) if message.contains("contents changed")
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_pcm_source_preserves_cancellation_and_validates_empty_selections() {
+        use crate::native_engine::mel::PcmSource as _;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let absent = directory.path().join("absent.wav");
+        assert!(matches!(
+            super::read_native_transcription_input_with_checkpoint(&absent, None, &|| {
+                Err(FwError::Cancelled("stop before open".to_owned()))
+            }),
+            Err(FwError::Cancelled(message)) if message == "stop before open"
+        ));
+        let path = directory.path().join("cancel-source.wav");
+        write_test_wav(&path, &vec![1_234; 50_000], 16_000);
+        let (mut source, _) = super::NativePcmSource::open(&path, None, &|| Ok(()))
+            .unwrap()
+            .unwrap();
+        let calls = AtomicUsize::new(0);
+        let result = source.read_samples(0, &mut vec![0.0; 50_000], &|| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 3 {
+                Err(FwError::StageTimeout {
+                    stage: "backend".to_owned(),
+                    budget_ms: 17,
+                })
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(FwError::StageTimeout { budget_ms: 17, .. })
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+        // A request outside the audio cannot hide malformed trailing metadata.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"bad").unwrap();
+        assert!(matches!(
+            super::read_native_transcription_input_with_checkpoint(
+                &path,
+                Some((u64::MAX, None)),
+                &|| Ok(()),
+            ),
+            Err(FwError::InvalidRequest(_))
+        ));
     }
 
     #[test]

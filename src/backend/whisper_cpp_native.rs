@@ -804,11 +804,11 @@ fn run_in_compute_pool(
     let checkpoint = checkpoint_for(token);
     let model = model_source.load_with_checkpoint(&checkpoint)?;
 
-    // Read only the requested PCM window. Timestamps are shifted back into
-    // the source timebase after decode so diarization/VAD/alignment stay
-    // consistent with the full clip.
-    let Some((samples, window_offset_ms)) =
-        crate::audio::read_native_transcription_window_with_checkpoint(
+    // Keep short clips resident for the transcript cache and stream bounded
+    // PCM/mel windows for long recordings. Requested excerpts retain their
+    // own frontend boundary; timestamps shift back to source time below.
+    let Some((mut input, window_offset_ms)) =
+        crate::audio::read_native_transcription_input_with_checkpoint(
             normalized_wav,
             audio_window,
             &checkpoint,
@@ -828,7 +828,15 @@ fn run_in_compute_pool(
     // `--detect-language-only` (whisper `--detect-language`): report the
     // detected language and its posterior without decoding any text.
     if request.backend_params.detect_language_only {
-        let detection = model.detect_language(&samples, &checkpoint)?;
+        let detection = match &mut input {
+            crate::audio::NativeTranscriptionInput::Samples(samples) => {
+                model.detect_language(samples, &checkpoint)?
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::audio::NativeTranscriptionInput::Source(source) => {
+                decode::detect_language_source(model.loaded(), source, &checkpoint)?
+            }
+        };
         return Ok(super::native_language_detection_result(
             BackendKind::WhisperCpp,
             "whisper.cpp-native",
@@ -861,15 +869,30 @@ fn run_in_compute_pool(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_window(segments, timings)
     };
-    let mut output = decode::transcribe_samples_with_window_hook(
-        model.loaded(),
-        &samples,
-        &params,
-        &checkpoint,
-        stream
-            .as_ref()
-            .map(|_| &window_hook as decode::WindowHook<'_>),
-    )?;
+    let on_window = stream
+        .as_ref()
+        .map(|_| &window_hook as decode::WindowHook<'_>);
+    let mut output = match &mut input {
+        crate::audio::NativeTranscriptionInput::Samples(samples) => {
+            decode::transcribe_samples_with_window_hook(
+                model.loaded(),
+                samples,
+                &params,
+                &checkpoint,
+                on_window,
+            )?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::audio::NativeTranscriptionInput::Source(source) => {
+            decode::transcribe_source_with_window_hook(
+                model.loaded(),
+                source,
+                &params,
+                &checkpoint,
+                on_window,
+            )?
+        }
+    };
 
     // Shift every emitted timestamp back into the source-file timebase so a
     // windowed run stays aligned with diarization, VAD, and alignment stages

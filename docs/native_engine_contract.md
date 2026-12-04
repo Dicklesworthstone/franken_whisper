@@ -115,6 +115,38 @@ transcripts; those require model-specific measurements. The default package
 remains the authenticated f16 release. This format integration does not promote
 the separate calibrated AWQ artifact roadmap or the opt-in encoder int8 policy.
 
+### 1.4 Long-recording native input
+
+The native whisper.cpp, whisper-diarization ASR, and insanely-fast adapters
+admit the selected normalized WAV span before allocating PCM. Inputs through
+the existing 16 MiB transcript-cache sample ceiling retain the resident path.
+Larger inputs use a seekable PCM source and a temporary mel file, with bounded
+PCM/conversion blocks and one requested encoder window at a time. Speculative
+prefetch and independent decoder workers retain their existing concurrency
+budgets. Source spans share a validated open descriptor, serialize absolute
+reads, and reject observed file-size or modification-time changes.
+
+The frontend computes the same reflection, FFT, filter projection, and global
+mel maximum as the resident path. It stores raw frame-major values and applies
+the global clamp and normalization when reading an encoder window. A late loud
+passage therefore still affects earlier quiet frames. Decoder prompts, seek
+continuation, word timestamps, and callbacks use the same decode implementation.
+Language-only requests also preserve whole-span normalization. Insanely-fast
+keeps its established per-worker ranges and separate normalization at those
+range boundaries; requested excerpt offsets are applied exactly once.
+
+Each spool requires `4 * n_mel * (floor(n_samples / 160) + 3000)` bytes in the
+operating system's temporary directory. Insanely-fast creates one spool per
+worker range. The temporary file closes on success, cancellation, or error;
+I/O failure does not trigger a whole-recording allocation fallback. A temporary
+directory on tmpfs still consumes host memory. Long-source requests bypass the
+PCM-retaining transcript cache, including individually small worker ranges;
+short whole-file requests keep their existing cache behavior.
+
+This bounds native ASR frontend buffers independently of recording duration.
+It does not bound model weights, accumulated transcript output, or other
+pipeline stages such as input normalization, alignment, and diarization.
+
 ## 2. Conformance Invariants
 
 All invariants from `docs/engine_compatibility_spec.md` apply. Key enforcement points:

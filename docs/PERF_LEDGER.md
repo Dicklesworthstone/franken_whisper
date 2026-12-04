@@ -4,6 +4,63 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-03 — bounded native long-recording frontend
+
+**Result class: SELF-SPEEDUP / MAINTENANCE.** This is a functional resource-bound
+change, with no measured RSS, elapsed-time, model-quality, or incumbent-ratio
+claim.
+
+All three native file adapters now keep selected inputs above the existing
+16 MiB PCM cache-entry ceiling as seekable sources. The frontend processes
+512 mel frames at a time, writes raw time-major f32 values to a private temporary
+file, and retains one maximum over the complete selected span. Encoder windows
+apply the identical global clamp and normalization on read. Resident and
+spooled paths share the FFT workers and the complete token-decoder body,
+including prefetch, independent windows, prompts, word timing, retries, and
+streaming hooks. Insanely-fast retains independent normalization over each
+existing worker range. Language-only requests use the same global peak.
+
+The builder retains 82,160 PCM f32 values, 512 times the mel width in raw f32
+values, a 64 KiB serialization buffer, and fixed scratch per worker. File reads
+reuse the strict RIFF parser and exact PCM conversion, with bounded conversion
+chunks and descriptor size/modification checks. Spool storage is
+`4 * n_mel * (floor(n_samples / 160) + 3000)` bytes per selected range.
+
+Rust 1.95.0 evidence:
+
+- The actual mel/simd/platform source harness passed 38 tests on the baseline
+  target and 38 on `x86-64-v3`. Its four new spool tests also passed with
+  `FW_RFFT_OFF=1 FW_FFT_FULL=1 FW_FFT_ZEROINIT=1 FW_MEL_NOREUSE=1`. Coverage
+  includes bit equality at 80/128 bins and 1/3/16 worker partitions, late peaks,
+  concurrent random windows, EOF padding, cancellation, truncated reads, and
+  bounded requests from a synthetic three-hour PCM source. The existing
+  model-required analytic-filter test was excluded.
+- The actual-source PCM/range harness passed 22 tests, including sparse
+  long-file admission, stereo conversion, excerpt/range seams, changed input,
+  typed cancellation, and the existing strict-reader regressions. It also
+  type-checked the complete range worker loop against inference signature
+  scaffolding. A separate seven-test seam harness checked source dispatch,
+  prefetch failure propagation, callback signatures, and checkpoint ordering.
+- A host `cargo check --manifest-path fw-ios/Cargo.toml --lib` compiled the
+  complete shared native engine successfully. The standalone iOS and host
+  WASM manifests now declare the native temporary-file dependency; browser
+  builds continue to use the resident frontend.
+- `cargo fmt --check` and `git diff --check` passed. Application-wide
+  `cargo check --locked --all-targets` was attempted with one build job and
+  debug information disabled, but the Asupersync 0.7.0 dependency compiler
+  was killed with SIGKILL before reaching project code. Full application
+  Clippy and test results remain unavailable in this environment.
+
+The isolated harnesses use minimal unrelated type/error or inference
+scaffolding and do not replace application-wide qualification. A model-gated
+long-form transcript/DTW/hook equality test is included but has not run.
+No default decoder policy or arithmetic changed. Long sources bypass the PCM
+transcript cache, including small subranges of a long Insanely-fast request;
+repeat-run speed parity is not claimed. The temporary directory must have the
+required capacity, and tmpfs-backed spools still consume host memory. Input
+normalization, optional model stages, and accumulated output retain their own
+resource contracts.
+
 ## 2026-12-03 — native audio frontend allocation bounds
 
 **Result class: SELF-SPEEDUP / MAINTENANCE.** This is an allocation-bound

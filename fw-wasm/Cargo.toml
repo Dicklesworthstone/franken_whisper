@@ -33,6 +33,11 @@ sha2 = "0.10"
 thiserror = "2.0"
 tracing = "0.1"
 
+# Host checks compile the shared native file frontend. Browser builds keep
+# the resident frontend and do not require filesystem-backed temporary files.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = "3.17.1"
+
 # The shared Sortformer model loader uses handle-relative file opens on Unix hosts.
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1.1.4", features = ["fs"] }

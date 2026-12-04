@@ -39,7 +39,57 @@ use std::simd::num::SimdFloat;
 use crate::error::{FwError, FwResult};
 use crate::simd::{F32x8 as FrameLanes, F64x8};
 
-use super::{Mel, MelFilterbank};
+use super::{Mat, Mel, MelFilterbank};
+
+/// A replayable, globally normalized mel spectrogram. Encoder callers ask for
+/// bounded time-major windows, regardless of whether the recording fits in RAM.
+pub(crate) trait MelSource: Sync {
+    fn n_mel(&self) -> usize;
+    fn n_frames(&self) -> usize;
+    fn time_major_window(
+        &self,
+        frame_offset: usize,
+        n_frames: usize,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Mat>;
+}
+
+impl MelSource for Mel {
+    fn n_mel(&self) -> usize {
+        self.n_mel
+    }
+
+    fn n_frames(&self) -> usize {
+        self.n_frames
+    }
+
+    fn time_major_window(
+        &self,
+        frame_offset: usize,
+        n_frames: usize,
+        _checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Mat> {
+        // Preserve the established resident encoder's checkpoint schedule.
+        Ok(super::encoder::time_major_mel_window_from_full_mel(
+            self,
+            frame_offset,
+            n_frames,
+        ))
+    }
+}
+
+/// Random-access mono PCM for offline recordings. Reads fill the entire
+/// requested range and must reject short reads or a changed input snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait PcmSource: Send {
+    fn n_samples(&self) -> usize;
+    fn read_samples(
+        &mut self,
+        sample_offset: usize,
+        output: &mut [f32],
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<()>;
+}
 
 /// Audio sample rate whisper expects, in Hz (`WHISPER_SAMPLE_RATE`).
 pub const SAMPLE_RATE: usize = 16_000;
@@ -1555,6 +1605,50 @@ fn padded_sample_window<'a>(
     window
 }
 
+/// Both paths address the same conceptual reflected-and-zero-padded signal.
+/// A spooled frontend retains just one already-padded block; resident callers
+/// keep borrowing their PCM and synthesize only FFT boundary windows.
+#[derive(Clone, Copy)]
+enum MelPcm<'a> {
+    Resident(&'a [f32]),
+    #[cfg(not(target_arch = "wasm32"))]
+    Block {
+        samples: &'a [f32],
+        padded_offset: usize,
+        total_samples: usize,
+    },
+}
+
+impl MelPcm<'_> {
+    fn n_samples(self) -> usize {
+        match self {
+            Self::Resident(samples) => samples.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Block { total_samples, .. } => total_samples,
+        }
+    }
+
+    fn window<'a>(
+        &'a self,
+        offset: usize,
+        length: usize,
+        scratch: &'a mut [f32; FFT_BATCH_SAMPLES],
+    ) -> &'a [f32] {
+        match *self {
+            Self::Resident(samples) => padded_sample_window(samples, offset, length, scratch),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Block {
+                samples,
+                padded_offset,
+                ..
+            } => {
+                let local = offset - padded_offset;
+                &samples[local..local + length]
+            }
+        }
+    }
+}
+
 /// Scratch depends on the model's mel width, never on the recording length or
 /// the number of frames assigned to this worker. The final mel-major buffer is
 /// partitioned into disjoint row slices, so no second full spectrogram is kept.
@@ -1581,7 +1675,7 @@ impl MelFrameScratch {
 /// output row. FFT arithmetic and the scalar partial-frame tail are identical
 /// to the full-padded frontend; normalization remains a single whole-clip pass.
 fn compute_mel_frames(
-    samples: &[f32],
+    samples: MelPcm<'_>,
     filters: &SparseMelFilters<'_>,
     frame_start: usize,
     rows: &mut [&mut [f32]],
@@ -1594,7 +1688,7 @@ fn compute_mel_frames(
     debug_assert_eq!(rows.len(), n_mel);
     debug_assert!(rows.iter().all(|row| row.len() == frames));
     let frame_end = frame_start + frames;
-    let valid_len = samples.len() + N_FFT / 2;
+    let valid_len = samples.n_samples() + N_FFT / 2;
     let n_full = if valid_len >= N_FFT {
         (valid_len - N_FFT) / HOP + 1
     } else {
@@ -1606,12 +1700,7 @@ fn compute_mel_frames(
     let mut frame = frame_start;
     while frame + FFT_LANES <= full_end {
         checkpoint()?;
-        let pcm = padded_sample_window(
-            samples,
-            frame * HOP,
-            FFT_BATCH_SAMPLES,
-            &mut scratch.padding,
-        );
+        let pcm = samples.window(frame * HOP, FFT_BATCH_SAMPLES, &mut scratch.padding);
         let mut per_batch;
         let fft = match scratch.fft.as_mut() {
             Some(fft) => fft,
@@ -1635,7 +1724,7 @@ fn compute_mel_frames(
             checkpoint()?;
         }
         let offset = frame * HOP;
-        let pcm = padded_sample_window(samples, offset, N_FFT, &mut scratch.padding);
+        let pcm = samples.window(offset, N_FFT, &mut scratch.padding);
         compute_frame_column(
             0,
             pcm,
@@ -1651,6 +1740,104 @@ fn compute_mel_frames(
         frame += 1;
     }
     checkpoint()
+}
+
+fn compute_mel_block(
+    samples: MelPcm<'_>,
+    filters: &SparseMelFilters<'_>,
+    frame_start: usize,
+    data: &mut [f32],
+    n_threads: usize,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<()> {
+    checkpoint()?;
+    let n_mel = filters.fb.n_mel;
+    let n_frames = data.len() / n_mel;
+
+    // mel is compute-bound FFT-per-frame (embarrassingly parallel) and the output
+    // is bit-identical for any thread count, so it can use more workers than the
+    // decode's `n_threads` hint. `FW_MEL_THREADS` overrides for the A/B sweep.
+    let n_threads = mel_threads_override()
+        .unwrap_or(n_threads)
+        .max(1)
+        .min(n_frames.max(1));
+
+    // Split every mel-major row by the same frame partition. Each worker owns
+    // one disjoint slice of every row and can scatter its eight-frame scratch
+    // directly into the final output without synchronization or a second full
+    // spectrogram. Ownership of the row slices proves writes cannot overlap.
+    let frames_per_thread = n_frames.div_ceil(n_threads);
+    let worker_count = n_frames.div_ceil(frames_per_thread);
+    let mut worker_rows: Vec<Vec<&mut [f32]>> = (0..worker_count)
+        .map(|_| Vec::with_capacity(n_mel))
+        .collect();
+    for row in data.chunks_exact_mut(n_frames) {
+        checkpoint()?;
+        for (worker, slice) in worker_rows
+            .iter_mut()
+            .zip(row.chunks_mut(frames_per_thread))
+        {
+            worker.push(slice);
+        }
+    }
+
+    let worker_results: Vec<FwResult<()>> = crate::native_engine::plat::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for (worker, mut rows) in worker_rows.into_iter().enumerate() {
+            let filters_ref = filters;
+            handles.push(scope.spawn(move || {
+                let mut scratch = MelFrameScratch::new(n_mel, checkpoint)?;
+                compute_mel_frames(
+                    samples,
+                    filters_ref,
+                    frame_start + worker * frames_per_thread,
+                    &mut rows,
+                    &mut scratch,
+                    checkpoint,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(result) => result,
+                // Preserve a callback or kernel panic on the owning thread
+                // rather than silently dropping frames.
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
+    });
+    // Join every handle before propagating any error. In particular, an early
+    // failed worker must not leave sibling work running after the caller sees
+    // cancellation (including the platform's deferred-scope implementation).
+    for result in worker_results {
+        result?;
+    }
+
+    checkpoint()
+}
+
+fn mel_geometry(samples: usize, filters: &MelFilterbank) -> FwResult<(usize, usize)> {
+    if filters.n_fft_bins != N_FREQ_BINS {
+        return Err(FwError::InvalidRequest(format!(
+            "mel filterbank has {} bins, expected {N_FREQ_BINS} (N_FFT/2+1)",
+            filters.n_fft_bins
+        )));
+    }
+    if filters.n_mel == 0 {
+        return Err(FwError::InvalidRequest(
+            "mel filterbank has zero mel bins".to_string(),
+        ));
+    }
+    let padded_len = samples
+        .checked_add(N_SAMPLES_30S + N_FFT)
+        .ok_or_else(|| FwError::InvalidRequest("mel padded sample count overflow".to_owned()))?;
+    let n_frames = (padded_len - N_FFT) / HOP;
+    let values = filters
+        .n_mel
+        .checked_mul(n_frames)
+        .ok_or_else(|| FwError::InvalidRequest("mel value count overflow".to_owned()))?;
+    Ok((n_frames, values))
 }
 
 /// Compute the log-mel spectrogram for the full padded input.
@@ -1684,91 +1871,19 @@ pub fn log_mel_with_checkpoint(
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<Mel> {
     checkpoint()?;
-    if filters.n_fft_bins != N_FREQ_BINS {
-        return Err(FwError::InvalidRequest(format!(
-            "mel filterbank has {} bins, expected {N_FREQ_BINS} (N_FFT/2+1)",
-            filters.n_fft_bins
-        )));
-    }
-    if filters.n_mel == 0 {
-        return Err(FwError::InvalidRequest(
-            "mel filterbank has zero mel bins".to_string(),
-        ));
-    }
-
+    let (n_frames, values) = mel_geometry(samples.len(), filters)?;
+    let n_mel = filters.n_mel;
     // Precompute each mel filter's nonzero range once (real banks are sparse).
     let sparse_filters = SparseMelFilters::new(filters);
-    let padded_len = samples
-        .len()
-        .checked_add(N_SAMPLES_30S + N_FFT)
-        .ok_or_else(|| FwError::InvalidRequest("mel padded sample count overflow".to_owned()))?;
-    let n_frames = (padded_len - N_FFT) / HOP;
-    let n_mel = filters.n_mel;
-
-    let values = n_mel
-        .checked_mul(n_frames)
-        .ok_or_else(|| FwError::InvalidRequest("mel value count overflow".to_owned()))?;
     let mut data = zeroed_mel_buffer(values, checkpoint)?;
-
-    // mel is compute-bound FFT-per-frame (embarrassingly parallel) and the output
-    // is bit-identical for any thread count, so it can use more workers than the
-    // decode's `n_threads` hint. `FW_MEL_THREADS` overrides for the A/B sweep.
-    let n_threads = mel_threads_override()
-        .unwrap_or(n_threads)
-        .max(1)
-        .min(n_frames.max(1));
-
-    // Split every mel-major row by the same frame partition. Each worker owns
-    // one disjoint slice of every row and can scatter its eight-frame scratch
-    // directly into the final output without synchronization or a second full
-    // spectrogram. Ownership of the row slices proves writes cannot overlap.
-    let frames_per_thread = n_frames.div_ceil(n_threads);
-    let worker_count = n_frames.div_ceil(frames_per_thread);
-    let mut worker_rows: Vec<Vec<&mut [f32]>> = (0..worker_count)
-        .map(|_| Vec::with_capacity(n_mel))
-        .collect();
-    for row in data.chunks_exact_mut(n_frames) {
-        checkpoint()?;
-        for (worker, slice) in worker_rows
-            .iter_mut()
-            .zip(row.chunks_mut(frames_per_thread))
-        {
-            worker.push(slice);
-        }
-    }
-
-    let worker_results: Vec<FwResult<()>> = crate::native_engine::plat::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for (worker, mut rows) in worker_rows.into_iter().enumerate() {
-            let filters_ref = &sparse_filters;
-            handles.push(scope.spawn(move || {
-                let mut scratch = MelFrameScratch::new(n_mel, checkpoint)?;
-                compute_mel_frames(
-                    samples,
-                    filters_ref,
-                    worker * frames_per_thread,
-                    &mut rows,
-                    &mut scratch,
-                    checkpoint,
-                )
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|handle| match handle.join() {
-                Ok(result) => result,
-                // Preserve a callback or kernel panic on the owning thread
-                // rather than silently dropping frames.
-                Err(payload) => std::panic::resume_unwind(payload),
-            })
-            .collect()
-    });
-    // Join every handle before propagating any error. In particular, an early
-    // failed worker must not leave sibling work running after the caller sees
-    // cancellation (including the platform's deferred-scope implementation).
-    for result in worker_results {
-        result?;
-    }
+    compute_mel_block(
+        MelPcm::Resident(samples),
+        &sparse_filters,
+        0,
+        &mut data,
+        n_threads,
+        checkpoint,
+    )?;
 
     normalize_mel(&mut data, checkpoint)?;
     checkpoint()?;
@@ -1776,6 +1891,202 @@ pub fn log_mel_with_checkpoint(
         n_mel,
         n_frames,
         data,
+    })
+}
+
+/// About five seconds of frames per disk write batch. Both PCM and unnormalized mel
+/// scratch are independent of recording duration; the 240 overlapping PCM
+/// samples between adjacent batches preserve the exact FFT windows.
+#[cfg(not(target_arch = "wasm32"))]
+const SPOOL_BLOCK_FRAMES: usize = 512;
+#[cfg(not(target_arch = "wasm32"))]
+const SPOOL_PCM_SAMPLES: usize = (SPOOL_BLOCK_FRAMES - 1) * HOP + N_FFT;
+
+/// Raw log-mel values are stored in time-major order. Keeping the whole-clip
+/// maximum separately permits exact global normalization during random reads,
+/// without a second disk pass or retaining the full spectrogram in memory.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SpooledMel {
+    n_mel: usize,
+    n_frames: usize,
+    clamp_floor: f32,
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MelSource for SpooledMel {
+    fn n_mel(&self) -> usize {
+        self.n_mel
+    }
+
+    fn n_frames(&self) -> usize {
+        self.n_frames
+    }
+
+    fn time_major_window(
+        &self,
+        frame_offset: usize,
+        n_frames: usize,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Mat> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        checkpoint()?;
+        let values = n_frames
+            .checked_mul(self.n_mel)
+            .ok_or_else(|| FwError::InvalidRequest("mel window size overflow".to_owned()))?;
+        let mut data = zeroed_mel_buffer(values, checkpoint)?;
+        let copy_frames = self.n_frames.saturating_sub(frame_offset).min(n_frames);
+        let copy_values = copy_frames * self.n_mel;
+        if copy_values > 0 {
+            let offset = frame_offset
+                .checked_mul(self.n_mel)
+                .and_then(|value| u64::try_from(value).ok())
+                .and_then(|value| value.checked_mul(4))
+                .ok_or_else(|| FwError::InvalidRequest("mel disk offset overflow".to_owned()))?;
+            let mut bytes = [0_u8; MEL_CHECKPOINT_VALUES * 4];
+            // Hold the lock only while reading, never during encoder work.
+            // Every request seeks independently, including overlapping reads
+            // from the background prefetch and independent-window workers.
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| FwError::InvalidRequest("mel spool lock poisoned".to_owned()))?;
+            checkpoint()?;
+            file.seek(SeekFrom::Start(offset))?;
+            for output in data[..copy_values].chunks_mut(MEL_CHECKPOINT_VALUES) {
+                checkpoint()?;
+                let input = &mut bytes[..output.len() * 4];
+                file.read_exact(input)?;
+                for (value, encoded) in output.iter_mut().zip(input.chunks_exact(4)) {
+                    let mut raw =
+                        f32::from_le_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]);
+                    if raw < self.clamp_floor {
+                        raw = self.clamp_floor;
+                    }
+                    *value = (raw + 4.0) / 4.0;
+                }
+            }
+        }
+        for padding in data[copy_values..].chunks_mut(MEL_CHECKPOINT_VALUES) {
+            checkpoint()?;
+            padding.fill(SILENCE_FLOOR);
+        }
+        checkpoint()?;
+        Ok(Mat::from_vec(n_frames, self.n_mel, data))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_padded_pcm_block(
+    source: &mut dyn PcmSource,
+    padded_offset: usize,
+    output: &mut [f32],
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<()> {
+    const PAD: usize = N_FFT / 2;
+    for chunk in output.chunks_mut(MEL_CHECKPOINT_VALUES) {
+        checkpoint()?;
+        chunk.fill(0.0);
+    }
+    let leading = PAD.saturating_sub(padded_offset).min(output.len());
+    let source_start = padded_offset.saturating_sub(PAD);
+    let copy_samples = source
+        .n_samples()
+        .saturating_sub(source_start)
+        .min(output.len() - leading);
+    if copy_samples > 0 {
+        source.read_samples(
+            source_start,
+            &mut output[leading..leading + copy_samples],
+            checkpoint,
+        )?;
+    }
+    if leading > 0 {
+        let count = PAD.min(source.n_samples().saturating_sub(1));
+        if count > 0 {
+            let mut reflection = [0.0; PAD];
+            source.read_samples(1, &mut reflection[..count], checkpoint)?;
+            for (index, value) in output[..leading].iter_mut().enumerate() {
+                let sample_index = PAD - padded_offset - index;
+                if sample_index <= count {
+                    *value = reflection[sample_index - 1];
+                }
+            }
+        }
+    }
+    checkpoint()
+}
+
+/// Build replayable mel with fixed-size PCM and mel buffers. The temporary
+/// file is private and removed when its last owner drops, including error and
+/// cancellation paths. I/O failures propagate; they never trigger a fallback
+/// allocation proportional to the recording length.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn log_mel_spooled_with_checkpoint(
+    source: &mut dyn PcmSource,
+    filters: &MelFilterbank,
+    n_threads: usize,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<SpooledMel> {
+    use std::io::Write;
+
+    checkpoint()?;
+    let n_samples = source.n_samples();
+    let (n_frames, values) = mel_geometry(n_samples, filters)?;
+    let n_mel = filters.n_mel;
+    u64::try_from(values)
+        .ok()
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| FwError::InvalidRequest("mel spool byte count overflow".to_owned()))?;
+    let sparse_filters = SparseMelFilters::new(filters);
+    let mut pcm = zeroed_mel_buffer(SPOOL_PCM_SAMPLES, checkpoint)?;
+    let mut raw_mel = zeroed_mel_buffer(SPOOL_BLOCK_FRAMES * n_mel, checkpoint)?;
+    let mut bytes = [0_u8; MEL_CHECKPOINT_VALUES * 4];
+    let mut file = tempfile::tempfile()?;
+    let mut maximum = f32::NEG_INFINITY;
+    for frame_start in (0..n_frames).step_by(SPOOL_BLOCK_FRAMES) {
+        checkpoint()?;
+        let block_frames = SPOOL_BLOCK_FRAMES.min(n_frames - frame_start);
+        let block_samples = (block_frames - 1) * HOP + N_FFT;
+        let pcm = &mut pcm[..block_samples];
+        let padded_offset = frame_start * HOP;
+        read_padded_pcm_block(source, padded_offset, pcm, checkpoint)?;
+        let raw_mel = &mut raw_mel[..block_frames * n_mel];
+        compute_mel_block(
+            MelPcm::Block {
+                samples: pcm,
+                padded_offset,
+                total_samples: n_samples,
+            },
+            &sparse_filters,
+            frame_start,
+            raw_mel,
+            n_threads,
+            checkpoint,
+        )?;
+        // The worker output stays mel-major; serialize it in encoder order so
+        // each future window needs one contiguous read, even across blocks.
+        for first in (0..raw_mel.len()).step_by(MEL_CHECKPOINT_VALUES) {
+            checkpoint()?;
+            let count = MEL_CHECKPOINT_VALUES.min(raw_mel.len() - first);
+            for (index, encoded) in bytes[..count * 4].chunks_exact_mut(4).enumerate() {
+                let position = first + index;
+                let value = raw_mel[(position % n_mel) * block_frames + position / n_mel];
+                maximum = maximum.max(value);
+                encoded.copy_from_slice(&value.to_le_bytes());
+            }
+            file.write_all(&bytes[..count * 4])?;
+        }
+    }
+    checkpoint()?;
+    file.flush()?;
+    checkpoint()?;
+    Ok(SpooledMel {
+        n_mel,
+        n_frames,
+        clamp_floor: maximum - 8.0,
+        file: std::sync::Mutex::new(file),
     })
 }
 
@@ -2685,6 +2996,253 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    struct TestPcmSource<'a> {
+        samples: &'a [f32],
+        reads: Vec<(usize, usize)>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl PcmSource for TestPcmSource<'_> {
+        fn n_samples(&self) -> usize {
+            self.samples.len()
+        }
+
+        fn read_samples(
+            &mut self,
+            sample_offset: usize,
+            output: &mut [f32],
+            checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        ) -> FwResult<()> {
+            checkpoint()?;
+            assert!(output.len() <= SPOOL_PCM_SAMPLES);
+            self.reads.push((sample_offset, output.len()));
+            output.copy_from_slice(&self.samples[sample_offset..sample_offset + output.len()]);
+            checkpoint()
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spooled_mel_matches_resident_bits_at_padding_batch_and_block_boundaries() {
+        let lengths = [
+            0,
+            1,
+            2,
+            80,
+            199,
+            200,
+            201,
+            FFT_BATCH_SAMPLES + 1,
+            SPOOL_BLOCK_FRAMES * HOP - N_FFT / 2 - 1,
+            (SPOOL_BLOCK_FRAMES + FFT_LANES) * HOP + 17,
+        ];
+        for n_mel in [80, 128] {
+            let filters = dummy_filters(n_mel);
+            for length in lengths {
+                let mut lcg = Lcg::new(0x5F00_1ED0 ^ length as u64);
+                let samples: Vec<_> = (0..length).map(|_| lcg.next_f32() * 0.3).collect();
+                let reference = log_mel(&samples, &filters, 1).expect("resident mel");
+                let expected = reference
+                    .time_major_window(0, reference.n_frames, &|| Ok(()))
+                    .expect("reference window");
+                for threads in [1, 3, 16] {
+                    let mut source = TestPcmSource {
+                        samples: &samples,
+                        reads: Vec::new(),
+                    };
+                    let spooled =
+                        log_mel_spooled_with_checkpoint(&mut source, &filters, threads, &|| Ok(()))
+                            .expect("spooled mel");
+                    assert_eq!(spooled.n_frames(), reference.n_frames);
+                    assert_eq!(spooled.n_mel(), n_mel);
+                    assert_eq!(
+                        spooled.file.lock().unwrap().metadata().unwrap().len(),
+                        (reference.n_frames * n_mel * 4) as u64,
+                    );
+                    let actual = spooled
+                        .time_major_window(0, reference.n_frames, &|| Ok(()))
+                        .expect("complete spooled window");
+                    assert_eq!(
+                        actual
+                            .data
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        expected
+                            .data
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        "samples={length}, mel={n_mel}, threads={threads}",
+                    );
+                    assert!(
+                        source
+                            .reads
+                            .iter()
+                            .all(|&(start, count)| start + count <= length)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spooled_windows_preserve_global_late_peak_and_concurrent_random_reads() {
+        let filters = dummy_filters(80);
+        let mut lcg = Lcg::new(0x1A7E_5F00);
+        let samples: Vec<_> = (0..SPOOL_BLOCK_FRAMES * HOP * 3 + 17)
+            .map(|index| {
+                let scale = if index < SPOOL_BLOCK_FRAMES * HOP * 2 {
+                    1e-5
+                } else {
+                    0.75
+                };
+                lcg.next_f32() * scale
+            })
+            .collect();
+        let resident = log_mel(&samples, &filters, 3).expect("resident mel");
+        let mut source = TestPcmSource {
+            samples: &samples,
+            reads: Vec::new(),
+        };
+        let spooled = log_mel_spooled_with_checkpoint(&mut source, &filters, 4, &|| Ok(()))
+            .expect("spooled mel");
+        let windows = [
+            (0, FRAMES_PER_CHUNK),
+            (7, 9),
+            (SPOOL_BLOCK_FRAMES - 1, FRAMES_PER_CHUNK),
+            (SPOOL_BLOCK_FRAMES, 17),
+            (resident.n_frames - 9, 17),
+            (resident.n_frames, 8),
+            (usize::MAX, 2),
+            (0, 0),
+        ];
+        std::thread::scope(|scope| {
+            for (offset, frames) in windows {
+                let resident = &resident;
+                let spooled = &spooled;
+                scope.spawn(move || {
+                    let expected = resident
+                        .time_major_window(offset, frames, &|| Ok(()))
+                        .expect("resident window");
+                    for _ in 0..3 {
+                        let actual = spooled
+                            .time_major_window(offset, frames, &|| Ok(()))
+                            .expect("concurrent spooled window");
+                        assert_eq!((actual.rows, actual.cols), (frames, resident.n_mel));
+                        assert_eq!(
+                            actual
+                                .data
+                                .iter()
+                                .map(|value| value.to_bits())
+                                .collect::<Vec<_>>(),
+                            expected
+                                .data
+                                .iter()
+                                .map(|value| value.to_bits())
+                                .collect::<Vec<_>>(),
+                            "offset={offset}, frames={frames}",
+                        );
+                    }
+                });
+            }
+        });
+        let quiet =
+            log_mel(&samples[..SPOOL_BLOCK_FRAMES * HOP], &filters, 1).expect("quiet-only mel");
+        assert!(
+            (0..filters.n_mel).any(|bin| {
+                quiet.data[bin * quiet.n_frames + 30] != resident.data[bin * resident.n_frames + 30]
+            }),
+            "fixture must catch per-block normalization"
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spooled_frontend_bounds_pcm_reads_for_multi_hour_sources_and_propagates_errors() {
+        struct GeneratedSource {
+            reads: usize,
+            maximum_read: usize,
+        }
+        impl PcmSource for GeneratedSource {
+            fn n_samples(&self) -> usize {
+                SAMPLE_RATE * 60 * 60 * 3
+            }
+
+            fn read_samples(
+                &mut self,
+                _: usize,
+                output: &mut [f32],
+                _: &(dyn Fn() -> FwResult<()> + Sync),
+            ) -> FwResult<()> {
+                self.reads += 1;
+                self.maximum_read = self.maximum_read.max(output.len());
+                assert!(output.len() <= SPOOL_PCM_SAMPLES);
+                if self.reads == 4 {
+                    return Err(FwError::StageTimeout {
+                        stage: "backend".to_owned(),
+                        budget_ms: 321,
+                    });
+                }
+                output.fill(0.25);
+                Ok(())
+            }
+        }
+        let mut source = GeneratedSource {
+            reads: 0,
+            maximum_read: 0,
+        };
+        let result =
+            log_mel_spooled_with_checkpoint(&mut source, &dummy_filters(128), 3, &|| Ok(()));
+        assert!(matches!(
+            result,
+            Err(FwError::StageTimeout { stage, budget_ms: 321 }) if stage == "backend"
+        ));
+        assert_eq!(source.reads, 4);
+        assert_eq!(source.maximum_read, SPOOL_PCM_SAMPLES);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spooled_window_returns_cancellation_and_truncated_file_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut source = TestPcmSource {
+            samples: &[0.25; 80],
+            reads: Vec::new(),
+        };
+        let spooled =
+            log_mel_spooled_with_checkpoint(&mut source, &dummy_filters(80), 2, &|| Ok(()))
+                .expect("spooled mel");
+        let checks = AtomicUsize::new(0);
+        let result = spooled.time_major_window(0, FRAMES_PER_CHUNK, &|| {
+            if checks.fetch_add(1, Ordering::Relaxed) == 20 {
+                Err(FwError::Cancelled("window read cancelled".to_owned()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(FwError::Cancelled(message)) if message == "window read cancelled"
+        ));
+        assert_eq!(checks.load(Ordering::Relaxed), 21);
+        // A cancelled read must release the mutex and leave the source usable.
+        spooled.time_major_window(7, 3, &|| Ok(())).expect("retry");
+        spooled
+            .file
+            .lock()
+            .unwrap()
+            .set_len(4)
+            .expect("truncate test spool");
+        assert!(matches!(
+            spooled.time_major_window(0, 2, &|| Ok(())),
+            Err(FwError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
     #[test]
     fn mel_worker_retained_scratch_is_independent_of_assigned_frame_count() {
         fn fft_capacities(scratch: &MelFrameScratch) -> Vec<usize> {
@@ -2719,8 +3277,15 @@ mod tests {
         for frames in [FFT_LANES + 1, n_frames_for(samples.len())] {
             let mut output = vec![f32::NAN; frames * filters.n_mel];
             let mut rows: Vec<_> = output.chunks_exact_mut(frames).collect();
-            compute_mel_frames(&samples, &sparse, 0, &mut rows, &mut scratch, &|| Ok(()))
-                .expect("compute the assigned frame range");
+            compute_mel_frames(
+                MelPcm::Resident(&samples),
+                &sparse,
+                0,
+                &mut rows,
+                &mut scratch,
+                &|| Ok(()),
+            )
+            .expect("compute the assigned frame range");
             assert!(output.iter().all(|value| value.is_finite()));
             assert_eq!(scratch.columns.capacity(), column_capacity);
             assert_eq!(scratch.columns.as_ptr(), column_pointer);
@@ -2761,13 +3326,20 @@ mod tests {
         let mut rows: Vec<_> = output.chunks_exact_mut(frames).collect();
         let mut scratch = MelFrameScratch::new(filters.n_mel, &|| Ok(())).expect("worker scratch");
         let calls = AtomicUsize::new(0);
-        let result = compute_mel_frames(&samples, &sparse, 0, &mut rows, &mut scratch, &|| {
-            if calls.fetch_add(1, Ordering::Relaxed) == 2 {
-                Err(FwError::Cancelled("mel worker stopped".to_owned()))
-            } else {
-                Ok(())
-            }
-        });
+        let result = compute_mel_frames(
+            MelPcm::Resident(&samples),
+            &sparse,
+            0,
+            &mut rows,
+            &mut scratch,
+            &|| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                    Err(FwError::Cancelled("mel worker stopped".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
         assert!(matches!(
             result,
             Err(FwError::Cancelled(message)) if message == "mel worker stopped"

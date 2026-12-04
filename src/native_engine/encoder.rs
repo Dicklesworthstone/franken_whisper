@@ -1277,6 +1277,33 @@ pub fn forward_from_full_mel_window(
     forward_time_major(w, x, checkpoint)
 }
 
+/// Encode a bounded window supplied by either a resident spectrogram or a
+/// disk-backed frontend. The source prepares the same time-major conv input
+/// as [`forward_from_full_mel_window`]; all encoder arithmetic and execution
+/// provenance remain shared.
+pub(crate) fn forward_from_mel_source(
+    w: &EncoderWeights,
+    source: &dyn super::mel::MelSource,
+    frame_offset: usize,
+    n_frames: usize,
+    n_threads_hint: usize,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<(Mat, EncoderExecution)> {
+    let _ = n_threads_hint;
+
+    validate_mel_window_shape(w, source.n_mel(), n_frames)?;
+    let x = source.time_major_window(frame_offset, n_frames, checkpoint)?;
+    if x.rows != n_frames
+        || x.cols != source.n_mel()
+        || x.data.len() != n_frames.saturating_mul(source.n_mel())
+    {
+        return Err(FwError::InvalidRequest(
+            "encoder: mel source returned an invalid window shape".to_owned(),
+        ));
+    }
+    forward_time_major(w, x, checkpoint)
+}
+
 // ── THROWAWAY encoder sub-op profiler (gated on FRANKEN_WHISPER_PERF_SPANS) ──
 // Accumulates wall-time per sub-op across all layers into a thread-local, emitted
 // once at the end of forward_time_major. Zero cost when perf spans are off.
@@ -3325,6 +3352,75 @@ pub(super) mod tests {
             assert_eq!(got.cols, want.cols);
             assert_eq!(got.data, want.data, "offset={offset} frames={frames}");
         }
+    }
+
+    #[test]
+    fn mel_source_encoder_matches_resident_windows_and_execution() {
+        let weights = synthetic_weights(16);
+        let full = Mel {
+            n_mel: 4,
+            n_frames: 64,
+            data: (0..256).map(|i| (i % 19) as f32 * 0.015 - 0.2).collect(),
+        };
+        for offset in [0, 16, 60, 64, 72] {
+            let expected =
+                forward_from_full_mel_window(&weights, &full, offset, 32, 2, &|| Ok(())).unwrap();
+            let observed =
+                forward_from_mel_source(&weights, &full, offset, 32, 2, &|| Ok(())).unwrap();
+            assert_eq!(observed.0.rows, expected.0.rows);
+            assert_eq!(observed.0.cols, expected.0.cols);
+            assert_eq!(
+                observed
+                    .0
+                    .data
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .0
+                    .data
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "offset={offset}"
+            );
+            assert_eq!(observed.1, expected.1, "offset={offset}");
+        }
+    }
+
+    #[test]
+    fn mel_source_encoder_rejects_a_malformed_window_before_compute() {
+        struct MalformedSource;
+        impl super::super::mel::MelSource for MalformedSource {
+            fn n_mel(&self) -> usize {
+                4
+            }
+            fn n_frames(&self) -> usize {
+                64
+            }
+            fn time_major_window(
+                &self,
+                _offset: usize,
+                _n_frames: usize,
+                _checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+            ) -> FwResult<Mat> {
+                Ok(Mat {
+                    rows: 32,
+                    cols: 4,
+                    data: vec![0.0; 127],
+                })
+            }
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let error =
+            forward_from_mel_source(&synthetic_weights(16), &MalformedSource, 0, 32, 2, &|| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, FwError::InvalidRequest(message)
+            if message == "encoder: mel source returned an invalid window shape"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// bd-nt0d: the gates keep their precedence, and each plan names the gate

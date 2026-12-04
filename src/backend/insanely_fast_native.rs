@@ -78,6 +78,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::audio::NativeTranscriptionInput;
 use crate::error::{FwError, FwResult};
 use crate::model::{BackendKind, TranscribeRequest, TranscriptionResult, TranscriptionSegment};
 use crate::native_engine::dtw::WordTiming;
@@ -177,23 +178,21 @@ fn effective_model_spec(request: &TranscribeRequest) -> String {
     native_engine::configured_or_release_model_spec()
 }
 
-/// The number of 30 s windows `samples` spans (`ceil(len / N_SAMPLES_30S)`),
+/// The number of 30 s windows `n_samples` spans (`ceil(len / N_SAMPLES_30S)`),
 /// used only to size the worker pool and partition the clip into contiguous
 /// ranges. A clip shorter than one window counts as one window; empty input is
 /// zero.
-fn n_windows(samples: &[f32]) -> usize {
-    samples.len().div_ceil(N_SAMPLES_30S)
+fn n_windows(n_samples: usize) -> usize {
+    n_samples.div_ceil(N_SAMPLES_30S)
 }
 
-/// The contiguous sample slice for a half-open window range `[start, end)`
-/// (window indices), clamped to the available samples. `start * N_SAMPLES_30S`
-/// is the range's base sample offset; `end * N_SAMPLES_30S` its end (saturating
-/// at `samples.len()` so the final range keeps the remainder).
-fn range_samples(samples: &[f32], range: (usize, usize)) -> &[f32] {
+/// Sample bounds of one contiguous half-open window range. The same bounds
+/// select resident samples and seekable PCM, including a partial final window.
+fn range_sample_bounds(n_samples: usize, range: (usize, usize)) -> (usize, usize) {
     let (start, end) = range;
-    let lo = (start * N_SAMPLES_30S).min(samples.len());
-    let hi = (end * N_SAMPLES_30S).min(samples.len());
-    &samples[lo..hi.max(lo)]
+    let lo = start.saturating_mul(N_SAMPLES_30S).min(n_samples);
+    let hi = end.saturating_mul(N_SAMPLES_30S).min(n_samples);
+    (lo, hi.max(lo))
 }
 
 /// Worker-pool sizing: pure, tested. Returns `(n_workers, threads_per_worker)`.
@@ -634,8 +633,8 @@ fn run_in_compute_pool(
     let checkpoint = || token.map_or(Ok(()), crate::orchestrator::CancellationToken::checkpoint);
     let model = model_source.load_with_checkpoint(&checkpoint)?;
 
-    let Some((samples, window_offset_ms)) =
-        crate::audio::read_native_transcription_window_with_checkpoint(
+    let Some((mut audio, window_offset_ms)) =
+        crate::audio::read_native_transcription_input_with_checkpoint(
             normalized_wav,
             audio_window,
             &checkpoint,
@@ -652,7 +651,15 @@ fn run_in_compute_pool(
 
     // `--detect-language-only`: report the language without decoding text.
     if request.backend_params.detect_language_only {
-        let detection = model.detect_language(&samples, &checkpoint)?;
+        let detection = match &mut audio {
+            NativeTranscriptionInput::Samples(samples) => {
+                model.detect_language(samples, &checkpoint)?
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            NativeTranscriptionInput::Source(source) => {
+                decode::detect_language_source(model.loaded(), source, &checkpoint)?
+            }
+        };
         return Ok(super::native_language_detection_result(
             BackendKind::InsanelyFast,
             "insanely-fast-native",
@@ -663,7 +670,7 @@ fn run_in_compute_pool(
 
     // Size the worker pool from the 30 s-window count, then partition the clip
     // into that many CONTIGUOUS, 30 s-aligned ranges (one per worker).
-    let win_count = n_windows(&samples);
+    let win_count = n_windows(audio.n_samples());
     let batch_size = request
         .backend_params
         .batch_size
@@ -686,7 +693,7 @@ fn run_in_compute_pool(
     // range's base start time.
     let range_results = decode_ranges_parallel(
         &model,
-        &samples,
+        RangeInput::from(&audio),
         &ranges,
         &params,
         &first_params,
@@ -771,6 +778,70 @@ fn run_in_compute_pool(
     })
 }
 
+/// One worker's contiguous audio span. Seekable ranges share only the opened
+/// WAV descriptor; each range builds its own globally normalized frontend,
+/// exactly as the resident slice path does at the existing worker seams.
+enum RangeInput<'a> {
+    Samples(&'a [f32]),
+    #[cfg(not(target_arch = "wasm32"))]
+    Source(crate::audio::NativePcmSource),
+}
+
+impl<'a> From<&'a NativeTranscriptionInput> for RangeInput<'a> {
+    fn from(input: &'a NativeTranscriptionInput) -> Self {
+        match input {
+            NativeTranscriptionInput::Samples(samples) => Self::Samples(samples),
+            #[cfg(not(target_arch = "wasm32"))]
+            NativeTranscriptionInput::Source(source) => Self::Source(source.clone()),
+        }
+    }
+}
+
+impl<'a> RangeInput<'a> {
+    fn n_samples(&self) -> usize {
+        match self {
+            Self::Samples(samples) => samples.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source(source) => source.n_samples(),
+        }
+    }
+
+    fn subrange(&self, range: (usize, usize)) -> FwResult<Self> {
+        let (start, end) = range_sample_bounds(self.n_samples(), range);
+        match self {
+            Self::Samples(samples) => Ok(Self::Samples(&samples[start..end])),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source(source) => source.subrange(start, end).map(Self::Source),
+        }
+    }
+
+    fn transcribe(
+        &mut self,
+        model: &NativeWhisperModel,
+        params: &decode::DecodeParams,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        on_window: Option<decode::WindowHook<'_>>,
+    ) -> FwResult<decode::DecodeOutput> {
+        match self {
+            Self::Samples(samples) => decode::transcribe_samples_with_window_hook(
+                model.loaded(),
+                samples,
+                params,
+                checkpoint,
+                on_window,
+            ),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source(source) => decode::transcribe_source_with_window_hook(
+                model.loaded(),
+                source,
+                params,
+                checkpoint,
+                on_window,
+            ),
+        }
+    }
+}
+
 /// Decode each contiguous `range` (one per worker) as one job on the run's
 /// compute pool (`plat::scope`; no thread of its own — the ranges and their
 /// nested kernels share the `--threads` pool), running the **real
@@ -795,7 +866,7 @@ fn run_in_compute_pool(
 /// deterministic regardless of which worker finished first.
 fn decode_ranges_parallel(
     model: &NativeWhisperModel,
-    samples: &[f32],
+    input: RangeInput<'_>,
     ranges: &[(usize, usize)],
     params: &decode::DecodeParams,
     first_params: &decode::DecodeParams,
@@ -819,8 +890,14 @@ fn decode_ranges_parallel(
         for (range_index, &(start_window, end_window)) in ranges.iter().enumerate() {
             let first_error = &first_error;
             let results = &results;
-            let span = range_samples(samples, (start_window, end_window));
-            if span.is_empty() {
+            let mut span = match input.subrange((start_window, end_window)) {
+                Ok(span) => span,
+                Err(error) => {
+                    record_range_failure(error, first_error, stop);
+                    break;
+                }
+            };
+            if span.n_samples() == 0 {
                 if let Some(stream) = stream {
                     let mut coordinator = stream
                         .lock()
@@ -868,9 +945,8 @@ fn decode_ranges_parallel(
                             .and_then(|()| coordinator.push_window(range_index, segments, timings));
                         preserve_stream_failure(result, first_error, stop)
                     };
-                let output = decode::transcribe_samples_with_window_hook(
-                    model.loaded(),
-                    span,
+                let output = span.transcribe(
+                    model,
                     params,
                     &checkpoint,
                     stream.map(|_| &window_hook as decode::WindowHook<'_>),
@@ -892,7 +968,7 @@ fn decode_ranges_parallel(
                             worker_t0.elapsed().as_secs_f64() * 1e3,
                             &format!(
                                 "\"start_window\":{start_window},\"end_window\":{end_window},\"samples\":{}",
-                                span.len()
+                                span.n_samples()
                             ),
                         );
                         results
@@ -1473,15 +1549,19 @@ mod tests {
         assert_eq!(t, 16);
     }
 
-    // ── n_windows / plan_ranges / range_samples ───────────────────────────
+    // ── n_windows / plan_ranges / range input ─────────────────────────────
 
     #[test]
     fn n_windows_counts_30s_chunks() {
-        assert_eq!(n_windows(&[]), 0);
-        assert_eq!(n_windows(&vec![0.1f32; SAMPLE_RATE]), 1); // 1 s < 30 s.
-        assert_eq!(n_windows(&vec![0.1f32; N_SAMPLES_30S]), 1); // exactly 30 s.
-        assert_eq!(n_windows(&vec![0.1f32; N_SAMPLES_30S + 1]), 2); // 30 s + 1.
-        assert_eq!(n_windows(&vec![0.1f32; N_SAMPLES_30S * 3]), 3);
+        assert_eq!(n_windows(0), 0);
+        assert_eq!(n_windows(SAMPLE_RATE), 1); // 1 s < 30 s.
+        assert_eq!(n_windows(N_SAMPLES_30S), 1); // exactly 30 s.
+        assert_eq!(n_windows(N_SAMPLES_30S + 1), 2); // 30 s + 1.
+        assert_eq!(n_windows(N_SAMPLES_30S * 3), 3);
+        assert_eq!(
+            range_sample_bounds(usize::MAX, (0, n_windows(usize::MAX))),
+            (0, usize::MAX),
+        );
     }
 
     #[test]
@@ -1513,15 +1593,98 @@ mod tests {
     }
 
     #[test]
-    fn range_samples_slices_contiguous_span() {
+    fn resident_range_input_borrows_the_exact_contiguous_span() {
         // 30 s + 5 s clip, range [1, 2) => the 5 s remainder.
         let samples = vec![0.1f32; N_SAMPLES_30S + 5 * SAMPLE_RATE];
-        let span = range_samples(&samples, (1, 2));
-        assert_eq!(span.len(), 5 * SAMPLE_RATE);
+        let input = RangeInput::Samples(&samples);
+        let span = input.subrange((1, 2)).expect("partial final range");
+        assert_eq!(span.n_samples(), 5 * SAMPLE_RATE);
+        match span {
+            RangeInput::Samples(span) => {
+                assert_eq!(span.as_ptr(), samples[N_SAMPLES_30S..].as_ptr());
+                assert_eq!(span, &samples[N_SAMPLES_30S..]);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            RangeInput::Source(_) => panic!("resident input must remain a borrowed slice"),
+        }
         // range [0, 1) => the first full 30 s window.
-        assert_eq!(range_samples(&samples, (0, 1)).len(), N_SAMPLES_30S);
+        assert_eq!(input.subrange((0, 1)).unwrap().n_samples(), N_SAMPLES_30S);
         // whole-clip range [0, 2) => all samples.
-        assert_eq!(range_samples(&samples, (0, 2)).len(), samples.len());
+        assert_eq!(input.subrange((0, 2)).unwrap().n_samples(), samples.len());
+        // Out-of-range and reversed windows preserve the empty-range contract.
+        assert_eq!(input.subrange((usize::MAX, 0)).unwrap().n_samples(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn seekable_ranges_preserve_excerpt_offsets_seams_and_the_partial_tail() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        use crate::native_engine::mel::PcmSource as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long-ranges.wav");
+        let prefix = 16_016;
+        let selected_samples = 10 * N_SAMPLES_30S + 17;
+        let total_samples = prefix + selected_samples;
+        // A sparse recording exceeds resident admission without constructing
+        // either its PCM or its container in memory. Mark both sides of the
+        // worker seams so an off-by-one or a double-applied excerpt offset is
+        // observable in the samples each real worker source reads.
+        write_pcm16_mono_wav(&path, 16_000, &[]);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let data_bytes = u32::try_from(total_samples * 2).unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+        file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        file.seek(SeekFrom::Start(40)).unwrap();
+        file.write_all(&data_bytes.to_le_bytes()).unwrap();
+        file.set_len(44 + u64::from(data_bytes)).unwrap();
+        let markers = [
+            (0, -32_768_i16),
+            (4 * N_SAMPLES_30S - 1, 111),
+            (4 * N_SAMPLES_30S, 222),
+            (8 * N_SAMPLES_30S - 1, 333),
+            (8 * N_SAMPLES_30S, 444),
+            (selected_samples - 1, 32_767),
+        ];
+        for (sample, value) in markers {
+            file.seek(SeekFrom::Start(44 + ((prefix + sample) * 2) as u64))
+                .unwrap();
+            file.write_all(&value.to_le_bytes()).unwrap();
+        }
+        drop(file);
+
+        let (audio, offset) = crate::audio::read_native_transcription_input_with_checkpoint(
+            &path,
+            Some((1_001, None)),
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(offset, 1_001);
+        assert_eq!(audio.n_samples(), selected_samples);
+        assert!(matches!(audio, NativeTranscriptionInput::Source(_)));
+        let input = RangeInput::from(&audio);
+        let ranges = plan_ranges(n_windows(input.n_samples()), 3);
+        assert_eq!(ranges, [(0, 4), (4, 8), (8, 11)]);
+        let expected = [(-32_768_i16, 111_i16), (222, 333), (444, 32_767)];
+        for (range, (first, last)) in ranges.into_iter().zip(expected) {
+            let RangeInput::Source(mut source) = input.subrange(range).unwrap() else {
+                panic!("a seekable range must not materialize the recording");
+            };
+            let mut sample = [0.0];
+            source.read_samples(0, &mut sample, &|| Ok(())).unwrap();
+            assert_eq!(sample, [f32::from(first) / 32_768.0]);
+            source
+                .read_samples(source.n_samples() - 1, &mut sample, &|| Ok(()))
+                .unwrap();
+            assert_eq!(sample, [f32::from(last) / 32_768.0]);
+            assert!(
+                source
+                    .read_samples(source.n_samples(), &mut sample, &|| Ok(()))
+                    .is_err()
+            );
+        }
     }
 
     // ── merge_ranges offsets timestamps by the range's base window ─────────
@@ -2484,12 +2647,20 @@ mod tests {
         batch_size: Option<usize>,
         total_threads: usize,
     ) -> (String, Vec<(f64, f64)>, usize, usize) {
-        let win_count = n_windows(samples);
+        let win_count = n_windows(samples.len());
         let (n_workers, tpw) = plan_workers(win_count, batch_size, total_threads);
         let ranges = plan_ranges(win_count, n_workers);
         let params = det_params(tpw);
-        let results = decode_ranges_parallel(model, samples, &ranges, &params, &params, None, None)
-            .expect("decode");
+        let results = decode_ranges_parallel(
+            model,
+            RangeInput::Samples(samples),
+            &ranges,
+            &params,
+            &params,
+            None,
+            None,
+        )
+        .expect("decode");
         let merged = merge_ranges(&results).expect("merge ranges");
         let text: String = merged
             .segments

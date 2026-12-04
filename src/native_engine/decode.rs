@@ -634,7 +634,7 @@ pub struct DecodeOutput {
 
 const TRANSCRIPTION_CACHE_MAX_ENTRIES: usize = 16;
 const TRANSCRIPTION_CACHE_MAX_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
-const TRANSCRIPTION_CACHE_MAX_ENTRY_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const TRANSCRIPTION_CACHE_MAX_ENTRY_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 struct CachedTranscription {
@@ -2509,7 +2509,7 @@ fn pipeline_windows_enabled() -> bool {
 /// inline retry. The scoped owner closes `requests` when decoding exits.
 fn prefetch_encoder_windows(
     weights: &EncoderWeights,
-    full_mel: &super::Mel,
+    full_mel: &dyn mel::MelSource,
     n_threads: usize,
     pool: Option<&rayon::ThreadPool>,
     requests: std::sync::mpsc::Receiver<(usize, usize)>,
@@ -2519,7 +2519,7 @@ fn prefetch_encoder_windows(
     while let Ok((offset, frames)) = requests.recv() {
         let encode = || {
             checkpoint()?;
-            encoder::forward_from_full_mel_window(
+            encoder::forward_from_mel_source(
                 weights, full_mel, offset, frames, n_threads, checkpoint,
             )
         };
@@ -2905,7 +2905,7 @@ struct IndependentWindowResult {
 #[allow(clippy::too_many_arguments)]
 fn decode_independent_no_timestamp_window(
     m: &LoadedModel,
-    full_mel: &super::Mel,
+    full_mel: &dyn mel::MelSource,
     params: &DecodeParams,
     cfg: &FilterConfig<'_>,
     vocabulary: Option<&CompiledVocabulary>,
@@ -2926,7 +2926,7 @@ fn decode_independent_no_timestamp_window(
     let frame_offset = usize::try_from(seek_cs).unwrap_or(0);
 
     let t_enc = crate::native_engine::plat::Instant::now();
-    let (enc, execution) = encoder::forward_from_full_mel_window(
+    let (enc, execution) = encoder::forward_from_mel_source(
         &m.encoder,
         full_mel,
         frame_offset,
@@ -3160,7 +3160,7 @@ fn add_decode_work(total: &mut DecodeWorkStats, part: &DecodeWorkStats) {
 #[allow(clippy::too_many_arguments)]
 fn decode_independent_no_timestamp_windows(
     m: &LoadedModel,
-    full_mel: &super::Mel,
+    full_mel: &dyn mel::MelSource,
     params: &DecodeParams,
     cfg: &FilterConfig<'_>,
     vocabulary: Option<&CompiledVocabulary>,
@@ -3418,6 +3418,47 @@ pub fn transcribe_samples_with_window_hook(
     )?
 }
 
+/// Transcribe a seekable PCM source without retaining the recording in RAM.
+/// The frontend spools raw mel frames, records the whole-recording peak, and
+/// supplies normalized encoder windows on demand. Decoder state, callbacks,
+/// seek rules, and compute permissions are identical to the slice entry point.
+/// File-backed requests deliberately do not retain PCM in the transcript cache.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn transcribe_source_with_window_hook(
+    m: &LoadedModel,
+    source: &mut dyn mel::PcmSource,
+    params: &DecodeParams,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    on_window: Option<WindowHook<'_>>,
+) -> FwResult<DecodeOutput> {
+    checkpoint()?;
+    let effective_params = params_for_decode_language(params, &m.tokenizer)?;
+    let params = effective_params.as_ref();
+    super::with_compute_policy(
+        super::effective_compute_threads(Some(params.n_threads)),
+        super::ComputeDevicePolicy::from_no_gpu(params.no_gpu),
+        || {
+            let effective_params =
+                params_for_compute_policy(params, super::current_compute_device_policy());
+            transcribe_with_frontend(
+                m,
+                source.n_samples(),
+                effective_params.as_ref(),
+                checkpoint,
+                on_window,
+                |mel_threads| {
+                    mel::log_mel_spooled_with_checkpoint(
+                        source,
+                        &m.filters,
+                        mel_threads,
+                        checkpoint,
+                    )
+                },
+            )
+        },
+    )?
+}
+
 fn transcribe_samples_cached(
     m: &LoadedModel,
     samples_16k_mono: &[f32],
@@ -3480,7 +3521,27 @@ fn transcribe_samples_uncached(
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     on_window: Option<WindowHook<'_>>,
 ) -> FwResult<DecodeOutput> {
-    if samples_16k_mono.is_empty() {
+    transcribe_with_frontend(
+        m,
+        samples_16k_mono.len(),
+        params,
+        checkpoint,
+        on_window,
+        |mel_threads| {
+            mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)
+        },
+    )
+}
+
+fn transcribe_with_frontend<M: mel::MelSource>(
+    m: &LoadedModel,
+    n_samples: usize,
+    params: &DecodeParams,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    on_window: Option<WindowHook<'_>>,
+    prepare_mel: impl FnOnce(usize) -> FwResult<M>,
+) -> FwResult<DecodeOutput> {
+    if n_samples == 0 {
         return Err(FwError::InvalidRequest(
             "transcribe_samples: empty audio".into(),
         ));
@@ -3503,7 +3564,8 @@ fn transcribe_samples_uncached(
         .transpose()?
         .filter(|compiled| compiled.can_bias());
 
-    // Full-audio log-mel spectrogram (whisper computes once, then windows it).
+    // One whole-recording normalization pass, then bounded encoder windows.
+    // Slice callers keep the resident spectrogram; long file callers spool it.
     // mel is compute-bound FFT-per-frame (bit-identical for ANY thread count), and
     // its measured optimum is ~16 bands (8 under-utilizes ~1.39×; >16 cross-CCD-
     // regresses on this Zen box), so the band count is decoupled from the decode's
@@ -3511,8 +3573,7 @@ fn transcribe_samples_uncached(
     // `FW_MEL_THREADS` (inside `log_mel`) overrides the band count.
     let mel_threads = super::host_parallelism().min(16);
     let t_mel = crate::native_engine::plat::Instant::now();
-    let full_mel =
-        mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)?;
+    let full_mel = prepare_mel(mel_threads)?;
     super::perf_span("mel", t_mel.elapsed().as_secs_f64() * 1e3, "");
 
     // Window bounds in centiseconds: seek runs [0, seek_end) where seek_end is
@@ -3525,7 +3586,7 @@ fn transcribe_samples_uncached(
     // frame = 10 ms = 1 cs (fix #7). Guard underflow for `n_samples < 200` (the
     // numerator `n_samples - 200` saturates to 0).
     let seek_end_cs = {
-        let n_samples = samples_16k_mono.len() as i64;
+        let n_samples = n_samples as i64;
         const STAGE_2_PAD: i64 = 200;
         const FRAME_SIZE: i64 = 400;
         const FRAME_STEP: i64 = 160;
@@ -3849,7 +3910,7 @@ fn transcribe_samples_uncached(
             } else if pipeline && prefetched == Some(frame_offset) {
                 let (enc, execution) = match super::recv_helping_pool(&res_rx) {
                     Ok(r) => r?,
-                    Err(_) => encoder::forward_from_full_mel_window(
+                    Err(_) => encoder::forward_from_mel_source(
                         &m.encoder,
                         &full_mel,
                         frame_offset,
@@ -3860,7 +3921,7 @@ fn transcribe_samples_uncached(
                 };
                 (enc, Some(execution))
             } else {
-                let (enc, execution) = encoder::forward_from_full_mel_window(
+                let (enc, execution) = encoder::forward_from_mel_source(
                     &m.encoder,
                     &full_mel,
                     frame_offset,
@@ -5120,6 +5181,30 @@ pub fn detect_language_samples(
     samples_16k_mono: &[f32],
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<LanguageDetection> {
+    detect_language_with_frontend(m, checkpoint, |mel_threads| {
+        mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)
+    })
+}
+
+/// Detect language with bounded PCM and mel residency while preserving the
+/// normalization peak of the complete selected recording, including audio
+/// after the first encoder window.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn detect_language_source(
+    m: &LoadedModel,
+    source: &mut dyn mel::PcmSource,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<LanguageDetection> {
+    detect_language_with_frontend(m, checkpoint, |mel_threads| {
+        mel::log_mel_spooled_with_checkpoint(source, &m.filters, mel_threads, checkpoint)
+    })
+}
+
+fn detect_language_with_frontend<M: mel::MelSource>(
+    m: &LoadedModel,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    prepare_mel: impl FnOnce(usize) -> FwResult<M> + Send,
+) -> FwResult<LanguageDetection> {
     if !m.tokenizer.is_multilingual() {
         return Ok(LanguageDetection {
             language: "en".to_owned(),
@@ -5133,11 +5218,10 @@ pub fn detect_language_samples(
     let threads = super::effective_compute_threads(None);
     let logits = super::with_compute_threads(threads, || {
         let mel_threads = super::host_parallelism().min(16);
-        let full_mel =
-            mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)?;
-        let frames = FRAMES_PER_CHUNK.min(full_mel.n_frames);
+        let full_mel = prepare_mel(mel_threads)?;
+        let frames = FRAMES_PER_CHUNK.min(full_mel.n_frames());
         // A language-only probe reports no encoder provenance.
-        let (enc, _execution) = encoder::forward_from_full_mel_window(
+        let (enc, _execution) = encoder::forward_from_mel_source(
             &m.encoder, &full_mel, 0, frames, threads, checkpoint,
         )?;
         let mut st = DecoderState::new(&m.decoder, &enc)?;
@@ -5268,6 +5352,7 @@ pub(crate) fn read_wav_16k_mono_with_checkpoint(
 /// audio, before seeking to its PCM. Working memory is the selected mono
 /// output plus one frame-aligned conversion chunk, independent of the
 /// recording's total duration. The caller owns the file snapshot boundary.
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn read_wav_16k_mono_window_with_checkpoint(
     reader: &mut (impl Read + Seek),
     file_bytes: u64,
@@ -5310,7 +5395,7 @@ pub(crate) fn read_wav_16k_mono_window_with_checkpoint(
     Ok(Some(out))
 }
 
-struct Pcm16WavLayout {
+pub(crate) struct Pcm16WavLayout {
     channels: usize,
     data_offset: u64,
     data_bytes: usize,
@@ -5321,8 +5406,47 @@ impl Pcm16WavLayout {
         2 * self.channels
     }
 
-    fn frames(&self) -> usize {
+    pub(crate) fn frames(&self) -> usize {
         self.data_bytes / self.frame_bytes()
+    }
+
+    /// Decode a bounded caller-owned sample window after the RIFF layout has
+    /// been validated once. Every read uses an absolute seek, so callers may
+    /// safely share a descriptor when they serialize this operation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_samples_with_checkpoint(
+        &self,
+        reader: &mut (impl Read + Seek),
+        start: usize,
+        output: &mut [f32],
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<()> {
+        checkpoint()?;
+        let end = start
+            .checked_add(output.len())
+            .filter(|&end| end <= self.frames())
+            .ok_or_else(|| bad_wav("selected frame interval is outside the audio"))?;
+        if start == end {
+            return Ok(());
+        }
+        let frame_bytes = self.frame_bytes();
+        let data_start = self
+            .data_offset
+            .checked_add((start as u64) * (frame_bytes as u64))
+            .ok_or_else(|| bad_wav("selected data offset overflow"))?;
+        reader.seek(SeekFrom::Start(data_start))?;
+        let chunk_frames = (self.conversion_chunk_bytes() / frame_bytes).min(output.len());
+        let mut bytes = vec![0_u8; chunk_frames * frame_bytes];
+        let mut decoded = Vec::with_capacity(chunk_frames);
+        for samples in output.chunks_mut(chunk_frames) {
+            checkpoint()?;
+            let count = samples.len() * frame_bytes;
+            reader.read_exact(&mut bytes[..count])?;
+            decoded.clear();
+            append_pcm16_frames(&mut decoded, &bytes[..count], self.channels);
+            samples.copy_from_slice(&decoded);
+        }
+        checkpoint()
     }
 
     fn conversion_chunk_bytes(&self) -> usize {
@@ -5339,7 +5463,7 @@ fn bad_wav(message: &str) -> FwError {
 /// One strict parser for both the in-memory and seekable readers. Preserve
 /// the established last-fmt/last-data semantics while rejecting truncated
 /// chunks, missing padding, and torn trailing headers throughout the file.
-fn read_pcm16_wav_layout(
+pub(crate) fn read_pcm16_wav_layout(
     reader: &mut (impl Read + Seek),
     file_bytes: u64,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
@@ -7087,6 +7211,53 @@ mod tests {
     }
 
     #[test]
+    fn encoder_prefetch_propagates_mel_read_error_without_retrying() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailedSource(AtomicUsize);
+        impl mel::MelSource for FailedSource {
+            fn n_mel(&self) -> usize {
+                4
+            }
+            fn n_frames(&self) -> usize {
+                64
+            }
+            fn time_major_window(
+                &self,
+                _offset: usize,
+                _n_frames: usize,
+                _checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+            ) -> FwResult<super::super::Mat> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "mel spool read interrupted",
+                )
+                .into())
+            }
+        }
+        let source = FailedSource(AtomicUsize::new(0));
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        request_tx.send((0, 32)).unwrap();
+        request_tx.send((32, 32)).unwrap();
+        drop(request_tx);
+        prefetch_encoder_windows(
+            &encoder::tests::synthetic_weights(16),
+            &source,
+            2,
+            None,
+            request_rx,
+            result_tx,
+            &|| Ok(()),
+        );
+        assert!(matches!(result_rx.recv().unwrap(), Err(FwError::Io(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
+        assert!(result_rx.recv().is_err());
+    }
+
+    #[test]
     fn beam_top_k_resolves_cutoff_ties_before_pruning() {
         let mut scores = vec![-0.5; 512];
         scores[103] = 0.0;
@@ -8648,6 +8819,95 @@ mod tests {
             n_threads: 4,
             max_text_ctx: None,
             ..DecodeParams::default()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gated_spooled_frontend_preserves_long_form_output_and_window_hooks() {
+        use std::sync::Mutex;
+
+        struct SampleSource<'a>(&'a [f32]);
+        impl mel::PcmSource for SampleSource<'_> {
+            fn n_samples(&self) -> usize {
+                self.0.len()
+            }
+            fn read_samples(
+                &mut self,
+                start: usize,
+                output: &mut [f32],
+                checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+            ) -> FwResult<()> {
+                checkpoint()?;
+                output.copy_from_slice(&self.0[start..start + output.len()]);
+                Ok(())
+            }
+        }
+
+        let Some(model) = load_tiny_en() else {
+            eprintln!("SKIP spooled decoder equivalence: tiny.en model missing");
+            return;
+        };
+        let samples =
+            read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk3_tiled.bin"))
+                .unwrap();
+        for timestamps in [true, false] {
+            let params = DecodeParams {
+                timestamps,
+                word_timestamps: timestamps,
+                initial_prompt: Some("A speech about public service.".to_owned()),
+                carry_initial_prompt: true,
+                bypass_transcript_cache: true,
+                no_gpu: true,
+                ..e2e_params()
+            };
+            let expected_windows = Mutex::new(Vec::new());
+            let expected_hook =
+                |segments: &[TranscriptionSegment], timings: Option<&[Vec<WordTiming>]>| {
+                    expected_windows
+                        .lock()
+                        .unwrap()
+                        .push((segments.to_vec(), timings.map(<[Vec<WordTiming>]>::to_vec)));
+                    Ok(())
+                };
+            let expected = transcribe_samples_with_window_hook(
+                &model,
+                &samples,
+                &params,
+                &noop,
+                Some(&expected_hook),
+            )
+            .unwrap();
+            let observed_windows = Mutex::new(Vec::new());
+            let observed_hook =
+                |segments: &[TranscriptionSegment], timings: Option<&[Vec<WordTiming>]>| {
+                    observed_windows
+                        .lock()
+                        .unwrap()
+                        .push((segments.to_vec(), timings.map(<[Vec<WordTiming>]>::to_vec)));
+                    Ok(())
+                };
+            let observed = transcribe_source_with_window_hook(
+                &model,
+                &mut SampleSource(&samples),
+                &params,
+                &noop,
+                Some(&observed_hook),
+            )
+            .unwrap();
+            assert!(expected.windows.len() > 1, "exercise a cross-window seek");
+            assert_eq!(observed.segments, expected.segments);
+            assert_eq!(observed.language, expected.language);
+            assert_eq!(observed.windows, expected.windows);
+            assert_eq!(observed.dropped_windows, expected.dropped_windows);
+            assert_eq!(observed.speaker_turns_ms, expected.speaker_turns_ms);
+            assert_eq!(observed.word_timings, expected.word_timings);
+            assert_eq!(observed.work, expected.work);
+            assert_eq!(
+                observed_windows.into_inner().unwrap(),
+                expected_windows.into_inner().unwrap(),
+                "timestamps={timestamps}"
+            );
         }
     }
 
