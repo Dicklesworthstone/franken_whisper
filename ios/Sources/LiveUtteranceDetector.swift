@@ -1,5 +1,129 @@
 import Foundation
 
+/// The tap has stopped admitting audio after this boundary. Known discarded
+/// samples use the same 16 kHz clock as recognition; a conversion failure has
+/// additional loss whose length cannot be inferred from the converted PCM.
+struct LiveCaptureDiscontinuity: Equatable {
+    enum Reason: Equatable {
+        case capacityExceeded, allocationFailed, conversionFailed, invalidPCM, interruptedConversion
+    }
+
+    let reason: Reason
+    fileprivate(set) var discardedSamples: UInt64 = 0
+    fileprivate(set) var hasUnmeasuredLoss = false
+
+    var message: String {
+        switch reason {
+        case .capacityExceeded:
+            return "Dictation stopped because microphone audio arrived faster than it could be read. Review the saved text, then restart and repeat any missing words."
+        case .allocationFailed, .conversionFailed, .invalidPCM, .interruptedConversion:
+            return "Dictation stopped because microphone audio could not be captured continuously. Review the saved text, then restart and repeat any missing words."
+        }
+    }
+}
+
+struct LiveCaptureRead {
+    let samples: [Float]
+    /// Even a callback rejected after overflow proves the tap is running.
+    let receivedInput: Bool
+    let discontinuity: LiveCaptureDiscontinuity?
+
+    static let empty = Self(samples: [], receivedInput: false, discontinuity: nil)
+}
+
+/// The microphone producer is bounded independently of the endpoint and
+/// quality queues. A stalled main actor can retain at most eight seconds of
+/// live PCM. Keep the exact prefix and latch the first gap: draining space
+/// never permits later audio to be joined across discarded speech.
+struct LiveCaptureBuffer {
+    static let defaultCapacitySamples = 8 * 16_000
+
+    let capacitySamples: Int
+    private var samples: [Float] = []
+    private var receivedInput = false
+    private var discontinuity: LiveCaptureDiscontinuity?
+    private var epoch: UInt64 = 0
+    private var inputsInFlight = 0
+
+    init(capacitySamples: Int = Self.defaultCapacitySamples) {
+        precondition(capacitySamples > 0)
+        self.capacitySamples = capacitySamples
+        samples.reserveCapacity(capacitySamples)
+    }
+
+    /// Conversion runs outside the sink lock. Its ticket prevents a callback
+    /// already in flight during Start from republishing discarded standby PCM.
+    mutating func beginInput() -> UInt64 {
+        inputsInFlight += 1
+        return epoch
+    }
+
+    mutating func endInput(epoch inputEpoch: UInt64) {
+        guard inputEpoch == epoch else { return }
+        inputsInFlight = max(0, inputsInFlight - 1)
+    }
+
+    mutating func append<C: Collection>(contentsOf input: C, epoch inputEpoch: UInt64)
+    where C.Element == Float {
+        guard inputEpoch == epoch else { return }
+        receivedInput = receivedInput || !input.isEmpty
+        if discontinuity != nil {
+            recordDiscarded(input.count)
+            return
+        }
+        let room = min(input.count, capacitySamples - samples.count)
+        let accepted = input.prefix(room).prefix { $0.isFinite }
+        samples.append(contentsOf: accepted)
+        if accepted.count < room {
+            discontinuity = LiveCaptureDiscontinuity(reason: .invalidPCM)
+        } else if input.count > room {
+            discontinuity = LiveCaptureDiscontinuity(reason: .capacityExceeded)
+        }
+        recordDiscarded(input.count - accepted.count)
+    }
+
+    mutating func fail(_ reason: LiveCaptureDiscontinuity.Reason, epoch inputEpoch: UInt64) {
+        guard inputEpoch == epoch else { return }
+        receivedInput = true
+        if discontinuity == nil { discontinuity = LiveCaptureDiscontinuity(reason: reason) }
+        discontinuity?.hasUnmeasuredLoss = true
+    }
+
+    private mutating func recordDiscarded(_ count: Int) {
+        guard let prior = discontinuity, count > 0 else { return }
+        let (total, overflow) = prior.discardedSamples.addingReportingOverflow(UInt64(count))
+        discontinuity?.discardedSamples = overflow ? .max : total
+    }
+
+    mutating func drain() -> LiveCaptureRead {
+        let read = LiveCaptureRead(
+            samples: samples, receivedInput: receivedInput, discontinuity: discontinuity)
+        samples = []
+        samples.reserveCapacity(capacitySamples)
+        receivedInput = false
+        return read
+    }
+
+    /// Do not rely on removing an AVAudioEngine tap to join its callback.
+    /// Fence a still-converting tail and make that unmeasured loss explicit.
+    mutating func finish() -> LiveCaptureRead {
+        if inputsInFlight > 0 { fail(.interruptedConversion, epoch: epoch) }
+        epoch &+= 1
+        inputsInFlight = 0
+        return drain()
+    }
+
+    /// Only an explicit new dictation transaction can reopen admission. Audio
+    /// captured while armed is intentionally outside that transaction.
+    mutating func discardStandby() {
+        samples.removeAll(keepingCapacity: true)
+        receivedInput = false
+        discontinuity = nil
+        inputsInFlight = 0
+        epoch &+= 1
+    }
+}
+
 /// An interrupted audio tap can stay installed without delivering buffers.
 /// Even a completely silent buffer proves capture is working. Tolerate
 /// transient input-route changes before finishing the user's dictation.

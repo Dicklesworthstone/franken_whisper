@@ -15,11 +15,13 @@ import Foundation
 private final class CaptureSink: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
+    private var liveBuffer: LiveCaptureBuffer?
+    private var acceptingInput = true
     private var recentPeak: Float = 0
     let converter: AVAudioConverter
     let format: AVAudioFormat
 
-    init?(from input: AVAudioFormat) {
+    init?(from input: AVAudioFormat, live: Bool) {
         guard
             let target = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32, sampleRate: AudioRecorder.targetRate,
@@ -28,16 +30,26 @@ private final class CaptureSink: @unchecked Sendable {
         else { return nil }
         self.converter = converter
         self.format = target
+        self.liveBuffer = live ? LiveCaptureBuffer() : nil
     }
 
     func consume(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        guard acceptingInput else {
+            lock.unlock()
+            return
+        }
+        let epoch = liveBuffer?.beginInput()
+        lock.unlock()
         let ratio = format.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
         guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
+            failLiveCapture(.allocationFailed, epoch: epoch)
             return
         }
         var served = false
-        _ = converter.convert(to: out, error: nil) { _, status in
+        var conversionError: NSError?
+        let status = converter.convert(to: out, error: &conversionError) { _, status in
             if served {
                 status.pointee = .noDataNow
                 return nil
@@ -46,13 +58,45 @@ private final class CaptureSink: @unchecked Sendable {
             status.pointee = .haveData
             return buffer
         }
-        guard let channel = out.floatChannelData?[0], out.frameLength > 0 else { return }
+        if epoch != nil, conversionError != nil || status == .error {
+            failLiveCapture(.conversionFailed, epoch: epoch)
+            return
+        }
+        // A converter may legitimately need more input before returning PCM.
+        guard out.frameLength > 0 else {
+            endInput(epoch: epoch)
+            return
+        }
+        guard let channel = out.floatChannelData?[0] else {
+            failLiveCapture(.conversionFailed, epoch: epoch)
+            return
+        }
         let chunk = UnsafeBufferPointer(start: channel, count: Int(out.frameLength))
         var peak: Float = 0
         for value in chunk { peak = max(peak, abs(value)) }
         lock.lock()
-        samples.append(contentsOf: chunk)
+        defer { lock.unlock() }
+        if let epoch {
+            liveBuffer?.append(contentsOf: chunk, epoch: epoch)
+            liveBuffer?.endInput(epoch: epoch)
+        } else if acceptingInput {
+            samples.append(contentsOf: chunk)
+        }
         recentPeak = peak
+    }
+
+    private func failLiveCapture(_ reason: LiveCaptureDiscontinuity.Reason, epoch: UInt64?) {
+        guard let epoch else { return }
+        lock.lock()
+        liveBuffer?.fail(reason, epoch: epoch)
+        liveBuffer?.endInput(epoch: epoch)
+        lock.unlock()
+    }
+
+    private func endInput(epoch: UInt64?) {
+        guard let epoch else { return }
+        lock.lock()
+        liveBuffer?.endInput(epoch: epoch)
         lock.unlock()
     }
 
@@ -63,19 +107,35 @@ private final class CaptureSink: @unchecked Sendable {
         return recentPeak
     }
 
-    func drain() -> [Float] {
+    func drain() -> LiveCaptureRead {
         lock.lock()
         defer { lock.unlock() }
+        if let read = liveBuffer?.drain() { return read }
         let out = samples
         samples = []
-        return out
+        return LiveCaptureRead(samples: out, receivedInput: !out.isEmpty, discontinuity: nil)
     }
 
-    /// Take the samples captured since the last call while leaving the audio
-    /// engine running. Live dictation polls this; ordinary recording never
-    /// calls it and therefore still receives the entire capture from `stop()`.
-    func drainAvailable() -> [Float] {
-        drain()
+    func discardStandby() {
+        lock.lock()
+        liveBuffer?.discardStandby()
+        lock.unlock()
+    }
+
+    func finishUtterance() -> LiveCaptureRead {
+        lock.lock()
+        defer { lock.unlock() }
+        return liveBuffer?.finish() ?? .empty
+    }
+
+    func finish() -> LiveCaptureRead {
+        lock.lock()
+        defer { lock.unlock() }
+        acceptingInput = false
+        if let read = liveBuffer?.finish() { return read }
+        let out = samples
+        samples = []
+        return LiveCaptureRead(samples: out, receivedInput: !out.isEmpty, discontinuity: nil)
     }
 }
 
@@ -95,7 +155,7 @@ final class AudioRecorder {
     private var sink: CaptureSink?
     private var timer: Timer?
 
-    func start() throws {
+    func start(live: Bool = false) throws {
         let session = AVAudioSession.sharedInstance()
         // .default keeps the system input chain, including automatic gain
         // control. .measurement disables it and hands over raw low-gain
@@ -106,7 +166,7 @@ final class AudioRecorder {
 
         let input = audioEngine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
-        guard let sink = CaptureSink(from: inputFormat) else {
+        guard let sink = CaptureSink(from: inputFormat, live: live) else {
             throw EngineError.invalid("cannot build the 16 kHz capture pipeline")
         }
         self.sink = sink
@@ -137,20 +197,37 @@ final class AudioRecorder {
 
     /// Stops and returns the captured 16 kHz mono PCM.
     func stop() -> [Float] {
+        stopLiveCapture().samples
+    }
+
+    /// Stop the producer before draining its exact retained prefix and loss
+    /// state. Batch recording keeps its original full-recording semantics.
+    func stopLiveCapture() -> LiveCaptureRead {
         timer?.invalidate()
         timer = nil
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
         isRecording = false
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-        let samples = sink?.drain() ?? []
+        let captured = sink?.finish() ?? .empty
         sink = nil
         level = 0
-        return samples
+        return captured
     }
 
     /// Drain newly captured PCM without stopping the realtime tap.
-    func takeAvailable() -> [Float] {
-        sink?.drainAvailable() ?? []
+    func takeAvailable() -> LiveCaptureRead {
+        sink?.drain() ?? .empty
+    }
+
+    /// Fence the transaction's last callback while capture continues in
+    /// standby. A conversion racing Finish cannot become invisible tail loss.
+    func finishLiveUtterance() -> LiveCaptureRead {
+        sink?.finishUtterance() ?? .empty
+    }
+
+    /// A new transaction discards bounded standby PCM and any old loss latch.
+    func discardLiveStandby() {
+        sink?.discardStandby()
     }
 }

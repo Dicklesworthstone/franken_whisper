@@ -121,6 +121,18 @@ alignment-head attention tap, and applies the same AlignAtt decision as
 append-only `commit_text`; `commit_through_sec` is relative to the supplied
 slice so the host can advance its exact sample cursor.
 
+The app's live microphone producer retains at most 128,000 samples (eight
+seconds at 16 kHz), independently of the endpoint and quality queues. If the
+main actor falls behind, capture retains the contiguous prefix and latches the
+first overflow. Conversion/allocation failures and non-finite PCM also latch a
+gap. Draining capacity never resumes admission across that gap: an active
+dictation stops, finalizes the retained prefix, and marks the transcript
+incomplete with a restart/repeat message. Known discarded samples and
+unmeasured conversion loss remain distinct. A new Start discards standby PCM
+and fences callbacks already converting; Finish also fences an in-flight tail
+and reports its unmeasured loss. Ordinary batch recording keeps its full-clip
+behavior.
+
 At a detected endpoint the host sets `end_of_utterance`; Rust restores full
 30-second encoder context and commits the complete remaining decode. This API
 does not fabricate the core quality-confirm lane: `transcript.confirm` and

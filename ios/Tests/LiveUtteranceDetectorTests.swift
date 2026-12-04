@@ -2,6 +2,179 @@ import FwCore
 import XCTest
 
 final class LiveUtteranceDetectorTests: XCTestCase {
+    func testLiveCapturePreservesExactPCMAtTheBoundAndAcrossDrains() {
+        var capture = LiveCaptureBuffer(capacitySamples: 4)
+        let first = capture.beginInput()
+        capture.append(contentsOf: [Float(1), 2, 3, 4], epoch: first)
+        capture.endInput(epoch: first)
+        let initial = capture.drain()
+        XCTAssertEqual(initial.samples, [1, 2, 3, 4])
+        XCTAssertTrue(initial.receivedInput)
+        XCTAssertNil(initial.discontinuity)
+        XCTAssertFalse(capture.drain().receivedInput)
+
+        let next = capture.beginInput()
+        capture.append(contentsOf: [Float(5), 6], epoch: next)
+        capture.endInput(epoch: next)
+        XCTAssertEqual(capture.drain().samples, [5, 6])
+    }
+
+    func testOverflowLatchesAnExactPrefixAndNeverBridgesAcrossADrain() {
+        var capture = LiveCaptureBuffer(capacitySamples: 4)
+        let first = capture.beginInput()
+        capture.append(contentsOf: [Float(1), 2, 3, 4, 5, 6], epoch: first)
+        capture.endInput(epoch: first)
+        let initial = capture.drain()
+        XCTAssertEqual(initial.samples, [1, 2, 3, 4])
+        XCTAssertEqual(initial.discontinuity?.reason, .capacityExceeded)
+        XCTAssertEqual(initial.discontinuity?.discardedSamples, 2)
+        XCTAssertEqual(initial.discontinuity?.hasUnmeasuredLoss, false)
+
+        let later = capture.beginInput()
+        capture.append(contentsOf: [Float(7), 8, 9], epoch: later)
+        capture.endInput(epoch: later)
+        let stopped = capture.drain()
+        XCTAssertTrue(stopped.samples.isEmpty, "free capacity must not reopen a broken stream")
+        XCTAssertTrue(stopped.receivedInput, "the standby watchdog still sees incoming callbacks")
+        XCTAssertEqual(stopped.discontinuity?.discardedSamples, 5)
+    }
+
+    func testLongStandbyIsBoundedAndStartFencesAlreadyConvertingAudio() {
+        var capture = LiveCaptureBuffer(capacitySamples: 8)
+        for _ in 0..<5_000 {
+            let epoch = capture.beginInput()
+            capture.append(contentsOf: [Float(1), 2], epoch: epoch)
+            capture.endInput(epoch: epoch)
+        }
+        let standby = capture.drain()
+        XCTAssertEqual(standby.samples.count, 8)
+        XCTAssertEqual(standby.discontinuity?.discardedSamples, 9_992)
+
+        let stale = capture.beginInput()
+        capture.discardStandby()
+        capture.append(contentsOf: [Float(99)], epoch: stale)
+        capture.fail(.conversionFailed, epoch: stale)
+        capture.endInput(epoch: stale)
+        let cleared = capture.drain()
+        XCTAssertTrue(cleared.samples.isEmpty)
+        XCTAssertFalse(cleared.receivedInput)
+        XCTAssertNil(cleared.discontinuity)
+
+        let active = capture.beginInput()
+        capture.append(contentsOf: [Float(3), 4], epoch: active)
+        capture.endInput(epoch: active)
+        let fresh = capture.drain()
+        XCTAssertEqual(fresh.samples, [3, 4])
+        XCTAssertNil(fresh.discontinuity)
+    }
+
+    func testConversionFailurePreservesEarlierAudioAndReportsUnknownLoss() {
+        var capture = LiveCaptureBuffer(capacitySamples: 8)
+        let first = capture.beginInput()
+        capture.append(contentsOf: [Float(1), 2], epoch: first)
+        capture.endInput(epoch: first)
+        let failed = capture.beginInput()
+        capture.fail(.conversionFailed, epoch: failed)
+        capture.endInput(epoch: failed)
+        let later = capture.beginInput()
+        capture.append(contentsOf: [Float(3), 4], epoch: later)
+        capture.endInput(epoch: later)
+        let read = capture.drain()
+        XCTAssertEqual(read.samples, [1, 2])
+        XCTAssertEqual(read.discontinuity?.reason, .conversionFailed)
+        XCTAssertEqual(read.discontinuity?.discardedSamples, 2)
+        XCTAssertEqual(read.discontinuity?.hasUnmeasuredLoss, true)
+
+        // Further errors enrich loss accounting without hiding the first cause.
+        let exhausted = capture.beginInput()
+        capture.fail(.allocationFailed, epoch: exhausted)
+        capture.endInput(epoch: exhausted)
+        XCTAssertEqual(capture.drain().discontinuity?.reason, .conversionFailed)
+    }
+
+    func testNonfiniteCaptureStopsBeforeTheInvalidSample() {
+        for invalid in [Float.nan, .infinity, -.infinity] {
+            var capture = LiveCaptureBuffer(capacitySamples: 8)
+            let epoch = capture.beginInput()
+            capture.append(contentsOf: [Float(1), invalid, 3], epoch: epoch)
+            capture.endInput(epoch: epoch)
+            let read = capture.drain()
+            XCTAssertEqual(read.samples, [1])
+            XCTAssertEqual(read.discontinuity?.reason, .invalidPCM)
+            XCTAssertEqual(read.discontinuity?.discardedSamples, 2)
+            XCTAssertEqual(read.discontinuity?.hasUnmeasuredLoss, false)
+        }
+    }
+
+    func testCaptureLossFinalizesOnlyTheContiguousSpeechPrefix() {
+        var capture = LiveCaptureBuffer(capacitySamples: 20 * frame)
+        var detector = LiveUtteranceDetector()
+        let first = capture.beginInput()
+        capture.append(contentsOf: samples(amplitude: 0.04, frames: 10), epoch: first)
+        capture.endInput(epoch: first)
+        XCTAssertTrue(detector.push(capture.drain().samples).isEmpty)
+
+        let overflow = capture.beginInput()
+        capture.append(contentsOf: samples(amplitude: 0.04, frames: 25), epoch: overflow)
+        capture.endInput(epoch: overflow)
+        let retained = capture.drain()
+        XCTAssertEqual(retained.discontinuity?.discardedSamples, UInt64(5 * frame))
+        XCTAssertTrue(detector.push(retained.samples).isEmpty)
+
+        // The producer can run until stop removes the tap, but its post-gap
+        // audio can never be included in this endpoint or its quality review.
+        let afterGap = capture.beginInput()
+        capture.append(contentsOf: samples(amplitude: 0.08, frames: 10), epoch: afterGap)
+        capture.endInput(epoch: afterGap)
+        XCTAssertTrue(capture.drain().samples.isEmpty)
+        XCTAssertEqual(detector.flush(), samples(amplitude: 0.04, frames: 30))
+        XCTAssertNil(detector.flush())
+    }
+
+    func testFinalCaptureDrainFencesAnInFlightConversionAndReportsItsLoss() {
+        var capture = LiveCaptureBuffer(capacitySamples: 8)
+        let completed = capture.beginInput()
+        capture.append(contentsOf: [Float(1), 2], epoch: completed)
+        capture.endInput(epoch: completed)
+        let pending = capture.beginInput()
+
+        let final = capture.finish()
+        XCTAssertEqual(final.samples, [1, 2])
+        XCTAssertEqual(final.discontinuity?.reason, .interruptedConversion)
+        XCTAssertEqual(final.discontinuity?.discardedSamples, 0)
+        XCTAssertEqual(final.discontinuity?.hasUnmeasuredLoss, true)
+
+        capture.append(contentsOf: [Float(3), 4], epoch: pending)
+        capture.fail(.conversionFailed, epoch: pending)
+        capture.endInput(epoch: pending)
+        XCTAssertTrue(capture.drain().samples.isEmpty)
+    }
+
+    func testDiscardedStandbyConversionCannotMarkTheNewTransactionIncomplete() {
+        var capture = LiveCaptureBuffer(capacitySamples: 8)
+        let standby = capture.beginInput()
+        capture.discardStandby()
+        let active = capture.beginInput()
+        capture.append(contentsOf: [Float(1), 2], epoch: active)
+        capture.endInput(epoch: active)
+        let final = capture.finish()
+        XCTAssertEqual(final.samples, [1, 2])
+        XCTAssertNil(final.discontinuity)
+        capture.append(contentsOf: [Float(99)], epoch: standby)
+        capture.endInput(epoch: standby)
+        XCTAssertTrue(capture.drain().samples.isEmpty)
+    }
+
+    func testConverterBufferingDoesNotPretendPCMReachedTheDriver() {
+        var capture = LiveCaptureBuffer(capacitySamples: 8)
+        let waiting = capture.beginInput()
+        capture.endInput(epoch: waiting)
+        let read = capture.drain()
+        XCTAssertFalse(read.receivedInput)
+        XCTAssertTrue(read.samples.isEmpty)
+        XCTAssertNil(read.discontinuity)
+    }
+
     func testCaptureStallRequiresContinuousMissingBuffersEvenForSilentInput() {
         let start = ContinuousClock.now
         var watchdog = LiveCaptureWatchdog(startedAt: start)

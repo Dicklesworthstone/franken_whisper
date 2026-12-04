@@ -1202,7 +1202,7 @@ final class LabModel {
             guard !Task.isCancelled else { return }
             self.liveDictationState = .starting("Starting the microphone…")
             do {
-                try self.recorder.start()
+                try self.recorder.start(live: true)
             } catch {
                 self.failLiveDictation("Microphone unavailable: \(error.localizedDescription)")
                 return
@@ -1250,13 +1250,19 @@ final class LabModel {
                         }
                     }
                     let fresh = self.recorder.takeAvailable()
-                    if watchdog.isStalled(receivedSamples: !fresh.isEmpty) {
+                    if self.liveDictationState == .listening, fresh.discontinuity != nil {
+                        // No later PCM is admitted after the first gap. Stop
+                        // the producer and finalize only its retained prefix.
+                        self.finishInterruptedLiveCapture(fresh)
+                        break
+                    }
+                    if watchdog.isStalled(receivedSamples: fresh.receivedInput) {
                         self.finishInterruptedLiveCapture()
                         break
                     }
                     if self.liveDictationState == .listening {
-                        self.updateLiveMeter(fresh)
-                        self.consumeLiveSamples(fresh)
+                        self.updateLiveMeter(fresh.samples)
+                        self.consumeLiveSamples(fresh.samples)
                     }
                     if let expires = self.liveSessionExpiresAt, Date() >= expires {
                         self.endLiveDictationSession()
@@ -1279,7 +1285,7 @@ final class LabModel {
         }
         qualityPausedForPressure = false
         liveDetector.reset()
-        _ = recorder.takeAvailable() // discard standby audio captured before the tap
+        recorder.discardLiveStandby()
         liveQueue = LiveEndpointQueue()
         liveCaptureFailure = nil
         // A new keyboard Start supersedes the only live insertion transaction.
@@ -1324,19 +1330,26 @@ final class LabModel {
     /// service stays armed, so the next keyboard Start does not leave the app.
     func stopLiveDictation() {
         guard liveDictationState == .listening else { return }
-        finishLiveUtterance(tail: recorder.takeAvailable())
+        let captured = recorder.finishLiveUtterance()
+        if captured.discontinuity != nil {
+            finishInterruptedLiveCapture(captured)
+        } else {
+            finishLiveUtterance(tail: captured.samples)
+        }
     }
 
-    private func finishInterruptedLiveCapture() {
+    private func finishInterruptedLiveCapture(_ captured: LiveCaptureRead = .empty) {
         guard recorder.isRecording else { return }
-        let tail = recorder.stop()
+        let tail = recorder.stopLiveCapture()
         liveSessionExpiresAt = nil
-        let message = "Microphone input stopped. Review the captured text and restart dictation to continue."
+        let gap = tail.discontinuity ?? captured.discontinuity
+        let message = gap?.message
+            ?? "Microphone input stopped. Review the captured text and restart dictation to continue."
         switch liveDictationState {
         case .listening:
             liveTranscriptIncomplete = true
             liveCaptureFailure = message
-            finishLiveUtterance(tail: tail)
+            finishLiveUtterance(tail: captured.samples + tail.samples)
         case .finishing:
             liveCaptureFailure = message
             publishLiveSnapshot(state: .finishing, message: message)
@@ -1364,11 +1377,15 @@ final class LabModel {
 
     func endLiveDictationSession() {
         guard liveSessionExpiresAt != nil, recorder.isRecording else { return }
-        let tail = recorder.stop()
+        let tail = recorder.stopLiveCapture()
         liveSessionExpiresAt = nil
         liveEndSessionRequested = true
         if liveDictationState == .listening {
-            finishLiveUtterance(tail: tail)
+            if let gap = tail.discontinuity {
+                liveTranscriptIncomplete = true
+                liveCaptureFailure = gap.message
+            }
+            finishLiveUtterance(tail: tail.samples)
         } else if liveDictationState == .finishing {
             publishLiveSnapshot(state: .finishing, message: nil)
             finishLiveDictationIfReady()
