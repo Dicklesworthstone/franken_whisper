@@ -4,6 +4,38 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-03 — streaming built-in audio normalization
+
+**Result class: SELF-SPEEDUP / MAINTENANCE.** This removes full-recording
+normalization vectors without claiming a measured speedup or peak-RSS result.
+
+Symphonia packet decoding now feeds an online form of the existing linear
+resampler. It reuses one mono packet, retains its last sample for cross-packet
+interpolation, and emits batches of at most 8,192 samples. Absolute output
+indices, f64 ratio/output-length arithmetic, EOF clamping, identity copies,
+channel sanitation, skipped decode-error packets, and PCM16 quantization are
+unchanged. Decoder-owned packet allocations retain their existing behavior.
+
+The normalized WAV is staged beside its destination, finalized, checked for
+cancellation, and then published. Source decoder handles close before
+publication, including when source and destination are the same path. Failure
+before publication preserves the previous destination. An explicit standard
+RIFF size check prevents Hound's u32 length counters from overflowing.
+
+Nine tests passed against the actual working-tree functions on Rust 1.95.0
+both at baseline and with `-C target-cpu=x86-64-v3`. They cover 192
+rate/length/packet-partition combinations with exact sample-bit comparison,
+exceptional floating-point inputs and identity bits, complete WAV-byte
+equality against the prior batch/SIMD path, cancellation during writing and
+deferred EOF work, pre-publication destination preservation, RIFF overflow,
+successful publication as the helper's commit point, and actual stereo
+44.1 kHz Symphonia decoding onto the input's own path. The
+isolated harness uses real Symphonia, Hound, tempfile, and repository SIMD
+code; only the error type and cancellation-token shell are scaffolded. Its
+focused Clippy run passed with warnings denied. Full application checks remain
+limited by the Asupersync dependency compiler SIGKILL recorded below; no
+end-to-end model transcript or competitive-performance result is asserted.
+
 ## 2026-12-03 — bounded native long-recording frontend
 
 **Result class: SELF-SPEEDUP / MAINTENANCE.** This is a functional resource-bound

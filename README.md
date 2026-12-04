@@ -3901,7 +3901,12 @@ pairs and per-engine A/A controls. The full record lives in
 | WAV (16 kHz, mono) | 2 min | ~5 ms | Passthrough (already normalized) |
 | MP4 (video, AAC audio) | 2 min | ~500 ms | ffmpeg fallback |
 
-The built-in path is fast because it runs entirely in-process with no subprocess spawning, no temporary file juggling, and no `PATH` dependency.
+The built-in normalizer runs entirely in process without a backend executable.
+It decodes and resamples one packet at a time, retaining one interpolation
+sample and an 8,192-sample output batch instead of whole-recording waveform
+vectors. It publishes the completed PCM16 WAV from an adjacent temporary file
+after finalization and cancellation checks. The timing figures above predate
+this streaming change; no new latency measurement is claimed.
 
 ### Pipeline Overhead
 

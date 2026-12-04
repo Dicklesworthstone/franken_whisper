@@ -143,9 +143,22 @@ directory on tmpfs still consumes host memory. Long-source requests bypass the
 PCM-retaining transcript cache, including individually small worker ranges;
 short whole-file requests keep their existing cache behavior.
 
-This bounds native ASR frontend buffers independently of recording duration.
-It does not bound model weights, accumulated transcript output, or other
-pipeline stages such as input normalization, alignment, and diarization.
+This bounds PCM and mel working buffers independently of recording duration.
+It does not bound model weights, accumulated transcript output, recording-wide
+analysis metadata, or model stages such as alignment and diarization.
+
+The default built-in normalizer also avoids full-recording waveform vectors.
+It keeps the current decoded mono packet, one preceding interpolation sample,
+and an 8,192-sample output batch. Absolute output indices preserve the existing
+resampling arithmetic across packet boundaries; EOF length, clipping, and
+PCM16 quantization remain identical to batch normalization. The codec controls
+its own packet allocations. Normalized output is staged beside the destination
+and published after successful finalization and the cancellation fence, so
+pre-publication failures preserve an existing destination and input/output
+path collisions do not truncate the source. Successful publication is the
+normalizer's commit point; subsequent cancellation belongs to the next stage.
+Standard RIFF size overflow is rejected before writing an invalid batch. The external ffmpeg fallback and
+explicit WAV pass-through policy retain their existing behavior.
 
 ## 2. Conformance Invariants
 

@@ -1361,75 +1361,330 @@ fn normalize_to_wav_with_builtin_decoder(
             ))
         })?;
 
-    let mut mono_samples = Vec::<f32>::new();
-    loop {
-        if let Some(tok) = token {
-            tok.checkpoint()?;
+    let checkpoint = || token.map_or(Ok(()), |token| token.checkpoint());
+    normalize_stream_to_wav_with_checkpoint(output, sample_rate, &checkpoint, |normalizer, emit| {
+        // Reuse one decoded packet's mono buffer. Packet downmixing,
+        // channel sanitation, skipped decoder errors, and gapless options
+        // retain the established behavior; only retention changes.
+        let mut mono_packet = Vec::<f32>::new();
+        loop {
+            checkpoint()?;
+            let packet = match probed.format.next_packet() {
+                Ok(packet) => packet,
+                Err(SymphoniaError::IoError(io_err))
+                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    return Err(FwError::Unsupported(format!(
+                        "built-in normalizer failed while reading `{}`: {error}",
+                        input.display()
+                    )));
+                }
+            };
+
+            if packet.track_id() != track_id {
+                continue;
+            }
+
+            match decoder.decode(&packet) {
+                Ok(decoded) => {
+                    mono_packet.clear();
+                    append_decoded_audio_to_mono(&mut mono_packet, decoded, channel_count);
+                    normalizer.push(&mono_packet, &checkpoint, emit)?;
+                }
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(SymphoniaError::IoError(io_err))
+                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    return Err(FwError::Unsupported(format!(
+                        "built-in normalizer does not support codec reset streams for `{}`",
+                        input.display()
+                    )));
+                }
+                Err(error) => {
+                    return Err(FwError::Unsupported(format!(
+                        "built-in normalizer decode failed for `{}`: {error}",
+                        input.display()
+                    )));
+                }
+            }
         }
-        let packet = match probed.format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(io_err))
-                if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(error) => {
-                return Err(FwError::Unsupported(format!(
-                    "built-in normalizer failed while reading `{}`: {error}",
-                    input.display()
-                )));
-            }
-        };
 
-        if packet.track_id() != track_id {
-            continue;
+        checkpoint()?;
+        if normalizer.input_samples == 0 {
+            return Err(FwError::Unsupported(format!(
+                "built-in normalizer decoded no audio frames from `{}`; install ffmpeg for broader format support",
+                input.display()
+            )));
         }
-
-        match decoder.decode(&packet) {
-            Ok(decoded) => append_decoded_audio_to_mono(&mut mono_samples, decoded, channel_count),
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(SymphoniaError::IoError(io_err))
-                if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(SymphoniaError::ResetRequired) => {
-                return Err(FwError::Unsupported(format!(
-                    "built-in normalizer does not support codec reset streams for `{}`",
-                    input.display()
-                )));
-            }
-            Err(error) => {
-                return Err(FwError::Unsupported(format!(
-                    "built-in normalizer decode failed for `{}`: {error}",
-                    input.display()
-                )));
-            }
-        }
-    }
-
-    if let Some(tok) = token {
-        tok.checkpoint()?;
-    }
-
-    if mono_samples.is_empty() {
-        return Err(FwError::Unsupported(format!(
-            "built-in normalizer decoded no audio frames from `{}`; install ffmpeg for broader format support",
-            input.display()
-        )));
-    }
-
-    if let Some(tok) = token {
-        tok.checkpoint()?;
-    }
-
-    normalize_decoded_mono_with_checkpoint(output, &mono_samples, sample_rate, &|| {
-        token.map_or(Ok(()), |token| token.checkpoint())
+        // Release the source descriptor before atomic publication,
+        // including when input and output name the same file on Windows.
+        drop(decoder);
+        drop(probed);
+        checkpoint()
     })
 }
 
-/// Complete the built-in decoder's PCM transform and output under the same
-/// cancellation contract as packet decoding.
+/// Maximum PCM16 mono payload that fits the standard RIFF length fields.
+/// Hound's PCM header contributes 36 bytes to the RIFF size, in addition to
+/// the two bytes per output sample. Reject overflow before a batch is written.
+const MAX_NORMALIZED_WAV_SAMPLES: usize = ((u32::MAX as u64 - 36) / 2) as usize;
+
+/// Online form of the built-in normalizer's existing linear interpolation.
+/// Absolute output indices preserve fractional-rate rounding across packet
+/// boundaries. After each packet only its last source sample is retained;
+/// interpolation waits until both taps are available and clamps only at EOF.
+struct StreamingMonoNormalizer {
+    source_rate: u32,
+    ratio: f64,
+    input_samples: usize,
+    output_samples: usize,
+    previous_sample: Option<f32>,
+    pending: [f32; RESAMPLE_CHECKPOINT_SAMPLES],
+    pending_len: usize,
+}
+
+impl StreamingMonoNormalizer {
+    fn new(source_rate: u32) -> FwResult<Self> {
+        if source_rate == 0 {
+            return Err(FwError::InvalidRequest(
+                "streaming normalizer requires a nonzero sample rate".to_owned(),
+            ));
+        }
+        Ok(Self {
+            source_rate,
+            ratio: f64::from(source_rate) / 16_000.0,
+            input_samples: 0,
+            output_samples: 0,
+            previous_sample: None,
+            pending: [0.0; RESAMPLE_CHECKPOINT_SAMPLES],
+            pending_len: 0,
+        })
+    }
+
+    fn push(
+        &mut self,
+        input: &[f32],
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        emit: &mut dyn FnMut(&[f32]) -> FwResult<()>,
+    ) -> FwResult<()> {
+        checkpoint()?;
+        if input.is_empty() {
+            return Ok(());
+        }
+        let start = self.input_samples;
+        let end = start.checked_add(input.len()).ok_or_else(|| {
+            FwError::InvalidRequest("decoded audio sample count overflow".to_owned())
+        })?;
+
+        if self.source_rate == 16_000 {
+            // Preserve identity copies, including signed zero and NaN payloads:
+            // interpolation with a zero fraction is not an identity for infinities.
+            for chunk in input.chunks(RESAMPLE_CHECKPOINT_SAMPLES) {
+                checkpoint()?;
+                for &sample in chunk {
+                    self.queue_sample(sample, checkpoint, emit)?;
+                }
+            }
+        } else {
+            let mut work = 0_usize;
+            loop {
+                if work.is_multiple_of(RESAMPLE_CHECKPOINT_SAMPLES) {
+                    checkpoint()?;
+                }
+                let src_pos = self.output_samples as f64 * self.ratio;
+                let left_idx = src_pos.floor() as usize;
+                let Some(right_idx) = left_idx.checked_add(1).filter(|&right| right < end) else {
+                    break;
+                };
+                // Every earlier interpolated output was emitted by the prior
+                // push, so at most the last sample of that packet is needed.
+                let left = if left_idx < start {
+                    if right_idx != start {
+                        return Err(FwError::InvalidRequest(
+                            "streaming resampler lost its source position".to_owned(),
+                        ));
+                    }
+                    self.previous_sample.ok_or_else(|| {
+                        FwError::InvalidRequest(
+                            "streaming resampler is missing its preceding sample".to_owned(),
+                        )
+                    })?
+                } else {
+                    input[left_idx - start]
+                };
+                let right = input[right_idx - start];
+                let frac = (src_pos - left_idx as f64) as f32;
+                self.queue_sample(left + (right - left) * frac, checkpoint, emit)?;
+                work += 1;
+            }
+        }
+
+        self.input_samples = end;
+        self.previous_sample = input.last().copied();
+        checkpoint()
+    }
+
+    fn queue_sample(
+        &mut self,
+        sample: f32,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        emit: &mut dyn FnMut(&[f32]) -> FwResult<()>,
+    ) -> FwResult<()> {
+        if self.output_samples == MAX_NORMALIZED_WAV_SAMPLES {
+            return Err(FwError::Unsupported(
+                "normalized audio exceeds the standard RIFF/WAV size limit".to_owned(),
+            ));
+        }
+        self.pending[self.pending_len] = sample;
+        self.pending_len += 1;
+        self.output_samples += 1;
+        if self.pending_len == self.pending.len() {
+            self.flush(checkpoint, emit)?;
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        emit: &mut dyn FnMut(&[f32]) -> FwResult<()>,
+    ) -> FwResult<()> {
+        if self.pending_len > 0 {
+            checkpoint()?;
+            emit(&self.pending[..self.pending_len])?;
+            self.pending_len = 0;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        emit: &mut dyn FnMut(&[f32]) -> FwResult<()>,
+    ) -> FwResult<()> {
+        checkpoint()?;
+        if self.input_samples > 0 && self.source_rate != 16_000 {
+            // Match the batch resampler's multiplication/division order and
+            // ceil exactly; an integer/rational replacement could round differently.
+            let total = (((self.input_samples as f64) * 16_000.0) / f64::from(self.source_rate))
+                .ceil()
+                .max(1.0);
+            if total > MAX_NORMALIZED_WAV_SAMPLES as f64 {
+                return Err(FwError::Unsupported(
+                    "normalized audio exceeds the standard RIFF/WAV size limit".to_owned(),
+                ));
+            }
+            let total = total as usize;
+            if self.output_samples > total {
+                return Err(FwError::InvalidRequest(
+                    "streaming resampler exceeded its final output length".to_owned(),
+                ));
+            }
+            let last = self.previous_sample.ok_or_else(|| {
+                FwError::InvalidRequest("streaming resampler has no final sample".to_owned())
+            })?;
+            let mut work = 0_usize;
+            while self.output_samples < total {
+                if work.is_multiple_of(RESAMPLE_CHECKPOINT_SAMPLES) {
+                    checkpoint()?;
+                }
+                let src_pos = self.output_samples as f64 * self.ratio;
+                let left_idx = src_pos.floor() as usize;
+                let frac = (src_pos - left_idx as f64) as f32;
+                // Keep the interpolation expression even when both clamped
+                // taps coincide: exceptional floats must follow the batch path.
+                let left = last;
+                let right = last;
+                self.queue_sample(left + (right - left) * frac, checkpoint, emit)?;
+                work += 1;
+            }
+        }
+        self.flush(checkpoint, emit)?;
+        checkpoint()
+    }
+}
+
+/// Publish a complete normalized WAV only after packet decoding, resampling,
+/// quantization, finalization, and the cancellation fence succeed. Keeping the
+/// staging file beside the destination makes replacement atomic and lets the
+/// caller safely normalize a file onto its own path.
+fn normalize_stream_to_wav_with_checkpoint(
+    output: &Path,
+    source_rate: u32,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    produce: impl FnOnce(
+        &mut StreamingMonoNormalizer,
+        &mut dyn FnMut(&[f32]) -> FwResult<()>,
+    ) -> FwResult<()>,
+) -> FwResult<()> {
+    checkpoint()?;
+    let mut normalizer = StreamingMonoNormalizer::new(source_rate)?;
+    let directory = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staging = Builder::new()
+        .prefix(".franken_whisper_normalize_")
+        .tempfile_in(directory)?;
+    {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer =
+            hound::WavWriter::new(std::io::BufWriter::new(staging.as_file_mut()), spec)
+                .map_err(hound_error_to_fw)?;
+        {
+            let mut emit =
+                |samples: &[f32]| write_pcm16_normalization_batch(&mut writer, samples, checkpoint);
+            produce(&mut normalizer, &mut emit)?;
+            normalizer.finish(checkpoint, &mut emit)?;
+        }
+        checkpoint()?;
+        writer.finalize().map_err(hound_error_to_fw)?;
+    }
+    checkpoint()?;
+    staging
+        .persist(output)
+        .map_err(|error| FwError::Io(error.error))?;
+    // Publication is the commit point. A later cancellation belongs to the
+    // next pipeline stage, not a failed normalization after replacing output.
+    Ok(())
+}
+
+/// Quantize one bounded normalization batch with the existing writer's exact
+/// sanitation, clipping, scaling, and rounding. Do not fuse interpolation or
+/// change the 32767 scale: either would change the normalized PCM.
+#[allow(
+    clippy::manual_clamp,
+    reason = "max/min avoids a documented aarch64 nightly clamp miscompile"
+)]
+fn write_pcm16_normalization_batch<W: Write + Seek>(
+    writer: &mut hound::WavWriter<W>,
+    samples: &[f32],
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<()> {
+    checkpoint()?;
+    let mut buffered = writer.get_i16_writer(samples.len() as u32);
+    for sample in samples {
+        let s = if sample.is_finite() { *sample } else { 0.0 };
+        let quantized = (s.max(-1.0).min(1.0) * f32::from(i16::MAX)).round() as i16;
+        buffered.write_sample(quantized);
+    }
+    buffered.flush().map_err(hound_error_to_fw)?;
+    checkpoint()
+}
+
+/// Retained batch oracle for complete normalized-WAV equivalence tests.
+#[cfg(test)]
 fn normalize_decoded_mono_with_checkpoint(
     output: &Path,
     mono_samples: &[f32],
@@ -2723,6 +2978,339 @@ mod tests {
                     std::fs::read(reference).unwrap()
                 );
             }
+        }
+    }
+
+    mod streaming_normalize {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::audio::{
+            MAX_NORMALIZED_WAV_SAMPLES, RESAMPLE_CHECKPOINT_SAMPLES, StreamingMonoNormalizer,
+            normalize_decoded_mono_with_checkpoint, normalize_stream_to_wav_with_checkpoint,
+            normalize_to_wav_with_builtin_decoder,
+        };
+        use crate::error::{FwError, FwResult};
+
+        fn no_checkpoint() -> FwResult<()> {
+            Ok(())
+        }
+
+        fn interpolate_packets(input: &[f32], rate: u32, packet_sizes: &[usize]) -> Vec<f32> {
+            let mut normalizer = StreamingMonoNormalizer::new(rate).unwrap();
+            let mut output = Vec::new();
+            let mut emit = |samples: &[f32]| {
+                assert!(samples.len() <= RESAMPLE_CHECKPOINT_SAMPLES);
+                output.extend_from_slice(samples);
+                Ok(())
+            };
+            let mut start = 0;
+            let mut packet = 0;
+            normalizer.push(&[], &no_checkpoint, &mut emit).unwrap();
+            while start < input.len() {
+                let end = start
+                    .saturating_add(packet_sizes[packet % packet_sizes.len()])
+                    .min(input.len());
+                normalizer
+                    .push(&input[start..end], &no_checkpoint, &mut emit)
+                    .unwrap();
+                start = end;
+                packet += 1;
+            }
+            normalizer.finish(&no_checkpoint, &mut emit).unwrap();
+            output
+        }
+
+        #[test]
+        fn streamed_resampling_preserves_sample_bits_at_packet_and_eof_boundaries() {
+            for rate in [8_000, 16_000, 22_050, 44_100, 48_000, 96_000] {
+                for length in [0, 1, 2, 7, 8_191, 8_192, 8_193, 24_593] {
+                    let input = (0..length)
+                        .map(|index| (index as f32 * 0.017).sin() * 1.2)
+                        .collect::<Vec<_>>();
+                    let expected = super::resample_reference(&input, rate, 16_000);
+                    for packets in [
+                        &[1][..],
+                        &[7, 3, 8_193, 2, 31][..],
+                        &[8_192][..],
+                        &[65_536][..],
+                    ] {
+                        let observed = interpolate_packets(&input, rate, packets);
+                        assert_eq!(
+                            observed
+                                .iter()
+                                .map(|value| value.to_bits())
+                                .collect::<Vec<_>>(),
+                            expected
+                                .iter()
+                                .map(|value| value.to_bits())
+                                .collect::<Vec<_>>(),
+                            "rate={rate} length={length} packets={packets:?}"
+                        );
+                    }
+                }
+            }
+            // With only one source sample the complete upsampling tail is
+            // deferred until EOF, and is longer than one cancellation batch.
+            let expected = super::resample_reference(&[0.25], 1, 16_000);
+            assert_eq!(interpolate_packets(&[0.25], 1, &[1]), expected);
+        }
+
+        #[test]
+        fn streamed_resampling_preserves_identity_bits_and_exceptional_taps() {
+            let input = [
+                -0.0,
+                0.0,
+                f32::from_bits(0x7fc0_1234),
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+                -f32::MAX,
+                0.25,
+            ];
+            for rate in [8_000, 16_000, 44_100, 48_000] {
+                let expected = super::resample_reference(&input, rate, 16_000);
+                let observed = interpolate_packets(&input, rate, &[1, 3, 2]);
+                assert_eq!(
+                    observed
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    "rate={rate}"
+                );
+            }
+        }
+
+        #[test]
+        fn streamed_normalization_keeps_complete_wav_bytes_identical() {
+            let directory = tempfile::tempdir().unwrap();
+            let mut input = (0..24_593)
+                .map(|index| (index as f32 * 0.017).sin() * 1.2)
+                .collect::<Vec<_>>();
+            input[0] = -0.0;
+            input[7] = f32::NAN;
+            input[8] = f32::INFINITY;
+            input[8_192] = f32::NEG_INFINITY;
+            for rate in [8_000, 16_000, 22_050, 44_100, 48_000] {
+                let reference = directory.path().join(format!("reference-{rate}.wav"));
+                let output = directory.path().join(format!("streamed-{rate}.wav"));
+                normalize_decoded_mono_with_checkpoint(&reference, &input, rate, &no_checkpoint)
+                    .unwrap();
+                normalize_stream_to_wav_with_checkpoint(
+                    &output,
+                    rate,
+                    &no_checkpoint,
+                    |normalizer, emit| {
+                        for packet in input.chunks(113) {
+                            normalizer.push(packet, &no_checkpoint, emit)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    std::fs::read(&output).unwrap(),
+                    std::fs::read(&reference).unwrap(),
+                    "rate={rate}"
+                );
+            }
+        }
+
+        #[test]
+        fn streamed_normalization_preserves_destination_on_decode_or_cancellation_failure() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("existing.wav");
+            let original = b"the existing destination must survive";
+            for cancelled in [false, true] {
+                std::fs::write(&output, original).unwrap();
+                let result = normalize_stream_to_wav_with_checkpoint(
+                    &output,
+                    16_000,
+                    &no_checkpoint,
+                    |normalizer, emit| {
+                        normalizer.push(
+                            &vec![0.25; 2 * RESAMPLE_CHECKPOINT_SAMPLES],
+                            &no_checkpoint,
+                            emit,
+                        )?;
+                        if cancelled {
+                            Err(FwError::Cancelled(
+                                "cancelled after streamed output".to_owned(),
+                            ))
+                        } else {
+                            Err(FwError::Unsupported(
+                                "decoder rejected a later packet".to_owned(),
+                            ))
+                        }
+                    },
+                );
+                if cancelled {
+                    assert!(matches!(result, Err(FwError::Cancelled(_))));
+                } else {
+                    assert!(matches!(result, Err(FwError::Unsupported(_))));
+                }
+                assert_eq!(std::fs::read(&output).unwrap(), original);
+                assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+            }
+        }
+
+        #[test]
+        fn streamed_normalization_observes_mid_write_and_prepublication_cancellation() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("existing.wav");
+            let original = b"previous complete destination";
+            std::fs::write(&output, original).unwrap();
+            let cancelled = AtomicBool::new(false);
+            let checkpoint = || {
+                if cancelled.load(Ordering::SeqCst) {
+                    Err(FwError::Cancelled("between output batches".to_owned()))
+                } else {
+                    Ok(())
+                }
+            };
+            let result = normalize_stream_to_wav_with_checkpoint(
+                &output,
+                16_000,
+                &checkpoint,
+                |normalizer, emit| {
+                    let mut cancel_after_write = |samples: &[f32]| {
+                        emit(samples)?;
+                        cancelled.store(true, Ordering::SeqCst);
+                        Ok(())
+                    };
+                    normalizer.push(
+                        &vec![0.25; 3 * RESAMPLE_CHECKPOINT_SAMPLES],
+                        &checkpoint,
+                        &mut cancel_after_write,
+                    )
+                },
+            );
+            assert!(matches!(result, Err(FwError::Cancelled(_))));
+            assert_eq!(std::fs::read(&output).unwrap(), original);
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+
+            // The final WAV has been fully flushed to its private staging
+            // path, but expiration still prevents replacing the destination.
+            let checkpoint = || {
+                let finalized = std::fs::read_dir(directory.path()).unwrap().any(|entry| {
+                    let entry = entry.unwrap();
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".franken_whisper_normalize_")
+                        && hound::WavReader::open(entry.path())
+                            .is_ok_and(|reader| reader.duration() == 2)
+                });
+                if finalized {
+                    Err(FwError::StageTimeout {
+                        stage: "normalize".to_owned(),
+                        budget_ms: 1,
+                    })
+                } else {
+                    Ok(())
+                }
+            };
+            let result = normalize_stream_to_wav_with_checkpoint(
+                &output,
+                16_000,
+                &checkpoint,
+                |normalizer, emit| normalizer.push(&[0.25, -0.25], &checkpoint, emit),
+            );
+            assert!(matches!(result, Err(FwError::StageTimeout { .. })));
+            assert_eq!(std::fs::read(&output).unwrap(), original);
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn streamed_normalization_publication_is_the_success_commit_point() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("existing.wav");
+            let original = b"previous complete destination";
+            std::fs::write(&output, original).unwrap();
+            let checkpoint = || {
+                if std::fs::read(&output)? != original {
+                    Err(FwError::Cancelled("cancelled after publication".to_owned()))
+                } else {
+                    Ok(())
+                }
+            };
+            normalize_stream_to_wav_with_checkpoint(
+                &output,
+                16_000,
+                &checkpoint,
+                |normalizer, emit| normalizer.push(&[0.25, -0.25], &checkpoint, emit),
+            )
+            .expect("successful publication must not become a failed normalization");
+            assert_eq!(hound::WavReader::open(&output).unwrap().duration(), 2);
+            assert!(matches!(checkpoint(), Err(FwError::Cancelled(_))));
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn streamed_resampling_checks_cancellation_during_deferred_upsampling_tail() {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let checkpoint = || {
+                if calls.fetch_add(1, Ordering::SeqCst) >= 2 {
+                    Err(FwError::Cancelled("during EOF interpolation".to_owned()))
+                } else {
+                    Ok(())
+                }
+            };
+            let mut normalizer = StreamingMonoNormalizer::new(1).unwrap();
+            normalizer
+                .push(&[0.25], &no_checkpoint, &mut |_| Ok(()))
+                .unwrap();
+            let error = normalizer.finish(&checkpoint, &mut |_| Ok(())).unwrap_err();
+            assert!(matches!(error, FwError::Cancelled(_)));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+        }
+
+        #[test]
+        fn streamed_normalization_rejects_riff_overflow_before_emitting_an_invalid_batch() {
+            let mut normalizer = StreamingMonoNormalizer::new(16_000).unwrap();
+            normalizer.output_samples = MAX_NORMALIZED_WAV_SAMPLES;
+            let mut emitted = false;
+            let error = normalizer
+                .push(&[0.25], &no_checkpoint, &mut |_| {
+                    emitted = true;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(matches!(error, FwError::Unsupported(message) if message.contains("RIFF")));
+            assert!(!emitted);
+            assert!(StreamingMonoNormalizer::new(0).is_err());
+        }
+
+        #[test]
+        fn builtin_streaming_normalizer_can_replace_its_own_input() {
+            let directory = tempfile::tempdir().unwrap();
+            let input = directory.path().join("same-path.wav");
+            let reference = directory.path().join("reference.wav");
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&input, spec).unwrap();
+            for index in 0..24_593_i32 {
+                writer
+                    .write_sample(((index * 127) % 65_536 - 32_768) as i16)
+                    .unwrap();
+                writer
+                    .write_sample(((index * 41) % 65_536 - 32_768) as i16)
+                    .unwrap();
+            }
+            writer.finalize().unwrap();
+            normalize_to_wav_with_builtin_decoder(&input, &reference, None).unwrap();
+            normalize_to_wav_with_builtin_decoder(&input, &input, None).unwrap();
+            assert_eq!(
+                std::fs::read(&input).unwrap(),
+                std::fs::read(&reference).unwrap()
+            );
         }
     }
 
