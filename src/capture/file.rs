@@ -311,7 +311,93 @@ impl CaptureSource for FileCaptureSource {
 mod tests {
     use super::*;
 
-    const FLAC: &[u8] = include_bytes!("../../tests/fixtures/capture/stereo.flac");
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    /// Generate synthetic PCM locally and encode it with the required ffmpeg
+    /// test dependency. Audio fixtures never enter the repository.
+    fn encoded_fixture(
+        extension: &str,
+        encoder_args: &[&str],
+        frames: usize,
+        mut sample: impl FnMut(usize) -> i16,
+    ) -> Vec<u8> {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("synthetic.wav");
+        let output = directory.path().join(format!("synthetic.{extension}"));
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&input, spec).unwrap();
+        for index in 0..frames {
+            let value = sample(index);
+            writer.write_sample(value).unwrap();
+            writer.write_sample(-value).unwrap();
+        }
+        writer.finalize().unwrap();
+        let encoded = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+            .arg(&input)
+            .args(encoder_args)
+            .args(["-map_metadata", "-1", "-threads", "1"])
+            .arg(&output)
+            .output()
+            .expect("ffmpeg is required for compressed-audio replay tests");
+        assert!(
+            encoded.status.success(),
+            "ffmpeg could not create the {extension} fixture: {}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        std::fs::read(output).unwrap()
+    }
+
+    fn sawtooth_sample(index: usize) -> i16 {
+        (((index % 129) as i32 - 64) * 300) as i16
+    }
+
+    fn flac_fixture() -> &'static [u8] {
+        static FLAC: OnceLock<Vec<u8>> = OnceLock::new();
+        FLAC.get_or_init(|| encoded_fixture("flac", &["-c:a", "flac"], 5_000, sawtooth_sample))
+    }
+
+    fn vbr_fixture(overestimated: bool) -> Vec<u8> {
+        let mut noise = 4192_u32;
+        encoded_fixture(
+            "mp3",
+            &[
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "2",
+                "-write_xing",
+                "0",
+                "-id3v2_version",
+                "0",
+            ],
+            80_000,
+            |index| {
+                let noisy = if overestimated {
+                    index >= 16_000
+                } else {
+                    index < 16_000
+                };
+                if noisy {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 17;
+                    noise ^= noise << 5;
+                    (((noise >> 16) as i32 - 32_768) * 24_000 / 32_768) as i16
+                } else if overestimated {
+                    0
+                } else {
+                    (15_000.0 * (std::f64::consts::TAU * 440.0 * index as f64 / 16_000.0).sin())
+                        as i16
+                }
+            },
+        )
+    }
 
     fn source(bytes: &[u8], extension: &str, paced: bool) -> FileCaptureSource {
         FileCaptureSource::from_media(
@@ -343,7 +429,7 @@ mod tests {
 
     #[test]
     fn flac_preserves_every_stereo_sample_across_partial_packet_reads() {
-        let mut source = source(FLAC, "flac", false);
+        let mut source = source(flac_fixture(), "flac", false);
         assert_eq!(source.sample_rate(), 16_000);
         assert_eq!(source.channels(), 2);
         let samples = collect(&mut source);
@@ -358,21 +444,9 @@ mod tests {
 
     #[test]
     fn compressed_formats_decode_finite_native_stereo_audio() {
-        for (extension, bytes) in [
-            (
-                "mp3",
-                include_bytes!("../../tests/fixtures/capture/stereo.mp3").as_slice(),
-            ),
-            (
-                "ogg",
-                include_bytes!("../../tests/fixtures/capture/stereo.ogg").as_slice(),
-            ),
-            (
-                "m4a",
-                include_bytes!("../../tests/fixtures/capture/stereo.m4a").as_slice(),
-            ),
-        ] {
-            let mut source = source(bytes, extension, false);
+        for (extension, encoder) in [("mp3", "libmp3lame"), ("ogg", "libvorbis"), ("m4a", "aac")] {
+            let bytes = encoded_fixture(extension, &["-c:a", encoder], 5_000, sawtooth_sample);
+            let mut source = source(&bytes, extension, false);
             assert_eq!(source.sample_rate(), 16_000, "{extension}");
             assert_eq!(source.channels(), 2, "{extension}");
             let samples = collect(&mut source);
@@ -395,7 +469,7 @@ mod tests {
     #[test]
     fn open_file_capture_uses_content_and_preserves_the_wav_reader() {
         let flac = tempfile::Builder::new().suffix(".wav").tempfile().unwrap();
-        std::fs::write(flac.path(), FLAC).unwrap();
+        std::fs::write(flac.path(), flac_fixture()).unwrap();
         let mut decoded = open_file_capture(flac.path(), false, Duration::from_millis(11)).unwrap();
         assert_eq!(collect(&mut *decoded).len(), 10_000);
 
@@ -420,7 +494,7 @@ mod tests {
 
     #[test]
     fn unpaced_replay_caps_chunks_and_rejects_incomplete_frame_buffers() {
-        let mut source = source(FLAC, "flac", false);
+        let mut source = source(flac_fixture(), "flac", false);
         assert!(source.read(&mut [0.0], Duration::ZERO).is_err());
         let mut buffer = [f32::NAN; 1025];
         let read = source.read(&mut buffer, Duration::ZERO).unwrap();
@@ -431,7 +505,7 @@ mod tests {
 
     #[test]
     fn paced_zero_wait_returns_control_and_stop_is_idempotent() {
-        let mut source = source(FLAC, "flac", true);
+        let mut source = source(flac_fixture(), "flac", true);
         source.pace_start = Some(Instant::now());
         source.delivered_frames = 16_000 * 100;
         let read = source.read(&mut [0.0; 16], Duration::ZERO).unwrap();
@@ -470,23 +544,13 @@ mod tests {
 
     #[test]
     fn vbr_without_xing_replays_complete_audio_despite_estimated_duration() {
-        // Five-second stereo PCM at 16 kHz, encoded by libmp3lame -q:a 2
-        // -write_xing 0 -id3v2_version 0. Noise followed by a 440 Hz tone
+        // The generated no-Xing streams contain five seconds of 16 kHz
+        // stereo plus MP3 encoder padding. Noise followed by a 440 Hz tone
         // makes the initial-frame duration estimate too short. Silence
-        // followed by noise makes it too long. Independently decoded by
-        // ffmpeg, both contain 81,216 frames including encoder padding.
-        for (bytes, overestimated) in [
-            (
-                include_bytes!("../../tests/fixtures/capture/vbr-no-xing.mp3").as_slice(),
-                false,
-            ),
-            (
-                include_bytes!("../../tests/fixtures/capture/vbr-no-xing-overestimated.mp3")
-                    .as_slice(),
-                true,
-            ),
-        ] {
-            let mut source = source(bytes, "mp3", false);
+        // followed by noise makes it too long.
+        for overestimated in [false, true] {
+            let bytes = vbr_fixture(overestimated);
+            let mut source = source(&bytes, "mp3", false);
             let estimated = source
                 .format
                 .as_ref()
@@ -506,7 +570,8 @@ mod tests {
 
     #[test]
     fn truncated_flac_does_not_report_a_complete_recording() {
-        let mut source = source(&FLAC[..FLAC.len() - 41], "flac", false);
+        let flac = flac_fixture();
+        let mut source = source(&flac[..flac.len() - 41], "flac", false);
         for _ in 0..1000 {
             match source.read(&mut [0.0; 256], Duration::ZERO) {
                 Err(_) => return,
