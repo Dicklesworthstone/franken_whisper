@@ -82,7 +82,7 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
         snapshot.text += " again"
         XCTAssertNil(reopened.reserve(snapshot, document: document, explicit: false))
         reopened.confirm(firstID)
-        XCTAssertEqual(reopened.reserve(snapshot, document: document, explicit: false), " again")
+        XCTAssertEqual(reopened.reserve(snapshot, document: document, explicit: false, before: "Say 👩🏽‍🚀"), " again")
         reopened.confirm(firstID)
         XCTAssertNotNil(reopened.attempt)
     }
@@ -103,7 +103,7 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
             receipt.confirm(firstID)
             XCTAssertTrue(receipt.hasUndeliveredText(in: snapshot))
             XCTAssertFalse(receipt.hasDelivered(snapshot))
-            let suffix = try XCTUnwrap(receipt.reserve(snapshot, document: document, explicit: false))
+            let suffix = try XCTUnwrap(receipt.reserve(snapshot, document: document, explicit: false, before: base))
             XCTAssertTrue(suffix.utf8.elementsEqual(continuation.utf8))
             XCTAssertTrue(DictationDelivery.insertionIsVisible(
                 before: base, after: snapshot.text, inserted: suffix))
@@ -125,7 +125,7 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
             "confirmedCharacters": 2,
         ])
         var receipt = try JSONDecoder().decode(DictationDelivery.self, from: legacy)
-        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false), " 世界")
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false, before: "你好"), " 世界")
         receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
         XCTAssertTrue(receipt.hasDelivered(snapshot))
     }
@@ -148,6 +148,42 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
         XCTAssertNil(receipt.reserve(snapshot, document: destination, explicit: true))
     }
 
+    func testMovingCaretWithinFieldRequiresRecoveryBeforeFurtherInsertion() throws {
+        let document = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "dictation"
+        snapshot.text = "first phrase"
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false), "first phrase")
+        receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
+
+        snapshot.text += " second"
+        XCTAssertNil(receipt.reserve(snapshot, document: document, explicit: false, before: "another phrase"))
+        XCTAssertNil(receipt.reserve(snapshot, document: document, explicit: false, before: nil))
+        XCTAssertNil(receipt.reserve(snapshot, document: document, explicit: false, before: ""))
+        XCTAssertNil(receipt.attempt)
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: true, before: "new caret"), " second")
+        receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
+
+        // Reopening the keyboard must remember which part was inserted here.
+        receipt = try JSONDecoder().decode(DictationDelivery.self, from: JSONEncoder().encode(receipt))
+        snapshot.text += " third"
+        XCTAssertNil(receipt.reserve(snapshot, document: document, explicit: false, before: "first phrase"))
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false, before: "new caret second"), " third")
+    }
+
+    func testContinuationAcceptsAHostTruncatedDictationPrefix() throws {
+        let document = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "dictation"
+        snapshot.text = "spoken words 👩🏽‍🚀"
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+        _ = receipt.reserve(snapshot, document: document, explicit: false)
+        receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
+        snapshot.text += " next"
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false, before: "words 👩🏽‍🚀"), " next")
+    }
+
     func testRetryIncludesUnconfirmedSuffixAndIgnoresLateAcknowledgment() throws {
         let document = UUID()
         var snapshot = DictationSnapshot.empty
@@ -165,6 +201,26 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
         receipt.confirm(newID)
         XCTAssertEqual(receipt.confirmedCharacters, snapshot.text.count)
         XCTAssertNil(receipt.attempt)
+    }
+
+    func testUnsentRetryRestoresTheOriginalAmbiguousAttempt() throws {
+        let first = UUID()
+        let second = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "dictation"
+        snapshot.text = "phrase"
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: first)
+        _ = receipt.reserve(snapshot, document: first, explicit: false)
+        let original = receipt
+        _ = receipt.reserve(snapshot, document: second, explicit: true)
+        let retry = try XCTUnwrap(receipt.attempt?.id)
+        receipt.restoreUnsent(retry, to: original)
+        XCTAssertEqual(receipt, original)
+        XCTAssertNil(receipt.reserve(snapshot, document: first, explicit: false))
+        _ = receipt.reserve(snapshot, document: second, explicit: true)
+        let newer = receipt
+        receipt.restoreUnsent(retry, to: original)
+        XCTAssertEqual(receipt, newer)
     }
 
     func testHostConfirmationRequiresAnObservableChange() {

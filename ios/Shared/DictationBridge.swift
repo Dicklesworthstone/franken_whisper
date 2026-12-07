@@ -77,6 +77,9 @@ struct DictationDelivery: Codable, Equatable {
     /// Append-only delivery uses bytes: a newly committed combining scalar
     /// can extend a grapheme without increasing String.count.
     private(set) var confirmedUTF8Bytes: Int?
+    /// First byte of the contiguous dictation at the last chosen insertion
+    /// point. Earlier bytes may have been delivered to a different caret.
+    private(set) var insertionStartByte: Int?
     private(set) var attempt: Attempt?
     /// Transaction metadata only. The original and candidate text belong
     /// to the containing app's immutable, bounded quality history.
@@ -133,16 +136,35 @@ struct DictationDelivery: Codable, Equatable {
     /// Reserve before calling insertText. A terminated extension can then
     /// offer recovery even if the host accepted the text just before exit.
     mutating func reserve(
-        _ snapshot: DictationSnapshot, document: UUID, explicit: Bool
+        _ snapshot: DictationSnapshot, document: UUID, explicit: Bool, before: String? = nil
     ) -> String? {
         guard let offset = confirmedByteCount(in: snapshot), offset < snapshot.text.utf8.count,
               explicit || (document == documentID && attempt == nil),
               let suffix = String(bytes: snapshot.text.utf8.dropFirst(offset), encoding: .utf8)
         else { return nil }
+        if explicit {
+            insertionStartByte = offset
+        } else if offset > 0 {
+            // Moving the caret within a field preserves its document ID.
+            // Compare all visible bytes shared with the text delivered here.
+            // The receipt contains only offsets, never host document text.
+            let start = insertionStartByte ?? 0
+            guard start >= 0, start < offset, let before, !before.isEmpty else { return nil }
+            let expected = snapshot.text.utf8.prefix(offset).dropFirst(start)
+            let overlap = min(expected.count, before.utf8.count)
+            guard before.utf8.suffix(overlap).elementsEqual(expected.suffix(overlap)) else { return nil }
+        }
         documentID = document
         attempt = Attempt(id: UUID(), throughCharacters: snapshot.text.count,
                           throughUTF8Bytes: snapshot.text.utf8.count)
         return suffix
+    }
+
+    /// Only before insertText is invoked. An explicit retry may have superseded
+    /// an ambiguous delivery, so put back its exact reservation.
+    mutating func restoreUnsent(_ id: UUID, to prior: Self) {
+        guard attempt?.id == id, prior.sessionID == sessionID else { return }
+        self = prior
     }
 
     mutating func confirm(_ id: UUID) {

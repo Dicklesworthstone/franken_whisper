@@ -448,10 +448,13 @@ final class KeyboardViewController: UIInputViewController {
         retryDelivery = false
         // New automatic text must never overwrite a host selection. The user
         // may be selecting an earlier phrase to review.
-        if mayInsert, !explicit, textDocumentProxy.selectedText?.isEmpty == false {
+        let selection = textDocumentProxy.selectedText
+        if mayInsert, !explicit, selection?.isEmpty == false {
             retryDelivery = true
             return
         }
+        let before = textDocumentProxy.documentContextBeforeInput
+        var prior: DictationDelivery?
         var suffix: String?
         let saved = changeDelivery { receipt in
             if receipt?.sessionID != snapshot.sessionID {
@@ -459,13 +462,23 @@ final class KeyboardViewController: UIInputViewController {
                 receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
             }
             if mayInsert {
-                suffix = receipt?.reserve(snapshot, document: document, explicit: explicit)
+                prior = receipt
+                suffix = receipt?.reserve(snapshot, document: document, explicit: explicit, before: before)
             }
         }
         deliveryStorageAvailable = saved
-        guard saved, let suffix, let attempt = delivery?.attempt,
-              document == textDocumentProxy.documentIdentifier else { return }
-        let before = textDocumentProxy.documentContextBeforeInput
+        guard saved, let suffix, let attempt = delivery?.attempt, let prior else { return }
+        guard document == textDocumentProxy.documentIdentifier,
+              before == textDocumentProxy.documentContextBeforeInput,
+              selection == textDocumentProxy.selectedText else {
+            // No proxy write occurred. Restore the preceding receipt, including
+            // any unresolved attempt that this explicit retry superseded.
+            deliveryStorageAvailable = changeDelivery { receipt in
+                receipt?.restoreUnsent(attempt.id, to: prior)
+            }
+            retryDelivery = deliveryStorageAvailable
+            return
+        }
         observation = (attempt.id, document, before, suffix)
         textDocumentProxy.insertText(suffix)
         reconcileInsertion()
