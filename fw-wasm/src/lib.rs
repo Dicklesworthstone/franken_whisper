@@ -472,7 +472,7 @@ mod wasm_api {
         } else {
             SpeakerMode::Required
         };
-        transcribe_staged(initial_prompt, language, speakers, vocabulary)
+        transcribe_staged(initial_prompt, language, speakers, vocabulary, false)
     }
 
     /// Transcribe the staged PCM with Whisper alone, retaining the original
@@ -488,7 +488,21 @@ mod wasm_api {
         language: Option<String>,
         vocabulary: Option<String>,
     ) -> Result<String, JsValue> {
-        transcribe_staged(initial_prompt, language, SpeakerMode::Off, vocabulary)
+        transcribe_staged(initial_prompt, language, SpeakerMode::Off, vocabulary, false)
+    }
+
+    /// Translate staged speech into timestamped English with multilingual Whisper.
+    /// `language` identifies the spoken language. Omit it for automatic detection.
+    ///
+    /// # Errors
+    ///
+    /// Missing staged audio, an English-only model, or a decoder failure.
+    #[wasm_bindgen]
+    pub fn translate_prepared_to_english(
+        language: Option<String>,
+        vocabulary: Option<String>,
+    ) -> Result<String, JsValue> {
+        transcribe_staged(None, language, SpeakerMode::Off, vocabulary, true)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -503,12 +517,14 @@ mod wasm_api {
         language: Option<String>,
         speakers: SpeakerMode,
         vocabulary: Option<String>,
+        translate: bool,
     ) -> Result<String, JsValue> {
         let (samples, offset_sec) = PCM
             .with(|slot| slot.borrow_mut().take())
             .ok_or_else(|| js_err("no audio prepared: call decode_audio first"))?;
         let params = DecodeParams {
             timestamps: true,
+            translate,
             n_threads: 1,
             initial_prompt: initial_prompt.filter(|p| !p.trim().is_empty()),
             language: language.filter(|l| !l.trim().is_empty() && l != "auto"),
@@ -551,6 +567,9 @@ mod wasm_api {
             let model = slot
                 .as_ref()
                 .ok_or_else(|| js_err("no model loaded: call load_whisper_streamed first"))?;
+            if params.translate && !model.tokenizer.is_multilingual() {
+                return Err(js_err("English translation requires a multilingual Whisper model"));
+            }
             // `language`: the CLI's --language. None = auto-detect, which can
             // misfire when the first window is music/noise (a real user got a
             // Japanese guess on an English recording); the page exposes a
@@ -586,6 +605,8 @@ mod wasm_api {
         fw_stage("done");
         Ok(serde_json::json!({
             "language": out.language,
+            "task": if params.translate { "translate" } else { "transcribe" },
+            "output_language": if params.translate { Some("en") } else { out.language.as_deref() },
             "segments": segments,
             "turns": [],
             "speaker_segments": [],

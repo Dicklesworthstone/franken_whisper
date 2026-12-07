@@ -567,6 +567,39 @@ test("pinned windows use source time exactly once and never leak offsets into an
   assert.equal(stagedCalls, 2);
 });
 
+test("English translation uses its own decoder task with pinned or detected source language", async () => {
+  let context, emitted;
+  const calls = [];
+  ({ context, emitted } = await serialWorker({
+    decode_audio() { return JSON.stringify({ skipped_leading_sec: 2 }); },
+    translate_prepared_to_english(language, vocabulary) {
+      calls.push([language, vocabulary]);
+      context.__fwSegments(JSON.stringify([{ start_sec: 0, end_sec: 1, text: "Hello." }]));
+      return JSON.stringify({ task: "translate", output_language: "en", language: "es",
+        segments: [{ start_sec: 2, end_sec: 3, text: "Hello." }] });
+    },
+  }));
+  for (const modelId of ["tiny-en", "tiny"]) {
+    const bytes = modelId === "tiny" ? Buffer.from(pinnedModel).reverse() : pinnedModel;
+    context.onmessage({ data: { type: "init-local", id: 0, modelId, file: new File([bytes], "model.bin") } });
+    await nextTurn();
+    assert.equal(emitted.at(-1).canTranslate, modelId === "tiny");
+    for (const language of [undefined, "es"]) {
+      context.onmessage({ data: { type: "transcribe", id: 17, audio: new ArrayBuffer(1),
+        ext: "wav", task: "translate", reportWindows: true, language, vocabulary: "Hello" } });
+      await nextTurn();
+      if (modelId === "tiny-en") assert.match(emitted.at(-1).message, /requires the multilingual model/);
+      else {
+        const { result } = emitted.at(-1);
+        assert.equal(result.output_language, "en");
+        assert.equal(result.language, "es");
+        assert.deepEqual(emitted.at(-2).segments, result.segments);
+      }
+    }
+  }
+  assert.deepEqual(calls, [[undefined, "Hello"], ["es", "Hello"]]);
+});
+
 test("the English worker forwards native window callbacks only for the requesting file decode", async () => {
   const { context, emitted } = await serialWorker();
   context.onmessage({ data: { type: "init-local", id: 0, file: new File([pinnedModel], "renamed.bin") } });

@@ -15,6 +15,7 @@ let readLocalTinyModel;
 let models;
 let wasm = null;
 let canPinLanguage = false;
+let canTranslate = false;
 
 // Feed the engine's host-fed clock before every re-entry so perf spans read
 // real durations (std::time::Instant is a trap on wasm32).
@@ -64,8 +65,11 @@ async function route(e) {
       const info = JSON.parse(wasm.load_model(bytes));
       canPinLanguage = modelId === "tiny" && typeof wasm.decode_audio === "function" &&
         typeof wasm.run_prepared_transcript === "function";
+      canTranslate = modelId === "tiny" && typeof wasm.decode_audio === "function" &&
+        typeof wasm.translate_prepared_to_english === "function";
       post("ready", {
         canPinLanguage,
+        canTranslate,
         id,
         info,
         load_ms: Math.round(performance.now() - t0),
@@ -77,13 +81,20 @@ async function route(e) {
       let result;
       const audio = new Uint8Array(e.data.audio);
       const language = e.data.language;
+      const task = e.data.task ?? "transcribe";
+      if (task !== "transcribe" && task !== "translate") throw new Error("Unknown speech task.");
+      if (task === "translate" && !canTranslate) {
+        throw new Error("English translation requires the multilingual model and a translation-capable engine.");
+      }
       try {
-        if (language && language !== "auto") {
-          if (!canPinLanguage) throw new Error("This model and engine support automatic language detection only.");
+        if (task === "translate" || (language && language !== "auto")) {
+          if (task === "transcribe" && !canPinLanguage) throw new Error("This model and engine support automatic language detection only.");
           const meta = JSON.parse(wasm.decode_audio(audio, e.data.ext, false));
           windowRequest = e.data.reportWindows ? { id, offsetSec: meta.skipped_leading_sec ?? 0 } : null;
           feedClock();
-          result = JSON.parse(wasm.run_prepared_transcript(undefined, language, e.data.vocabulary));
+          result = JSON.parse(task === "translate"
+            ? wasm.translate_prepared_to_english(language, e.data.vocabulary)
+            : wasm.run_prepared_transcript(undefined, language, e.data.vocabulary));
         } else {
           windowRequest = e.data.reportWindows ? { id, offsetSec: 0 } : null;
           result = JSON.parse(wasm.transcribe_audio(audio, e.data.ext, true, e.data.vocabulary));
