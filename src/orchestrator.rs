@@ -3802,9 +3802,9 @@ async fn execute_backend_speculative(
     }
 }
 
-/// Publish only resolved windows. A fast preview for the failing window stays
-/// provisional. If a later lane panics, the supervisor receives the previously
-/// reviewed prefix before its usual worker-panic handling runs.
+/// Publish only resolved windows. The pipeline withdraws an unreviewed preview
+/// when its quality lane fails. If a later lane panics, the supervisor receives
+/// the previously reviewed prefix before its usual worker-panic handling runs.
 fn process_reviewed_speculative_windows(
     pipeline: &mut crate::streaming::SpeculativeStreamingPipeline,
     run: impl FnOnce(

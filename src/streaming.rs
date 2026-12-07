@@ -7,6 +7,8 @@
 //! runs on the caller, and the fast lane's `transcript.partial` events are
 //! emitted (through an optional [`SpeculationEventSink`]) the moment it
 //! returns, before the quality lane resolves the window.
+//! A failed quality lane withdraws its unreviewed partials without replacing
+//! them; already reviewed windows remain available for recovery.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -395,7 +397,8 @@ impl SpeculativeStreamingPipeline {
     ///
     /// Returns the fast lane's error (only after the quality lane has been
     /// joined, so no lane outlives the call), else the quality lane's error,
-    /// else any correction-tracker failure.
+    /// else any correction-tracker failure. Quality failures withdraw any
+    /// partial already emitted for that window before the failure propagates.
     fn process_window_lanes<W, F, Q>(
         &mut self,
         window_id: u64,
@@ -426,12 +429,70 @@ impl SpeculativeStreamingPipeline {
             let fast_recorded = fast_result
                 .map(|segments| self.record_fast_lane(seq, window_id, segments, fast_latency_ms));
 
-            let (quality_result, quality_latency_ms) = quality_handle
-                .join()
-                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            let (quality_result, quality_latency_ms) = match quality_handle.join() {
+                Ok(completed) => completed,
+                Err(payload) => {
+                    self.retract_failed_window(window_id, "quality_panicked");
+                    std::panic::resume_unwind(payload);
+                }
+            };
             fast_recorded?;
-            self.resolve_quality_lane(window_id, quality_result?, quality_latency_ms)
+            let outcome = quality_result.and_then(|segments| {
+                self.resolve_quality_lane(window_id, segments, quality_latency_ms)
+            });
+            if let Err(error) = &outcome {
+                let reason = match error.root_cause() {
+                    FwError::Cancelled(_) => "quality_cancelled",
+                    FwError::CommandTimedOut { .. } | FwError::StageTimeout { .. } => {
+                        "quality_timeout"
+                    }
+                    _ => "quality_error",
+                };
+                self.retract_failed_window(window_id, reason);
+            }
+            outcome
         })
+    }
+
+    /// Withdraw a fast preview whose quality lane cannot review it. Retire
+    /// ownership before delivery so repeated cleanup cannot retract it twice.
+    fn retract_failed_window(&mut self, window_id: u64, reason: &str) {
+        let Some(seq) = self.correction_tracker.retract_pending_window(window_id) else {
+            return;
+        };
+        let had_preview = self
+            .window_manager
+            .get_window_mut(window_id)
+            .and_then(|window| window.fast_result.as_mut())
+            .is_some_and(|partial| {
+                partial.retract();
+                !partial.segments.is_empty()
+            });
+        if !self.config.emit_events || !had_preview {
+            return;
+        }
+
+        let event = RunEvent {
+            seq: self.events.len() as u64,
+            ts_rfc3339: chrono::Utc::now().to_rfc3339(),
+            stage: "speculation".to_owned(),
+            code: "transcript.retract".to_owned(),
+            message: "unreviewed speculative transcript withdrawn after quality lane failure"
+                .to_owned(),
+            payload: crate::robot::transcript_retract_value(
+                &self.run_id,
+                seq,
+                window_id,
+                reason,
+                &self.config.quality_model_name,
+            ),
+        };
+        // Keep the withdrawal available to callers even if their live sink
+        // panics. Cleanup must preserve the initiating lane error or panic.
+        self.events.push(event.clone());
+        if let Some(sink) = self.event_sink.as_mut() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(&event)));
+        }
     }
 
     /// Register the fast lane's segments and emit them as speculative partials.
@@ -3336,38 +3397,230 @@ mod tests {
     }
 
     #[test]
-    fn quality_lane_error_surfaces_after_fast_partials_were_emitted() {
-        let mut pipeline = SpeculativeStreamingPipeline::new(
-            SpeculativeConfig {
-                window_size_ms: 1000,
-                overlap_ms: 0,
-                adaptive: false,
-                ..SpeculativeConfig::default()
-            },
-            "quality-error".to_owned(),
-        );
-        let error = pipeline
-            .process_duration_with_lanes(
-                1000,
-                "seed",
-                || Ok(()),
-                Ok,
-                |_window: &LaneWindow| Ok(vec![seg("early", Some(0.0), Some(0.5), Some(0.5))]),
-                |_window: &LaneWindow| {
-                    Err(FwError::BackendUnavailable("quality lane down".to_owned()))
+    fn failed_quality_lanes_retract_only_the_unreviewed_window() {
+        for (failure, reason) in [
+            (
+                FwError::BackendUnavailable("quality lane down".to_owned()),
+                "quality_error",
+            ),
+            (FwError::Cancelled("stop".to_owned()), "quality_cancelled"),
+            (
+                FwError::StageTimeout {
+                    stage: "backend".to_owned(),
+                    budget_ms: 1,
                 },
+                "quality_timeout",
+            ),
+            (
+                FwError::from_command_timeout("quality".to_owned(), 1, String::new()),
+                "quality_timeout",
+            ),
+        ] {
+            let expected_error = failure.to_string();
+            let failure = Mutex::new(Some(failure));
+            let delivered = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let sink_events = std::sync::Arc::clone(&delivered);
+            let mut pipeline = SpeculativeStreamingPipeline::new(
+                SpeculativeConfig {
+                    window_size_ms: 1000,
+                    overlap_ms: 0,
+                    adaptive: false,
+                    ..SpeculativeConfig::default()
+                },
+                "quality-error".to_owned(),
             )
-            .expect_err("quality lane failure must fail the run");
-        assert!(error.to_string().contains("quality lane down"), "{error}");
-        assert_eq!(
-            pipeline
+            .with_event_sink(Box::new(move |event| {
+                sink_events.lock().unwrap().push(event.code.clone());
+            }));
+            let error = pipeline
+                .process_duration_with_lanes(
+                    3000,
+                    "seed",
+                    || Ok(()),
+                    Ok,
+                    |window: &LaneWindow| {
+                        Ok(vec![seg(
+                            if window.window_id == 0 {
+                                "reviewed"
+                            } else {
+                                "unreviewed"
+                            },
+                            Some(window.start_ms as f64 / 1000.0),
+                            Some(window.end_ms as f64 / 1000.0),
+                            Some(0.9),
+                        )])
+                    },
+                    |window: &LaneWindow| {
+                        if window.window_id == 0 {
+                            Ok(vec![seg("reviewed", Some(0.0), Some(1.0), Some(0.9))])
+                        } else {
+                            Err(failure.lock().unwrap().take().unwrap())
+                        }
+                    },
+                )
+                .expect_err("quality failure must remain a failed run");
+            assert_eq!(error.to_string(), expected_error);
+            let codes: Vec<_> = pipeline
                 .events()
                 .iter()
-                .filter(|event| event.code == "transcript.partial")
-                .count(),
-            1,
-            "fast partials emitted before the quality failure are retained"
-        );
+                .map(|event| event.code.as_str())
+                .collect();
+            assert_eq!(
+                codes,
+                [
+                    "transcript.partial",
+                    "transcript.confirm",
+                    "transcript.partial",
+                    "transcript.retract"
+                ]
+            );
+            assert_eq!(*delivered.lock().unwrap(), codes);
+            let withdrawal = &pipeline.events()[3].payload;
+            assert_eq!(withdrawal["retracted_seq"], 1);
+            assert_eq!(withdrawal["window_id"], 1);
+            assert_eq!(withdrawal["reason"], reason);
+            assert_eq!(pipeline.merged_transcript().len(), 1);
+            assert_eq!(pipeline.merged_transcript()[0].text, "reviewed");
+            assert!(pipeline.correction_tracker().all_resolved());
+            assert_eq!(pipeline.stats().windows_processed, 1);
+            assert_eq!(pipeline.stats().confirmations_emitted, 1);
+            assert_eq!(pipeline.stats().corrections_emitted, 0);
+            assert_eq!(
+                pipeline.correction_tracker().get_partial(1).unwrap().status,
+                crate::speculation::PartialStatus::Retracted
+            );
+            assert_eq!(
+                pipeline
+                    .window_manager()
+                    .get_window(1)
+                    .unwrap()
+                    .fast_result
+                    .as_ref()
+                    .unwrap()
+                    .status,
+                crate::speculation::PartialStatus::Retracted
+            );
+            pipeline.retract_failed_window(1, "repeated_cleanup");
+            assert_eq!(pipeline.events().len(), 4, "withdrawal must be idempotent");
+        }
+    }
+
+    #[test]
+    fn quality_failure_without_emitted_partials_only_retires_pending_work() {
+        for emit_events in [false, true] {
+            let mut pipeline = SpeculativeStreamingPipeline::new(
+                SpeculativeConfig {
+                    emit_events,
+                    ..SpeculativeConfig::default()
+                },
+                "empty-fast-preview".to_owned(),
+            );
+            pipeline
+                .process_duration_with_lanes(
+                    1000,
+                    "seed",
+                    || Ok(()),
+                    Ok,
+                    |_window: &LaneWindow| Ok(Vec::new()),
+                    |_window: &LaneWindow| Err(FwError::Cancelled("stop".to_owned())),
+                )
+                .expect_err("quality cancellation remains an error");
+            assert!(
+                pipeline.events().is_empty(),
+                "there was no preview to withdraw"
+            );
+            assert!(pipeline.correction_tracker().all_resolved());
+            assert_eq!(pipeline.stats().windows_processed, 0);
+        }
+    }
+
+    #[test]
+    fn failing_retraction_sink_preserves_quality_error_and_original_panic() {
+        for quality_panics in [false, true] {
+            let mut pipeline = SpeculativeStreamingPipeline::new(
+                SpeculativeConfig {
+                    window_size_ms: 1000,
+                    overlap_ms: 0,
+                    adaptive: false,
+                    ..SpeculativeConfig::default()
+                },
+                "failed-retraction-sink".to_owned(),
+            )
+            .with_event_sink(Box::new(|event| {
+                if event.code == "transcript.retract" {
+                    panic!("broken event sink");
+                }
+            }));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pipeline.process_duration_with_lanes(
+                    3000,
+                    "seed",
+                    || Ok(()),
+                    Ok,
+                    |window: &LaneWindow| {
+                        Ok(vec![seg(
+                            if window.window_id == 0 {
+                                "reviewed"
+                            } else {
+                                "unreviewed"
+                            },
+                            Some(window.start_ms as f64 / 1000.0),
+                            Some(window.end_ms as f64 / 1000.0),
+                            Some(0.9),
+                        )])
+                    },
+                    |window: &LaneWindow| {
+                        if window.window_id == 0 {
+                            Ok(vec![seg("reviewed", Some(0.0), Some(1.0), Some(0.9))])
+                        } else if quality_panics {
+                            panic!("original quality panic");
+                        } else {
+                            Err(FwError::BackendUnavailable(
+                                "original quality failure".to_owned(),
+                            ))
+                        }
+                    },
+                )
+            }));
+            if quality_panics {
+                let panic = outcome.expect_err("quality panic must propagate");
+                assert_eq!(
+                    panic.downcast_ref::<&str>(),
+                    Some(&"original quality panic")
+                );
+            } else {
+                let error = outcome.expect("sink panic must be isolated").unwrap_err();
+                assert!(error.to_string().contains("original quality failure"));
+            }
+            let codes: Vec<_> = pipeline
+                .events()
+                .iter()
+                .map(|event| event.code.as_str())
+                .collect();
+            assert_eq!(
+                codes,
+                [
+                    "transcript.partial",
+                    "transcript.confirm",
+                    "transcript.partial",
+                    "transcript.retract"
+                ]
+            );
+            assert_eq!(
+                pipeline.events()[3].payload["reason"],
+                if quality_panics {
+                    "quality_panicked"
+                } else {
+                    "quality_error"
+                }
+            );
+            assert_eq!(pipeline.build_result().transcript, "reviewed");
+            assert!(pipeline.correction_tracker().all_resolved());
+            assert_eq!(pipeline.stats().windows_processed, 1);
+            assert_eq!(pipeline.stats().corrections_emitted, 0);
+            pipeline.retract_failed_window(1, "retry_cleanup");
+            assert_eq!(pipeline.events().len(), 4);
+        }
     }
 
     #[test]
