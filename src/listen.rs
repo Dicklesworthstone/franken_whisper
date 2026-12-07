@@ -1729,6 +1729,31 @@ impl DecodedListenWindow {
     fn duration_sec(&self) -> f64 {
         self.end_sec - self.start_sec
     }
+
+    /// Native language detection runs before window acceptance. A noise-only
+    /// or dropped first decode may name a language even without any recognized
+    /// speech. Keep auto-detection active until the source audio supports it.
+    fn pin_language_from_speech(&self, pinned: &mut Option<String>) {
+        if pinned.is_some() || !self.output.dropped_windows.is_empty() {
+            return;
+        }
+        // Whisper detects the source language on its first encoder window.
+        // Apply the live speech-confidence gate to that same window.
+        let credible = self.output.windows.first().is_some_and(|window| {
+            (0.0..=0.6).contains(&window.no_speech_prob)
+                && window.avg_logprob.is_finite()
+                && window.avg_logprob >= -1.0
+        });
+        if credible
+            && self
+                .output
+                .segments
+                .iter()
+                .any(|s| !s.text.trim().is_empty())
+        {
+            pinned.clone_from(&self.output.language);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4662,9 +4687,7 @@ fn run_prepared_listen_session(
             match result {
                 Ok(Some(decoded)) => {
                     report_decode_gaps!(&decoded, true);
-                    if pinned_language.is_none() {
-                        pinned_language.clone_from(&decoded.output.language);
-                    }
+                    decoded.pin_language_from_speech(&mut pinned_language);
                     (decoded.start_sec, policy.finalize(&decoded.output, decoded.duration_sec()))
                 }
                 Ok(None) => {
@@ -5204,9 +5227,7 @@ fn run_prepared_listen_session(
                     Ok(decoded) => decoded,
                 };
                 report_decode_gaps!(&decoded, false);
-                if pinned_language.is_none() {
-                    pinned_language.clone_from(&decoded.output.language);
-                }
+                decoded.pin_language_from_speech(&mut pinned_language);
                 let decision = policy.step(&decoded.output, decoded.duration_sec());
                 if decision.holdback {
                     stats.policy_holdbacks += 1;
@@ -6152,17 +6173,54 @@ mod tests {
             prepared,
             &mut |_, params, _| {
                 languages.push(params.language.clone());
+                if languages.len() == 1 {
+                    let mut noise = live_decode_output(&[], &[]);
+                    noise.language = Some("en".to_owned());
+                    noise.dropped_windows.push(dropped_speech(0.0, 0.4));
+                    return Ok(noise);
+                }
                 let mut output = live_decode_output(&[(0.0, 0.4, "hola")], &[]);
                 output.language = Some("es".to_owned());
                 Ok(output)
             },
         )
         .unwrap();
-        assert_eq!(
-            languages,
-            [None, Some("es".to_owned()), Some("es".to_owned())]
-        );
+        assert_eq!(languages, [None, None, Some("es".to_owned())]);
         assert_eq!(observed.try_recv().unwrap().as_deref(), Some("es"));
+    }
+
+    #[test]
+    fn unsupported_language_guesses_do_not_lock_later_speech_to_the_wrong_language() {
+        let window = |text| DecodedListenWindow {
+            start_sec: 0.0,
+            end_sec: 1.0,
+            output: live_decode_output(&[(0.0, 1.0, text)], &[]),
+        };
+        let mut language = None;
+        window("   ").pin_language_from_speech(&mut language);
+        let mut dropped = window("fragment");
+        dropped
+            .output
+            .dropped_windows
+            .push(dropped_speech(0.4, 0.8));
+        dropped.pin_language_from_speech(&mut language);
+        let mut noise = window("noise");
+        noise.output.windows[0].no_speech_prob = 0.9;
+        noise.pin_language_from_speech(&mut language);
+        let mut uncertain = window("uncertain");
+        uncertain.output.windows[0].avg_logprob = -2.0;
+        uncertain.pin_language_from_speech(&mut language);
+        assert!(language.is_none());
+
+        let mut speech = window("bonjour");
+        speech.output.language = Some("fr".to_owned());
+        speech.pin_language_from_speech(&mut language);
+        window("hello").pin_language_from_speech(&mut language);
+        assert_eq!(language.as_deref(), Some("fr"));
+
+        let mut explicit = Some("de".to_owned());
+        speech.pin_language_from_speech(&mut explicit);
+        assert_eq!(explicit.as_deref(), Some("de"));
     }
 
     #[test]
