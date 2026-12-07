@@ -1,6 +1,7 @@
 // franken_whisper playground driver: consent → verified downloads → fused
 // transcribe+diarize → speaker-attributed transcript + exports.
 import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
+import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
 
@@ -993,10 +994,11 @@ async function startRun() {
   setStatus(`Reading ${active.fileName}…`);
   maybeEnableRun();
   try {
-    const buf = await file.arrayBuffer();
-    if (state.activeRun !== active || state.worker !== worker ||
-        state.workerGeneration !== active.workerGeneration) return;
-    const ext = (active.fileName.split(".").pop() || "").toLowerCase();
+    const isCurrent = () => state.activeRun === active && state.worker === worker &&
+      state.workerGeneration === active.workerGeneration;
+    const input = await readAudioInput(file, isCurrent);
+    if (!input || !isCurrent()) return;
+    const { buf, ext } = input;
     active.submitted = true;
     state.activeStage = "audio:decode";
     setStatus(`Processing ${active.fileName}…`);

@@ -271,10 +271,13 @@ async function application(audioOptions = {}) {
     context,
     identifier: APP_URL.href,
   });
+  const audioInputURL = new URL("../audio-input.js", import.meta.url);
+  const audioInput = new vm.SourceTextModule(readFileSync(audioInputURL, "utf8"), { context });
   const captionsURL = new URL("../captions.js", import.meta.url);
   const captions = new vm.SourceTextModule(readFileSync(captionsURL, "utf8"), { context });
   await app.link((specifier) => {
     const resolved = new URL(specifier, APP_URL);
+    if (fileURLToPath(resolved) === fileURLToPath(audioInputURL)) return audioInput;
     if (fileURLToPath(resolved) === fileURLToPath(captionsURL)) return captions;
     if (fileURLToPath(resolved) === fileURLToPath(MICROPHONE_URL)) return microphone;
     assert.equal(fileURLToPath(resolved), fileURLToPath(MANIFEST_URL));

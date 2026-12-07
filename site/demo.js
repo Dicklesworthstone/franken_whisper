@@ -1,5 +1,6 @@
 // franken_whisper in-browser demo: pick an mp3/m4a/wav, transcribe with the
 // wasm engine (tiny.en, serial build), export .md or styled .html.
+import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
 
@@ -241,9 +242,9 @@ async function transcribeFile(file) {
   $("demo-stop").hidden = false;
   setStatus(`Transcribing ${file.name}…`);
   try {
-    const ext = (file.name.split(".").pop() || "").toLowerCase();
-    const buf = await file.arrayBuffer();
-    if (state.worker !== worker) return;
+    const input = await readAudioInput(file, () => state.worker === worker);
+    if (!input || state.worker !== worker) return;
+    const { buf, ext } = input;
     worker.postMessage({ type: "transcribe", id: 1, audio: buf, ext }, [buf]);
   } catch (error) {
     if (state.worker !== worker) return;

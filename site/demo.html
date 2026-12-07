@@ -20,9 +20,10 @@
           <button id="demo-stop" class="btn" hidden>Stop</button>
         </div>
         <div class="pg-step">
-          <label for="demo-file">Transcribe an MP3, M4A, or WAV recording</label>
-          <input id="demo-file" type="file" accept=".m4a,.mp3,.wav,audio/mpeg,audio/mp4,audio/wav,audio/x-wav" disabled>
+          <label for="demo-file">Transcribe an audio file</label>
+          <input id="demo-file" type="file" accept=".m4a,.mp3,.wav,.webm,.weba,.ogg,.oga,.opus,.flac,audio/*" disabled>
         </div>
+        <p class="micro">MP3, M4A, and WAV are supported. WebM, Ogg, Opus, and FLAC use this browser’s audio decoder.</p>
         <div class="row">
           <button id="record-audio" class="btn" disabled>Record audio</button>
           <span id="record-duration" class="kv" aria-label="Recording duration"></span>
