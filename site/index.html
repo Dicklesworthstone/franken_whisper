@@ -260,6 +260,16 @@
               <div id="result-meta" class="kv"></div>
             </div>
             <div id="output" class="output transcript" aria-live="polite"></div>
+            <details id="speaker-review" hidden>
+              <summary>Review speaker names</summary>
+              <p class="micro">Listen to a sample and edit a name to update every line and export for that speaker.</p>
+              <label id="review-attach" hidden>Choose the original recording to hear samples
+                <input id="review-file" type="file" accept="audio/*,video/*,.ogg,.opus,.flac,.weba,.webm,.m4a">
+              </label>
+              <div id="review-speakers"></div>
+              <audio id="review-player" controls hidden></audio>
+              <p class="micro" id="review-status" role="status"></p>
+            </details>
             <div class="row">
               <button id="download-md" class="btn" hidden>Download .md</button>
               <button id="download-html" class="btn" hidden>Styled HTML (.html)</button>

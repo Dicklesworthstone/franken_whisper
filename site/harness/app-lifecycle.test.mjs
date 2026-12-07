@@ -370,6 +370,30 @@ test("storage is opt-in and unavailable storage does not interrupt a run or its 
   }
 });
 
+test("reviewing a speaker name updates every export without another decode", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  const transcript = result("First voice.");
+  transcript.speaker_segments.push({ start_sec: 3, end_sec: 5, text: "Second line.", speaker: "SPEAKER_00" });
+  ui.reply(worker, request, { type: "result", result: transcript, wall_ms: 100 });
+  assert.equal(ui.element("speaker-review").hidden, false);
+  const [editor] = ui.element("review-speakers").children;
+  const input = editor.children[0].children[0];
+  input.value = "  Alicia & Sam  ";
+  await input.emit("change");
+  assert.match(ui.element("output").textContent, /Alicia & SamFirst voice/);
+  assert.match(ui.element("output").textContent, /Alicia & SamSecond line/);
+  for (const format of ["md", "html", "srt", "vtt"]) {
+    const { text } = await ui.exported(format);
+    assert.match(text, /Alicia &(?:amp;)? Sam/);
+    assert.match(text, /Second line/);
+  }
+  assert.equal(worker.messages.filter(m => m.type === "transcribe").length, 1);
+  input.value = "";
+  await input.emit("change");
+  assert.match((await ui.exported("vtt")).text, /SPEAKER_00/);
+});
+
 test("the full playground passes local model files only after explicit selection", async () => {
   const ui = await application();
   const worker = ui.workers[0];

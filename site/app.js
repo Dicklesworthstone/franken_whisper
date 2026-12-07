@@ -4,7 +4,7 @@ import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
 import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
-import { savedTranscriptControls } from "./saved-transcripts.js?v=@SITEV@";
+import { savedTranscriptControls, renameSavedSpeaker } from "./saved-transcripts.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
 let saved;
@@ -37,6 +37,10 @@ const state = {
   resultContext: null,
   wallMs: 0,
   nameMap: new Map(),
+  reviewFile: null,
+  reviewUrl: null,
+  reviewEnd: null,
+  persistName: null,
   lane: "serial",
   activeStage: "idle",
   lastWorkerMessageAt: 0,
@@ -146,6 +150,103 @@ function buildSpeakerNameMap(result, names) {
 function displaySpeaker(label, nameMap) {
   if (label == null) return "UNKNOWN";
   return nameMap.get(label) ?? label;
+}
+
+function releaseReviewAudio() {
+  state.reviewEnd = null;
+  if (!state.reviewUrl) return;
+  const audio = $("review-player");
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  audio.hidden = true;
+  URL.revokeObjectURL(state.reviewUrl);
+  state.reviewUrl = null;
+}
+
+function setReviewSource(file, persistName) {
+  releaseReviewAudio();
+  state.reviewFile = file;
+  state.persistName = persistName;
+  $("review-status").textContent = "";
+}
+
+async function playSpeakerSample(segment) {
+  if (!state.reviewFile) return;
+  const audio = $("review-player");
+  if (!state.reviewUrl) {
+    state.reviewUrl = URL.createObjectURL(state.reviewFile);
+    audio.src = state.reviewUrl;
+  }
+  const url = state.reviewUrl;
+  state.reviewEnd = Math.min(segment.end_sec, segment.start_sec + 8);
+  audio.hidden = false;
+  try {
+    audio.currentTime = segment.start_sec;
+    await audio.play();
+  } catch {
+    if (state.reviewUrl === url) $("review-status").textContent = "The browser could not play this recording.";
+  }
+}
+
+function editSpeaker(label, input) {
+  const name = input.value.trim();
+  input.value = name;
+  if ((state.nameMap.get(label) ?? "") === name) return;
+  const context = state.resultContext;
+  const edits = new Map(context.speakerEdits);
+  edits.set(label, name);
+  context.speakerEdits = [...edits];
+  if (name) state.nameMap.set(label, name);
+  else state.nameMap.delete(label);
+  renderResult(false);
+  const notice = $("review-status");
+  notice.textContent = "Updated speaker names in the transcript and exports.";
+  if (state.persistName) {
+    state.persistName(label, name).then(updated => {
+      if (!updated && state.resultContext === context) notice.textContent = "Name updated in this tab. The saved copy is unavailable.";
+    }).catch(() => {
+      if (state.resultContext === context) notice.textContent = "Name updated in this tab. Could not update the saved transcript.";
+    });
+  }
+}
+
+function renderSpeakerReview(rows, attributed) {
+  const box = $("review-speakers");
+  box.textContent = "";
+  const samples = new Map();
+  if (attributed) for (const row of rows) {
+    if (!row.speaker) continue;
+    if (!samples.has(row.speaker)) samples.set(row.speaker, null);
+    if (!samples.get(row.speaker) && Number.isFinite(row.start_sec) && row.start_sec >= 0 &&
+        Number.isFinite(row.end_sec) && row.end_sec > row.start_sec) samples.set(row.speaker, row);
+  }
+  $("speaker-review").hidden = !samples.size;
+  $("review-attach").hidden = !!state.reviewFile || !samples.size;
+  for (const [speaker, sample] of samples) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const label = document.createElement("label");
+    label.textContent = speaker + " ";
+    const input = document.createElement("input");
+    input.className = "text-input";
+    input.maxLength = 120;
+    input.placeholder = "Speaker name";
+    input.value = state.nameMap.get(speaker) ?? "";
+    input.addEventListener("change", () => editSpeaker(speaker, input));
+    label.appendChild(input);
+    row.appendChild(label);
+    if (sample && state.reviewFile) {
+      const listen = document.createElement("button");
+      listen.type = "button";
+      listen.className = "btn";
+      listen.textContent = "Listen at " + fmtTime(sample.start_sec);
+      listen.setAttribute("aria-label", "Listen to " + speaker + " at " + fmtTime(sample.start_sec));
+      listen.addEventListener("click", () => playSpeakerSample(sample));
+      row.appendChild(listen);
+    }
+    box.appendChild(row);
+  }
 }
 
 // ---- run progress ----------------------------------------------------------
@@ -409,6 +510,7 @@ function resetWorker(notice, kind, restart = true) {
 function resultContext(active, complete, reason = "") {
   return {
     fileName: active.fileName,
+    sourceBytes: active.file.size,
     names: [...active.names],
     language: active.language ?? "auto",
     denoise: active.denoise,
@@ -429,6 +531,11 @@ function restoreSaved(row) {
   state.result = row.result ?? { audio_sec: row.audioSec, skipped_leading_sec: row.offsetSec,
     speaker_segments: row.segments, turns: [] };
   state.nameMap = row.context.complete ? buildSpeakerNameMap(state.result, row.context.names) : new Map();
+  for (const [label, name] of row.context.speakerEdits ?? []) {
+    if (name) state.nameMap.set(label, name);
+    else state.nameMap.delete(label);
+  }
+  setReviewSource(null, (label, name) => renameSavedSpeaker(row.id, label, name));
   renderResult();
 }
 
@@ -442,6 +549,7 @@ function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
   hideRunProgress();
 
   if (active.segments.length > 0) {
+    setReviewSource(null, null);
     state.result = {
       audio_sec: active.audioSec == null ? null : active.audioSec + active.offsetSec,
       skipped_leading_sec: active.offsetSec,
@@ -672,6 +780,7 @@ function handle(m) {
       state.resultContext = resultContext(active, true);
       state.wallMs = Number.isFinite(m.wall_ms) ? Math.max(0, m.wall_ms) : performance.now() - active.startedAt;
       state.nameMap = buildSpeakerNameMap(m.result, active.names);
+      setReviewSource(active.file, active.writer ? (label, name) => active.writer.rename(label, name) : null);
       active.writer?.finish({ context: state.resultContext, wallMs: state.wallMs }, state.result);
       finishRunCalibration();
       state.activeRun = null;
@@ -730,7 +839,7 @@ function transcriptRows(result) {
   return result.diarized === false ? result.segments : result.speaker_segments;
 }
 
-function renderResult() {
+function renderResult(refreshReview = true) {
   const r = state.result;
   const context = state.resultContext;
   if (!r || !context) return;
@@ -740,6 +849,7 @@ function renderResult() {
   $("result-wrap").hidden = false;
   const named = state.nameMap.size > 0;
   const attributed = context.complete && r.diarized !== false;
+  if (refreshReview) renderSpeakerReview(r.speaker_segments, attributed);
   const notice = $("result-notice");
   const speakerWarning = r.diarization_error ? `Speaker identification failed: ${r.diarization_error}` : "";
   notice.hidden = context.complete && !speakerWarning;
@@ -750,7 +860,7 @@ function renderResult() {
     ? `${context.fileName} · ${fmtTime(r.audio_sec)} of audio · ${(state.wallMs / 1000).toFixed(1)} s wall ` +
       `(${rt}× realtime on this machine) · ` +
       (attributed ? `${speakers.size} speaker(s) · ${r.turns.length} turns` : (speakerWarning ? "speaker labels unavailable" : "speaker identification off")) +
-      (named ? " · names assigned by first appearance" : "") +
+      (context.speakerEdits?.length ? " · speaker names reviewed" : named ? " · names assigned by first appearance" : "") +
       ((r.skipped_leading_sec ?? 0) > 0.5
         ? ` · skipped ${fmtDur(r.skipped_leading_sec)} of leading silence`
         : "") +
@@ -807,7 +917,7 @@ function exportMd() {
       ? `- Audio: ${r.audio_sec.toFixed(1)} s · ${r.diarized === false ? "transcribed" : "transcribed + diarized"} in ${(state.wallMs / 1000).toFixed(1)} s in this browser`
       : `- Stopped after ${(state.wallMs / 1000).toFixed(1)} s; only received text is included. The recording was not fully processed and speaker attribution is unavailable.`,
     context.complete && state.nameMap.size > 0
-      ? `- Speaker names were assigned to detected voices in order of first appearance (${[...state.nameMap.entries()].map(([k, v]) => `${k} = ${v}`).join(", ")})`
+      ? `- ${context.speakerEdits?.length ? "Reviewed speaker names" : "Speaker names were assigned to detected voices in order of first appearance"} (${[...state.nameMap.entries()].map(([k, v]) => `${k} = ${v}`).join(", ")})`
       : null,
     r.diarization_error ? `- Speaker identification failed: ${r.diarization_error}` : null,
     r.dropped_windows > 0
@@ -930,6 +1040,7 @@ function acceptFile(file) {
 
 async function startRecording() {
   if (state.recorder || state.busy || state.loadingModels || !MicrophoneRecorder.supported()) return;
+  releaseReviewAudio();
   const recorder = new MicrophoneRecorder({
     onProgress({ seconds, level, limit }) {
       if (state.recorder !== recorder) return;
@@ -985,6 +1096,7 @@ function cancelRecording() {
 
 async function startRun() {
   if (!state.file || state.busy || state.loadingModels || state.recorder || !state.modelsReady || !state.worker) return;
+  releaseReviewAudio();
   const file = state.file;
   const worker = state.worker;
   const names = parseSpeakerNames($("speaker-names").value);
@@ -993,6 +1105,7 @@ async function startRun() {
     writer: saved.begin(),
     workerGeneration: state.workerGeneration,
     fileName: file.name,
+    file,
     names,
     prompt: names.length ? `Speakers: ${names.join(", ")}.` : undefined,
     language: $("language").value === "auto" ? undefined : $("language").value,
@@ -1056,6 +1169,26 @@ async function startRun() {
 
 function init() {
   saved = savedTranscriptControls("turbo", () => !state.busy && !state.recorder, restoreSaved);
+  $("review-player").addEventListener("timeupdate", () => {
+    const audio = $("review-player");
+    if (state.reviewEnd !== null && audio.currentTime >= state.reviewEnd) {
+      state.reviewEnd = null;
+      audio.pause();
+    }
+  });
+  $("review-file").addEventListener("change", event => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !state.resultContext) return;
+    const { fileName, sourceBytes } = state.resultContext;
+    if (file.name !== fileName || (sourceBytes != null && file.size !== sourceBytes)) {
+      $("review-status").textContent = "Choose the original recording named " + fileName + ".";
+      return;
+    }
+    setReviewSource(file, state.persistName);
+    renderSpeakerReview(state.result.speaker_segments, state.resultContext.complete && state.result.diarized !== false);
+  });
+  globalThis.addEventListener("pagehide", releaseReviewAudio);
   $("license").textContent =
     `${MODELS.whisper.label}: ${MODELS.whisper.license} · ${MODELS.sortformer.label}: ${MODELS.sortformer.license}`;
 

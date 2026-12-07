@@ -78,7 +78,31 @@ export function transcriptWriter(kind, notify) {
     append(meta, segments) { return save(meta, segments, false); },
     replacePrefix(meta, segments) { return save(meta, segments, false, true); },
     finish(meta, result) { return save(meta, result, true); },
+    rename(label, name) {
+      const task = queue.then(() => exists && renameSavedSpeaker(id, label, name));
+      queue = task.catch(() => {});
+      return task;
+    },
   };
+}
+
+// Merge one edited label without rewriting model output or reviving a removed
+// run. Edits to different speakers in two tabs survive either commit order.
+export async function renameSavedSpeaker(id, label, name) {
+  const tx = (await database()).transaction("runs", "readwrite");
+  const runs = tx.objectStore("runs"), lookup = runs.get(id);
+  let updated = false;
+  lookup.onsuccess = () => {
+    const row = lookup.result;
+    if (!row?.context.complete) return;
+    const edits = new Map(row.context.speakerEdits);
+    edits.set(label, name);
+    row.context.speakerEdits = [...edits];
+    runs.put(row);
+    updated = true;
+  };
+  await done(tx);
+  return updated;
 }
 
 async function list(kind) {
