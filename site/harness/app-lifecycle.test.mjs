@@ -175,12 +175,13 @@ async function application() {
     element.disabled = /\bdisabled(?:\s|=|$)/.test(attributes);
     element.checked = /\bchecked(?:\s|=|$)/.test(attributes);
     element.value = /\bvalue="([^"]*)"/.exec(attributes)?.[1] ?? "";
+    assert.ok(!elements.has(id), `duplicate page id: ${id}`);
     elements.set(id, element);
   }
   assert.ok(elements.has("stop"), "the real page must expose a Stop button");
   elements.get("load-models").appendChild(new Element("span"));
   elements.get("language").value = "auto";
-  elements.get("denoise").checked = true;
+  elements.get("clean-audio").checked = true;
 
   function find(id) {
     if (elements.has(id)) return elements.get(id);
@@ -426,12 +427,12 @@ test("run snapshots file, speaker names, language, and denoise before asynchrono
   await ui.choose(file("original.wav", [7, 8], () => read.promise));
   ui.element("speaker-names").value = "Alice";
   ui.element("language").value = "de";
-  ui.element("denoise").checked = false;
+  ui.element("clean-audio").checked = false;
   const pendingClick = ui.click("run");
   await ui.choose(file("next.mp3", [9]));
   ui.element("speaker-names").value = "Bob";
   ui.element("language").value = "fr";
-  ui.element("denoise").checked = true;
+  ui.element("clean-audio").checked = true;
   read.resolve(Uint8Array.from([7, 8]).buffer);
   await pendingClick;
   const request = ui.request(worker);
@@ -534,7 +535,7 @@ test("a Whisper-only run skips optional downloads and exports complete source-ti
   const ui = await application();
   const worker = ui.workers[0];
   worker.emit({ type: "booted", version: "fixture", lane: "serial" });
-  for (const id of ["diarize", "denoise"]) {
+  for (const id of ["diarize", "clean-audio"]) {
     ui.element(id).checked = false;
     await ui.element(id).emit("change");
   }
@@ -605,6 +606,21 @@ test("a speaker-stage failure preserves the final ASR result and its warning in 
     assert.doesNotMatch(name, /incomplete/);
     if (format === "html") assert.match(text, /capacity &lt; input duration/);
   }
+
+  // A blocked OPFS clear leaves the usable worker and result in place.
+  await ui.click("clear-cache");
+  worker.emit({ type: "error", command: "clear-cache", message: "Storage locked" });
+  assert.match(ui.element("status").textContent, /Storage locked/);
+  assert.equal(worker.terminations, 0);
+  assert.equal(ui.element("run").disabled, false);
+  await ui.click("clear-cache");
+  worker.emit({ type: "cache-cleared" });
+  assert.equal(worker.terminations, 1, "release the model heap");
+  assert.equal(ui.element("run").disabled, true);
+  ui.workers.at(-1).emit({ type: "booted", version: "fixture", lane: "serial" });
+  assert.match(ui.element("status").textContent, /Cache cleared/);
+  assert.equal(ui.element("load-models").disabled, false);
+  assert.match(ui.element("output").textContent, /authoritative last window/);
 });
 
 async function waitUntil(predicate, description) {

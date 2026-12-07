@@ -173,9 +173,24 @@ async function loader(responses, store = storage(), spec = SPEC) {
   await production.evaluate();
   return {
     store, requests, delays, progress,
+    clear: () => production.namespace.clearModels(),
     ensure: () => production.namespace.ensureModel("whisper", (event) => progress.push(event)),
   };
 }
+
+test("clearing an absent model cache succeeds and storage failures reach the caller", async () => {
+  const store = storage();
+  const app = await loader([], store);
+  let failure = "NotFoundError";
+  store.root.removeEntry = async (name, options) => {
+    assert.equal(name, "fw-models");
+    assert.equal(options.recursive, true);
+    throw Object.assign(new Error(failure), { name: failure });
+  };
+  await app.clear();
+  failure = "NoModificationAllowedError";
+  await assert.rejects(app.clear(), { name: failure });
+});
 
 function assertVerified(store) {
   assert.deepEqual(store.files.get(NAME), MODEL);

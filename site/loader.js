@@ -301,7 +301,7 @@ export async function clearModels() {
   const root = await navigator.storage.getDirectory();
   try {
     await root.removeEntry("fw-models", { recursive: true });
-  } catch {
-    /* nothing cached */
+  } catch (error) {
+    if (error?.name !== "NotFoundError") throw error;
   }
 }

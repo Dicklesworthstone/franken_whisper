@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 function selectedModels() {
   const models = ["whisper"];
   if ($("diarize").checked) models.push("sortformer");
-  if ($("denoise").checked) models.push("denoiser");
+  if ($("clean-audio").checked) models.push("denoiser");
   return models;
 }
 
@@ -661,11 +661,10 @@ function handle(m) {
       break;
     }
     case "cache-cleared": {
-      state.loadedModels.clear();
-      state.loadingModels = false;
+      // Deleting OPFS entries cannot release weights held in WASM memory.
+      // Retire that worker before a lighter selection starts loading again.
+      resetWorker("Cache cleared. Select the models to load.", "ok");
       refreshModelSelection();
-      setStatus("Cache cleared. Models will re-download on next load.");
-      maybeEnableRun();
       break;
     }
     case "error": {
@@ -857,15 +856,17 @@ function download(name, text, mime) {
 function refreshModelSelection() {
   maybeEnableRun();
   $("selection-size").textContent = fmtBytes(selectionBytes());
-  setLoadButton(state.modelsReady ? "Models loaded ✓" : `Load models (${fmtBytes(selectionBytes())})`,
-    !state.booted || state.modelsReady || state.loadingModels || state.busy);
+  if (state.worker || !state.recoveryNotice) {
+    setLoadButton(state.modelsReady ? "Models loaded ✓" : `Load models (${fmtBytes(selectionBytes())})`,
+      !state.booted || state.modelsReady || state.loadingModels || state.busy);
+  }
   $("run").textContent = $("diarize").checked ? "Transcribe + diarize" : "Transcribe";
 }
 
 function maybeEnableRun() {
   state.modelsReady = selectedModels().every((id) => state.loadedModels.has(id));
   $("diarize").disabled = state.busy || state.loadingModels;
-  $("denoise").disabled = state.busy || state.loadingModels;
+  $("clean-audio").disabled = state.busy || state.loadingModels;
   $("run").disabled = !(state.modelsReady && state.file && !state.busy && !state.loadingModels);
   $("stop").hidden = !state.busy;
   $("stop").disabled = !state.busy;
@@ -891,7 +892,7 @@ async function startRun() {
     names,
     prompt: names.length ? `Speakers: ${names.join(", ")}.` : undefined,
     language: $("language").value === "auto" ? undefined : $("language").value,
-    denoise: $("denoise").checked,
+    denoise: $("clean-audio").checked,
     diarize: $("diarize").checked,
     startedAt: performance.now(),
     submitted: false,
@@ -969,7 +970,7 @@ function init() {
     maybeEnableRun();
     try {
       state.worker.postMessage({
-        type: "load-models", diarize: $("diarize").checked, denoise: $("denoise").checked,
+        type: "load-models", diarize: $("diarize").checked, denoise: $("clean-audio").checked,
       });
     } catch (error) {
       workerFailed(error.message ?? String(error));
@@ -1021,7 +1022,7 @@ function init() {
     }
   });
 
-  for (const id of ["diarize", "denoise"]) {
+  for (const id of ["diarize", "clean-audio"]) {
     $(id).addEventListener("change", () => {
       refreshModelSelection();
       if (state.booted && !state.busy && !state.loadingModels) {
