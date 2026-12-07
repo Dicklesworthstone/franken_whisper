@@ -11,6 +11,11 @@
 
 import CryptoKit
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Rejects lifecycle messages that arrive at an engine actor after a newer
 /// user intent. Unstructured task creation order is not actor mailbox order.
@@ -125,6 +130,10 @@ enum ModelDownload {
 @MainActor
 @Observable
 final class ModelStore {
+    static let shared = ModelStore()
+
+    enum ImportOutcome { case verified(Int), failed(String) }
+    private(set) var importOutcome: ImportOutcome?
     var phase: DownloadPhase = .idle
     var cachedBytes: Int64 = 0
     private(set) var realtimeModelVerified = false
@@ -189,11 +198,120 @@ final class ModelStore {
 
     func startDownload(_ selection: ModelDownload = .all) {
         guard task == nil, !isClearing else { return }
+        importOutcome = nil
         self.selection = selection
         task = Task { [weak self] in
             await self?.run()
             self?.task = nil
         }
+    }
+
+    func importFiles(_ sources: [URL]) {
+        guard !sources.isEmpty, task == nil, !isClearing else { return }
+        importOutcome = nil
+        phase = .verifying(label: sources[0].lastPathComponent)
+        task = Task {
+            var verified = 0
+            defer {
+                refreshCachedBytes()
+                phase = isComplete ? .ready : .idle
+                task = nil
+            }
+            do {
+                try prepareModelDirectory()
+                for source in sources {
+                    try Task.checkCancellation()
+                    phase = .verifying(label: source.lastPathComponent)
+                    try await installLocalFile(source)
+                    verified += 1
+                    refreshCachedBytes()
+                }
+                importOutcome = .verified(verified)
+            } catch is CancellationError {
+                if verified > 0 { importOutcome = .verified(verified) }
+            } catch {
+                if !Task.isCancelled { importOutcome = .failed(error.localizedDescription) }
+            }
+        }
+    }
+
+    /// The replacement directory is on the cache volume. Hash the exact bytes
+    /// written there before replacing any verified model or resumable download.
+    func installLocalFile(_ source: URL, matching files: [ModelFile] = ModelManifest.files) async throws {
+        let manager = FileManager.default
+        let scratch = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                      appropriateFor: modelDirectory, create: true)
+        defer { try? manager.removeItem(at: scratch) }
+        let staged = scratch.appendingPathComponent("weights")
+#if canImport(Darwin)
+        let coordinator = NSFileCoordinator()
+#endif
+        let reading = Task.detached(priority: .utility) {
+            try Task.checkCancellation()
+#if canImport(Darwin)
+            let access = source.startAccessingSecurityScopedResource()
+            defer { if access { source.stopAccessingSecurityScopedResource() } }
+            var coordinationError: NSError?
+            var result: Result<ModelFile, Error>?
+            coordinator.coordinate(readingItemAt: source, options: .withoutChanges, error: &coordinationError) { url in
+                result = Result { try Self.copyPinnedFile(url, to: staged, matching: files) }
+            }
+            if let coordinationError { throw coordinationError }
+            guard let result else { throw CocoaError(.fileReadUnknown) }
+            return try result.get()
+#else
+            return try Self.copyPinnedFile(source, to: staged, matching: files)
+#endif
+        }
+        let file = try await withTaskCancellationHandler {
+            try await reading.value
+        } onCancel: {
+            reading.cancel()
+#if canImport(Darwin)
+            coordinator.cancel()
+#endif
+        }
+        try Task.checkCancellation()
+        let destination = url(for: file)
+        try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard rename(staged.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        try markVerified(file)
+    }
+
+    private nonisolated static func copyPinnedFile(_ source: URL, to staging: URL,
+                                                    matching files: [ModelFile]) throws -> ModelFile {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        let size = try input.seekToEnd()
+        let candidates = files.filter { UInt64(exactly: $0.bytes) == size }
+        guard !candidates.isEmpty else {
+            throw EngineError.invalid("\(source.lastPathComponent) has no matching FrankenWhisper model size.")
+        }
+        try input.seek(toOffset: 0)
+        try Data().write(to: staging, options: .withoutOverwriting)
+        let output = try FileHandle(forWritingTo: staging)
+        defer { try? output.close() }
+        var hash = SHA256()
+        var remaining = size
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let limit = Int(min(remaining, 8 * 1024 * 1024))
+            guard let data = try input.read(upToCount: limit), !data.isEmpty else {
+                throw EngineError.invalid("\(source.lastPathComponent) ended before the expected model size.")
+            }
+            try output.write(contentsOf: data)
+            hash.update(data: data)
+            remaining -= UInt64(data.count)
+        }
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        guard (try input.read(upToCount: 1))?.isEmpty != false,
+              let file = candidates.first(where: { $0.sha256 == digest }) else {
+            throw EngineError.invalid("\(source.lastPathComponent) does not match a pinned FrankenWhisper model SHA-256.")
+        }
+        try output.close()
+        return file
     }
 
     func cancelDownload() {
@@ -212,6 +330,7 @@ final class ModelStore {
             activeTask.cancel()
             await activeTask.value
         }
+        importOutcome = nil
         do {
             if FileManager.default.fileExists(atPath: modelDirectory.path) {
                 try FileManager.default.removeItem(at: modelDirectory)
@@ -228,18 +347,22 @@ final class ModelStore {
         }
     }
 
+    private func prepareModelDirectory() throws {
+        try FileManager.default.createDirectory(
+            at: modelDirectory, withIntermediateDirectories: true)
+        var directory = modelDirectory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? directory.setResourceValues(values)
+    }
+
     private func run() async {
         // Partial ranges are durable resume state too. Keep the storage meter
         // honest after cancellation or a terminal host failure, not only after
         // a whole model happens to finish.
         defer { refreshCachedBytes() }
         do {
-            try FileManager.default.createDirectory(
-                at: modelDirectory, withIntermediateDirectories: true)
-            var directory = modelDirectory
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? directory.setResourceValues(values)
+            try prepareModelDirectory()
 
             var doneBytes: Int64 = 0
             for file in selection.files {

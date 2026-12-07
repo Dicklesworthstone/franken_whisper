@@ -53,6 +53,8 @@ struct LabView: View {
     @State private var showDownloadConsent = false
     @State private var showClearConfirmation = false
     @State private var showFileImporter = false
+    @State private var choosingModelFiles = false
+    @State private var modelPickerError: String?
     @State private var pickedVideoItem: PhotosPickerItem?
     @State private var showSubtitleStudio = false
     @State private var showHistory = false
@@ -237,13 +239,20 @@ struct LabView: View {
         }
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.audio, .movie, .mpeg4Audio, .mp3, .wav],
-            allowsMultipleSelection: false
+            allowedContentTypes: choosingModelFiles ? [.data] : [.audio, .movie, .mpeg4Audio, .mp3, .wav],
+            allowsMultipleSelection: choosingModelFiles
         ) { result in
             switch result {
+            case .success(let urls) where choosingModelFiles:
+                model.store.importFiles(urls)
             case .success(let urls):
                 guard let url = urls.first else { return }
                 model.acceptFile(url: url)
+            case .failure(let error) where choosingModelFiles:
+                let nsError = error as NSError
+                if nsError.domain != NSCocoaErrorDomain || nsError.code != NSUserCancelledError {
+                    modelPickerError = error.localizedDescription
+                }
             case .failure(let error):
                 model.reportFileImportError(error)
             }
@@ -391,7 +400,7 @@ struct LabView: View {
         .focusedSceneValue(
             \.whisperCommands,
             WhisperCommandActions(
-                importFile: { showFileImporter = true },
+                importFile: { choosingModelFiles = false; showFileImporter = true },
                 saveTranscript: { if let result = model.result { saveTranscript(result) } },
                 canSaveTranscript: model.result?.segments.isEmpty == false,
                 toggleRecording: { model.toggleRecording() },
@@ -825,8 +834,8 @@ struct LabView: View {
                 switch model.store.phase {
                 case .idle:
                     Text(model.store.realtimeModelVerified
-                        ? "Live and Keyboard weights are verified. Download the remaining models for full transcription."
-                        : "Download verified model weights for on-device transcription.")
+                        ? "Live and Keyboard weights are verified. Add the remaining models for full transcription."
+                        : "Download the models or import your own copies of the pinned files.")
                     .font(.system(size: Lab.typeSize(13), design: .monospaced))
                     .foregroundStyle(Lab.textSecondary)
                     Button("Fetch the models") { showDownloadConsent = true }
@@ -845,6 +854,8 @@ struct LabView: View {
                 case .verifying(let label):
                     LabProgressBar(fraction: 1)
                     StatusLine(kind: .neutral, text: "verifying \(label) (SHA-256)…")
+                    Button("Cancel verification") { model.store.cancelDownload() }
+                        .buttonStyle(GhostButtonStyle())
 
                 case .failed(let reason):
                     StatusLine(kind: .err, text: reason)
@@ -854,12 +865,34 @@ struct LabView: View {
                 case .ready:
                     engineRows
                 }
+                switch model.store.phase {
+                case .idle, .failed:
+                    Button("Import local model files…") {
+                        modelPickerError = nil
+                        choosingModelFiles = true
+                        showFileImporter = true
+                    }
+                    .buttonStyle(GhostButtonStyle())
+                default:
+                    EmptyView()
+                }
+                if let modelPickerError {
+                    StatusLine(kind: .err, text: modelPickerError)
+                } else if let outcome = model.store.importOutcome {
+                    switch outcome {
+                    case .verified(let count):
+                        StatusLine(kind: .ok, text: "Verified \(count) local model file\(count == 1 ? "" : "s").")
+                    case .failed(let message):
+                        StatusLine(kind: .err, text: message)
+                    }
+                }
                 if model.store.phase == .idle, model.store.cachedBytes > 0, !model.isBusy {
                     Button("Clear downloaded models") { showClearConfirmation = true }
                         .buttonStyle(GhostButtonStyle(tint: Lab.danger))
                 }
             }
         }
+
     }
 
     @ViewBuilder private var engineRows: some View {
@@ -1423,6 +1456,7 @@ struct LabView: View {
         }
 
         Button {
+            choosingModelFiles = false
             showFileImporter = true
         } label: {
             Label("Import audio", systemImage: "waveform.badge.plus")

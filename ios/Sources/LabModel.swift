@@ -202,7 +202,7 @@ private struct WhisperAdaptiveETA {
 @Observable
 final class LabModel {
     // ── Collaborators ──────────────────────────────────────────────────────
-    let store = ModelStore()
+    let store = ModelStore.shared
     let recorder = AudioRecorder()
     let history = TranscriptHistoryStore()
     private let engine = Engine()
