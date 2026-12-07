@@ -206,6 +206,74 @@ final class TranscriptRecoveryTests: XCTestCase {
         XCTAssertEqual(TranscriptExport.text(from: completed, context: context), "saved speech")
     }
 
+    func testVideoCaptionExportsUseTheOriginalTrackTimelineAndSpeakerTurns() throws {
+        var result = Transcription(
+            language: "en",
+            segments: [TranscriptSegment(startSec: 2, endSec: 4, text: "Yes. Why?",
+                                         speaker: "A", confidence: nil)],
+            turns: [], speakerSegments: [
+                SpeakerRun(startSec: 2, endSec: 3.125, speaker: "A", text: "Yes.",
+                           segmentCount: 1, speakerConfidence: nil),
+                SpeakerRun(startSec: 3.125, endSec: 4, speaker: "B", text: "Why?\n\n<really> & →",
+                           segmentCount: 1, speakerConfidence: nil)
+            ], words: nil, droppedWindows: 0, audioSec: 5, skippedLeadingSec: 2)
+        let context = ExportContext(sourceName: "interview.mov", wallSeconds: 1,
+                                    names: ["A": "Ann", "B": "Bo\n\nB"],
+                                    translatedToEnglish: false, audioTimelineOffset: 1.25,
+                                    videoDuration: 5)
+        let srt = "1\n00:00:03,250 --> 00:00:04,375\n[Ann] Yes.\n\n"
+            + "2\n00:00:04,375 --> 00:00:05,000\n[Bo B] Why? &lt;really&gt; &amp; →\n\n"
+        XCTAssertEqual(TranscriptExport.content(.srt, from: result, context: context), srt)
+        let file = TranscriptFile(result: result, context: context, format: .webVTT)
+        XCTAssertEqual(file.suggestedFilename, "interview-transcript.vtt")
+        XCTAssertEqual(String(decoding: file.data, as: UTF8.self),
+                       "WEBVTT\n\n" + srt.replacingOccurrences(of: ",", with: "."))
+
+        // Completed decoder segments already contain the native silence offset.
+        // A partial run has no final diarization or additional unseen words.
+        result.speakerSegments = []
+        result.segments[0].speaker = nil
+        result.interruptionReason = "Stopped"
+        let partial = TranscriptFile(result: result, context: context, format: .webVTT)
+        XCTAssertEqual(partial.suggestedFilename, "interview-partial-transcript.vtt")
+        XCTAssertEqual(String(decoding: partial.data, as: UTF8.self),
+                       "WEBVTT\n\n1\n00:00:03.250 --> 00:00:05.000\nYes. Why?\n\n")
+    }
+
+    func testCaptionExportClipsNegativeTrackStartsAndSkipsUnusableCues() {
+        func segment(_ start: Double?, _ end: Double?, _ text: String) -> TranscriptSegment {
+            TranscriptSegment(startSec: start, endSec: end, text: text, speaker: nil, confidence: nil)
+        }
+        let result = Transcription(language: "en", segments: [
+            segment(2.1264, 2.12649, "brief"), segment(0.8, 1.4, "crosses zero"),
+            segment(0, 0.4, "before picture"), segment(3, 4, "after picture"),
+            segment(nil, 2, "untimed"), segment(.nan, 2, "invalid start"),
+            segment(1, .infinity, "invalid end"), segment(2, 1, "backwards"), segment(1, 2, "\n ")
+        ], turns: [], speakerSegments: [], words: nil, droppedWindows: 0,
+           audioSec: 4, skippedLeadingSec: 0)
+        let context = ExportContext(sourceName: "edit.mov", wallSeconds: 0, names: [:],
+                                    translatedToEnglish: false, audioTimelineOffset: -1,
+                                    videoDuration: 2)
+        XCTAssertEqual(TranscriptExport.content(.webVTT, from: result, context: context),
+                       "WEBVTT\n\n1\n00:00:00.000 --> 00:00:00.400\ncrosses zero\n\n"
+                        + "2\n00:00:01.126 --> 00:00:01.127\nbrief\n\n")
+    }
+
+    func testJoinedSpeakerRunKeepsIndividualDecoderCaptionTimes() {
+        let result = Transcription(language: "en", segments: [
+            TranscriptSegment(startSec: 0, endSec: 1, text: "One.", speaker: "A", confidence: nil),
+            TranscriptSegment(startSec: 3, endSec: 4, text: "Two.", speaker: "A", confidence: nil)
+        ], turns: [], speakerSegments: [
+            SpeakerRun(startSec: 0, endSec: 4, speaker: "A", text: "One. Two.",
+                       segmentCount: 2, speakerConfidence: nil)
+        ], words: nil, droppedWindows: 0, audioSec: 4, skippedLeadingSec: 0)
+        let context = ExportContext(sourceName: "talk.wav", wallSeconds: 0, names: ["A": "Sam"],
+                                    translatedToEnglish: false)
+        XCTAssertEqual(TranscriptExport.content(.srt, from: result, context: context),
+                       "1\n00:00:00,000 --> 00:00:01,000\n[Sam] One.\n\n"
+                        + "2\n00:00:03,000 --> 00:00:04,000\n[Sam] Two.\n\n")
+    }
+
     func testFileExportKeepsTheChosenFormatAndPartialSourceName() throws {
         let recovery = BatchTranscriptRecovery()
         recovery.append([TranscriptSegment(startSec: 0, endSec: 1, text: "saved speech",

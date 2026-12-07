@@ -2212,7 +2212,9 @@ final class LabModel {
             sourceName: inputName.isEmpty ? "recording" : inputName,
             wallSeconds: wallSeconds,
             names: trimmed,
-            translatedToEnglish: resultWasTranslated)
+            translatedToEnglish: resultWasTranslated,
+            audioTimelineOffset: videoInput?.audioTimelineOffset ?? 0,
+            videoDuration: videoInput?.duration)
     }
 
     private func saveCurrentResultToHistory(_ result: Transcription) {

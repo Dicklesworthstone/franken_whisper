@@ -1,6 +1,6 @@
 // Transcript export. The headline formats mirror the website's exports —
 // a self-contained dark HTML page and GitHub-flavored Markdown, both built
-// with the user's speaker names — plus plain text, SRT, and JSON.
+// with the user's speaker names — plus plain text, SRT, WebVTT, and JSON.
 //
 // Everything is built from the same segments the UI renders, so what you
 // share is exactly what you saw.
@@ -14,6 +14,7 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
     case markdown = "MD"
     case text = "TXT"
     case srt = "SRT"
+    case webVTT = "VTT"
     case json = "JSON"
     var id: String { rawValue }
 
@@ -23,6 +24,7 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
         case .markdown: "md"
         case .text: "txt"
         case .srt: "srt"
+        case .webVTT: "vtt"
         case .json: "json"
         }
     }
@@ -32,7 +34,7 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
         case .html: .html
         case .json: .json
         case .text: .plainText
-        case .markdown, .srt: UTType(filenameExtension: fileExtension, conformingTo: .plainText) ?? .plainText
+        case .markdown, .srt, .webVTT: UTType(filenameExtension: fileExtension, conformingTo: .plainText) ?? .plainText
         }
     }
 
@@ -42,6 +44,7 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
         case .markdown: "Markdown (GitHub-flavored)"
         case .text: "Plain text"
         case .srt: "Subtitles (SRT)"
+        case .webVTT: "Web captions (WebVTT)"
         case .json: "Structured data (JSON)"
         }
     }
@@ -55,6 +58,8 @@ struct ExportContext {
     var wallSeconds: Double
     var names: [String: String]
     var translatedToEnglish: Bool
+    var audioTimelineOffset: Double = 0
+    var videoDuration: Double? = nil
 
     func display(_ speaker: String?) -> String {
         guard let speaker else { return "UNKNOWN" }
@@ -86,6 +91,7 @@ enum TranscriptExport {
         case .markdown: markdown(from: result, context: context)
         case .text: text(from: result, context: context)
         case .srt: srt(from: result, context: context)
+        case .webVTT: captions(from: result, context: context, webVTT: true)
         case .json: json(from: result)
         }
     }
@@ -212,20 +218,89 @@ enum TranscriptExport {
             """
     }
 
-    // ── SRT ────────────────────────────────────────────────────────────────
+    // ── SRT and WebVTT ──────────────────────────────────────────────────────
 
     static func srt(from result: Transcription, context: ExportContext) -> String {
-        var out = ""
-        var index = 1
-        for segment in result.segments {
-            guard let start = segment.startSec, let end = segment.endSec else { continue }
-            let text = segment.text.trimmingCharacters(in: .whitespaces)
-            if text.isEmpty { continue }
-            let speaker = segment.speaker.map { "[\(context.display($0))] " } ?? ""
-            out += "\(index)\n\(timestamp(start)) --> \(timestamp(end))\n\(speaker)\(text)\n\n"
-            index += 1
+        captions(from: result, context: context, webVTT: false)
+    }
+
+    private struct CaptionCue {
+        let start: Int64
+        let end: Int64
+        let text: String
+    }
+
+    private static func captions(
+        from result: Transcription, context: ExportContext, webVTT: Bool
+    ) -> String {
+        // The FFI already restores leading silence on both complete and
+        // recovered segments. Only shift from extracted audio to source video.
+        var cues: [CaptionCue] = []
+        func append(start: Double?, end: Double?, text: String, speaker: String?) {
+            guard let start, let end, start.isFinite, end.isFinite,
+                  start >= 0, end > start, context.audioTimelineOffset.isFinite else { return }
+            let shiftedStart = max(0, start + context.audioTimelineOffset)
+            let shiftedEnd = min(end + context.audioTimelineOffset, context.videoDuration ?? .infinity)
+            guard shiftedEnd > shiftedStart,
+                  let from = Int64(exactly: (shiftedStart * 1000).rounded()),
+                  let to = Int64(exactly: (shiftedEnd * 1000).rounded()), from < Int64.max else { return }
+            // Preserve short cues at millisecond precision without adding a
+            // cue just beyond the end of the original video.
+            if let duration = context.videoDuration, Double(from) >= (duration * 1000).rounded() { return }
+            let body = captionText(text)
+            guard !body.isEmpty else { return }
+            let label = speaker.map { "[" + captionText(context.display($0)) + "] " } ?? ""
+            cues.append(CaptionCue(start: from, end: max(from + 1, to), text: label + body))
         }
-        return out
+
+        if result.speakerSegments.isEmpty {
+            for segment in result.segments {
+                append(start: segment.startSec, end: segment.endSec, text: segment.text, speaker: segment.speaker)
+            }
+        } else {
+            // A display run can span a long monologue. Keep individual caption
+            // times when the whole run matches consecutive decoder segments.
+            // A word-aligned change *inside* a segment must use its real run.
+            var firstSegmentAt: [Double: Int] = [:]
+            for (index, segment) in result.segments.enumerated() {
+                if let start = segment.startSec, start.isFinite, firstSegmentAt[start] == nil {
+                    firstSegmentAt[start] = index
+                }
+            }
+            for run in result.speakerSegments {
+                if let group = decoderSegments(for: run, in: result.segments, firstSegmentAt: firstSegmentAt) {
+                    for segment in group {
+                        append(start: segment.startSec, end: segment.endSec, text: segment.text, speaker: run.speaker)
+                    }
+                    continue
+                }
+                append(start: run.startSec, end: run.endSec, text: run.text, speaker: run.speaker)
+            }
+        }
+        let separator = webVTT ? "." : ","
+        var output = webVTT ? "WEBVTT\n\n" : ""
+        for (index, cue) in cues.sorted(by: { $0.start < $1.start }).enumerated() {
+            output += "\(index + 1)\n\(timestamp(cue.start, separator)) --> \(timestamp(cue.end, separator))\n\(cue.text)\n\n"
+        }
+        return output
+    }
+
+    private static func decoderSegments(
+        for run: SpeakerRun, in segments: [TranscriptSegment], firstSegmentAt: [Double: Int]
+    ) -> ArraySlice<TranscriptSegment>? {
+        guard let start = run.startSec, let end = run.endSec, let first = firstSegmentAt[start],
+              run.segmentCount > 1, run.segmentCount <= segments.count - first else { return nil }
+        let group = segments[first..<(first + run.segmentCount)]
+        guard group.last?.endSec == end, group.allSatisfy({ segment in
+            guard let from = segment.startSec, let to = segment.endSec else { return false }
+            return from >= start && to > from && to <= end
+        }), captionText(group.map(\.text).joined(separator: " ")) == captionText(run.text) else { return nil }
+        return group
+    }
+
+    private static func captionText(_ text: String) -> String {
+        // Embedded blank lines end cues, and markup-capable players parse angle brackets.
+        escape(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
     }
 
     // ── JSON ───────────────────────────────────────────────────────────────
@@ -259,13 +334,10 @@ enum TranscriptExport {
         "\(clock(start))–\(clock(end))"
     }
 
-    private static func timestamp(_ seconds: Double) -> String {
-        let clamped = max(0, seconds)
-        let hours = Int(clamped) / 3600
-        let minutes = (Int(clamped) % 3600) / 60
-        let secs = Int(clamped) % 60
-        let millis = Int((clamped - clamped.rounded(.down)) * 1000)
-        return String(format: "%02d:%02d:%02d,%03d", hours, minutes, secs, millis)
+    private static func timestamp(_ milliseconds: Int64, _ separator: String) -> String {
+        String(format: "%02lld:%02lld:%02lld", milliseconds / 3_600_000,
+               milliseconds / 60_000 % 60, milliseconds / 1000 % 60)
+            + separator + String(format: "%03lld", milliseconds % 1000)
     }
 }
 
@@ -308,6 +380,8 @@ struct TranscriptFile: Transferable {
             .exportingCondition { $0.format == .markdown }
         FileRepresentation(exportedContentType: TranscriptFormat.srt.contentType) { try write($0) }
             .exportingCondition { $0.format == .srt }
+        FileRepresentation(exportedContentType: TranscriptFormat.webVTT.contentType) { try write($0) }
+            .exportingCondition { $0.format == .webVTT }
         FileRepresentation(exportedContentType: .json) { try write($0) }
             .exportingCondition { $0.format == .json }
         FileRepresentation(exportedContentType: .plainText) { try write($0) }
