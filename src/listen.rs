@@ -4510,6 +4510,7 @@ fn run_prepared_listen_session(
         let mut committed_end_sec = 0.0;
         let mut delta_count: u64 = 0;
         let mut partial_generation: u64 = 0;
+        let mut partial_visible = false;
         let mut gap_warnings = DecodeGapWarnings::default();
         let mut stats = ListenSessionStats::default();
         let mut pending_confirm_since: std::collections::HashMap<u32, std::time::Instant> =
@@ -5010,6 +5011,7 @@ fn run_prepared_listen_session(
                 continuation_separator = None;
                 delta_count = 0;
                 partial_generation = 0;
+                partial_visible = false;
                 step_schedule.advance(step_time(&buffer), buffer.end_sample(), config.step_ms);
                 overrun_notice_pending = admitted_capture_drops < stats.capture_overruns;
                 continue 'session;
@@ -5085,6 +5087,7 @@ fn run_prepared_listen_session(
                                 committed_end_sec = utterance_t0;
                                 delta_count = 0;
                                 partial_generation = 0;
+                                partial_visible = false;
                                 policy.reset();
                                 emit_seq!(robot::speech_started_value(
                                     &run_id,
@@ -5223,6 +5226,7 @@ fn run_prepared_listen_session(
                 committed_end_sec = utterance_t0;
                 delta_count = 0;
                 partial_generation = 0;
+                partial_visible = false;
                 policy.reset();
                 emit_seq!(robot::speech_started_value(
                     &run_id,
@@ -5309,6 +5313,8 @@ fn run_prepared_listen_session(
                         decision.commit_tokens,
                         decision.commit_confidence,
                     ));
+                    // A committed delta replaces the current mutable preview.
+                    partial_visible = false;
                 }
                 let elapsed_ms = step_started.elapsed().as_secs_f64() * 1000.0;
                 step_latencies_ms.record(elapsed_ms);
@@ -5330,22 +5336,27 @@ fn run_prepared_listen_session(
                     partial_chars = decision.partial_tail.as_deref().map_or(0, str::len),
                     "listen step"
                 );
-                if config.emit_partials
-                    && let Some(tail) = decision.partial_tail
-                {
-                    partial_generation += 1;
-                    let segment = crate::model::TranscriptionSegment {
-                        start_sec: Some(decoded.start_sec.max(committed_end_sec)),
-                        end_sec: Some(decoded.end_sec),
-                        text: tail,
-                        speaker: None,
-                        confidence: None,
-                    };
-                    let mut value =
-                        robot::transcript_partial_value(&run_id, seq, &now_ts(), &segment);
-                    value["utterance_id"] = serde_json::json!(utterance_id);
-                    value["generation"] = serde_json::json!(partial_generation);
-                    emit_seq!(value);
+                if config.emit_partials {
+                    let tail = decision.partial_tail.unwrap_or_default();
+                    // A newer decode may reject an earlier preview completely.
+                    // Publish that empty replacement once, or consumers retain
+                    // discarded words until a later delta/utterance boundary.
+                    if !tail.is_empty() || partial_visible {
+                        partial_visible = !tail.is_empty();
+                        partial_generation += 1;
+                        let segment = crate::model::TranscriptionSegment {
+                            start_sec: Some(decoded.start_sec.max(committed_end_sec)),
+                            end_sec: Some(decoded.end_sec),
+                            text: tail,
+                            speaker: None,
+                            confidence: None,
+                        };
+                        let mut value =
+                            robot::transcript_partial_value(&run_id, seq, &now_ts(), &segment);
+                        value["utterance_id"] = serde_json::json!(utterance_id);
+                        value["generation"] = serde_json::json!(partial_generation);
+                        emit_seq!(value);
+                    }
                 }
                 // Skip logic: schedule from completion (an overrunning decode
                 // skips ticks instead of queueing them). bd-yw68: the adaptive
@@ -5989,6 +6000,147 @@ mod tests {
             fast_lane_threads: 1,
             session_started: Instant::now(),
         }
+    }
+
+    #[test]
+    fn live_partial_retraction_clears_discarded_words_once_and_honors_no_partials() {
+        use crate::capture::MockStep;
+
+        for policy in [
+            ListenPolicy::AlignAtt,
+            ListenPolicy::EndpointCommit,
+            ListenPolicy::LocalAgreement,
+            ListenPolicy::LocalAgreementWord,
+        ] {
+            for emit_partials in [true, false] {
+                let config = ListenConfig {
+                    policy,
+                    emit_partials,
+                    step_ms: 20,
+                    ..capture_gap_config()
+                };
+                let prepared = prepared_capture_fixture(
+                    SAMPLE_RATE as u32,
+                    vec![
+                        MockStep::Deliver(vec![0.1; 320]),
+                        MockStep::Deliver(vec![0.1; 320]),
+                        MockStep::Deliver(vec![0.1; 320]),
+                        MockStep::Deliver(vec![0.1; 320]),
+                        MockStep::End,
+                    ],
+                );
+                let mut calls = 0;
+                let mut events = Vec::new();
+                run_prepared_listen_session(
+                    &config,
+                    &mut |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                    &|| false,
+                    prepared,
+                    &mut |pcm, _, _| {
+                        calls += 1;
+                        let text = match calls {
+                            2 => "discarded preview",
+                            5 => "accepted words",
+                            _ => return Ok(live_decode_output(&[], &[])),
+                        };
+                        Ok(live_decode_output(
+                            &[(0.0, pcm.len() as f64 / SAMPLE_RATE as f64, text)],
+                            &[],
+                        ))
+                    },
+                )
+                .expect("mutable preview can become empty before finalization");
+                assert_eq!(calls, 5);
+                robot::NdjsonStreamValidator::new(robot::StreamOutcome::Success)
+                    .validate(&events)
+                    .expect("retraction preserves the live event contract");
+                let partials: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["event"] == "transcript.partial")
+                    .collect();
+                let delta = events
+                    .iter()
+                    .find(|event| event["event"] == "transcript.delta")
+                    .unwrap();
+                assert_eq!(delta["text"], "accepted words");
+                if emit_partials {
+                    assert_eq!(partials.len(), 2, "policy {policy:?}");
+                    assert_eq!(partials[0]["text"], "discarded preview");
+                    assert_eq!(partials[0]["generation"], 1);
+                    assert_eq!(partials[1]["text"], "");
+                    assert_eq!(partials[1]["generation"], 2);
+                    assert!(partials[1]["seq"].as_u64() < delta["seq"].as_u64());
+                } else {
+                    assert!(partials.is_empty(), "--no-partials policy {policy:?}");
+                }
+                let end = events
+                    .iter()
+                    .find(|event| event["event"] == "utterance_end")
+                    .unwrap();
+                assert_eq!(end["text"], "accepted words");
+            }
+        }
+    }
+
+    #[test]
+    fn committed_delta_clears_the_preview_without_an_extra_empty_partial() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig {
+            policy: ListenPolicy::LocalAgreement,
+            step_ms: 20,
+            ..capture_gap_config()
+        };
+        let prepared = prepared_capture_fixture(
+            SAMPLE_RATE as u32,
+            vec![
+                MockStep::Deliver(vec![0.1; 320]),
+                MockStep::Deliver(vec![0.1; 320]),
+                MockStep::Deliver(vec![0.1; 320]),
+                MockStep::End,
+            ],
+        );
+        let mut calls = 0;
+        let mut events = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, _, _| {
+                calls += 1;
+                if calls <= 2 {
+                    Ok(live_decode_output(
+                        &[(0.0, pcm.len() as f64 / SAMPLE_RATE as f64, "agreed")],
+                        &[],
+                    ))
+                } else {
+                    Ok(live_decode_output(&[], &[]))
+                }
+            },
+        )
+        .unwrap();
+        let partials: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "transcript.partial")
+            .collect();
+        assert_eq!(partials.len(), 1, "the delta itself clears the preview");
+        assert_eq!(partials[0]["text"], "agreed");
+        let delta = events
+            .iter()
+            .find(|event| event["event"] == "transcript.delta")
+            .unwrap();
+        assert_eq!(delta["text"], "agreed");
+        assert!(delta["seq"].as_u64() > partials[0]["seq"].as_u64());
+        robot::NdjsonStreamValidator::new(robot::StreamOutcome::Success)
+            .validate(&events)
+            .unwrap();
     }
 
     #[test]
