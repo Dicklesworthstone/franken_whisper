@@ -1487,16 +1487,9 @@ fn backend_error_is_terminal(error: &FwError) -> bool {
     )
 }
 
+/// Availability of a backend under the active rollout and default model.
 pub fn is_available(kind: BackendKind) -> bool {
-    match kind {
-        BackendKind::Auto => false,
-        BackendKind::WhisperCpp => whisper_cpp::is_available(),
-        BackendKind::InsanelyFast => insanely_fast::is_available(),
-        BackendKind::WhisperDiarization => whisper_diarization::is_available(),
-        // The in-process lane's availability is model-package driven; the
-        // listen driver reports degradation via session warnings instead.
-        BackendKind::NativeListen => true,
-    }
+    available_for_mode(kind, native_execution_mode(native_rollout_stage()))
 }
 
 /// Thousandths of `value`, saturating (the request validator already rejects
@@ -1931,12 +1924,14 @@ pub(crate) fn shift_decode_output(
     }
 }
 
-/// Returns per-backend diagnostic info for the `robot backends` command.
+/// Report effective availability and external bridge configuration by backend kind.
 pub fn diagnostics() -> Vec<serde_json::Value> {
+    let mode = native_execution_mode(native_rollout_stage());
     vec![
         serde_json::json!({
             "backend": BackendKind::WhisperCpp.as_str(),
-            "available": whisper_cpp::is_available(),
+            "available": available_for_mode(BackendKind::WhisperCpp, mode),
+            "bridge_available": whisper_cpp::is_available(),
             "binary": std::env::var("FRANKEN_WHISPER_WHISPER_CPP_BIN")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -1952,7 +1947,8 @@ pub fn diagnostics() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "backend": BackendKind::InsanelyFast.as_str(),
-            "available": insanely_fast::is_available(),
+            "available": available_for_mode(BackendKind::InsanelyFast, mode),
+            "bridge_available": insanely_fast::is_available(),
             "binary": std::env::var("FRANKEN_WHISPER_INSANELY_FAST_BIN")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -1960,7 +1956,7 @@ pub fn diagnostics() -> Vec<serde_json::Value> {
             "env_override": "FRANKEN_WHISPER_INSANELY_FAST_BIN",
             "hf_token_set": insanely_fast::hf_token_present(),
             "hf_token_env_overrides": ["FRANKEN_WHISPER_HF_TOKEN", "HF_TOKEN"],
-            "requires_hf_token_for_diarization": insanely_fast_bridge_diarizes(native_execution_mode(native_rollout_stage())),
+            "requires_hf_token_for_diarization": insanely_fast_requires_token(mode, native_available(BackendKind::InsanelyFast), bridge_native_recovery_enabled()),
             "unsupported_options": [
                 "--output-txt/--output-vtt/--output-srt/--output-csv/--output-json-full/--output-lrc",
                 "--no-timestamps",
@@ -1973,7 +1969,8 @@ pub fn diagnostics() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "backend": BackendKind::WhisperDiarization.as_str(),
-            "available": whisper_diarization::is_available(),
+            "available": available_for_mode(BackendKind::WhisperDiarization, mode),
+            "bridge_available": whisper_diarization::is_available(),
             "script": whisper_diarization::script_path_string(),
             "python_binary": std::env::var("FRANKEN_WHISPER_PYTHON_BIN")
                 .ok()
@@ -2165,6 +2162,15 @@ fn validate_native_vad_consumed(request: &TranscribeRequest) -> FwResult<()> {
 }
 
 impl NativeExecutionMode {
+    fn permits_native(self, bridge_native_recovery: bool) -> bool {
+        self != Self::BridgeOnly || bridge_native_recovery
+    }
+
+    fn has_route(self, native: bool, bridge: bool, bridge_native_recovery: bool) -> bool {
+        (native && self.permits_native(bridge_native_recovery))
+            || (bridge && self != Self::NativeOnly)
+    }
+
     #[must_use]
     fn as_str(self) -> &'static str {
         match self {
@@ -2209,43 +2215,22 @@ fn native_available_for_request(kind: BackendKind, request: &TranscribeRequest) 
 }
 
 fn available_for_mode(kind: BackendKind, mode: NativeExecutionMode) -> bool {
-    match mode {
-        NativeExecutionMode::BridgeOnly => {
-            bridge_available(kind) || (bridge_native_recovery_enabled() && native_available(kind))
-        }
-        NativeExecutionMode::NativePreferred => native_available(kind) || bridge_available(kind),
-        NativeExecutionMode::NativeOnly => native_available(kind),
-    }
+    mode.has_route(
+        native_available(kind),
+        bridge_available(kind),
+        bridge_native_recovery_enabled(),
+    )
 }
 
-fn available_for_request(
-    kind: BackendKind,
+/// A token is mandatory only if the external bridge is the sole permitted
+/// diarization route. The in-process route uses the local diarization stage.
+fn insanely_fast_requires_token(
     mode: NativeExecutionMode,
-    request: &TranscribeRequest,
+    native: bool,
+    bridge_native_recovery: bool,
 ) -> bool {
-    let native = native_available_for_request(kind, request);
-    match mode {
-        NativeExecutionMode::BridgeOnly => {
-            bridge_available(kind) || (bridge_native_recovery_enabled() && native)
-        }
-        NativeExecutionMode::NativePreferred => native || bridge_available(kind),
-        NativeExecutionMode::NativeOnly => native,
-    }
-}
-
-/// Whether an InsanelyFast diarization request in `mode` will be served by the
-/// external **bridge** (`insanely-fast-whisper`, which runs pyannote via
-/// HuggingFace) rather than the **native** path. The native engine transcribes and
-/// leaves speaker labelling to the orchestrator's native diarization stage,
-/// which never contacts HuggingFace. The HF-token requirement is therefore
-/// real only when the bridge actually runs. `NativePreferred` uses the bridge
-/// only when the native engine is unavailable; `NativeOnly` never touches it.
-fn insanely_fast_bridge_diarizes(mode: NativeExecutionMode) -> bool {
-    match mode {
-        NativeExecutionMode::BridgeOnly => true,
-        NativeExecutionMode::NativePreferred => !native_available(BackendKind::InsanelyFast),
-        NativeExecutionMode::NativeOnly => false,
-    }
+    mode != NativeExecutionMode::NativeOnly
+        && !(native && mode.permits_native(bridge_native_recovery))
 }
 
 fn bridge_error_recoverable(error: &FwError) -> bool {
@@ -2670,28 +2655,24 @@ fn unavailable_reason(mode: NativeExecutionMode, request: &TranscribeRequest) ->
 
 fn readiness_for(kind: BackendKind, request: &TranscribeRequest) -> BackendReadiness {
     let mode = native_execution_mode(native_rollout_stage());
-    if !available_for_request(kind, mode, request) {
+    let native = native_available_for_request(kind, request);
+    let recovery = bridge_native_recovery_enabled();
+    if !mode.has_route(native, bridge_available(kind), recovery) {
         return BackendReadiness {
             available: false,
             reason: Some(unavailable_reason(mode, request)),
         };
     }
 
-    // The HF-token requirement applies ONLY when the insanely-fast *bridge* will run
-    // the diarization (pyannote via HuggingFace). The native path diarizes through the
-    // orchestrator's local heuristic and needs no token, so gating the native path on a
-    // token was a false requirement (bd-0522). Fire only when the bridge will diarize.
+    // Decide with the same model specification the native runner will load.
     if kind == BackendKind::InsanelyFast
         && request.diarize
-        && insanely_fast_bridge_diarizes(mode)
+        && insanely_fast_requires_token(mode, native, recovery)
         && !insanely_fast::hf_token_present_for_request(request)
     {
         return BackendReadiness {
             available: false,
-            reason: Some(
-                "diarization via the insanely-fast bridge requires an HF token (`--hf-token` or env `FRANKEN_WHISPER_HF_TOKEN` / `HF_TOKEN`)"
-                    .to_owned(),
-            ),
+            reason: Some(insanely_fast::MISSING_DIARIZATION_TOKEN.to_owned()),
         };
     }
 
@@ -2872,8 +2853,13 @@ pub fn probe_system_health() -> SystemHealthReport {
 
 fn probe_system_health_uncached() -> SystemHealthReport {
     let mut backends = Vec::new();
-
     let mode = native_execution_mode(native_rollout_stage());
+    let hf_token_set = insanely_fast::hf_token_present();
+    let requires_token = insanely_fast_requires_token(
+        mode,
+        native_available(BackendKind::InsanelyFast),
+        bridge_native_recovery_enabled(),
+    );
 
     for kind in [
         BackendKind::WhisperCpp,
@@ -2899,13 +2885,9 @@ fn probe_system_health_uncached() -> SystemHealthReport {
             None
         };
 
-        // Diarization's HF requirement is engine-specific: InsanelyFast runs an HF
-        // (pyannote) diarizer and needs a token; WhisperDiarization uses the local
-        // heuristic diarizer (`orchestrator::diarize_segments`) and needs no HF, so
-        // flagging it here was a false requirement (bd-0522 honesty).
-        if kind == BackendKind::InsanelyFast && !is_hf_token_set() {
+        if kind == BackendKind::InsanelyFast && requires_token && !hf_token_set {
             issues.push(
-                "FRANKEN_WHISPER_HF_TOKEN / HF_TOKEN not set (required for InsanelyFast diarization)"
+                "FRANKEN_WHISPER_HF_TOKEN / HF_TOKEN not set (required for insanely-fast bridge diarization)"
                     .to_owned(),
             );
         }
@@ -2922,14 +2904,10 @@ fn probe_system_health_uncached() -> SystemHealthReport {
         });
     }
 
-    let hf_token_set = is_hf_token_set();
-    // A diarization-capable backend is ready if it is available and its own
-    // requirement is met: InsanelyFast needs an HF token; WhisperDiarization's
-    // local heuristic diarizer needs nothing extra.
     let diarization_ready = backends.iter().any(|b| {
         b.available
             && b.capabilities.supports_diarization
-            && (b.backend != BackendKind::InsanelyFast || hf_token_set)
+            && (b.backend != BackendKind::InsanelyFast || !requires_token || hf_token_set)
     });
     let recommended_backend = backends.iter().find(|b| b.available).map(|b| b.backend);
 
@@ -2939,10 +2917,6 @@ fn probe_system_health_uncached() -> SystemHealthReport {
         diarization_ready,
         hf_token_set,
     }
-}
-
-fn is_hf_token_set() -> bool {
-    std::env::var("FRANKEN_WHISPER_HF_TOKEN").is_ok() || std::env::var("HF_TOKEN").is_ok()
 }
 
 fn check_binary_for_kind(kind: BackendKind) -> (bool, Option<String>) {
@@ -4980,7 +4954,7 @@ mod tests {
         TranscriptSegment, TwoLaneExecutor, WhisperCppEngine, WhisperDiarizationEngine,
         auto_priority, bridge_error_recoverable, bridge_native_recovery_from_raw,
         check_segment_conformance, compare_shadow_results, duration_bucket,
-        evaluate_backend_selection, extract_segments_from_json, is_hf_token_set, latency_proxy,
+        evaluate_backend_selection, extract_segments_from_json, latency_proxy,
         native_runtime_metadata, number_millis_to_secs, number_to_secs,
         posterior_success_probability, prior_for, probe_system_health,
         probe_system_health_uncached, quality_proxy, runtime_metadata,
@@ -6884,30 +6858,36 @@ mod tests {
             fast["hf_token_env_overrides"].is_array(),
             "hf_token_env_overrides should be array"
         );
-        // bd-0522: this is dynamic — true only when the insanely-fast bridge
-        // will run diarization. The native path uses the orchestrator's Rust
-        // diarizer and needs no token.
+        // The flag describes requirements for the default model and active routes.
         let mode = super::native_execution_mode(super::native_rollout_stage());
         assert_eq!(
             fast["requires_hf_token_for_diarization"].as_bool(),
-            Some(super::insanely_fast_bridge_diarizes(mode)),
+            Some(super::insanely_fast_requires_token(
+                mode,
+                super::native_available(BackendKind::InsanelyFast),
+                super::bridge_native_recovery_enabled(),
+            )),
             "descriptor must track whether the bridge will diarize in the current mode"
         );
     }
 
     #[test]
-    fn insanely_fast_bridge_diarizes_reflects_execution_mode() {
-        // bd-0522: HF token is required for diarization ONLY when the external bridge runs it.
-        assert!(
-            super::insanely_fast_bridge_diarizes(super::NativeExecutionMode::BridgeOnly),
-            "bridge-only mode diarizes via the external tool -> HF token required"
-        );
-        assert!(
-            !super::insanely_fast_bridge_diarizes(super::NativeExecutionMode::NativeOnly),
-            "native-only mode never touches the bridge -> no HF token"
-        );
-        // NativePreferred is availability-dependent; just exercise it (must not panic).
-        let _ = super::insanely_fast_bridge_diarizes(super::NativeExecutionMode::NativePreferred);
+    fn hf_token_gate_tracks_native_model_and_recovery_policy() {
+        use super::NativeExecutionMode::{BridgeOnly, NativeOnly, NativePreferred};
+
+        for recovery in [false, true] {
+            for native in [false, true] {
+                assert!(!super::insanely_fast_requires_token(NativeOnly, native, recovery));
+                assert_eq!(
+                    super::insanely_fast_requires_token(NativePreferred, native, recovery),
+                    !native
+                );
+                assert_eq!(
+                    super::insanely_fast_requires_token(BridgeOnly, native, recovery),
+                    !(native && recovery)
+                );
+            }
+        }
     }
 
     #[test]
@@ -7685,15 +7665,10 @@ mod tests {
     }
 
     #[test]
-    fn test_hf_token_check() {
-        // We cannot guarantee the env var state in CI, so just verify the
-        // function returns a bool consistently and matches a manual check.
-        let expected =
-            std::env::var("FRANKEN_WHISPER_HF_TOKEN").is_ok() || std::env::var("HF_TOKEN").is_ok();
+    fn health_token_presence_matches_bridge_credential_resolution() {
         assert_eq!(
-            is_hf_token_set(),
-            expected,
-            "is_hf_token_set should match manual env check"
+            probe_system_health_uncached().hf_token_set,
+            super::insanely_fast::hf_token_present()
         );
     }
 

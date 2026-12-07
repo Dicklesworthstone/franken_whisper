@@ -10,6 +10,7 @@ use crate::process::{
 };
 
 const DEFAULT_BIN: &str = "insanely-fast-whisper";
+pub(super) const MISSING_DIARIZATION_TOKEN: &str = "diarization via the insanely-fast bridge requires an HF token (`--hf-token` or env `FRANKEN_WHISPER_HF_TOKEN` / `HF_TOKEN`)";
 
 pub fn is_available() -> bool {
     command_exists(&binary())
@@ -29,6 +30,11 @@ pub fn run(
     super::reject_external_custom_vocabulary(request)?;
     let binary = binary();
     validate_external_speaker_count(request)?;
+    if request.diarize && !hf_token_present_for_request(request) {
+        return Err(FwError::BackendUnavailable(
+            MISSING_DIARIZATION_TOKEN.to_owned(),
+        ));
+    }
     let output_path = output_path_for(request, work_dir);
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()

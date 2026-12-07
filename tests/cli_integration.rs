@@ -471,6 +471,73 @@ fn release_model_sentinels_ignore_same_named_cwd_files() {
     assert_eq!(whisper["default_release_package_installed"], false);
 }
 
+/// A 48-byte header admits the custom model to the native route, but has no
+/// weights. This separates routing from model loading without a large fixture.
+#[test]
+fn insanely_fast_diarization_uses_the_requested_model_for_token_admission() {
+    let dir = tempdir().expect("isolated routes");
+    let header = dir.path().join("custom.bin");
+    let mut bytes = 0x6767_6d6cu32.to_le_bytes().to_vec();
+    for value in [51865i32, 1500, 384, 6, 4, 448, 384, 6, 4, 80, 1] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(&header, bytes).unwrap();
+    let missing = dir.path().join("missing.bin");
+    let input = dir.path().join("voiced.wav");
+    std::fs::write(&input, include_bytes!("fixtures/native/jfk_cut8.bin")).unwrap();
+
+    let run = |default: &std::path::Path, model: &std::path::Path, bridge: &std::path::Path| {
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+            .args([
+                "robot",
+                "run",
+                "--backend",
+                "insanely-fast",
+                "--diarize",
+                "--no-persist",
+                "--threads",
+                "1",
+            ])
+            .arg("--input")
+            .arg(&input)
+            .arg("--model")
+            .arg(model)
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "1")
+            .env("FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE", "primary")
+            .env("FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL", default)
+            .env("FRANKEN_WHISPER_INSANELY_FAST_BIN", bridge)
+            .env("FRANKEN_WHISPER_WAV_PASSTHROUGH", "1")
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .env_remove("FRANKEN_WHISPER_HF_TOKEN")
+            .env_remove("HF_TOKEN")
+            .output()
+            .expect("run isolated token-free request");
+        assert!(!output.status.success());
+        let events = ndjson_lines(&output);
+        events
+            .iter()
+            .find(|event| event["event"] == "run_error")
+            .and_then(|event| event["message"].as_str())
+            .expect("terminal error")
+            .to_owned()
+    };
+
+    let error = run(&missing, &header, &missing);
+    assert!(error.contains("failed and bridge unavailable"), "{error}");
+
+    let bridge = std::path::Path::new(env!("CARGO_BIN_EXE_fw"));
+    let error = run(&header, &missing, bridge);
+    assert!(
+        error.contains("diarization via the insanely-fast bridge requires an HF token"),
+        "{error}"
+    );
+    assert!(!error.contains("bridge fallback failed"), "{error}");
+
+    let error = run(&missing, &header, bridge);
+    assert!(error.contains("bridge fallback failed"), "{error}");
+    assert!(error.contains("requires an HF token"), "{error}");
+}
+
 #[test]
 fn listen_tty_relay_keeps_pre_session_errors_in_one_wire_format() {
     for extra_args in [
