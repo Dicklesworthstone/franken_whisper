@@ -174,9 +174,45 @@ async function loader(responses, store = storage(), spec = SPEC) {
   return {
     store, requests, delays, progress,
     clear: () => production.namespace.clearModels(),
-    ensure: () => production.namespace.ensureModel("whisper", (event) => progress.push(event)),
+    ensure: (files) => production.namespace.ensureModel("whisper", (event) => progress.push(event), files),
   };
 }
+
+test("local import hashes bounded slices and reuses its verified cache without HTTP", async () => {
+  const app = await loader([]);
+  const file = new File([MODEL], NAME);
+  const ranges = [];
+  const source = {
+    name: file.name, size: file.size,
+    slice(start, end) {
+      ranges.push([start, end]);
+      return file.slice(start, end);
+    },
+  };
+  await app.ensure([source]);
+  assert.deepEqual(app.store.files.get(NAME), MODEL);
+  assert.equal(app.store.marker().sha256, SPEC.sha256);
+  assert.equal(ranges.length, Math.ceil(MODEL.length / 5));
+  assert.ok(ranges.every(([start, end]) => end > start && end - start <= 5));
+  await app.ensure([]);
+  assert.equal(app.progress.at(-1).phase, "cached");
+  assert.equal(app.requests.length, 0);
+});
+
+test("missing or invalid user files leave resumable bytes intact and never download", async () => {
+  const prefix = MODEL.slice(0, 9);
+  const app = await loader([], storage([[NAME, prefix]]));
+  await assert.rejects(app.ensure([]), /Choose one copy/);
+  await assert.rejects(app.ensure([new File([prefix], NAME)]), /Choose one copy/);
+  const corrupt = MODEL.slice();
+  corrupt[8] ^= 1;
+  await assert.rejects(app.ensure([new File([corrupt], NAME)]), /pinned SHA-256/);
+  assert.deepEqual(app.store.files.get(NAME), prefix);
+  assert.equal(app.store.files.has(MARKER), false);
+  assert.equal(app.requests.length, 0);
+  await app.ensure([new File([MODEL], NAME)]);
+  assert.deepEqual(app.store.files.get(NAME), MODEL);
+});
 
 test("clearing an absent model cache succeeds and storage failures reach the caller", async () => {
   const store = storage();

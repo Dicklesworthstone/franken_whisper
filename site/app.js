@@ -862,6 +862,8 @@ function download(name, text, mime) {
 function refreshModelSelection() {
   maybeEnableRun();
   $("selection-size").textContent = fmtBytes(selectionBytes());
+  $("local-model-names").textContent = selectedModels().flatMap((id) =>
+    [MODELS[id].weights, ...MODELS[id].sidecars].map((file) => file.name)).join(", ");
   if (!state.worker && state.recoveryNotice) {
     setLoadButton("Retry starting engine", state.busy || state.loadingModels);
   } else {
@@ -1038,21 +1040,32 @@ function init() {
     $("consent").hidden = false;
     $("load-models").disabled = true;
   });
-  $("consent-yes").addEventListener("click", () => {
+  function loadSelectedModels(localFiles) {
     if (state.busy || state.loadingModels || state.recorder || !state.booted || !state.worker) return;
     $("consent").hidden = true;
     state.recoveryNotice = null;
     state.loadingModels = true;
     setLoadButton("Loading models…", true);
-    setStatus("loading models (verified cache first; missing downloads resume where they left off)…");
+    setStatus(localFiles
+      ? "verifying local model files and reusing cached models…"
+      : "loading models (verified cache first; missing downloads resume where they left off)…");
     maybeEnableRun();
     try {
       state.worker.postMessage({
         type: "load-models", diarize: $("diarize").checked, denoise: $("clean-audio").checked,
+        ...(localFiles ? { localFiles } : {}),
       });
     } catch (error) {
       workerFailed(error.message ?? String(error));
     }
+  }
+  $("consent-yes").addEventListener("click", () => loadSelectedModels());
+  const localModelInput = $("local-model-files");
+  $("choose-local-models").addEventListener("click", () => localModelInput.click());
+  localModelInput.addEventListener("change", () => {
+    const files = Array.from(localModelInput.files);
+    localModelInput.value = "";
+    if (files.length && !$("consent").hidden) loadSelectedModels(files);
   });
   $("consent-no").addEventListener("click", () => {
     $("consent").hidden = true;

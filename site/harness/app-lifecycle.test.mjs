@@ -353,6 +353,28 @@ function partial(ui, worker, request, text = "Words received before stopping.") 
   });
 }
 
+test("the full playground passes local model files only after explicit selection", async () => {
+  const ui = await application();
+  const worker = ui.workers[0];
+  worker.emit({ type: "booted", version: "fixture", lane: "serial" });
+  await ui.click("load-models");
+  assert.match(ui.element("local-model-names").textContent, /conversion-receipt\.json/);
+  ui.element("diarize").checked = false;
+  await ui.element("diarize").emit("change");
+  assert.doesNotMatch(ui.element("local-model-names").textContent, /conversion-receipt/);
+  const picker = ui.element("local-model-files");
+  await picker.emit("change");
+  assert.equal(worker.messages.length, 0);
+  picker.files = [new File(["weights fixture"], "ggml-large-v3-turbo-q8_0.bin")];
+  await picker.emit("change");
+  const [request] = worker.messages;
+  assert.equal(request.type, "load-models");
+  assert.equal(request.diarize, false);
+  assert.equal(request.localFiles.length, 1);
+  assert.equal(await request.localFiles[0].text(), "weights fixture");
+  assert.equal(ui.element("consent").hidden, true);
+});
+
 test("stop during file reading cancels dispatch and keeps the loaded worker usable", async () => {
   const ui = await application();
   ui.ready();

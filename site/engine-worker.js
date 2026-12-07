@@ -112,13 +112,13 @@ globalThis.__fwSpan = (name, ms) => {
   }
 };
 
-async function ensureWithProgress(modelId) {
-  return loaderMod.ensureModel(modelId, (p) => post("model-progress", { model: modelId, ...p }));
+async function ensureWithProgress(modelId, localFiles) {
+  return loaderMod.ensureModel(modelId, (p) => post("model-progress", { model: modelId, ...p }), localFiles);
 }
 
-async function loadWhisper() {
+async function loadWhisper(localFiles) {
   if (whisperReady) return;
-  const dir = await ensureWithProgress("whisper");
+  const dir = await ensureWithProgress("whisper", localFiles);
   const file = await dir.getFileHandle(manifest.MODELS.whisper.weights.name);
   whisperHandle = await file.createSyncAccessHandle();
   let info;
@@ -136,9 +136,9 @@ async function loadWhisper() {
 }
 
 let denoiserReady = false;
-async function loadDenoiser() {
+async function loadDenoiser(localFiles) {
   if (denoiserReady) return;
-  const dir = await ensureWithProgress("denoiser");
+  const dir = await ensureWithProgress("denoiser", localFiles);
   const file = await (await dir.getFileHandle("fastenhancer-s-48k-denoise.safetensors")).getFile();
   feedClock();
   wasm.load_denoiser(new Uint8Array(await file.arrayBuffer()));
@@ -146,9 +146,9 @@ async function loadDenoiser() {
   post("denoiser-ready");
 }
 
-async function loadSortformer() {
+async function loadSortformer(localFiles) {
   if (sortformerReady) return;
-  const dir = await ensureWithProgress("sortformer");
+  const dir = await ensureWithProgress("sortformer", localFiles);
   const weightsFile = await (await dir.getFileHandle("weights.safetensors")).getFile();
   const receiptFile = await (await dir.getFileHandle("conversion-receipt.json")).getFile();
   const weights = new Uint8Array(await weightsFile.arrayBuffer());
@@ -170,9 +170,9 @@ async function route(e) {
       // the engine keeps its load on the calling thread on wasm), so the
       // parked workers only ever serve compute.
       await armThreadPool();
-      await loadWhisper();
-      if (m.diarize !== false) await loadSortformer();
-      if (m.denoise !== false) await loadDenoiser();
+      await loadWhisper(m.localFiles);
+      if (m.diarize !== false) await loadSortformer(m.localFiles);
+      if (m.denoise !== false) await loadDenoiser(m.localFiles);
       post("ready", { version: wasm.version(), lane, threads, sortformerReady, denoiserReady });
       break;
     }

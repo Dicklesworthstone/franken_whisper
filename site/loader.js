@@ -272,6 +272,38 @@ async function downloadVerified(dir, modelId, spec, onProgress) {
   await writeMarker(dir, spec.name, marker);
 }
 
+// The user's file is copied in bounded chunks. Publish the OPFS transaction
+// only after verifying the bytes that were actually written. A wrong local
+// file must leave any resumable download intact.
+async function importVerified(dir, spec, files, onProgress) {
+  const matches = files.filter((file) => file.name === spec.name);
+  if (matches.length !== 1 || matches[0].size !== spec.bytes) {
+    throw new Error(`Choose one copy of ${spec.name} (${spec.bytes.toLocaleString("en-US")} bytes).`);
+  }
+  const file = matches[0];
+  const handle = await dir.getFileHandle(spec.name, { create: true });
+  const writable = await handle.createWritable();
+  try {
+    const hasher = new Sha256();
+    for (let start = 0; start < spec.bytes; start += CHUNK_BYTES) {
+      const end = Math.min(start + CHUNK_BYTES, spec.bytes);
+      const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+      if (bytes.length !== end - start) throw new Error(`Incomplete read of ${spec.name}.`);
+      hasher.update(bytes);
+      await writable.write(bytes);
+      onProgress?.({ file: spec.name, loaded: end, total: spec.bytes, phase: "import" });
+    }
+    if (hasher.hex() !== spec.sha256) throw new Error(`${spec.name} does not match the pinned SHA-256.`);
+    await writable.close();
+  } catch (error) {
+    try { await writable.abort(); } catch { /* already closed or errored */ }
+    throw error;
+  }
+  // Large browser models have manifest-pinned endpoints. For other assets
+  // cachedFileValid falls back to the full digest on their next load.
+  await writeMarker(dir, spec.name, { sha256: spec.sha256, bytes: spec.bytes });
+}
+
 /** Ensure every file of `modelId` is present and verified in OPFS.
  * Returns the OPFS directory handle holding the files.
  *
@@ -280,7 +312,7 @@ async function downloadVerified(dir, modelId, spec, onProgress) {
  * file retries with backoff. Retries are cheap: the partial file survives in
  * OPFS and the next attempt resumes from its last byte. A digest mismatch is
  * NOT retried — that is a wrong-bytes signal, not a flaky network. */
-export async function ensureModel(modelId, onProgress) {
+export async function ensureModel(modelId, onProgress, localFiles) {
   const model = MODELS[modelId];
   if (!model) throw new Error(`unknown model: ${modelId}`);
   const dir = await opfsRoot();
@@ -289,6 +321,11 @@ export async function ensureModel(modelId, onProgress) {
   for (const spec of files) {
     if (await cachedFileValid(dir, spec)) {
       onProgress?.({ file: spec.name, loaded: spec.bytes, total: spec.bytes, phase: "cached" });
+      continue;
+    }
+    if (localFiles !== undefined) {
+      await importVerified(dir, spec, localFiles, onProgress);
+      onProgress?.({ file: spec.name, loaded: spec.bytes, total: spec.bytes, phase: "verified" });
       continue;
     }
     for (let attempt = 0; ; attempt++) {

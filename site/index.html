@@ -127,9 +127,13 @@
                 missing files download from this site's own origin and are checked against
                 SHA-256 pins. Desktop recommended: the full pipeline needs roughly 1.5 GB of tab memory.</p>
               <div class="row">
-                <button id="consent-yes" class="btn primary">Load models</button>
+                <button id="consent-yes" class="btn primary">Load from cache or download</button>
+                <button id="choose-local-models" class="btn">Choose local model files</button>
+                <input id="local-model-files" type="file" multiple hidden>
                 <button id="consent-no" class="btn">Not now</button>
               </div>
+              <p>To load without downloading, select the files missing from this browser’s cache.
+                The selected models use <span id="local-model-names"></span>.</p>
             </div>
             <div id="progress-wrap" hidden>
               <div class="progress"><div id="progress-bar"></div></div>
