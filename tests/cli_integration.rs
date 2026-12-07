@@ -6300,8 +6300,28 @@ fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
     let input = dir.path().join("recording.wav");
     generate_voiced_wav_without_ffmpeg(&input, 3_000);
     let stub = write_whisper_cpp_stub_binary(&dir.path().join("bin"));
+    std::fs::write(
+        dir.path().join("recording.txt"),
+        "previous complete transcript",
+    )
+    .unwrap();
+    let output_dir = dir.path().canonicalize().unwrap();
+    let partials = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".partial.")
+            })
+            .collect::<Vec<_>>()
+    };
+    let schema = robot_event_schema_fixture();
     let mut original_code = None;
-    for surface in ["first-window", "json", "robot", "human"] {
+    for surface in ["first-window", "no-exports", "json", "robot", "human"] {
         let sentinel = dir.path().join(surface);
         if surface == "first-window" {
             std::fs::write(&sentinel, b"fail immediately").unwrap();
@@ -6331,15 +6351,41 @@ fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
             "--no-adaptive",
             "--always-correct",
         ]);
-        let output = run_fw_with_stub_env(
-            &args,
-            &[
-                ("FW_TEST_STUB_QUALITY_MODEL", "large"),
-                ("FW_TEST_STUB_QUALITY_SENTINEL", sentinel.to_str().unwrap()),
-            ],
-            None,
-            &stub,
-            &dir.path().join("state"),
+        if surface != "no-exports" {
+            args.extend([
+                "--output-txt",
+                "--output-vtt",
+                "--output-srt",
+                "--output-csv",
+                "--output-json-full",
+                "--output-lrc",
+            ]);
+        }
+        let previous_partials = partials().len();
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+            .args(&args)
+            .arg("--no-diarize")
+            .current_dir(dir.path())
+            .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub)
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+            .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .env("FW_TEST_STUB_QUALITY_MODEL", "large")
+            .env("FW_TEST_STUB_QUALITY_SENTINEL", &sentinel)
+            .output()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("recording.txt")).unwrap(),
+            "previous complete transcript"
+        );
+        let created = partials().len() - previous_partials;
+        assert_eq!(
+            created,
+            if matches!(surface, "first-window" | "no-exports") {
+                0
+            } else {
+                6
+            }
         );
         assert_eq!(output.status.code(), Some(1), "surface {surface}");
         if surface == "human" {
@@ -6349,6 +6395,7 @@ fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
                 "{stdout}"
             );
             assert!(!stdout.contains("fast preview"));
+            assert_eq!(stdout.matches("Incomplete artifact: ").count(), 6);
             continue;
         }
         let events = ndjson_lines(&output);
@@ -6361,7 +6408,37 @@ fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
             continue;
         }
         assert_eq!(terminal["code"].as_str(), original_code.as_deref());
+        assert!(
+            schema_violation(&schema, &schema, terminal, "$").is_none(),
+            "{terminal}"
+        );
         let recovery = &terminal["recovery"];
+        if surface == "no-exports" {
+            assert!(terminal.get("recovery_artifacts").is_none());
+        } else {
+            let report = &terminal["recovery_artifacts"];
+            assert!(report["warnings"].as_array().unwrap().is_empty());
+            let run_id = recovery["run_id"].as_str().unwrap();
+            let paths = report["artifact_paths"].as_array().unwrap();
+            assert_eq!(paths.len(), 6);
+            for extension in ["txt", "vtt", "srt", "csv", "json_full", "lrc"] {
+                let path = output_dir.join(format!("recording.{run_id}.partial.{extension}"));
+                assert!(paths.iter().any(|entry| entry.as_str() == path.to_str()));
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(text.contains("reviewed words") && !text.contains("fast preview"));
+                match extension {
+                    "srt" => assert!(text.contains("00:00:00,250 --> 00:00:00,750")),
+                    "vtt" => assert!(text.contains("00:00:00.250 --> 00:00:00.750")),
+                    "lrc" => assert!(text.contains("[00:00.25]")),
+                    "csv" => assert!(text.contains("0.25,0.75,")),
+                    "json_full" => assert_eq!(
+                        &serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                        recovery
+                    ),
+                    _ => {}
+                }
+            }
+        }
         assert_eq!(recovery["status"], "incomplete");
         assert_eq!(recovery["failed_stage"], "backend");
         assert_eq!(recovery["completed_stage"], "speculative_quality_windows");
@@ -8100,6 +8177,7 @@ fn recoverable_transcript_error_schema_accepts_incomplete_and_rejects_success_cl
     use franken_whisper::error::{FwError, RecoverableTranscript, RecoveryStatus};
 
     let error = FwError::RunIncomplete {
+        artifacts: None,
         cause: Box::new(FwError::Storage("fixture persistence failure".to_owned())),
         recovery: Box::new(RecoverableTranscript {
             schema_version: "franken-whisper-recoverable-transcript-v1",

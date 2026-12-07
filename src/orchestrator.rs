@@ -1868,7 +1868,8 @@ impl FrankenWhisperEngine {
 
     /// [`Self::transcribe_with_stream`], stopped at its next checkpoint once
     /// `cancel` is cancelled: see [`RunCancel`]. The run then fails
-    /// with a [`FwError::Cancelled`] root cause and persists nothing. If ASR
+    /// with a [`FwError::Cancelled`] root cause and creates no history entry. Explicitly requested file exports
+    /// can retain reviewed text under per-run partial filenames. If ASR
     /// already completed, [`FwError::recovery`] retains the incomplete text;
     /// inspect [`FwError::root_cause`] when classifying the cancellation.
     pub fn transcribe_with_stream_cancellable(
@@ -2390,9 +2391,10 @@ fn export_requested_artifacts(
     formats: &[crate::model::OutputFormat],
     result: &crate::model::TranscriptionResult,
     prefix: &Path,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<crate::model::OutputFormat>) {
     let mut paths = Vec::new();
     let mut warnings = Vec::new();
+    let mut missing = Vec::new();
     let mut attempted = Vec::new();
     for format in formats {
         if *format == crate::model::OutputFormat::JsonFull || attempted.contains(format) {
@@ -2403,7 +2405,10 @@ fn export_requested_artifacts(
             Ok(published) => {
                 paths.extend(published.into_iter().map(|path| path.display().to_string()))
             }
-            Err(error) => warnings.push(format!("Failed to export {format:?} artifact: {error}")),
+            Err(error) => {
+                missing.push(*format);
+                warnings.push(format!("Failed to export {format:?} artifact: {error}"));
+            }
         }
     }
     if formats.contains(&crate::model::OutputFormat::JsonFull) {
@@ -2416,10 +2421,13 @@ fn export_requested_artifacts(
             Ok(published) => {
                 paths.extend(published.into_iter().map(|path| path.display().to_string()))
             }
-            Err(error) => warnings.push(format!("Failed to export JsonFull artifact: {error}")),
+            Err(error) => {
+                missing.push(crate::model::OutputFormat::JsonFull);
+                warnings.push(format!("Failed to export JsonFull artifact: {error}"));
+            }
         }
     }
-    (paths, warnings)
+    (paths, warnings, missing)
 }
 
 /// Where a run's `--output-*` files go: `cwd/<input file stem>` (the batch
@@ -2432,6 +2440,37 @@ pub(crate) fn artifact_output_prefix(input: &crate::model::InputSource, cwd: &Pa
         _ => std::ffi::OsStr::new("transcript"),
     };
     cwd.join(base_name)
+}
+
+/// Before the normal export stage, retain the caller's requested file formats
+/// from the same source-timed snapshot returned in the error.
+fn export_incomplete_file_run(
+    mut error: FwError,
+    request: &TranscribeRequest,
+    run_id: &str,
+    missing_formats: &[crate::model::OutputFormat],
+) -> FwError {
+    if let FwError::RunIncomplete {
+        recovery,
+        artifacts,
+        ..
+    } = &mut error
+        && matches!(&request.input, crate::model::InputSource::File { .. })
+        && !missing_formats.is_empty()
+        && !recovery.transcript.trim().is_empty()
+    {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut prefix = artifact_output_prefix(&request.input, &cwd).into_os_string();
+        // Use the engine-generated UUID, independent of any backend metadata.
+        prefix.push(format!(".{run_id}.partial"));
+        *artifacts = Some(Box::new(crate::export::write_recovery_artifacts(
+            missing_formats,
+            Path::new(&prefix),
+            recovery,
+            &crate::export::ProtectedInputPaths::for_request(request),
+        )));
+    }
+    error
 }
 
 /// Inner body of [`run_pipeline`], factored out so that [`run_pipeline`] can
@@ -2561,7 +2600,14 @@ async fn run_pipeline_body(
                 Ok(())
             }
         };
-        retain_completed_transcript(outcome, recovery)?;
+        retain_completed_transcript(outcome, recovery).map_err(|error| {
+            export_incomplete_file_run(
+                error,
+                request,
+                run_id,
+                &request.backend_params.output_formats,
+            )
+        })?;
         if inter.result.is_some()
             && matches!(
                 stage,
@@ -2618,7 +2664,15 @@ async fn run_pipeline_body(
                 run_id,
                 "persist",
             ),
-        );
+        )
+        .map_err(|error| {
+            export_incomplete_file_run(
+                error,
+                request,
+                run_id,
+                &request.backend_params.output_formats,
+            )
+        });
     }
 
     let finished_at = Utc::now().to_rfc3339();
@@ -2642,9 +2696,10 @@ async fn run_pipeline_body(
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let output_prefix = artifact_output_prefix(&request.input, &cwd);
 
-        let (paths, warnings) = export_requested_artifacts(output_formats, &result, &output_prefix);
+        let (paths, warnings, missing) =
+            export_requested_artifacts(output_formats, &result, &output_prefix);
         if !warnings.is_empty() {
-            artifact_export_failure = Some(warnings.join("; "));
+            artifact_export_failure = Some((warnings.join("; "), missing));
             log.push(
                 "export",
                 "export.error",
@@ -2733,7 +2788,13 @@ async fn run_pipeline_body(
                     run_id,
                     "persist",
                 ),
-            );
+            )
+            .map_err(|error| {
+                let missing = artifact_export_failure
+                    .as_ref()
+                    .map_or(&[][..], |(_, formats)| formats.as_slice());
+                export_incomplete_file_run(error, request, run_id, missing)
+            });
         }
 
         tracing::debug!(stage = "persist", "Pipeline stage complete");
@@ -2754,7 +2815,7 @@ async fn run_pipeline_body(
         report.events = log.events.clone();
     }
 
-    if let Some(failure) = artifact_export_failure {
+    if let Some((failure, missing)) = artifact_export_failure {
         // Persistence errors have already returned above. Only advertise
         // history recovery once the configured persistence stage succeeded.
         let recovery = if has_persist && request.persist {
@@ -2777,7 +2838,8 @@ async fn run_pipeline_body(
                 run_id,
                 "export",
             ),
-        );
+        )
+        .map_err(|error| export_incomplete_file_run(error, request, run_id, &missing));
     }
 
     Ok(report)
@@ -9454,11 +9516,12 @@ mod tests {
             raw_output: json!({}),
             artifact_paths: Vec::new(),
         };
-        let (paths, warnings) = super::export_requested_artifacts(
+        let (paths, warnings, missing) = super::export_requested_artifacts(
             &[OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
             &result,
             &prefix,
         );
+        assert_eq!(missing, [OutputFormat::Srt]);
         assert_eq!(
             paths,
             vec![

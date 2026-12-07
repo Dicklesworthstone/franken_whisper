@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::error::{FwError, FwResult};
+use crate::error::{FwError, FwResult, RecoverableTranscript, RecoveryArtifacts};
 use crate::model::{OutputFormat, TranscriptionResult, TranscriptionSegment};
 
 fn artifact_path(prefix: &Path, format: OutputFormat) -> PathBuf {
@@ -143,19 +143,126 @@ pub(crate) fn write_artifacts_with_inventory(
     });
     let result = export_result.as_ref().unwrap_or(result);
 
-    write_artifact_set(&artifacts, |format, path| match format {
-        OutputFormat::Txt => write_txt(path, result),
-        OutputFormat::Vtt => write_vtt(path, result),
-        OutputFormat::Srt => write_srt(path, result),
-        OutputFormat::Csv => write_csv(path, result),
+    write_artifact_set(&artifacts, true, |format, path| match format {
+        OutputFormat::Txt => write_txt(path, &result.transcript, &result.segments),
+        OutputFormat::Vtt => write_vtt(path, &result.segments),
+        OutputFormat::Srt => write_srt(path, &result.segments),
+        OutputFormat::Csv => write_csv(path, &result.segments),
         OutputFormat::Json => write_json(path, result),
         OutputFormat::JsonFull => write_json_full(path, result),
-        OutputFormat::Lrc => write_lrc(path, result),
+        OutputFormat::Lrc => write_lrc(path, &result.segments),
     })
+}
+
+/// Publish only requested formats under the engine-generated run prefix.
+pub(crate) fn write_recovery_artifacts(
+    formats: &[OutputFormat],
+    prefix: &Path,
+    recovery: &RecoverableTranscript,
+    protected: &ProtectedInputPaths,
+) -> RecoveryArtifacts {
+    let mut report = RecoveryArtifacts::default();
+    // Bridges may obtain the canonical text and the timed segments from
+    // independent outputs. Check coverage once before publishing any format.
+    let segments_cover_text = recovery.transcript.split_whitespace().eq(recovery
+        .segments
+        .iter()
+        .flat_map(|segment| segment.text.split_whitespace()));
+    let mut attempted = Vec::new();
+    for &format in formats {
+        if attempted.contains(&format) {
+            continue;
+        }
+        attempted.push(format);
+        let destination = artifact_path(prefix, format);
+        let published = protected.check_destination(&destination).and_then(|()| {
+            write_artifact_set(&[(format, destination.clone())], false, |_, staging| {
+                write_recovery_format(format, staging, recovery, segments_cover_text)
+            })
+        });
+        match published {
+            Ok(_) => report
+                .artifact_paths
+                .push(destination.display().to_string()),
+            Err(error) => report.warnings.push(format!(
+                "Could not export incomplete {format:?} to {}: {error}",
+                destination.display()
+            )),
+        }
+    }
+    report
+}
+
+fn write_recovery_format(
+    format: OutputFormat,
+    path: &Path,
+    recovery: &RecoverableTranscript,
+    segments_cover_text: bool,
+) -> FwResult<()> {
+    let segments = &recovery.segments;
+    // A partial subtitle must retain all recovered words on the real source
+    // timeline. An untimed transcript still exports losslessly to TXT or JSON.
+    let timed_format = matches!(
+        format,
+        OutputFormat::Srt | OutputFormat::Vtt | OutputFormat::Lrc | OutputFormat::Csv
+    );
+    if timed_format && !segments_cover_text {
+        return Err(FwError::InvalidRequest(
+            "timed segments do not cover the canonical recovered transcript".to_owned(),
+        ));
+    }
+    if timed_format
+        && (segments.is_empty()
+            || segments.iter().any(|segment| {
+                segment.start_sec.is_none()
+                    || (format != OutputFormat::Lrc && segment.end_sec.is_none())
+            }))
+    {
+        return Err(FwError::InvalidRequest(
+            "source timestamps are unavailable for some recovered text".to_owned(),
+        ));
+    }
+    match format {
+        OutputFormat::Txt => write_txt(
+            path,
+            &recovery.transcript,
+            if segments_cover_text { segments } else { &[] },
+        ),
+        OutputFormat::Vtt => write_vtt(path, segments),
+        OutputFormat::Srt => write_srt(path, segments),
+        OutputFormat::Csv => write_csv(path, segments),
+        OutputFormat::Lrc => write_lrc(path, segments),
+        OutputFormat::Json => {
+            #[derive(Serialize)]
+            struct PartialJson<'a> {
+                status: crate::error::RecoveryStatus,
+                run_id: &'a str,
+                transcript: &'a str,
+                transcription: &'a [TranscriptionSegment],
+            }
+            write_atomic(path, |file| {
+                serde_json::to_writer_pretty(
+                    file,
+                    &PartialJson {
+                        status: recovery.status,
+                        run_id: &recovery.run_id,
+                        transcript: &recovery.transcript,
+                        transcription: segments,
+                    },
+                )?;
+                Ok(())
+            })
+        }
+        OutputFormat::JsonFull => write_atomic(path, |file| {
+            serde_json::to_writer_pretty(file, recovery)?;
+            Ok(())
+        }),
+    }
 }
 
 fn write_artifact_set(
     artifacts: &[(OutputFormat, PathBuf)],
+    replace_existing: bool,
     mut render: impl FnMut(OutputFormat, &Path) -> FwResult<()>,
 ) -> FwResult<Vec<PathBuf>> {
     let Some((_, first_path)) = artifacts.first() else {
@@ -202,7 +309,12 @@ fn write_artifact_set(
     // a new full JSON document advertising files that were never published.
     staged.sort_by_key(|(format, _, _)| *format == OutputFormat::JsonFull);
     for (published, (_, temporary, destination)) in staged.into_iter().enumerate() {
-        temporary.persist(&destination).map_err(|error| {
+        let publication = if replace_existing {
+            temporary.persist(&destination)
+        } else {
+            temporary.persist_noclobber(&destination)
+        };
+        publication.map_err(|error| {
             FwError::Io(std::io::Error::new(
                 error.error.kind(),
                 format!(
@@ -261,16 +373,16 @@ fn write_atomic(
     Ok(())
 }
 
-fn write_txt(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
+fn write_txt(path: &Path, transcript: &str, segments: &[TranscriptionSegment]) -> FwResult<()> {
     // BufWriter batches the per-segment writeln! into ~8 KiB write() syscalls
     // instead of one syscall per line — byte-identical output, far fewer syscalls
     // on long transcripts. Explicit flush surfaces write errors (raw-File drop
     // would swallow them).
     write_atomic(path, |mut file| {
-        if result.segments.is_empty() && !result.transcript.is_empty() {
-            writeln!(file, "{}", result.transcript)?;
+        if segments.is_empty() && !transcript.is_empty() {
+            writeln!(file, "{}", transcript)?;
         }
-        for seg in &result.segments {
+        for seg in segments {
             write_speaker_prefix(&mut file, seg)?;
             writeln!(file, "{}", seg.text)?;
         }
@@ -416,10 +528,10 @@ fn format_timestamp_srt_owned(seconds: f64) -> String {
     format!("{h:02}:{m:02}:{s:02},{ms:03}")
 }
 
-fn write_vtt(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
+fn write_vtt(path: &Path, segments: &[TranscriptionSegment]) -> FwResult<()> {
     write_atomic(path, |mut file| {
         writeln!(file, "WEBVTT\n")?;
-        for seg in &result.segments {
+        for seg in segments {
             if let (Some(start), Some(end)) = (seg.start_sec, seg.end_sec) {
                 writeln!(
                     file,
@@ -441,10 +553,10 @@ fn write_vtt(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
     })
 }
 
-fn write_srt(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
+fn write_srt(path: &Path, segments: &[TranscriptionSegment]) -> FwResult<()> {
     write_atomic(path, |mut file| {
         let mut cue_number = 0usize;
-        for seg in &result.segments {
+        for seg in segments {
             if let (Some(start), Some(end)) = (seg.start_sec, seg.end_sec) {
                 cue_number += 1;
                 writeln!(file, "{cue_number}")?;
@@ -473,9 +585,12 @@ fn write_csv_escaped(writer: &mut impl Write, value: &str) -> std::io::Result<()
     writer.write_all(&bytes[copied..])
 }
 
-fn write_csv_rows(writer: &mut impl Write, result: &TranscriptionResult) -> std::io::Result<()> {
+fn write_csv_rows(
+    writer: &mut impl Write,
+    segments: &[TranscriptionSegment],
+) -> std::io::Result<()> {
     writeln!(writer, "start,end,speaker,text")?;
-    for seg in &result.segments {
+    for seg in segments {
         let start = seg.start_sec.unwrap_or(0.0);
         let end = seg.end_sec.unwrap_or(0.0);
         let speaker = seg.speaker.as_deref().unwrap_or("");
@@ -488,9 +603,9 @@ fn write_csv_rows(writer: &mut impl Write, result: &TranscriptionResult) -> std:
     Ok(())
 }
 
-fn write_csv(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
+fn write_csv(path: &Path, segments: &[TranscriptionSegment]) -> FwResult<()> {
     write_atomic(path, |mut file| {
-        write_csv_rows(&mut file, result)?;
+        write_csv_rows(&mut file, segments)?;
         Ok(())
     })
 }
@@ -519,9 +634,9 @@ fn write_json_full(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
     })
 }
 
-fn write_lrc(path: &Path, result: &TranscriptionResult) -> FwResult<()> {
+fn write_lrc(path: &Path, segments: &[TranscriptionSegment]) -> FwResult<()> {
     write_atomic(path, |mut file| {
-        for seg in &result.segments {
+        for seg in segments {
             if let Some(start) = seg.start_sec {
                 let total_ms = (start * 1000.0).round() as u64;
                 let m = total_ms / 60_000;
@@ -541,6 +656,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_exports_preserve_existing_destinations_and_skip_unavailable_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("meeting.test-run.partial");
+        let original = dir.path().join("input.wav");
+        fs::write(&original, b"source recording").unwrap();
+        let partial_txt = artifact_path(&prefix, OutputFormat::Txt);
+        fs::hard_link(&original, &partial_txt).unwrap();
+        let partial_csv = artifact_path(&prefix, OutputFormat::Csv);
+        fs::write(&partial_csv, b"existing recovery").unwrap();
+        let mut protected = ProtectedInputPaths::default();
+        protected.protect(&original);
+        let mut recovery = RecoverableTranscript {
+            schema_version: "franken-whisper-recoverable-transcript-v1",
+            status: crate::error::RecoveryStatus::Incomplete,
+            run_id: "test-run".to_owned(),
+            failed_stage: "diarize".to_owned(),
+            completed_stage: "backend".to_owned(),
+            backend: "whisper_cpp".to_owned(),
+            language: None,
+            transcript: "surviving words".to_owned(),
+            segments: vec![TranscriptionSegment {
+                text: "surviving words".to_owned(),
+                start_sec: Some(3.0),
+                end_sec: Some(4.0),
+                speaker: Some("Alice".to_owned()),
+                confidence: None,
+            }],
+        };
+        let formats = [OutputFormat::Txt, OutputFormat::Csv, OutputFormat::JsonFull];
+        let report = write_recovery_artifacts(&formats, &prefix, &recovery, &protected);
+        assert_eq!(report.artifact_paths.len(), 1);
+        assert_eq!(report.warnings.len(), 2);
+        assert_eq!(fs::read(&original).unwrap(), b"source recording");
+        assert_eq!(fs::read(&partial_csv).unwrap(), b"existing recovery");
+        let full = serde_json::from_reader::<_, serde_json::Value>(
+            File::open(&report.artifact_paths[0]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full["segments"][0]["speaker"], "Alice");
+        recovery.segments[0].start_sec = None;
+        let report = write_recovery_artifacts(
+            &[OutputFormat::Srt, OutputFormat::Json],
+            &prefix,
+            &recovery,
+            &protected,
+        );
+        assert_eq!(report.artifact_paths.len(), 1);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("source timestamps"));
+        assert!(!artifact_path(&prefix, OutputFormat::Srt).exists());
+
+        // Preserve canonical bridge text even if an independent subtitle
+        // stream contains only its first few words.
+        recovery.segments[0].start_sec = Some(3.0);
+        recovery.transcript.push_str(" with unmatched tail");
+        let prefix = dir.path().join("incomplete-segments.partial");
+        let report = write_recovery_artifacts(
+            &[OutputFormat::Srt, OutputFormat::Txt, OutputFormat::Json],
+            &prefix,
+            &recovery,
+            &protected,
+        );
+        assert_eq!(report.artifact_paths.len(), 2);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("do not cover"));
+        assert!(!artifact_path(&prefix, OutputFormat::Srt).exists());
+        assert_eq!(
+            fs::read_to_string(artifact_path(&prefix, OutputFormat::Txt)).unwrap(),
+            "surviving words with unmatched tail\n"
+        );
+        let compact: serde_json::Value = serde_json::from_reader(
+            File::open(artifact_path(&prefix, OutputFormat::Json)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compact["transcript"], recovery.transcript);
+        assert_eq!(compact["transcription"][0]["text"], "surviving words");
+    }
+
+    #[test]
     fn render_failure_preserves_every_previous_artifact() {
         let dir = tempfile::tempdir().expect("tempdir");
         let txt = dir.path().join("meeting.txt");
@@ -552,7 +746,7 @@ mod tests {
             (OutputFormat::Vtt, vtt.clone()),
         ];
 
-        let error = write_artifact_set(&artifacts, |format, path| {
+        let error = write_artifact_set(&artifacts, true, |format, path| {
             fs::write(path, "replacement")?;
             if format == OutputFormat::Vtt {
                 return Err(std::io::Error::other("injected render failure").into());
@@ -603,7 +797,7 @@ mod tests {
         let artifacts = vec![(OutputFormat::Txt, txt.clone()), (OutputFormat::Vtt, vtt)];
         let mut calls = 0;
 
-        let error = write_artifact_set(&artifacts, |_, _| {
+        let error = write_artifact_set(&artifacts, true, |_, _| {
             calls += 1;
             Ok(())
         })
@@ -623,7 +817,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &destination).expect("dangling symlink");
         let mut calls = 0;
 
-        write_artifact_set(&[(OutputFormat::Txt, destination.clone())], |_, _| {
+        write_artifact_set(&[(OutputFormat::Txt, destination.clone())], true, |_, _| {
             calls += 1;
             Ok(())
         })
@@ -650,7 +844,7 @@ mod tests {
             (OutputFormat::Vtt, vtt.clone()),
         ];
 
-        let error = write_artifact_set(&artifacts, |format, path| {
+        let error = write_artifact_set(&artifacts, true, |format, path| {
             fs::write(path, "complete replacement")?;
             // Simulate a conflicting destination appearing after preflight.
             if format == OutputFormat::Vtt {
@@ -741,7 +935,7 @@ mod tests {
             (OutputFormat::Txt, txt.clone()),
         ];
 
-        write_artifact_set(&artifacts, |format, path| {
+        write_artifact_set(&artifacts, true, |format, path| {
             fs::write(path, "replacement")?;
             if format == OutputFormat::Txt {
                 fs::create_dir(&txt)?;
@@ -910,7 +1104,7 @@ mod tests {
 
     fn streaming_csv_bytes(result: &TranscriptionResult) -> Vec<u8> {
         let mut bytes = Vec::new();
-        write_csv_rows(&mut bytes, result).expect("write streaming CSV rows");
+        write_csv_rows(&mut bytes, &result.segments).expect("write streaming CSV rows");
         bytes
     }
 
@@ -996,7 +1190,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.csv");
-        write_csv(&path, &result).unwrap();
+        write_csv(&path, &result.segments).unwrap();
 
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
@@ -1085,7 +1279,7 @@ mod tests {
             let started = Instant::now();
             for _ in 0..ITERATIONS {
                 output.clear();
-                write_csv_rows(output, black_box(result)).expect("write streaming CSV");
+                write_csv_rows(output, &black_box(result).segments).expect("write streaming CSV");
                 black_box(output.as_slice());
             }
             started.elapsed().as_nanos()
@@ -1434,21 +1628,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let srt = dir.path().join("o.srt");
-        write_srt(&srt, &result).unwrap();
+        write_srt(&srt, &result.segments).unwrap();
         assert_eq!(
             std::fs::read_to_string(&srt).unwrap(),
             "1\n00:00:00,000 --> 00:00:01,500\nhello\n\n2\n00:00:01,500 --> 00:00:03,000\nworld\n\n"
         );
 
         let vtt = dir.path().join("o.vtt");
-        write_vtt(&vtt, &result).unwrap();
+        write_vtt(&vtt, &result.segments).unwrap();
         assert_eq!(
             std::fs::read_to_string(&vtt).unwrap(),
             "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nhello\n\n00:00:01.500 --> 00:00:03.000\nworld\n\n"
         );
 
         let txt = dir.path().join("o.txt");
-        write_txt(&txt, &result).unwrap();
+        write_txt(&txt, &result.transcript, &result.segments).unwrap();
         assert_eq!(std::fs::read_to_string(&txt).unwrap(), "hello\nworld\n");
     }
 
@@ -1521,14 +1715,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
 
         let txt = dir.path().join("d.txt");
-        write_txt(&txt, &result).expect("write TXT");
+        write_txt(&txt, &result.transcript, &result.segments).expect("write TXT");
         assert_eq!(
             std::fs::read_to_string(&txt).expect("read TXT"),
             "[SPEAKER_00] hello there\nunlabelled\nblank label\n[Ann <&> Bo b] all clear\n"
         );
 
         let srt = dir.path().join("d.srt");
-        write_srt(&srt, &result).expect("write SRT");
+        write_srt(&srt, &result.segments).expect("write SRT");
         assert_eq!(
             std::fs::read_to_string(&srt).expect("read SRT"),
             "1\n00:00:00,000 --> 00:00:01,500\n[SPEAKER_00] hello there\n\n\
@@ -1538,7 +1732,7 @@ mod tests {
         );
 
         let vtt = dir.path().join("d.vtt");
-        write_vtt(&vtt, &result).expect("write VTT");
+        write_vtt(&vtt, &result.segments).expect("write VTT");
         assert_eq!(
             std::fs::read_to_string(&vtt).expect("read VTT"),
             "WEBVTT\n\n\
@@ -1549,7 +1743,7 @@ mod tests {
         );
 
         let lrc = dir.path().join("d.lrc");
-        write_lrc(&lrc, &result).expect("write LRC");
+        write_lrc(&lrc, &result.segments).expect("write LRC");
         assert_eq!(
             std::fs::read_to_string(&lrc).expect("read LRC"),
             "[00:00.00] [SPEAKER_00] hello there\n[00:01.50] unlabelled\n\
@@ -1601,7 +1795,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("gapped-source.srt");
 
-        write_srt(&path, &result).expect("write SRT");
+        write_srt(&path, &result.segments).expect("write SRT");
 
         assert_eq!(
             std::fs::read_to_string(path).expect("read SRT"),
@@ -1624,7 +1818,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("root-only.txt");
 
-        write_txt(&path, &result).expect("write TXT");
+        write_txt(&path, &result.transcript, &result.segments).expect("write TXT");
 
         assert_eq!(
             std::fs::read_to_string(path).expect("read TXT"),

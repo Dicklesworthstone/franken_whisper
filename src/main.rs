@@ -560,6 +560,14 @@ fn write_human_recovery(
     if !recovery.transcript.ends_with('\n') {
         writeln!(writer)?;
     }
+    if let Some(artifacts) = error.recovery_artifacts() {
+        for path in &artifacts.artifact_paths {
+            writeln!(writer, "Incomplete artifact: {path}")?;
+        }
+        for warning in &artifacts.warnings {
+            writeln!(writer, "Warning: {warning}")?;
+        }
+    }
     writer.flush()?;
     Ok(())
 }
@@ -1748,6 +1756,7 @@ mod tests {
 
         let text = " Café\n你好 — retained words.";
         let error = super::FwError::RunIncomplete {
+            artifacts: None,
             cause: Box::new(super::FwError::Storage("database unavailable".to_owned())),
             recovery: Box::new(RecoverableTranscript {
                 schema_version: "franken-whisper-recoverable-transcript-v1",

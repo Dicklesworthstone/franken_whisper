@@ -292,6 +292,28 @@
         "recovery": {
           "$ref": "#/$defs/recoverable_transcript"
         },
+        "recovery_artifacts": {
+          "type": "object",
+          "required": [
+            "artifact_paths",
+            "warnings"
+          ],
+          "properties": {
+            "artifact_paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "clap_error_kind": {
           "type": "string"
         },

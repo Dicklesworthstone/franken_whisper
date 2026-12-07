@@ -30,6 +30,14 @@ pub struct RecoverableTranscript {
     pub segments: Vec<crate::model::TranscriptionSegment>,
 }
 
+/// Outcome of an explicitly requested file export after a failed run. Kept
+/// separate from the portable text snapshot and its stage provenance.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct RecoveryArtifacts {
+    pub artifact_paths: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Stable process exit-code contract exposed by `capabilities --json`.
 pub const PROCESS_EXIT_CODES: &[(i32, &str, &str)] = &[
     (0, "success", "requested operation completed"),
@@ -162,6 +170,7 @@ pub enum FwError {
         #[source]
         cause: Box<FwError>,
         recovery: Box<RecoverableTranscript>,
+        artifacts: Option<Box<RecoveryArtifacts>>,
     },
 }
 
@@ -184,12 +193,21 @@ impl FwError {
         }
     }
 
+    #[must_use]
+    pub fn recovery_artifacts(&self) -> Option<&RecoveryArtifacts> {
+        match self {
+            Self::RunIncomplete { artifacts, .. } => artifacts.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Attach an explicitly incomplete snapshot while retaining this cause.
     #[must_use]
     pub fn with_recovery(self, recovery: RecoverableTranscript) -> Self {
         Self::RunIncomplete {
             cause: Box::new(self),
             recovery: Box::new(recovery),
+            artifacts: None,
         }
     }
 

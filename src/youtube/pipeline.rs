@@ -3575,6 +3575,7 @@ https://youtu.be/ccccccccccc
         let events =
             YoutubeEventEmitter::new(YoutubeRobotEvents::Capture(std::sync::Arc::clone(&buffer)));
         let error = FwError::RunIncomplete {
+            artifacts: None,
             cause: Box::new(FwError::Cancelled("stopped after ASR".to_owned())),
             recovery: Box::new(RecoverableTranscript {
                 schema_version: "franken-whisper-recoverable-transcript-v1",

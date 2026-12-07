@@ -306,6 +306,9 @@ pub fn run_error_value_from_fw(error: &FwError) -> Value {
         value["run_id"] = json!(recovery.run_id);
         value["recovery"] = json!(recovery);
     }
+    if let Some(artifacts) = error.recovery_artifacts() {
+        value["recovery_artifacts"] = json!(artifacts);
+    }
     value
 }
 
@@ -470,6 +473,9 @@ pub fn batch_error_value(item: &BatchItem, error: &FwError) -> Value {
     });
     if let Some(recovery) = error.recovery() {
         value["recovery"] = json!(recovery);
+    }
+    if let Some(artifacts) = error.recovery_artifacts() {
+        value["recovery_artifacts"] = json!(artifacts);
     }
     value
 }
@@ -3739,6 +3745,15 @@ fn run_event_properties(name: &str, error_codes: &[&str]) -> Option<Map<String, 
             "message": string,
             "run_id": string,
             "recovery": { "$ref": "#/$defs/recoverable_transcript" },
+            "recovery_artifacts": {
+                "type": "object",
+                "required": ["artifact_paths", "warnings"],
+                "properties": {
+                    "artifact_paths": { "type": "array", "items": string },
+                    "warnings": { "type": "array", "items": string },
+                },
+                "additionalProperties": false,
+            },
             "clap_error_kind": string,
             "batch": batch,
         }),
@@ -6195,6 +6210,7 @@ mod tests {
             };
             let expected = serde_json::to_value(&recovery).expect("recovery JSON");
             let error = FwError::RunIncomplete {
+                artifacts: None,
                 cause: Box::new(cause),
                 recovery: Box::new(recovery),
             };
