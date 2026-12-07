@@ -10,13 +10,12 @@ const $ = (id) => document.getElementById(id);
 const state = {
   worker: null,
   ready: false,
-  busy: false,
   recorder: null,
   draft: null,
   pendingDraft: null,
-  nextDraftId: 2,
+  nextRequestId: 1,
   fileName: null,
-  pendingName: null,
+  activeFile: null,
   result: null,
   wallMs: 0,
 };
@@ -59,13 +58,23 @@ function renderSegments(result) {
 
 // ---- exports -------------------------------------------------------------
 
+function exportStem() {
+  return state.fileName + (state.result.incomplete ? ".incomplete" : "");
+}
+
+function resultDescription() {
+  const { result, wallMs } = state;
+  if (result.incomplete) return `Incomplete transcript. ${result.incomplete}`;
+  return `${result.audio_sec.toFixed(1)} s of audio · transcribed in ${(wallMs / 1000).toFixed(1)} s in this browser`;
+}
+
 function markdownExport() {
-  const { result, fileName, wallMs } = state;
+  const { result, fileName } = state;
   const lines = [
-    `# Transcript — ${fileName}`,
+    `# ${result.incomplete ? "Incomplete transcript" : "Transcript"} — ${fileName}`,
     "",
     `- Engine: franken_whisper wasm (tiny.en, serial build)`,
-    `- Audio: ${result.audio_sec.toFixed(1)} s · transcribed in ${(wallMs / 1000).toFixed(1)} s in this browser`,
+    `- ${resultDescription()}`,
     result.dropped_windows > 0
       ? `- **Warning: ${result.dropped_windows} window(s) dropped without output**`
       : null,
@@ -83,7 +92,8 @@ function esc(s) {
 }
 
 function htmlExport() {
-  const { result, fileName, wallMs } = state;
+  const { result, fileName } = state;
+  const title = `${result.incomplete ? "Incomplete transcript" : "Transcript"} — ${esc(fileName)}`;
   const rows = result.segments
     .map(
       (seg) =>
@@ -92,7 +102,7 @@ function htmlExport() {
     .join("\n");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Transcript — ${esc(fileName)}</title>
+<title>${title}</title>
 <style>
   body{margin:0;background:#04100a;color:#d1fae5;font:16px/1.7 ui-sans-serif,system-ui,sans-serif;padding:3rem 1.5rem}
   main{max-width:46rem;margin:0 auto}
@@ -101,8 +111,8 @@ function htmlExport() {
   .seg{margin:.6rem 0}
   .t{color:#10b981;font-family:ui-monospace,monospace;font-size:.8rem;margin-right:.5rem}
 </style></head><body><main>
-  <h1>Transcript — ${esc(fileName)}</h1>
-  <div class="meta">franken_whisper wasm (tiny.en) · ${result.audio_sec.toFixed(1)} s of audio · transcribed in ${(wallMs / 1000).toFixed(1)} s in the browser</div>
+  <h1>${title}</h1>
+  <div class="meta">franken_whisper wasm (tiny.en) · ${esc(resultDescription())}</div>
 ${rows}
 </main></body></html>
 `;
@@ -120,11 +130,11 @@ function download(name, text, mime) {
 // ---- wiring --------------------------------------------------------------
 
 function refreshInputs() {
-  $("live-captions").disabled = state.busy || !!state.recorder;
-  $("demo-file").disabled = !state.ready || state.busy || !!state.recorder;
+  $("live-captions").disabled = !!state.activeFile || !!state.recorder;
+  $("demo-file").disabled = !state.ready || !!state.activeFile || !!state.recorder;
   const recorder = state.recorder;
   const button = $("record-audio");
-  button.disabled = recorder ? recorder.stopping : !state.ready || state.busy || !MicrophoneRecorder.supported();
+  button.disabled = recorder ? recorder.stopping : !state.ready || !!state.activeFile || !MicrophoneRecorder.supported();
   button.textContent = recorder ? (recorder.running ? "Finish recording" : "Cancel microphone request") : "Record audio";
 }
 
@@ -137,14 +147,14 @@ function closeDraft() {
   state.pendingDraft = null;
 }
 
-function startDraft(recorder) {
+function startDraft(recorder, rows) {
   $("draft-segments").textContent = "";
   $("draft-label").textContent = "Live draft";
   $("draft-wrap").hidden = !$("live-captions").checked;
   if ($("draft-wrap").hidden) return;
   const worker = state.worker;
   state.draft = new MicrophoneDraft(recorder, (audio) => new Promise((resolve, reject) => {
-    const id = state.nextDraftId++;
+    const id = state.nextRequestId++;
     state.pendingDraft = { id, resolve, reject };
     try {
       worker.postMessage({ type: "transcribe", id, audio, ext: "wav" }, [audio]);
@@ -152,9 +162,45 @@ function startDraft(recorder) {
       state.pendingDraft = null;
       reject(error);
     }
-  }), (segments) => appendSegments($("draft-segments"), segments), () => {
+  }), (segments) => {
+    rows.push(...segments);
+    appendSegments($("draft-segments"), segments);
+  }, () => {
     $("draft-label").textContent = "Live draft interrupted. Recording continues.";
   });
+}
+
+function showResult(fileName, result, wallMs) {
+  state.fileName = fileName;
+  state.result = result;
+  state.wallMs = wallMs;
+  $("draft-wrap").hidden = true;
+  $("completed-label").textContent = `${result.incomplete ? "Incomplete" : "Completed"} transcript · ${fileName}`;
+  $("completed-label").hidden = false;
+  renderSegments(result);
+  for (const format of ["md", "html", "srt", "vtt"]) $(`demo-export-${format}`).disabled = false;
+}
+
+function receiveWindow(run, incoming) {
+  if (!Array.isArray(incoming)) return;
+  const segments = incoming.filter(s => typeof s?.text === "string" && s.text.trim());
+  if (!segments.length) return;
+  if (!run.segments.length) {
+    $("draft-segments").textContent = "";
+    $("draft-label").textContent = `Transcribing · ${run.name}`;
+    $("draft-wrap").hidden = false;
+  }
+  run.segments.push(...segments);
+  appendSegments($("draft-segments"), segments);
+}
+
+function recover(run, reason) {
+  if (!run) return false;
+  const segments = run.segments.length ? run.segments : run.microphoneDraft;
+  if (!segments.length) return false;
+  const origin = run.segments.length ? "Only received decoder windows are included." : "Only the live microphone draft is included.";
+  showResult(run.name, { segments, incomplete: `${reason} ${origin}` }, 0);
+  return true;
 }
 
 function retireWorker(message, kind) {
@@ -163,11 +209,12 @@ function retireWorker(message, kind) {
   state.worker = null;
   worker?.terminate();
   state.ready = false;
-  state.busy = false;
+  const recovered = recover(state.activeFile, message);
+  state.activeFile = null;
   refreshInputs();
   $("demo-start").disabled = false;
   $("demo-stop").hidden = true;
-  setStatus(message, kind);
+  setStatus(recovered ? `${message} Incomplete transcript available to download.` : message, kind);
 }
 
 function bootWorker() {
@@ -185,12 +232,17 @@ function bootWorker() {
   worker.onmessage = (e) => {
     if (state.worker !== worker) return;
     const m = e.data;
-    if (m.id >= 2 && (m.type === "result" || m.type === "error")) {
-      const pending = state.pendingDraft;
-      if (pending?.id !== m.id) return;
+    const pending = state.pendingDraft;
+    if (pending && pending.id === m.id && (m.type === "result" || m.type === "error")) {
       state.pendingDraft = null;
       if (m.type === "error") pending.reject(new Error(m.message));
       else pending.resolve(m.result);
+      return;
+    }
+    const run = state.activeFile;
+    if (m.id > 0 && m.id !== run?.id) return;
+    if (m.type === "partial-segments") {
+      if (run && m.id === run.id) receiveWindow(run, m.segments);
       return;
     }
     if (m.type === "booted") {
@@ -205,20 +257,10 @@ function bootWorker() {
       refreshInputs();
       $("demo-stop").hidden = true;
       setStatus("Ready. Record audio or choose an English recording.", "ok");
-    } else if (m.type === "result" && state.busy) {
-      state.busy = false;
-      state.fileName = state.pendingName;
-      state.result = m.result;
-      state.wallMs = m.wall_ms;
-      setStatus(`Transcribed ${state.fileName} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s.`, "ok");
-      $("draft-wrap").hidden = true;
-      $("completed-label").textContent = `Completed transcript · ${state.fileName}`;
-      $("completed-label").hidden = false;
-      renderSegments(m.result);
-      $("demo-export-md").disabled = false;
-      $("demo-export-html").disabled = false;
-      $("demo-export-srt").disabled = false;
-      $("demo-export-vtt").disabled = false;
+    } else if (m.type === "result" && run && m.id === run.id) {
+      state.activeFile = null;
+      showResult(run.name, m.result, m.wall_ms);
+      setStatus(`Transcribed ${run.name} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s.`, "ok");
       refreshInputs();
       $("demo-stop").hidden = true;
     } else if (m.type === "error") {
@@ -249,7 +291,8 @@ async function handleRecording() {
     refreshInputs();
     return;
   }
-  if (!state.ready || state.busy) return;
+  if (!state.ready || !!state.activeFile) return;
+  const microphoneDraft = [];
   const recorder = new MicrophoneRecorder({
     onProgress({ seconds, level }) {
       if (state.recorder !== recorder) return;
@@ -266,7 +309,8 @@ async function handleRecording() {
         reason === "limit" ? "Recording limit reached. " : "";
       status.textContent = notice + "WAV recording available to save.";
       refreshInputs();
-      void transcribeFile(file);
+      if (state.ready) void transcribeFile(file, microphoneDraft);
+      else recover({ name: file.name, segments: [], microphoneDraft }, "The transcription engine stopped.");
     },
     onError(error) {
       if (state.recorder !== recorder) return;
@@ -278,7 +322,7 @@ async function handleRecording() {
     },
   });
   state.recorder = recorder;
-  startDraft(recorder);
+  startDraft(recorder, microphoneDraft);
   $("record-duration").textContent = "";
   status.textContent = "Waiting for microphone access…";
   refreshInputs();
@@ -292,22 +336,24 @@ async function handleRecording() {
   }
 }
 
-async function transcribeFile(file) {
-  if (!file || !state.ready || state.busy || state.recorder) return;
+async function transcribeFile(file, microphoneDraft = []) {
+  if (!file || !state.ready || !!state.activeFile || state.recorder) return;
   const worker = state.worker;
-  state.busy = true;
-  state.pendingName = file.name;
+  const run = { id: state.nextRequestId++, name: file.name, segments: [], microphoneDraft };
+  state.activeFile = run;
   refreshInputs();
   $("demo-stop").hidden = false;
   setStatus(`Transcribing ${file.name}…`);
   try {
-    const input = await readAudioInput(file, () => state.worker === worker);
-    if (!input || state.worker !== worker) return;
+    const current = () => state.worker === worker && state.activeFile === run;
+    const input = await readAudioInput(file, current);
+    if (!input || !current()) return;
     const { buf, ext } = input;
-    worker.postMessage({ type: "transcribe", id: 1, audio: buf, ext }, [buf]);
+    worker.postMessage({ type: "transcribe", id: run.id, audio: buf, ext, reportWindows: true }, [buf]);
   } catch (error) {
-    if (state.worker !== worker) return;
-    state.busy = false;
+    if (state.worker !== worker || state.activeFile !== run) return;
+    recover(run, "Could not submit the recording.");
+    state.activeFile = null;
     refreshInputs();
     $("demo-stop").hidden = true;
     setStatus(`Could not submit the recording: ${error.message ?? error}`, "err");
@@ -342,15 +388,15 @@ function init() {
 
   for (const format of ["srt", "vtt"]) {
     $(`demo-export-${format}`).addEventListener("click", () => {
-      download(`${state.fileName}.${format}`, captionFile(state.result.segments, format),
+      download(`${exportStem()}.${format}`, captionFile(state.result.segments, format),
         format === "vtt" ? "text/vtt" : "application/x-subrip");
     });
   }
   $("demo-export-md").addEventListener("click", () => {
-    download(`${state.fileName}.transcript.md`, markdownExport(), "text/markdown");
+    download(`${exportStem()}.transcript.md`, markdownExport(), "text/markdown");
   });
   $("demo-export-html").addEventListener("click", () => {
-    download(`${state.fileName}.transcript.html`, htmlExport(), "text/html");
+    download(`${exportStem()}.transcript.html`, htmlExport(), "text/html");
   });
 }
 

@@ -30,6 +30,17 @@ async function modelBytes() {
   return new Uint8Array(await (await handle.getFile()).arrayBuffer());
 }
 
+let windowRequest = null;
+globalThis.__fwSegments = (json) => {
+  if (windowRequest == null) return;
+  try {
+    const segments = JSON.parse(json);
+    if (Array.isArray(segments) && segments.length) post("partial-segments", { id: windowRequest, segments });
+  } catch {
+    // A malformed preview does not invalidate the final decoder result.
+  }
+};
+
 async function route(e) {
   const { type, id } = e.data;
   try {
@@ -47,9 +58,13 @@ async function route(e) {
     } else if (type === "transcribe") {
       feedClock();
       const t0 = performance.now();
-      const result = JSON.parse(
-        wasm.transcribe_audio(new Uint8Array(e.data.audio), e.data.ext, true),
-      );
+      let result;
+      windowRequest = e.data.reportWindows ? id : null;
+      try {
+        result = JSON.parse(wasm.transcribe_audio(new Uint8Array(e.data.audio), e.data.ext, true));
+      } finally {
+        windowRequest = null;
+      }
       feedClock();
       post("result", { id, result, wall_ms: Math.round(performance.now() - t0) });
     } else {

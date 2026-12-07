@@ -1,0 +1,290 @@
+// Exercise the shipped English page and worker without downloading a model.
+// Run with node --experimental-vm-modules --test site/harness/english-lifecycle.test.mjs
+import assert from "node:assert/strict";
+import { resolveObjectURL } from "node:buffer";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import vm from "node:vm";
+
+const pageURL = new URL("../demo.js", import.meta.url);
+const pageHTML = readFileSync(new URL("../demo.html", import.meta.url), "utf8");
+const windowOne = { start_sec: 7.125, end_sec: 9.5, text: "First window." };
+const windowTwo = { start_sec: 32, end_sec: 33.25, text: "Second window." };
+
+async function application() {
+  const downloads = [];
+  const elements = new Map();
+  const workers = [];
+
+  class Element {
+    constructor(tag, attrs = "") {
+      this.tag = tag;
+      this.hidden = /\bhidden\b/.test(attrs);
+      this.disabled = /\bdisabled\b/.test(attrs);
+      this.children = [];
+      this.handlers = new Map();
+      this.ownText = "";
+    }
+    get textContent() { return this.ownText + this.children.map((node) => node.textContent).join(""); }
+    set textContent(text) { this.ownText = String(text); this.children = []; }
+    get childElementCount() { return this.children.length; }
+    append(...nodes) { this.children.push(...nodes); }
+    appendChild(node) { this.append(node); return node; }
+    addEventListener(type, handler) { this.handlers.set(type, handler); }
+    emit(type) { return this.handlers.get(type)?.({ target: this }); }
+    click() {
+      assert.ok(!this.disabled, "the control must be enabled");
+      if (this.tag === "a") {
+        const blob = resolveObjectURL(this.href);
+        assert.ok(blob instanceof Blob, "the export handler must create a real Blob");
+        downloads.push({ name: this.download, blob });
+      }
+      this.emit("click");
+    }
+  }
+
+  for (const [, tag, attrs, id] of pageHTML.matchAll(/<([a-z][\w-]*)\b([^>]*\bid="([^"]+)"[^>]*)>/gi)) {
+    elements.set(id, new Element(tag, attrs));
+  }
+  function element(id) {
+    assert.ok(elements.has(id), `missing #${id} in shipped page`);
+    return elements.get(id);
+  }
+
+  class Worker {
+    constructor() { this.messages = []; workers.push(this); }
+    postMessage(message, transfer = []) {
+      assert.ok(!this.terminated, "cannot send to retired worker");
+      this.messages.push(structuredClone(message, { transfer }));
+    }
+    terminate() { this.terminated = true; }
+    // A message may already be queued before terminate().
+    emit(data) { this.onmessage?.({ data }); }
+  }
+
+  const context = vm.createContext({
+    document: { getElementById: element, createElement: (tag) => new Element(tag) },
+    Worker, URL, Blob, File, performance, console,
+    addEventListener() {},
+    setTimeout: (handler, ms) => setTimeout(handler, ms).unref(),
+    clearTimeout,
+  });
+  const modules = new Map();
+  function load(url) {
+    url.search = "";
+    if (!modules.has(url.href)) {
+      modules.set(url.href, new vm.SourceTextModule(readFileSync(url, "utf8"), {
+        context, identifier: url.href, initializeImportMeta(meta) { meta.url = url.href; },
+      }));
+    }
+    return modules.get(url.href);
+  }
+  const page = load(new URL(pageURL));
+  await page.link((specifier, parent) => load(new URL(specifier, parent.identifier)));
+  await page.evaluate();
+
+  return {
+    element,
+    boot() {
+      element("demo-start").click();
+      const worker = workers.at(-1);
+      worker.emit({ type: "booted", version: "fixture" });
+      const init = worker.messages.at(-1);
+      assert.equal(init.type, "init");
+      worker.emit({ type: "ready", id: init.id, version: "fixture" });
+      return worker;
+    },
+    async choose(name, worker) {
+      const input = element("demo-file");
+      assert.ok(!input.disabled);
+      input.files = [new File(["test audio"], name, { type: "audio/wav" })];
+      const before = worker.messages.length;
+      input.emit("change");
+      await nextTurn();
+      const request = worker.messages.slice(before).find((message) => message.type === "transcribe");
+      assert.ok(request, "choosing a file must dispatch transcription");
+      assert.equal(request.reportWindows, true);
+      assert.ok(Number.isSafeInteger(request.id));
+      return request.id;
+    },
+    async download(format) {
+      const before = downloads.length;
+      element(`demo-export-${format}`).click();
+      assert.equal(downloads.length, before + 1);
+      const { name, blob } = downloads.at(-1);
+      return { name, text: await blob.text() };
+    },
+  };
+}
+
+function partial(worker, id, ...segments) {
+  worker.emit({ type: "partial-segments", id, segments });
+}
+
+function complete(worker, id, text) {
+  worker.emit({ type: "result", id, wall_ms: 700, result: {
+    audio_sec: 60, dropped_windows: 0,
+    segments: [{ start_sec: 21, end_sec: 23, text }],
+  } });
+}
+
+test("Stop preserves only the active English file's received windows and source-time downloads", async () => {
+  const ui = await application();
+  const worker = ui.boot();
+  const id = await ui.choose("session.wav", worker);
+  partial(worker, id + 100, { ...windowOne, text: "Wrong request." });
+  partial(worker, id, windowOne);
+  partial(worker, id, windowTwo);
+  assert.equal(ui.element("draft-wrap").hidden, false);
+  assert.match(ui.element("draft-segments").textContent, /First window\.[\s\S]*Second window\./);
+  assert.doesNotMatch(ui.element("draft-segments").textContent, /Wrong request/);
+  ui.element("demo-stop").click();
+  assert.ok(worker.terminated);
+  complete(worker, id, "Late completion.");
+  partial(worker, id, { ...windowTwo, text: "Late preview." });
+
+  const output = ui.element("demo-output").textContent;
+  assert.match(output, /First window\.[\s\S]*Second window\./);
+  assert.doesNotMatch(output, /Wrong request|Late/);
+  assert.match(ui.element("completed-label").textContent, /incomplete|partial/i);
+  const vtt = await ui.download("vtt");
+  assert.equal(vtt.name, "session.wav.incomplete.vtt");
+  assert.equal(vtt.text, "WEBVTT\n\n1\n00:00:07.125 --> 00:00:09.500\nFirst window.\n\n" +
+    "2\n00:00:32.000 --> 00:00:33.250\nSecond window.\n\n");
+  const md = await ui.download("md");
+  assert.equal(md.name, "session.wav.incomplete.transcript.md");
+  assert.match(md.text, /incomplete|partial/i);
+  assert.match(md.text, /First window\.[\s\S]*Second window\./);
+  assert.doesNotMatch(md.text, /Wrong request|Late/);
+
+  const nextWorker = ui.boot();
+  const next = await ui.choose("next.wav", nextWorker);
+  partial(worker, id, { ...windowOne, text: "Retired engine." });
+  complete(worker, id, "Retired engine.");
+  complete(nextWorker, next, "Final text.");
+  assert.equal((await ui.download("md")).name, "next.wav.transcript.md");
+  assert.match(ui.element("demo-output").textContent, /Final text\./);
+  assert.doesNotMatch(ui.element("demo-output").textContent, /window|Retired/);
+});
+
+test("a decoder error or worker crash preserves just the current file's available words", async () => {
+  for (const failure of ["decode", "crash"]) {
+    const ui = await application();
+    const worker = ui.boot();
+    const first = await ui.choose("earlier.wav", worker);
+    complete(worker, first, "Previous completed transcript.");
+    const id = await ui.choose("current.wav", worker);
+    assert.notEqual(id, first);
+    partial(worker, first, { ...windowOne, text: "Earlier file." });
+    partial(worker, id, windowTwo);
+    if (failure === "crash") worker.onerror({ message: "audio worker terminated", preventDefault() {} });
+    else worker.emit({ type: "error", id, message: "decode failed" });
+    const md = await ui.download("md");
+    assert.equal(md.name, "current.wav.incomplete.transcript.md");
+    assert.match(md.text, /incomplete|partial/i);
+    assert.match(md.text, /Second window\./);
+    assert.doesNotMatch(md.text, /Previous completed|Earlier file/);
+  }
+});
+
+test("stopping before any file windows arrive cannot relabel an earlier completed transcript", async () => {
+  const ui = await application();
+  const worker = ui.boot();
+  const first = await ui.choose("saved.wav", worker);
+  complete(worker, first, "Completed words.");
+  await ui.choose("empty.wav", worker);
+  ui.element("demo-stop").click();
+  const md = await ui.download("md");
+  assert.equal(md.name, "saved.wav.transcript.md");
+  assert.match(md.text, /Completed words\./);
+  assert.doesNotMatch(md.text, /empty\.wav|incomplete/i);
+});
+
+test("a completed English run replaces its previews and ignores replies from earlier requests", async () => {
+  const ui = await application();
+  const worker = ui.boot();
+  const first = await ui.choose("first.wav", worker);
+  partial(worker, first, windowOne);
+  complete(worker, first, "Authoritative first result.");
+  const next = await ui.choose("final.wav", worker);
+  assert.notEqual(next, first);
+  partial(worker, first, { ...windowOne, text: "Stale preview." });
+  worker.emit({ type: "error", id: first, message: "stale decode failure" });
+  complete(worker, first, "Stale result.");
+  partial(worker, next, windowTwo);
+  complete(worker, next, "Authoritative second result.");
+  partial(worker, next, { ...windowOne, text: "After completion." });
+  const vtt = await ui.download("vtt");
+  assert.equal(vtt.name, "final.wav.vtt");
+  assert.equal(vtt.text, "WEBVTT\n\n1\n00:00:21.000 --> 00:00:23.000\nAuthoritative second result.\n\n");
+  assert.match(ui.element("completed-label").textContent, /completed/i);
+  assert.doesNotMatch(ui.element("demo-output").textContent, /Stale|After completion|window|first result/);
+});
+
+test("the English worker forwards native window callbacks only for the requesting file decode", async () => {
+  const emitted = [];
+  const context = vm.createContext({
+    URL, performance, console,
+    location: { href: "https://fixture.invalid/fw-worker.js" },
+    postMessage(message) { emitted.push(structuredClone(message)); },
+  });
+  context.self = context;
+  const dependencies = new Map();
+  async function boundary(path, values) {
+    const module = new vm.SyntheticModule(Object.keys(values), function initialize() {
+      for (const [key, value] of Object.entries(values)) this.setExport(key, value);
+    }, { context });
+    await module.link(() => { throw new Error("unexpected fixture dependency"); });
+    await module.evaluate();
+    dependencies.set(path, module);
+  }
+  await boundary("pkg/fw_wasm.js", {
+    default() {}, version: () => "test", set_now_micros() {}, load_model: () => "{}",
+    transcribe_audio(bytes) {
+      context.__fwSegments?.(JSON.stringify([windowOne]));
+      if (bytes[0] === 2) throw new Error("decode failed after the first window");
+      return JSON.stringify({ audio_sec: 10, segments: [windowTwo], dropped_windows: 0 });
+    },
+  });
+  await boundary("loader.js", { ensureModel: async () => ({
+    getFileHandle: async () => ({ getFile: async () => new Blob(["model fixture"]) }),
+  }) });
+  await boundary("model-manifest.js", { MODELS: { "tiny-en": { weights: { name: "tiny" } } } });
+  const url = new URL("../fw-worker.js", import.meta.url);
+  const entry = new vm.SourceTextModule(readFileSync(url, "utf8"), {
+    context, identifier: url.href,
+    importModuleDynamically(specifier) {
+      const path = specifier.split("?")[0].replace(/^\.\//, "");
+      assert.ok(dependencies.has(path), `unexpected worker import: ${specifier}`);
+      return dependencies.get(path);
+    },
+  });
+  await entry.link(() => { throw new Error("unexpected static worker import"); });
+  await entry.evaluate();
+  await nextTurn();
+  assert.equal(emitted.at(-1).type, "booted");
+  context.onmessage({ data: { type: "init", id: 0 } });
+  await nextTurn();
+  assert.equal(emitted.at(-1).type, "ready");
+
+  for (const [id, reportWindows, marker] of [[10, true, 1], [11, true, 2], [12, false, 1]]) {
+    context.onmessage({ data: {
+      type: "transcribe", id, ext: "wav", audio: Uint8Array.of(marker).buffer, reportWindows,
+    } });
+    await nextTurn();
+    const messages = emitted.filter((message) => message.id === id);
+    const received = messages.filter((message) => message.type === "partial-segments");
+    if (reportWindows) {
+      assert.equal(received.length, 1);
+      assert.deepEqual(received[0].segments, [windowOne]);
+    } else {
+      assert.equal(received.length, 0, "a microphone draft must not publish file windows");
+    }
+    assert.equal(messages.at(-1).type, marker === 2 ? "error" : "result");
+  }
+  const windows = emitted.filter((message) => message.type === "partial-segments").length;
+  context.__fwSegments?.(JSON.stringify([windowTwo]));
+  assert.equal(emitted.filter((message) => message.type === "partial-segments").length, windows,
+    "a callback outside a file decode must not inherit an earlier request ID");
+});
