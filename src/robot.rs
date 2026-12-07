@@ -138,6 +138,17 @@ pub const YOUTUBE_FAILED_REQUIRED_FIELDS: &[&str] = &[
     "error",
     "attempts",
 ];
+pub const YOUTUBE_SOURCE_FAILED_REQUIRED_FIELDS: &[&str] = &[
+    "event",
+    "schema_version",
+    "run_id",
+    "seq",
+    "ts",
+    "kind",
+    "input",
+    "code",
+    "error",
+];
 pub const YOUTUBE_RUN_COMPLETE_REQUIRED_FIELDS: &[&str] = &[
     "event",
     "schema_version",
@@ -3534,6 +3545,20 @@ fn youtube_event_schema_value() -> serde_json::Value {
                 "attempts": 1,
             },
         },
+        "youtube.source_failed": {
+            "required": YOUTUBE_SOURCE_FAILED_REQUIRED_FIELDS,
+            "example": {
+                "event": "youtube.source_failed",
+                "schema_version": ROBOT_SCHEMA_VERSION,
+                "run_id": "yt-run-123",
+                "seq": 9,
+                "ts": "2026-06-07T00:00:08Z",
+                "kind": "url",
+                "input": "invalid-url",
+                "code": "FW-INVALID-REQUEST",
+                "error": "invalid request: not a recognized URL",
+            },
+        },
         "youtube.run_complete": {
             "required": YOUTUBE_RUN_COMPLETE_REQUIRED_FIELDS,
             "terminal": true,
@@ -4116,7 +4141,7 @@ mod tests {
         std::env::var("FRANKEN_WHISPER_ULTRA_STRESS").is_ok_and(|value| value == "1")
     }
 
-    const ROBOT_SCHEMA_EVENT_TYPES: [&str; 32] = [
+    const ROBOT_SCHEMA_EVENT_TYPES: [&str; 33] = [
         "run_start",
         "stage",
         "run_complete",
@@ -4147,6 +4172,7 @@ mod tests {
         "youtube.done",
         "youtube.skipped",
         "youtube.failed",
+        "youtube.source_failed",
         "youtube.run_complete",
         "health.report",
     ];
@@ -9737,6 +9763,7 @@ mod tests {
             "youtube.done",
             "youtube.skipped",
             "youtube.failed",
+            "youtube.source_failed",
             "youtube.run_complete",
         ] {
             let entry = events

@@ -1126,7 +1126,7 @@ The **JSON** sidecar carries the structured form — `video` metadata, `run` met
 | `--naming-style <S>` | `slug` | `slug`, `pretty`, or ASCII-lossy `ascii` artifact names |
 | `--no-keep-audio` | `false` | Delete each audio file after its transcript is written |
 | `--no-retry` | `false` | Do not retry videos previously marked failed in the manifest |
-| `--abort-on-error` | `false` | Stop scheduling later waves after a per-video failure |
+| `--abort-on-error` | `false` | Stop discovery at the first bad source, or stop later work after a video fails |
 | `--json-summary` | `false` | Emit the final run summary as JSON on stdout (for scripting) |
 | `--robot` | `false` | Stream per-video NDJSON robot events (`youtube.*`, schema 1.1.0) on stdout |
 
@@ -1812,6 +1812,7 @@ franken_whisper robot routing-history [--run-id <ID>] [--limit 20]
 | `youtube.downloading` / `youtube.downloaded` | Per-video download lifecycle and resulting local audio artifact metadata |
 | `youtube.transcribing` / `youtube.done` | Per-video native transcription start and written Markdown/JSON artifact summary |
 | `youtube.skipped` / `youtube.failed` | Explicit terminal disposition for an unprocessed or failed video |
+| `youtube.source_failed` | A URL, playlist, or batch file could not be resolved. Other sources continue by default. The terminal summary lists these inputs in `failed_sources` and the CLI exits nonzero. |
 
 **Stage Codes.** Each pipeline stage emits paired `*.start` / `*.ok` codes (or `*.error` on failure, `*.skip` when not needed, `*.cancelled` on token fire, `*.timeout` on budget overrun):
 

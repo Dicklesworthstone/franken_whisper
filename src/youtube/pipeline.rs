@@ -504,6 +504,9 @@ pub struct YoutubeRunSummary {
     pub done: Vec<String>,
     pub skipped: Vec<String>,
     pub failed: Vec<FailedVideo>,
+    /// Inputs that failed before a video identity could be established.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_sources: Vec<FailedSource>,
     pub cancelled: bool,
     /// Publication results for videos whose ASR succeeded before a later failure.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -526,6 +529,14 @@ pub struct FailedVideo {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FailedSource {
+    pub kind: &'static str,
+    pub input: String,
+    pub code: &'static str,
+    pub error: String,
+}
+
 /// Parse a batch file: one URL per line, ignoring blank lines and comments
 /// (`#`, `;`, or `]` leading char — matching yt-dlp's own batch semantics).
 pub fn parse_batch_file(contents: &str) -> Vec<String> {
@@ -537,74 +548,110 @@ pub fn parse_batch_file(contents: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default)]
+struct Discovery {
+    videos: Vec<VideoRef>,
+    failed_sources: Vec<FailedSource>,
+    cancelled: bool,
+}
+
 /// Resolve all inputs into a deduplicated, order-preserving list of videos.
 fn resolve_videos(
     info: &YtdlpInfo,
     opts: &YoutubeRunOptions,
     token: &CancellationToken,
-) -> FwResult<Vec<VideoRef>> {
+) -> FwResult<Discovery> {
+    let mut discovery = Discovery::default();
     let mut raw_urls: Vec<String> = opts.urls.clone();
-    if let Some(path) = &opts.batch_file {
-        let contents = std::fs::read_to_string(path).map_err(|e| {
-            FwError::InvalidRequest(format!("read batch file {}: {e}", path.display()))
-        })?;
-        raw_urls.extend(parse_batch_file(&contents));
-    }
-    if raw_urls.is_empty() {
+    let batch_error =
+        opts.batch_file
+            .as_ref()
+            .and_then(|path| match std::fs::read_to_string(path) {
+                Ok(contents) => {
+                    raw_urls.extend(parse_batch_file(&contents));
+                    None
+                }
+                Err(error) => {
+                    let error = FwError::Io(error);
+                    Some(FailedSource {
+                        kind: "batch_file",
+                        input: path.display().to_string(),
+                        code: error.error_code(),
+                        error: error.to_string(),
+                    })
+                }
+            });
+    if raw_urls.is_empty() && batch_error.is_none() {
         return Err(FwError::InvalidRequest(
             "no inputs: pass URLs, --url, or --batch-file".to_owned(),
         ));
     }
 
-    let mut videos: Vec<VideoRef> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for url in raw_urls {
-        token.checkpoint()?;
-        match ytdlp::classify_url(&url)? {
-            UrlKind::Playlist => {
-                for v in ytdlp::expand_playlist(info, &url, token)? {
-                    if seen.insert(v.id.clone()) {
-                        videos.push(v);
-                    }
-                }
-            }
-            UrlKind::Video | UrlKind::Ambiguous => {
-                // Resolve the id by PARSING the URL (no network round-trip):
-                // this is the #1 hotspot fix — dedup/naming get a stable id for
-                // short/youtu.be/shorts/Ambiguous forms without a `yt-dlp -j`
-                // call. The authoritative metadata fetch happens exactly once,
-                // later, inside the download worker. Title/duration are filled
-                // there (from the carried `VideoMeta`); we leave them empty/None
-                // here.
-                let video = match ytdlp::extract_video_id(&url) {
-                    Some(id) => VideoRef {
-                        id,
-                        title: String::new(),
-                        url: url.clone(),
-                        duration_sec: None,
-                    },
-                    None => {
-                        // classify_url accepted this as a Video/Ambiguous URL but
-                        // the id is unrecoverable by parsing (should not happen —
-                        // the two share the same URL grammar). Fall back to a
-                        // single metadata fetch for THIS url only, preserving
-                        // correctness at the cost of one round-trip.
-                        let meta = ytdlp::fetch_metadata(info, &url, token)?;
-                        VideoRef {
-                            id: meta.id,
-                            title: meta.title,
-                            url: meta.webpage_url,
-                            duration_sec: meta.duration_sec,
-                        }
-                    }
-                };
+        let result = token.checkpoint().and_then(|()| {
+            resolve_source(info, &url, token, |video| {
                 if seen.insert(video.id.clone()) {
-                    videos.push(video);
+                    discovery.videos.push(video);
                 }
+            })
+        });
+        if let Err(error) = result {
+            if matches!(error.root_cause(), FwError::Cancelled(_)) || token.checkpoint().is_err() {
+                discovery.cancelled = true;
+                return Ok(discovery);
+            }
+            discovery.failed_sources.push(FailedSource {
+                kind: "url",
+                input: url,
+                code: error.error_code(),
+                error: error.to_string(),
+            });
+            if opts.abort_on_error {
+                return Ok(discovery);
             }
         }
     }
-    Ok(videos)
+    discovery.failed_sources.extend(batch_error);
+    Ok(discovery)
+}
+
+fn resolve_source(
+    info: &YtdlpInfo,
+    url: &str,
+    token: &CancellationToken,
+    mut accept: impl FnMut(VideoRef),
+) -> FwResult<()> {
+    match ytdlp::classify_url(url)? {
+        UrlKind::Playlist => {
+            for video in ytdlp::expand_playlist(info, url, token)? {
+                accept(video);
+            }
+        }
+        UrlKind::Video | UrlKind::Ambiguous => {
+            // Resolve the common case locally. The download worker fetches the
+            // authoritative title and duration after cross-source deduplication.
+            let video = match ytdlp::extract_video_id(url) {
+                Some(id) => VideoRef {
+                    id,
+                    title: String::new(),
+                    url: url.to_owned(),
+                    duration_sec: None,
+                },
+                None => {
+                    let meta = ytdlp::fetch_metadata(info, url, token)?;
+                    VideoRef {
+                        id: meta.id,
+                        title: meta.title,
+                        url: meta.webpage_url,
+                        duration_sec: meta.duration_sec,
+                    }
+                }
+            };
+            accept(video);
+        }
+    }
+    Ok(())
 }
 
 /// A unit of work handed from the download pool to the transcription consumer.
@@ -822,7 +869,7 @@ fn run_with_info_body(
     let manifest_path = opts.output_dir.join(MANIFEST_NAME);
 
     let mut manifest = Manifest::load(&manifest_path)?;
-    let videos = match info {
+    let discovery = match info {
         Some(info) => resolve_videos(info, opts, token)?,
         None => {
             if !opts.urls.is_empty() || opts.batch_file.is_some() {
@@ -830,14 +877,30 @@ fn run_with_info_body(
                     "--offline reads the output manifest; omit URL and batch inputs".to_owned(),
                 ));
             }
-            manifest.offline_videos(token)?
+            Discovery {
+                videos: manifest.offline_videos(token)?,
+                ..Discovery::default()
+            }
         }
     };
+    let videos = discovery.videos;
+    let mut summary = YoutubeRunSummary {
+        failed_sources: discovery.failed_sources,
+        cancelled: discovery.cancelled,
+        ..YoutubeRunSummary::default()
+    };
+    for source in &summary.failed_sources {
+        events.emit("source_failed", serde_json::to_value(source)?)?;
+    }
     let request_fingerprint = opts.request_fingerprint();
+    let stop_after_discovery =
+        summary.cancelled || (opts.abort_on_error && !summary.failed_sources.is_empty());
     for v in &videos {
         manifest.upsert_discovered(v);
-        manifest.bind_request(&v.id, &request_fingerprint);
-        manifest.recover_missing_outputs(v, &manifest_path)?;
+        if !stop_after_discovery {
+            manifest.bind_request(&v.id, &request_fingerprint);
+            manifest.recover_missing_outputs(v, &manifest_path)?;
+        }
     }
     manifest.save(&manifest_path)?;
     for v in &videos {
@@ -848,7 +911,9 @@ fn run_with_info_body(
     }
 
     // Partition into work-to-do vs already-satisfied (idempotent resume).
-    let mut summary = YoutubeRunSummary::default();
+    if stop_after_discovery {
+        return Ok(summary);
+    }
     let mut to_process: Vec<DownloadWork> = Vec::new();
     let mut abort_before_work = false;
     for v in &videos {
@@ -2563,7 +2628,9 @@ mod tests {
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLx".to_owned(), // ambiguous, same id
             "https://youtu.be/SECOND00001".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         let ids: Vec<&str> = videos.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, vec!["dQw4w9WgXcQ", "SECOND00001"], "deduped by id");
     }
@@ -2576,7 +2643,9 @@ mod tests {
             "https://www.youtube.com/watch?v=abc%2D123%5fXYZ".to_owned(),
             "https://youtu.be/%61bc-123_XYZ".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
 
         assert_eq!(
             videos.len(),
@@ -2602,7 +2671,9 @@ mod tests {
         let opts = opts_with_urls(vec![
             "https://www.youtube.com/playlist?list=PL123".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         assert_eq!(videos.len(), 2);
         assert_eq!(videos[0].id, "vid000000001");
         assert_eq!(videos[1].id, "vid000000002");
@@ -2619,7 +2690,9 @@ mod tests {
             "https://youtu.be/vid000000002".to_owned(), // dup of a playlist entry
             "https://www.youtube.com/watch?v=FRESHvideo1".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         let ids: Vec<&str> = videos.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, vec!["vid000000001", "vid000000002", "FRESHvideo1"]);
     }
@@ -2632,7 +2705,9 @@ mod tests {
             "https://www.youtube.com/playlist?list=PL123".to_owned(),
             "https://www.youtube.com/playlist?list=PL123".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         assert_eq!(videos.len(), 2, "duplicate playlist expansion deduped");
     }
 
@@ -2653,7 +2728,9 @@ mod tests {
         let opts = opts_with_urls(urls);
 
         let t_resolve = std::time::Instant::now();
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         let resolve_elapsed = t_resolve.elapsed();
         assert_eq!(videos.len(), K, "dedup collapses the duplicate pass");
 
@@ -2702,7 +2779,9 @@ mod tests {
         let opts = opts_with_urls(urls.clone());
 
         // First "run": resolve + upsert.
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         let mut manifest = Manifest::default();
         for v in &videos {
             // Each VideoRef.id is exactly the URL-derived id (no network).
@@ -2740,7 +2819,9 @@ mod tests {
                 },
             );
         }
-        let videos2 = resolve_videos(&stub_info(), &opts, &token).expect("re-resolve");
+        let videos2 = resolve_videos(&stub_info(), &opts, &token)
+            .expect("re-resolve")
+            .videos;
         for v in &videos2 {
             manifest.upsert_discovered(v); // idempotent: no new keys
         }
@@ -3721,15 +3802,24 @@ https://youtu.be/ccccccccccc
         let dir = tempfile::tempdir().expect("tempdir");
         let (opts, buffer) = capturing_opts(vec!["not-a-youtube-url".to_owned()], dir.path());
 
-        let error = run_with_info(&opts, &stub_info()).expect_err("invalid URL must fail");
-        assert!(matches!(error, FwError::InvalidRequest(_)));
+        let summary = run_with_info(&opts, &stub_info()).expect("source failure summarized");
+        assert_eq!(summary.failed_sources.len(), 1);
+        assert_eq!(summary.failed_sources[0].input, "not-a-youtube-url");
         let parsed = parse_events(&buffer);
         let names: Vec<_> = parsed
             .iter()
             .map(|event| event["event"].as_str().expect("event"))
             .collect();
-        assert_eq!(names, ["youtube.run_start", "youtube.run_complete"]);
-        assert_eq!(parsed[1]["cancelled"], false);
+        assert_eq!(
+            names,
+            [
+                "youtube.run_start",
+                "youtube.source_failed",
+                "youtube.run_complete"
+            ]
+        );
+        assert_eq!(parsed[2]["cancelled"], false);
+        assert_eq!(parsed[2]["failed_sources"][0]["error"], parsed[1]["error"]);
     }
 
     #[test]

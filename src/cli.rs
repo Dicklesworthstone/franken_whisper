@@ -1060,7 +1060,7 @@ pub struct YoutubeArgs {
     #[arg(long)]
     pub no_retry: bool,
 
-    /// Stop scheduling later waves after a per-video failure.
+    /// Stop at the first source-discovery or video failure.
     #[arg(long)]
     pub abort_on_error: bool,
 

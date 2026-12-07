@@ -121,6 +121,134 @@ fn successful_robot_events(run: CliRun) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn youtube_batch_source_failures_preserve_valid_work_and_resume() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let batch = dir.path().join("inputs.txt");
+    let unavailable = "https://www.youtube.com/playlist?list=PLtest&fw_stub_fail=private";
+    let good = "https://www.youtube.com/watch?v=SOURCEGOOD1";
+    std::fs::write(&batch, format!("bad-link\n{unavailable}\n{good}\n")).unwrap();
+    let invoke = |extra: &[&str]| {
+        let mut args = vec![
+            "--batch-file",
+            batch.to_str().unwrap(),
+            "--output-dir",
+            out.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--no-diarize",
+            "--model",
+            "mock-model",
+            "--robot",
+        ];
+        args.extend_from_slice(extra);
+        run_mock_youtube(&args, dir.path(), None)
+    };
+    let fail_fast = invoke(&["--abort-on-error"]);
+    assert!(!fail_fast.status.success());
+    let events: Vec<serde_json::Value> = fail_fast
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["event"], "youtube.run_complete");
+    assert_eq!(terminal["failed_sources"].as_array().unwrap().len(), 1);
+    assert_eq!(terminal["cancelled"], false);
+    assert!(
+        !std::fs::read_to_string(dir.path().join("ytdlp-calls.log"))
+            .unwrap()
+            .contains("--flat-playlist")
+    );
+
+    let mixed = invoke(&[]);
+    assert!(!mixed.status.success(), "a partial batch must exit nonzero");
+    let events: Vec<serde_json::Value> = mixed
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["event"], "youtube.run_complete");
+    assert_eq!(
+        terminal["done"],
+        serde_json::json!(["SOURCEGOOD1"]),
+        "{}",
+        mixed.stderr
+    );
+    assert_eq!(terminal["failed"], serde_json::json!([]));
+    let failures = terminal["failed_sources"].as_array().unwrap();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0]["input"], "bad-link");
+    assert_eq!(failures[0]["code"], "FW-INVALID-REQUEST");
+    assert_eq!(failures[1]["input"], unavailable);
+    assert!(
+        failures[1]["error"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("private")
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["event"] == "youtube.source_failed")
+            .count(),
+        2
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join(".fw_youtube_manifest.json")).unwrap())
+            .unwrap();
+    let state = &manifest["entries"]["SOURCEGOOD1"]["state"];
+    assert_eq!(state["state"], "done");
+    assert!(Path::new(state["json_path"].as_str().unwrap()).is_file());
+
+    std::fs::write(&batch, good).unwrap();
+    let resumed = successful_robot_events(invoke(&[]));
+    assert_eq!(
+        resumed.last().unwrap()["skipped"],
+        serde_json::json!(["SOURCEGOOD1"])
+    );
+}
+
+#[test]
+fn youtube_batch_source_failures_allow_explicit_url_with_unreadable_list() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let missing = dir.path().join("missing.txt");
+    let run = run_mock_youtube(
+        &[
+            "https://www.youtube.com/watch?v=SOURCEGOOD2",
+            "--batch-file",
+            missing.to_str().unwrap(),
+            "--output-dir",
+            out.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--no-diarize",
+            "--model",
+            "mock-model",
+            "--json-summary",
+        ],
+        dir.path(),
+        None,
+    );
+    assert!(!run.status.success());
+    let summary: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(
+        summary["done"],
+        serde_json::json!(["SOURCEGOOD2"]),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(summary["failed_sources"][0]["kind"], "batch_file");
+    assert_eq!(
+        summary["failed_sources"][0]["input"],
+        missing.to_str().unwrap()
+    );
+}
+
+#[test]
 fn youtube_resume_reprocesses_changed_and_legacy_requests_without_redownloading() {
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("out");

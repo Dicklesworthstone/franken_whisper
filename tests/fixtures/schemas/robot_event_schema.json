@@ -95,6 +95,9 @@
       "$ref": "#/$defs/youtube.failed"
     },
     {
+      "$ref": "#/$defs/youtube.source_failed"
+    },
+    {
       "$ref": "#/$defs/youtube.run_complete"
     },
     {
@@ -1056,6 +1059,29 @@
       "properties": {
         "event": {
           "const": "youtube.failed"
+        },
+        "schema_version": {
+          "const": "1.1.0"
+        }
+      },
+      "additionalProperties": true
+    },
+    "youtube.source_failed": {
+      "type": "object",
+      "required": [
+        "event",
+        "schema_version",
+        "run_id",
+        "seq",
+        "ts",
+        "kind",
+        "input",
+        "code",
+        "error"
+      ],
+      "properties": {
+        "event": {
+          "const": "youtube.source_failed"
         },
         "schema_version": {
           "const": "1.1.0"

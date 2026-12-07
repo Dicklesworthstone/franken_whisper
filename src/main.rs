@@ -1740,10 +1740,11 @@ fn run(cli: Cli) -> FwResult<()> {
                         println!("{}", serde_json::to_string_pretty(&summary)?);
                     } else {
                         println!(
-                            "YouTube ingestion: {} done, {} skipped, {} failed{}",
+                            "YouTube ingestion: {} done, {} skipped, {} videos failed, {} sources failed{}",
                             summary.done.len(),
                             summary.skipped.len(),
                             summary.failed.len(),
+                            summary.failed_sources.len(),
                             if summary.cancelled {
                                 " (cancelled)"
                             } else {
@@ -1752,6 +1753,9 @@ fn run(cli: Cli) -> FwResult<()> {
                         );
                         for f in &summary.failed {
                             eprintln!("  failed {}: {} — {}", f.id, f.title, f.error);
+                        }
+                        for source in &summary.failed_sources {
+                            eprintln!("  failed {} {}: {}", source.kind, source.input, source.error);
                         }
                         use franken_whisper::youtube::pipeline::PartialTranscriptOutput;
                         for (id, output) in &summary.partial_transcripts {
@@ -1773,10 +1777,12 @@ fn run(cli: Cli) -> FwResult<()> {
                 // trailing human/summary output is appended.
                 // Any failed video is a non-zero outcome; cancellation is
                 // surfaced through the global shutdown exit code in main().
-                if !summary.failed.is_empty() && !summary.cancelled {
+                if (!summary.failed.is_empty() || !summary.failed_sources.is_empty())
+                    && !summary.cancelled
+                {
                     return Err(FwError::Unsupported(format!(
-                        "{} youtube video(s) failed",
-                        summary.failed.len()
+                        "{} youtube video(s) failed, {} input source(s) failed",
+                        summary.failed.len(), summary.failed_sources.len()
                     )));
                 }
                 Ok(())
