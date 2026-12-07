@@ -2095,6 +2095,7 @@ final class LabModel {
             beamSize: decodeMode.beamSize)
         let denoise = self.denoise && denoiserLoaded
         let recovery = BatchTranscriptRecovery()
+        let historyBatch = history.beginBatch()
 
         engine.resetCancel()
         runTask = Task { [engine] in
@@ -2102,6 +2103,7 @@ final class LabModel {
             // subscribing to batch progress so its final windows cannot leak.
             await drainingQuality?.value
             defer {
+                self.history.endBatch(historyBatch)
                 EngineHooks.shared.set(span: nil, segments: nil)
                 Task { @MainActor in
                     self.runTask = nil
@@ -2109,7 +2111,24 @@ final class LabModel {
                 }
             }
             do {
-                self.installHooks(gen: gen, forLoad: false, recovery: recovery)
+                self.installHooks(gen: gen, forLoad: false, recovery: recovery) {
+                    do {
+                        try self.history.publishBatch(historyBatch, finished: false) {
+                            guard let partial = recovery.recover(
+                                language: options.language, audioSeconds: self.runAudioSeconds,
+                                skippedLeadingSeconds: self.liveOffsetSec,
+                                reason: "Last saved progress. Only completed decode windows are included."
+                            ) else { return nil }
+                            var context = self.exportContext
+                            context.names = [:]
+                            context.wallSeconds = self.elapsed(at: Date())
+                            context.translatedToEnglish = translateToEnglish
+                            return Self.historyResult(partial, context: context)
+                        }
+                    } catch {
+                        self.lastError = "Could not save partial progress to history. Transcription is continuing."
+                    }
+                }
                 let stage: StageInfo
                 switch input {
                 case .recording(let pcm):
@@ -2147,7 +2166,7 @@ final class LabModel {
                 self.wallSeconds = Date().timeIntervalSince(self.runStarted ?? Date())
                 self.eta.finish(elapsed: self.wallSeconds)
                 self.estimatedFinishElapsed = nil
-                self.saveCurrentResultToHistory(result)
+                self.saveCurrentResultToHistory(result, batch: historyBatch)
                 self.runState = .done
             } catch {
                 guard self.generation == gen else { return }
@@ -2164,7 +2183,7 @@ final class LabModel {
                     self.speakerNameMap = [:]
                     self.wallSeconds = self.elapsed(at: Date())
                     self.estimatedFinishElapsed = nil
-                    self.saveCurrentResultToHistory(partial)
+                    self.saveCurrentResultToHistory(partial, batch: historyBatch)
                 }
                 if cancelled {
                     self.runState = .idle
@@ -2254,20 +2273,22 @@ final class LabModel {
             videoDuration: videoInput?.duration)
     }
 
-    private func saveCurrentResultToHistory(_ result: Transcription) {
-        guard !result.segments.isEmpty else { return }
-        let context = exportContext
+    private static func historyResult(_ result: Transcription, context: ExportContext) -> TranscriptHistoryResult {
+        TranscriptHistoryResult(
+            markdown: TranscriptExport.markdown(from: result, context: context),
+            sourceName: result.isPartial ? "\(context.sourceName) (partial)" : context.sourceName,
+            language: result.language ?? (context.translatedToEnglish ? "en" : "unknown"),
+            audioSeconds: result.audioSec,
+            processingSeconds: context.wallSeconds,
+            translatedToEnglish: context.translatedToEnglish
+        )
+    }
+
+    private func saveCurrentResultToHistory(_ result: Transcription, batch: UUID?) {
         do {
-            try history.recordAutomatically(
-                TranscriptHistoryResult(
-                    markdown: TranscriptExport.markdown(from: result, context: context),
-                    sourceName: result.isPartial ? "\(context.sourceName) (partial)" : context.sourceName,
-                    language: result.language ?? (context.translatedToEnglish ? "en" : "unknown"),
-                    audioSeconds: result.audioSec,
-                    processingSeconds: context.wallSeconds,
-                    translatedToEnglish: context.translatedToEnglish
-                )
-            )
+            try history.publishBatch(batch, finished: true) {
+                result.segments.isEmpty ? nil : Self.historyResult(result, context: self.exportContext)
+            }
         } catch {
             lastError = "The transcript is available here, but could not be saved to local history. Copy or share it before closing the app."
         }
@@ -2277,7 +2298,8 @@ final class LabModel {
 
     /// Route the engine's heartbeat into observable state. Handlers run on
     /// the decode thread; they hop to the main actor and drop stale updates.
-    private func installHooks(gen: Int, forLoad: Bool, recovery: BatchTranscriptRecovery? = nil) {
+    private func installHooks(gen: Int, forLoad: Bool, recovery: BatchTranscriptRecovery? = nil,
+                              onCompletedWindow: (@MainActor @Sendable () -> Void)? = nil) {
         EngineHooks.shared.set(
             span: { [weak self] span, value in
                 Task { @MainActor [weak self] in
@@ -2323,6 +2345,7 @@ final class LabModel {
                         self.runState.acceptsWindowSegments(forLoad: forLoad)
                     else { return }
                     self.liveSegments.append(contentsOf: batch)
+                    onCompletedWindow?()
                     self.runActivity.transition(
                         to: self.runState,
                         elapsed: self.elapsed(at: Date()),

@@ -87,6 +87,104 @@ final class TranscriptHistoryTests: XCTestCase {
         XCTAssertEqual(reopened.entries.count, 2)
     }
 
+    func testBatchRelaunchReadsLastPublishedWindowAndCompletionReplacesIt() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TranscriptHistoryStore(directory: directory)
+        let token = try XCTUnwrap(store.beginBatch())
+        let now = Date()
+        try store.publishBatch(token, finished: false, now: now) { nil }
+        XCTAssertTrue(store.entries.isEmpty)
+        try store.publishBatch(token, finished: false, now: now) {
+            result(markdown: "First window", audioSeconds: 90)
+        }
+        let first = try XCTUnwrap(store.entries.first)
+        let original = try XCTUnwrap(store.fileURL(for: first))
+        try store.publishBatch(token, finished: false, now: now.addingTimeInterval(1)) {
+            XCTFail("Rendering every callback copies the entire transcript.")
+            return nil
+        }
+        let later = now.addingTimeInterval(16)
+        try store.publishBatch(token, finished: false, now: later) {
+            result(markdown: "First and second windows", audioSeconds: 90)
+        }
+        let restored = TranscriptHistoryStore(directory: directory, now: later)
+        let saved = try XCTUnwrap(restored.entries.first)
+        XCTAssertEqual(restored.entries.count, 1)
+        XCTAssertEqual(restored.text(for: saved), "First and second windows")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+
+        try store.publishBatch(token, finished: true, now: later) {
+            result(markdown: "Final diarized transcript", audioSeconds: 90)
+        }
+        let completed = TranscriptHistoryStore(directory: directory, now: later)
+        XCTAssertEqual(completed.entries.count, 1)
+        XCTAssertEqual(completed.text(for: try XCTUnwrap(completed.entries.first)), "Final diarized transcript")
+        try store.publishBatch(token, finished: false, now: later) {
+            XCTFail("A late callback must not replace a finished run.")
+            return nil
+        }
+    }
+
+    func testPrivacyActionsDuringBatchPreventRecreatingPrivateText() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = "fw-checkpoint-tests-" + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let store = TranscriptHistoryStore(directory: directory, preferences: preferences)
+        let keep = try store.record(result(markdown: "Older run", audioSeconds: 1))
+        for action in ["redact", "delete", "disable", "clear"] {
+            let token = try XCTUnwrap(store.beginBatch())
+            try store.publishBatch(token, finished: false) {
+                result(markdown: "Private words", audioSeconds: 90)
+            }
+            let partial = try XCTUnwrap(store.entries.first { store.text(for: $0) == "Private words" })
+            switch action {
+            case "redact": try store.redact("Private", in: partial)
+            case "delete": store.delete(partial)
+            case "disable":
+                store.automaticallySavesTranscripts = false
+                XCTAssertNil(store.beginBatch())
+                XCTAssertEqual(store.text(for: keep), "Older run")
+                store.automaticallySavesTranscripts = true
+            default: store.deleteAll()
+            }
+            try store.publishBatch(token, finished: true) {
+                XCTFail("A late result must not undo a privacy action.")
+                return nil
+            }
+            XCTAssertFalse(store.entries.contains { store.text(for: $0) == "Private words" })
+        }
+        let silent = store.beginBatch()
+        store.deleteAll()
+        try store.publishBatch(silent, finished: false) {
+            XCTFail("Clear also covers runs waiting for their first window.")
+            return nil
+        }
+    }
+
+    func testUnpublishedCheckpointGetsRemovedAfterInterruptedReplacement() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TranscriptHistoryStore(directory: directory)
+        let previous = try store.record(result(markdown: "Completed window", audioSeconds: 90))
+        let manifestURL = directory.appendingPathComponent("history.json")
+        let data = try Data(contentsOf: manifestURL)
+        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let id = UUID()
+        let fileName = id.uuidString.lowercased() + ".md"
+        manifest["pendingRemoval"] = [["id": id.uuidString, "fileName": fileName]]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+        let candidate = directory.appendingPathComponent(fileName)
+        try Data("Unpublished next window".utf8).write(to: candidate)
+
+        let restored = TranscriptHistoryStore(directory: directory)
+        XCTAssertEqual(restored.entries, [previous])
+        XCTAssertEqual(restored.text(for: previous), "Completed window")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: candidate.path))
+    }
+
     func testRedactionReplacesEveryMatchingWordAndRemovesTheOriginalFile() throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

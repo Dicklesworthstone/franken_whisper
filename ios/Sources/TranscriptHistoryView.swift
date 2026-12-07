@@ -48,7 +48,7 @@ struct TranscriptHistoryLibrary: View {
                 }
                 Toggle("Save new transcripts to history", isOn: $history.automaticallySavesTranscripts)
                     .tint(Lab.emerald)
-                    .accessibilityHint("Turning this off keeps future results out of the library. Existing entries are kept.")
+                    .accessibilityHint("Turning this off removes the active run’s saved progress and stops saving new runs.")
                 privacyNote
                 if history.hasPendingRemoval {
                     StatusLine(kind: .warn, text: "Some removed transcript files still need to be erased from this device.")
@@ -108,6 +108,7 @@ struct TranscriptHistoryLibrary: View {
                 Text(
                     "Only the Markdown transcript and minimal run facts are saved. Source audio, "
                         + "video, model prompts, and word-level timing are never copied into history. "
+                        + "During batch transcription, completed windows are saved here as a partial transcript. "
                         + "The newest 20 transcripts are kept for up to 14 days."
                 )
                 .font(.system(size: Lab.typeSize(11), weight: .medium))
