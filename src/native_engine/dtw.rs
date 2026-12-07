@@ -28,10 +28,10 @@
 //!    previous token's end (the first token starts at the window start),
 //!    reconciled by the decode caller — see [`token_timestamps`].
 //!
-//! Token start times are then aggregated into **word** times by the
-//! space-prefix convention (a word begins at the first token whose decoded bytes
-//! start with a space; punctuation glues to the previous word) — see
-//! [`group_tokens_into_words`].
+//! Token start times are then aggregated into **word** times. Space-delimited
+//! languages use the space-prefix convention. Chinese, Japanese, Thai, Lao,
+//! Myanmar, and Cantonese use UTF-8-complete token groups — see
+//! [`group_tokens_into_words_for_language`].
 //!
 //! ## Memory
 //!
@@ -834,7 +834,72 @@ pub fn group_tokens_into_words(
         }
     }
 
-    // Second pass: close each word's end at the next word's start.
+    finish_word_groups(words, window_end_sec)
+}
+
+/// Group text tokens according to the language of the emitted text.
+///
+/// Whisper's `split_to_word_tokens` uses complete Unicode token groups for
+/// Chinese, Japanese, Thai, Lao, Myanmar, and Cantonese. A group can contain
+/// multiple Unicode scalars from one BPE token, or several BPE tokens that
+/// complete one scalar. These are alignment units, without morphological
+/// segmentation. The source token's timestamp belongs to the entire group.
+/// Closing punctuation stays with its preceding unit.
+///
+/// Callers translating speech to English must pass `Some("en")`, even when
+/// the source language uses Unicode boundaries. Missing/other languages keep
+/// [`group_tokens_into_words`]'s space-prefix behavior. Malformed complete
+/// spans retain that function's byte-joining and lossy UTF-8 policy.
+///
+/// Reference: <https://github.com/openai/whisper/blob/main/whisper/tokenizer.py>
+#[must_use]
+pub fn group_tokens_into_words_for_language(
+    tokens: &[&[u8]],
+    starts: &[f32],
+    window_end_sec: f64,
+    language: Option<&str>,
+) -> Vec<WordTiming> {
+    if !matches!(language, Some("zh" | "ja" | "th" | "lo" | "my" | "yue")) {
+        return group_tokens_into_words(tokens, starts, window_end_sec);
+    }
+
+    // Match Tokenizer::decode: concatenate the raw BPE pieces before testing
+    // UTF-8. A valid character can straddle any number of token boundaries.
+    let joined = tokens.concat();
+    let Ok(text) = std::str::from_utf8(&joined) else {
+        return group_tokens_into_words(tokens, starts, window_end_sec);
+    };
+    // OpenAI timing.py's appended punctuation set, shared across scripts.
+    const APPENDED_PUNCTUATION: &str = "\"'.。,，!！?？:：”)]}、";
+    let mut words: Vec<(Vec<u8>, f64)> = Vec::new();
+    let mut offset = 0;
+    let mut group_start = 0;
+    let mut first_token = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        offset += token.len();
+        if !text.is_char_boundary(offset) {
+            continue;
+        }
+        let piece = &text[group_start..offset];
+        if !piece.is_empty()
+            && piece.chars().all(|ch| APPENDED_PUNCTUATION.contains(ch))
+            && let Some(previous) = words.last_mut()
+        {
+            previous.0.extend_from_slice(piece.as_bytes());
+        } else if !piece.is_empty() {
+            words.push((
+                piece.as_bytes().to_vec(),
+                f64::from(starts.get(first_token).copied().unwrap_or(0.0)),
+            ));
+        }
+        group_start = offset;
+        first_token = index + 1;
+    }
+    finish_word_groups(words, window_end_sec)
+}
+
+fn finish_word_groups(words: Vec<(Vec<u8>, f64)>, window_end_sec: f64) -> Vec<WordTiming> {
+    // Close each word's end at the next word's start.
     let mut out = Vec::with_capacity(words.len());
     for k in 0..words.len() {
         let (bytes, start) = &words[k];
@@ -1418,5 +1483,101 @@ mod tests {
     #[test]
     fn group_words_empty_tokens() {
         assert!(group_tokens_into_words(&[], &[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn unicode_word_units_cover_every_whisper_unspaced_language() {
+        for (language, text) in [
+            ("zh", "你好世界"),
+            ("ja", "日本語"),
+            ("th", "ภาษาไทย"),
+            ("lo", "ພາສາລາວ"),
+            ("my", "မြန်မာ"),
+            ("yue", "廣東話"),
+        ] {
+            // Deliberately split every UTF-8 scalar between BPE pieces.
+            let tokens: Vec<&[u8]> = text.as_bytes().chunks(1).collect();
+            let starts: Vec<f32> = (0..tokens.len()).map(|i| i as f32 * 0.02).collect();
+            let words = group_tokens_into_words_for_language(&tokens, &starts, 2.0, Some(language));
+            assert_eq!(words.len(), text.chars().count(), "{language}");
+            assert_eq!(
+                words
+                    .iter()
+                    .map(|word| word.text.as_str())
+                    .collect::<String>(),
+                text
+            );
+            for (word, (byte_offset, scalar)) in words.iter().zip(text.char_indices()) {
+                assert_eq!(word.text, scalar.to_string());
+                assert_eq!(word.start_sec, f64::from(starts[byte_offset]));
+            }
+            assert!(
+                words
+                    .windows(2)
+                    .all(|pair| pair[0].end_sec == pair[1].start_sec)
+            );
+            assert_eq!(words.last().unwrap().end_sec, 2.0);
+        }
+    }
+
+    #[test]
+    fn unicode_word_units_keep_token_spans_and_closing_punctuation() {
+        let tokens: Vec<&[u8]> = vec![
+            " 你好".as_bytes(),
+            "，".as_bytes(),
+            "世".as_bytes(),
+            "界".as_bytes(),
+            "。".as_bytes(),
+        ];
+        let words = group_tokens_into_words_for_language(
+            &tokens,
+            &[0.1, 0.5, 0.6, 0.8, 0.9],
+            1.0,
+            Some("zh"),
+        );
+        assert_eq!(
+            words
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["你好，", "世", "界。"]
+        );
+        assert_eq!(words[0].end_sec, f64::from(0.6_f32));
+        assert_eq!(words[2].end_sec, 1.0);
+    }
+
+    #[test]
+    fn unicode_word_units_preserve_malformed_text_and_literal_replacement_chars() {
+        let tokens: Vec<&[u8]> = vec![&[0xe4], &[0xbd], &[0xa0], &[0xff], b" foo"];
+        let starts = [0.0, 0.1, 0.2, 0.3, 0.4];
+        assert_eq!(
+            group_tokens_into_words_for_language(&tokens, &starts, 1.0, Some("zh")),
+            group_tokens_into_words(&tokens, &starts, 1.0),
+        );
+        let tokens: Vec<&[u8]> = vec![&[0xef], &[0xbf, 0xbd], "好".as_bytes()];
+        let words =
+            group_tokens_into_words_for_language(&tokens, &[0.0, 0.1, 0.2], 1.0, Some("zh"));
+        assert_eq!(
+            words
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["�", "好"]
+        );
+        assert_eq!(words[0].start_sec, 0.0);
+    }
+
+    #[test]
+    fn language_aware_word_units_leave_spaced_scripts_byte_exact() {
+        let tokens: Vec<&[u8]> = vec![b" Amer", b"icans", b",", b" caf", &[0xc3], &[0xa9], b"."];
+        let starts = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let expected = group_tokens_into_words(&tokens, &starts, 1.0);
+        for language in [None, Some("en"), Some("fr"), Some("ko"), Some("auto")] {
+            assert_eq!(
+                group_tokens_into_words_for_language(&tokens, &starts, 1.0, language),
+                expected
+            );
+        }
+        assert!(group_tokens_into_words_for_language(&[], &[], 1.0, Some("zh")).is_empty());
     }
 }

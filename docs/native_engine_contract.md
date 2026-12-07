@@ -535,6 +535,23 @@ request error. Control and timestamp tokens keep their structural roles.
 `--word-threshold` is reported as an unsupported native option. The CLI rejects non-finite thresholds, a negative
 `--temperature`, a `--temperature-increment` outside [0, 1], and `--best-of 0`.
 
+Attention-DTW word output uses Unicode-complete token groups for Chinese
+(`zh`), Japanese (`ja`), Thai (`th`), Lao (`lo`), Myanmar (`my`), and Cantonese
+(`yue`), following Whisper's language selection. A group can contain several
+Unicode scalars from one BPE token or several byte-fragment tokens that complete
+one scalar. Each group takes its first token's alignment time, and closing
+punctuation attaches to the preceding group. These units describe decoder-token
+alignment and can cover part of a lexical word. Translation to English uses
+English space-prefix grouping regardless of the detected source language.
+
+Subtitle grouping and speaker-change regrouping retain source whitespace and
+adjacent Unicode units within each engine segment. Separate engine segments
+use the established single-space separator. Batch and incremental projection
+share the same grouping, including groups carried across decode windows.
+Canonical normalization enforces positive, ordered intervals inside the parent
+segment. Live word-grain commits use the segment fallback when contiguous-script
+units cannot satisfy their whitespace-boundary proof.
+
 ### 6.5 Cancellation of parallel inference
 
 Beam-search survivors and speculative next-window encodes share the caller's

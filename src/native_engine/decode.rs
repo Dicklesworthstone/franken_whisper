@@ -5054,6 +5054,11 @@ fn window_word_timings(
     // Helper: bytes for a text token id.
     let token_byte =
         |id: i32| -> Vec<u8> { tk.token_bytes(id).map(<[u8]>::to_vec).unwrap_or_default() };
+    let word_language = if params.translate {
+        Some("en")
+    } else {
+        language
+    };
 
     if !params.timestamps {
         // Single segment spanning the window: all text tokens are one group.
@@ -5063,7 +5068,12 @@ fn window_word_timings(
             .first()
             .and_then(|s| s.end_sec)
             .unwrap_or(seek_sec + seek_delta_cs as f64 / 100.0);
-        let words = dtw::group_tokens_into_words(&slices, &text_starts, seg_end);
+        let words = dtw::group_tokens_into_words_for_language(
+            &slices,
+            &text_starts,
+            seg_end,
+            word_language,
+        );
         per_segment.push(words);
         while per_segment.len() < win_segments.len() {
             per_segment.push(Vec::new());
@@ -5090,6 +5100,7 @@ fn window_word_timings(
                 &mut per_segment,
                 seek_sec,
                 seek_delta_cs,
+                word_language,
                 &token_byte,
             );
             // Skip a run of consecutive timestamp tokens.
@@ -5114,6 +5125,7 @@ fn window_word_timings(
             &mut per_segment,
             seek_sec,
             seek_delta_cs,
+            word_language,
             &token_byte,
         );
     }
@@ -5141,6 +5153,7 @@ fn emit_segment_words(
     per_segment: &mut Vec<Vec<WordTiming>>,
     seek_sec: f64,
     seek_delta_cs: i64,
+    word_language: Option<&str>,
     token_byte: &dyn Fn(i32) -> Vec<u8>,
 ) {
     if start >= end {
@@ -5173,7 +5186,12 @@ fn emit_segment_words(
         .unwrap_or(seek_sec + seek_delta_cs as f64 / 100.0);
 
     let slices: Vec<&[u8]> = span_bytes.iter().map(Vec::as_slice).collect();
-    let mut words = dtw::group_tokens_into_words(&slices, &text_starts[start..end], seg_end);
+    let mut words = dtw::group_tokens_into_words_for_language(
+        &slices,
+        &text_starts[start..end],
+        seg_end,
+        word_language,
+    );
     // DTW yields token ends. The first token has no preceding end, so its
     // start was filled with the window origin. An opening timestamp after
     // leading silence gives a tighter start without moving any DTW cut.
@@ -6223,6 +6241,49 @@ mod tests {
     }
 
     #[test]
+    fn unicode_segment_words_keep_fragment_start_and_parent_time_bounds() {
+        let bytes: [&[u8]; 3] = [&[0xe4, 0xbd], &[0xa0], "好".as_bytes()];
+        let segments = [TranscriptionSegment {
+            start_sec: Some(3.2),
+            end_sec: Some(5.0),
+            text: "你好".to_owned(),
+            speaker: None,
+            confidence: Some(0.9),
+        }];
+        let mut per_segment = Vec::new();
+        let mut segment_index = 0;
+        emit_segment_words(
+            &[0, 1, 2],
+            &[3.0, 3.1, 4.0],
+            0,
+            3,
+            &segments,
+            &mut segment_index,
+            &mut per_segment,
+            3.0,
+            200,
+            Some("zh"),
+            &|id| bytes[id as usize].to_vec(),
+        );
+        assert_eq!(segment_index, 1);
+        assert_eq!(
+            per_segment,
+            vec![vec![
+                WordTiming {
+                    text: "你".to_owned(),
+                    start_sec: 3.2,
+                    end_sec: 4.0
+                },
+                WordTiming {
+                    text: "好".to_owned(),
+                    start_sec: 4.0,
+                    end_sec: 5.0
+                },
+            ]]
+        );
+    }
+
+    #[test]
     fn word_commits_survive_a_nonzero_opening_timestamp() {
         let tk = synth_tokenizer();
         let tokens = [tk.timestamp_begin + 21, 2, 3, tk.timestamp_begin + 95];
@@ -6240,6 +6301,7 @@ mod tests {
             &mut timings,
             0.0,
             200,
+            Some("en"),
             &|id| tk.token_bytes(id).unwrap().to_vec(),
         );
         assert_eq!(timings[0][0].start_sec, 0.42);

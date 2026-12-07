@@ -19,6 +19,27 @@ use crate::native_engine::dtw::WordTiming;
 mod speaker_runs;
 pub use speaker_runs::build_word_timed_speaker_runs;
 
+/// Locate word units at exact byte offsets in their source sentence. Adjacent
+/// UTF-8 units and intervening source whitespace retain their original bytes.
+pub(crate) fn word_byte_starts<'a>(
+    text: &str,
+    words: impl IntoIterator<Item = &'a str>,
+) -> Option<Vec<usize>> {
+    let mut rest = text;
+    let mut starts = Vec::new();
+    for word in words {
+        rest = rest.trim_start();
+        starts.push(text.len() - rest.len());
+        let token = word.trim();
+        if token.is_empty() {
+            return None;
+        }
+        rest = rest.strip_prefix(token)?;
+    }
+    starts.push(text.len());
+    rest.trim().is_empty().then_some(starts)
+}
+
 /// The canonical projection timestamp epsilon (seconds). Mirrors
 /// `crate::conformance::CANONICAL_PROJECTION_EPSILON_SEC`; the parent crate
 /// asserts the two stay equal (`projection_epsilon_matches_conformance`), and

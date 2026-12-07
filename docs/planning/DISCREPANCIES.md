@@ -514,3 +514,26 @@
   execution on Apple hardware, model accuracy, or CPU/GPU performance parity.
   Automatic dispatch remains the default when CPU-only mode is not requested.
 - **Review date:** 2026-12-02
+
+## DISC-020 Native word timing uses Unicode-complete groups for unspaced languages
+
+- The previous space-prefix grouping could collapse Chinese, Japanese, Thai,
+  Lao, Myanmar, and Cantonese text into a whole-segment timing unit.
+- Native attention-DTW output now groups complete UTF-8 token spans for these
+  six languages, matching Whisper's language selection. Byte fragments stay
+  together until they complete a Unicode scalar. A token containing several
+  scalars remains one alignment unit. Closing punctuation attaches to the
+  preceding unit. Translation to English selects space-prefix grouping.
+- Subtitle grouping and speaker-change regrouping retain the original source
+  separators within each engine segment. Incremental projection carries the
+  unfinished subtitle group across decode windows using the same grouping as
+  batch projection. Separate engine segments receive a single-space separator.
+- Model-free regressions cover all six language codes, split UTF-8 sequences,
+  literal replacement characters, malformed text fallback, closing punctuation,
+  English grouping, parent timing bounds, mixed-script subtitle length limits,
+  cross-window delivery, and source-preserving speaker changes. Real-model
+  alignment-quality qualification remains open.
+- The units describe decoder-token alignment and may cover part of a lexical
+  word. Live word-grain commits use the existing segment fallback when their
+  whitespace-boundary proof cannot certify contiguous-script units.
+- Reviewed on 2026-12-06.

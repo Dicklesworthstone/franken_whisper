@@ -47,7 +47,7 @@ use crate::conformance::DTW_PROJECTION_SCHEMA_VERSION;
 use crate::diarization_projection::CanonicalProjectionUnit;
 use crate::diarization_projection::{
     CANONICAL_PROJECTION_EPSILON_SEC, CANONICAL_PROJECTION_MIN_DURATION_SEC,
-    ProjectionUnitProvenance, normalize_dtw_projection_units,
+    ProjectionUnitProvenance, normalize_dtw_projection_units, word_byte_starts,
 };
 use crate::error::{FwError, FwResult};
 use crate::model::{
@@ -227,12 +227,8 @@ impl DiarizationWordUnitPlan {
         let mut regrouped = Vec::with_capacity(self.segments.len());
         for segment in &self.segments {
             let words = &units[segment.unit_start..segment.unit_end];
-            // Spaced scripts rejoin words with a space; unspaced ones do not.
-            let separator = if segment.text.contains(char::is_whitespace) {
-                " "
-            } else {
-                ""
-            };
+            let starts =
+                word_byte_starts(&segment.text, words.iter().map(|word| word.text.as_str()))?;
             let mut run_start = 0;
             while run_start < words.len() {
                 let speaker = &words[run_start].speaker;
@@ -258,10 +254,9 @@ impl DiarizationWordUnitPlan {
                     text: if whole {
                         segment.text.clone()
                     } else {
-                        run.iter()
-                            .map(|word| word.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join(separator)
+                        segment.text[starts[run_start]..starts[run_end]]
+                            .trim_end()
+                            .to_owned()
                     },
                     speaker: speaker.clone(),
                     confidence: run_confidence(&confidences),
@@ -1130,6 +1125,8 @@ impl<'a> NativeStreamProjector<'a> {
         timings.append(&mut self.pending_timings);
         let normalized = normalize_dtw_projection_units(&parents, &timings, || self.checkpoint())?;
         self.previous_parent = parents.last().cloned();
+        let mut previous_source = None;
+        let mut source_offset = 0;
         for (mut word, source) in normalized
             .segments
             .into_iter()
@@ -1139,7 +1136,13 @@ impl<'a> NativeStreamProjector<'a> {
                 continue;
             }
             word.speaker.clone_from(&parents[source].speaker);
-            self.push_projected(word)?;
+            if previous_source != Some(source) {
+                source_offset = 0;
+                previous_source = Some(source);
+            }
+            let separator =
+                source_word_separator(&parents[source].text, &word.text, &mut source_offset);
+            self.push_projected(word, separator)?;
         }
         Ok(())
     }
@@ -1155,15 +1158,15 @@ impl<'a> NativeStreamProjector<'a> {
             explode_segments_to_words(&parents, self.token)?
         };
         for segment in segments {
-            self.push_projected(segment)?;
+            self.push_projected(segment, " ")?;
         }
         Ok(())
     }
 
-    fn push_projected(&mut self, segment: TranscriptionSegment) -> FwResult<()> {
+    fn push_projected(&mut self, segment: TranscriptionSegment, separator: &str) -> FwResult<()> {
         self.checkpoint()?;
         let ready = match self.grouper.as_mut() {
-            Some(grouper) => grouper.push(&segment),
+            Some(grouper) => grouper.push_with_separator(&segment, separator),
             None => Some(segment),
         };
         if let Some(segment) = ready {
@@ -1233,7 +1236,7 @@ pub(crate) fn build_segments(
         let words = explode_segments_to_words(engine_segments, token)?;
         match word_mode {
             WordTimestampMode::MaxLen(max_len) if max_len > 1 => {
-                group_word_segments_by_len(&words, max_len, token)?
+                group_word_segments_by_len(&words, max_len, token, None)?
             }
             _ => words,
         }
@@ -1283,9 +1286,12 @@ fn build_segments_dtw(
         word.speaker.clone_from(&engine_segments[source].speaker);
     }
     let segments = match word_mode {
-        WordTimestampMode::MaxLen(max_len) if max_len > 1 => {
-            group_word_segments_by_len(&words, max_len, token)?
-        }
+        WordTimestampMode::MaxLen(max_len) if max_len > 1 => group_word_segments_by_len(
+            &words,
+            max_len,
+            token,
+            Some((engine_segments, &normalized.unit_source_segments)),
+        )?,
         _ => words,
     };
     let segments = finalize_segments(&segments, no_timestamps, token)?;
@@ -1345,20 +1351,31 @@ fn explode_segments_to_words(
     Ok(out)
 }
 
-/// Regroup per-word segments into runs of up to `max_len` characters, joining
-/// with single spaces and spanning each group's first/last word bounds.
+/// Regroup per-word segments into runs of up to `max_len` characters, retaining
+/// source separators when available and each group's first/last word bounds.
 fn group_word_segments_by_len(
     segments: &[TranscriptionSegment],
     max_len: u32,
     token: Option<&crate::orchestrator::CancellationToken>,
+    source_words: Option<(&[TranscriptionSegment], &[usize])>,
 ) -> FwResult<Vec<TranscriptionSegment>> {
     let mut grouped = Vec::new();
     let mut grouper = WordSegmentGrouper::new(max_len);
-    for segment in segments {
+    let mut previous_source = None;
+    let mut source_offset = 0;
+    for (index, segment) in segments.iter().enumerate() {
         if let Some(tok) = token {
             tok.checkpoint()?;
         }
-        if let Some(group) = grouper.push(segment) {
+        let separator = source_words.map_or(" ", |(parents, indices)| {
+            let source = indices[index];
+            if previous_source != Some(source) {
+                source_offset = 0;
+                previous_source = Some(source);
+            }
+            source_word_separator(&parents[source].text, &segment.text, &mut source_offset)
+        });
+        if let Some(group) = grouper.push_with_separator(segment, separator) {
             grouped.push(group);
         }
     }
@@ -1366,6 +1383,25 @@ fn group_word_segments_by_len(
         grouped.push(group);
     }
     Ok(grouped)
+}
+
+/// Preserve the original sentence's whitespace and adjacent Unicode units.
+/// Separate parent segments retain the established single-space separator.
+fn source_word_separator<'a>(source: &'a str, word: &str, offset: &mut usize) -> &'a str {
+    let remaining = &source[*offset..];
+    let trimmed = remaining.trim_start();
+    let separator = if *offset == 0 {
+        " "
+    } else {
+        &remaining[..remaining.len() - trimmed.len()]
+    };
+    let Some(suffix) = trimmed.strip_prefix(word.trim()) else {
+        // Preserve the previous grouping policy for inconsistent word metadata.
+        *offset = source.len();
+        return " ";
+    };
+    *offset = source.len() - suffix.len();
+    separator
 }
 
 /// The same accumulation order serves batch projection and incremental
@@ -1394,7 +1430,11 @@ impl WordSegmentGrouper {
         }
     }
 
-    fn push(&mut self, segment: &TranscriptionSegment) -> Option<TranscriptionSegment> {
+    fn push_with_separator(
+        &mut self,
+        segment: &TranscriptionSegment,
+        separator: &str,
+    ) -> Option<TranscriptionSegment> {
         let word = segment.text.trim();
         if word.is_empty() {
             return None;
@@ -1403,7 +1443,7 @@ impl WordSegmentGrouper {
         let extra_len = if self.text.is_empty() {
             word_len
         } else {
-            1 + word_len
+            separator.chars().count() + word_len
         };
         let ready = if !self.text.is_empty()
             && (self.text.chars().count() + extra_len > self.limit
@@ -1417,7 +1457,7 @@ impl WordSegmentGrouper {
             self.start = segment.start_sec;
             self.speaker.clone_from(&segment.speaker);
         } else {
-            self.text.push(' ');
+            self.text.push_str(separator);
         }
         self.text.push_str(word);
         self.end = segment.end_sec;
@@ -2031,6 +2071,96 @@ mod tests {
     }
 
     #[test]
+    fn unicode_subtitle_projection_preserves_mixed_script_spacing_across_windows() {
+        let parents = vec![
+            seg(0.0, 2.0, "你好\t Rust世界。"),
+            seg(2.0, 4.0, "また会う"),
+        ];
+        let timings = vec![
+            native_engine::dtw::group_tokens_into_words_for_language(
+                &[
+                    "你".as_bytes(),
+                    "好".as_bytes(),
+                    b"\t Rust",
+                    "世".as_bytes(),
+                    "界".as_bytes(),
+                    "。".as_bytes(),
+                ],
+                &[0.0, 0.2, 0.4, 0.8, 1.0, 1.5],
+                2.0,
+                Some("zh"),
+            ),
+            native_engine::dtw::group_tokens_into_words_for_language(
+                &[
+                    "ま".as_bytes(),
+                    "た".as_bytes(),
+                    "会".as_bytes(),
+                    "う".as_bytes(),
+                ],
+                &[2.0, 2.5, 3.0, 3.5],
+                4.0,
+                Some("ja"),
+            ),
+        ];
+        for max_len in [6, 100] {
+            let mut request = native_request();
+            request.backend_params.word_timestamps = Some(WordTimestampParams {
+                max_len: Some(max_len),
+                ..WordTimestampParams::default()
+            });
+            let expected =
+                project_native_segments(&request, &parents, Some(&timings), None).unwrap();
+            assert_eq!(expected.transcript, "你好\t Rust世界。 また会う");
+            let emitted = Mutex::new(Vec::new());
+            let callback = |segment| emitted.lock().unwrap().push(segment);
+            let mut stream = NativeStreamProjector::new(&request, None, &callback, 0.0);
+            stream
+                .push_window(&parents[..1], Some(&timings[..1]))
+                .unwrap();
+            stream
+                .push_window(&parents[1..], Some(&timings[1..]))
+                .unwrap();
+            stream.finish().unwrap();
+            let emitted = emitted.into_inner().unwrap();
+            assert_eq!(emitted, expected.segments);
+            let actual = emitted
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>();
+            if max_len == 6 {
+                assert_eq!(actual, vec!["你好", "Rust世", "界。 また会", "う"]);
+                assert!(
+                    emitted
+                        .iter()
+                        .all(|segment| segment.text.chars().count() <= 6)
+                );
+            } else {
+                assert_eq!(actual, vec!["你好\t Rust世界。 また会う"]);
+            }
+        }
+        let mut request = native_request();
+        request.diarize = true;
+        let mut projection =
+            project_native_segments(&request, &parents, Some(&timings), None).unwrap();
+        for (index, unit) in projection.segments.iter_mut().enumerate() {
+            unit.speaker = Some(if index < 1 { "A" } else { "B" }.to_owned());
+        }
+        let regrouped = projection
+            .word_unit_plan
+            .unwrap()
+            .regroup(&projection.segments)
+            .unwrap();
+        assert_eq!(
+            regrouped
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["你", "好\t Rust世界。", "また会う"]
+        );
+        assert_eq!(regrouped[1].speaker.as_deref(), Some("B"));
+    }
+
+    #[test]
     fn native_streaming_dtw_subtitles_keep_cross_window_tail() {
         let mut request = native_request();
         request.backend_params.word_timestamps = Some(WordTimestampParams {
@@ -2618,7 +2748,7 @@ mod tests {
             None,
         )
         .expect("explode");
-        let grouped = group_word_segments_by_len(&words, 10, None).expect("group");
+        let grouped = group_word_segments_by_len(&words, 10, None, None).expect("group");
         let texts: Vec<String> = grouped.iter().map(|s| s.text.clone()).collect();
         // max_len = 10 chars per group.
         assert_eq!(
@@ -2657,7 +2787,7 @@ mod tests {
                 confidence: Some(0.6),
             },
         ];
-        let grouped = group_word_segments_by_len(&words, 100, None).expect("group");
+        let grouped = group_word_segments_by_len(&words, 100, None, None).expect("group");
         assert_eq!(grouped.len(), 1);
         let conf = grouped[0].confidence.expect("finite confidence");
         assert!(

@@ -56,7 +56,9 @@ pub fn build_word_timed_speaker_runs(
         }
         // DTW can omit tokens or supply unusable geometry. Preserve that
         // sentence's original speaker attribution when it cannot be split.
-        let Some(starts) = word_byte_starts(&parent.text, words) else {
+        let Some(starts) =
+            super::word_byte_starts(&parent.text, words.iter().map(|word| word.text.as_str()))
+        else {
             pieces.push(parent.clone());
             continue;
         };
@@ -107,24 +109,6 @@ pub fn build_word_timed_speaker_runs(
     let runs = build_speaker_attributed_segments(&pieces, turns);
     checkpoint()?;
     Ok(runs)
-}
-
-// Slice the original sentence at verified UTF-8 boundaries. Joining DTW
-// spellings with spaces would corrupt unspaced scripts and punctuation.
-fn word_byte_starts(text: &str, words: &[WordTiming]) -> Option<Vec<usize>> {
-    let mut rest = text;
-    let mut starts = Vec::with_capacity(words.len() + 1);
-    for word in words {
-        rest = rest.trim_start();
-        starts.push(text.len() - rest.len());
-        let token = word.text.trim();
-        if token.is_empty() {
-            return None;
-        }
-        rest = rest.strip_prefix(token)?;
-    }
-    starts.push(text.len());
-    rest.trim().is_empty().then_some(starts)
 }
 
 #[cfg(test)]
