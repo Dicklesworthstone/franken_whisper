@@ -389,9 +389,9 @@ pub struct DecodeParams {
     pub bypass_transcript_cache: bool,
     /// Record each selected token's alignment-head cross-attention argmax
     /// frame into [`WindowStats::token_attn`] (bd-rt-attn-tap-dfti; feeds
-    /// the AlignAtt streaming emission policy). Beam search is unsupported: with
-    /// an effective beam width > 1 the request fails with FW-UNSUPPORTED
-    /// (SimulStreaming shows beam variants exist; future work). Off by
+    /// the AlignAtt streaming emission policy). Beam search replays the
+    /// winning token prefix from its original prefilled state after acceptance.
+    /// Other hypotheses never contribute attention evidence. Off by
     /// default and zero-cost when off (attention scores are not
     /// materialized). Deviation from the bead's "TranscribeOptions, not
     /// DecodeParams" note, recorded deliberately: a hashable bool with
@@ -3362,6 +3362,74 @@ fn reduce_attn_frame(
     Some(best as u32)
 }
 
+/// Sampling and beam replay share the same attention reduction and BPE bytes.
+struct TokenAttentionRecorder<'a> {
+    tokenizer: &'a Tokenizer,
+    heads: Vec<(usize, usize)>,
+    include_text: bool,
+}
+
+impl TokenAttentionRecorder<'_> {
+    fn record(
+        &self,
+        st: &DecoderState,
+        n_head: usize,
+        i: usize,
+        tok: i32,
+        taps: &mut Vec<TokenAttn>,
+    ) {
+        if let Some(frame) = reduce_attn_frame(
+            st.cross_attn_weights(),
+            &self.heads,
+            n_head,
+            st.enc_frames(),
+        ) {
+            tracing::trace!(
+                token_index = i,
+                token_id = tok,
+                attn_frame = frame,
+                enc_frames = st.enc_frames(),
+                "token attention tap"
+            );
+            taps.push(TokenAttn {
+                token_index: i as u32,
+                attn_frame: frame,
+                text_bytes: if self.include_text && !self.tokenizer.is_special(tok) {
+                    self.tokenizer.token_bytes(tok).unwrap_or_default().to_vec()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+    }
+
+    fn replay_beam(
+        &self,
+        weights: &DecoderWeights,
+        st: &mut DecoderState,
+        decoded: &[i32],
+        result_len: usize,
+        checkpoint: &dyn Fn() -> FwResult<()>,
+    ) -> FwResult<Vec<TokenAttn>> {
+        if self.heads.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The last sampled token may have terminated the beam before its
+        // forward. A closed prefix preceding discarded tokens was forwarded
+        // in full. Never give AlignAtt evidence for the discarded suffix.
+        let take = result_len.min(decoded.len().saturating_sub(1));
+        let mut taps = Vec::with_capacity(take);
+        st.record_cross_attn = true;
+        for (i, &tok) in decoded[..take].iter().enumerate() {
+            checkpoint()?;
+            decoder::forward_step_hidden(weights, st, &[tok], checkpoint)?;
+            self.record(st, weights.n_head(), i, tok, &mut taps);
+        }
+        st.record_cross_attn = false;
+        Ok(taps)
+    }
+}
+
 /// Transcribe 16 kHz mono PCM `samples` with the requested decoding policy,
 /// returning timed segments and per-window QC statistics.
 ///
@@ -3733,16 +3801,11 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     } else {
         1 // All attempts sample at positive temperatures; beams are never used.
     };
-    if params.record_token_attn && effective_beam_size > 1 {
-        return Err(FwError::Unsupported(format!(
-            "record_token_attn requires greedy decoding (effective beam width {effective_beam_size});              AlignAtt-over-beams is future work"
-        )));
-    }
-    let attn_align_heads = if params.record_token_attn {
-        dtw::alignment_heads(&m.hparams, params.model_hint.as_deref())
-    } else {
-        Vec::new()
-    };
+    let attention_recorder = params.record_token_attn.then(|| TokenAttentionRecorder {
+        tokenizer: tk,
+        heads: dtw::alignment_heads(&m.hparams, params.model_hint.as_deref()),
+        include_text: params.record_token_attn_text,
+    });
 
     // Long no-context jobs have no cross-window dependency: timestamp tokens
     // are masked (fixed 30 s seek), the language is already known, prompt carry
@@ -4089,9 +4152,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 .filter(|_| window_temp > 0.0)
                 .map(|_| Vec::new());
             let mut window_token_attn: Vec<TokenAttn> = Vec::new();
-            let (decoded, plogs, has_ts, seek_delta_cs, result_len) = if effective_beam_size > 1
-                && window_temp == 0.0
-            {
+            let beam_attempt = effective_beam_size > 1 && window_temp == 0.0;
+            let (decoded, plogs, has_ts, seek_delta_cs, result_len) = if beam_attempt {
                 // `st` is left intact (beam clones per hypothesis) for the DTW
                 // re-forward below, which shares this window's cross-K/V.
                 beam_decode_window(
@@ -4222,30 +4284,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     // Forward the just-chosen token to get the next logits.
                     step_logits = decoder::forward_step(&m.decoder, &mut st, &[tok], checkpoint)?;
                     work.greedy_single_token_forwards += 1;
-                    if params.record_token_attn
-                        && let Some(frame) = reduce_attn_frame(
-                            st.cross_attn_weights(),
-                            &attn_align_heads,
-                            m.hparams.n_text_head.max(0) as usize,
-                            st.enc_frames(),
-                        )
-                    {
-                        tracing::trace!(
-                            token_index = i,
-                            token_id = tok,
-                            attn_frame = frame,
-                            enc_frames = st.enc_frames(),
-                            "token attention tap"
-                        );
-                        window_token_attn.push(TokenAttn {
-                            token_index: i as u32,
-                            attn_frame: frame,
-                            text_bytes: if params.record_token_attn_text && !tk.is_special(tok) {
-                                tk.token_bytes(tok).unwrap_or_default().to_vec()
-                            } else {
-                                Vec::new()
-                            },
-                        });
+                    if let Some(recorder) = &attention_recorder {
+                        recorder.record(&st, m.decoder.n_head(), i, tok, &mut window_token_attn);
                     }
                 }
                 st.record_cross_attn = false;
@@ -4421,6 +4461,14 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             }
             let was_prompt_reset_retry = force_empty_prompt;
             force_empty_prompt = false;
+
+            // Beam search forked its own KV states. The original still holds
+            // this attempt's exact prompt. Record only the accepted winner
+            // without re-encoding the audio or projecting vocabulary logits.
+            if beam_attempt && !is_no_speech && let Some(recorder) = &attention_recorder {
+                window_token_attn =
+                    recorder.replay_beam(&m.decoder, &mut st, &decoded, result_len, checkpoint)?;
+            }
 
             // single-timestamp-ending: skip the rest of the chunk (whisper.cpp
             // 7753-7760). Ordering fix #5: upstream emits segments (7624-7730) and
@@ -9504,21 +9552,72 @@ mod tests {
     }
 
     #[test]
-    fn record_token_attn_defaults_off_and_rejects_beam() {
+    fn beam_attention_replays_only_the_forwarded_winning_prefix() {
+        let weights = decoder::tests::synthetic_weights(0xBA57);
+        let enc = super::super::Mat::from_vec(
+            6, 8, (0..48).map(|i| ((13 * i % 19) as f32 - 9.0) / 8.0).collect(),
+        );
+        let mut prompt_state = DecoderState::new(&weights, &enc).unwrap();
+        decoder::forward_step(&weights, &mut prompt_state, &[1, 4], &noop).unwrap();
+        let tk = synth_tokenizer();
+        let recorder = TokenAttentionRecorder {
+            tokenizer: &tk,
+            heads: vec![(0, 0), (1, 1)],
+            include_text: true,
+        };
+
+        // Compare the winner replay to the actual per-token cross-attention
+        // recorded by the existing generation path with the same carried prompt.
+        let mut reference = prompt_state.clone();
+        reference.record_cross_attn = true;
+        let mut expected = Vec::new();
+        for (i, tok) in [2, 3].into_iter().enumerate() {
+            decoder::forward_step(&weights, &mut reference, &[tok], &noop).unwrap();
+            let frame = reduce_attn_frame(reference.cross_attn_weights(), &recorder.heads, 2, 6)
+                .expect("synthetic decoder records both selected heads");
+            expected.push(TokenAttn {
+                token_index: i as u32,
+                attn_frame: frame,
+                text_bytes: tk.token_bytes(tok).unwrap().to_vec(),
+            });
+        }
+        // EOT is outside this fixture's embedding table. Neither the terminal
+        // token nor a rejected suffix after the accepted span may be forwarded.
+        for (tokens, len) in [(vec![2, 3, tk.eot], 3), (vec![2, 3, tk.eot, 7], 2)] {
+            let taps = recorder.replay_beam(&weights, &mut prompt_state.clone(), &tokens, len, &noop)
+                .unwrap();
+            assert_eq!(taps, expected);
+        }
+        let cancelled = recorder.replay_beam(
+            &weights, &mut prompt_state, &[2, 3, tk.eot], 3,
+            &|| Err(FwError::Cancelled("stop replay".to_owned())),
+        );
+        assert!(matches!(cancelled, Err(FwError::Cancelled(_))));
+    }
+
+    #[test]
+    fn gated_beam_attention_keeps_the_selected_transcript() {
         assert!(!DecodeParams::default().record_token_attn);
         assert!(!DecodeParams::default().record_token_attn_text);
-        let Some(loaded) = load_tiny_en() else {
-            eprintln!("SKIP record_token_attn beam guard: tiny.en not found");
+        let (Some(loaded), Some(samples)) = (load_tiny_en(), load_jfk_samples()) else {
+            eprintln!("SKIP beam attention parity: tiny.en or jfk.wav missing");
             return;
         };
-        let params = DecodeParams {
-            record_token_attn: true,
+        let mut params = DecodeParams {
             beam_size: Some(4),
+            bypass_transcript_cache: true,
             ..e2e_params()
         };
-        let err = transcribe_samples(&loaded, &vec![0.0f32; 16_000], &params, &noop)
-            .expect_err("beam + attention tap must be rejected");
-        assert_eq!(err.error_code(), "FW-UNSUPPORTED");
+        let baseline = transcribe_samples(&loaded, &samples, &params, &noop).unwrap();
+        params.record_token_attn = true;
+        params.record_token_attn_text = true;
+        let observed = transcribe_samples(&loaded, &samples, &params, &noop).unwrap();
+        assert_eq!(observed.segments, baseline.segments);
+        assert_eq!(observed.dropped_windows, baseline.dropped_windows);
+        assert!(observed.windows.iter().flat_map(|w| &w.token_attn).any(|tap| !tap.text_bytes.is_empty()));
+        assert!(observed.windows.iter().all(|w|
+            w.token_attn.iter().all(|tap| (tap.token_index as usize) < w.tokens)
+        ));
     }
 
     #[test]

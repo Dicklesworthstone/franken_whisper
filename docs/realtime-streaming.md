@@ -51,10 +51,14 @@ Published SOTA for incremental Whisper-style decoding:
   LocalAgreement-based whisper_streaming.
 - **WhisperLiveKit** made AlignAtt its default policy.
 
-We own the decoder and already capture alignment-head cross-attention for DTW
-word timestamps (`src/native_engine/dtw.rs`), so the marginal cost of the
-attention tap is small (`DecodeParams::record_token_attn`, greedy-only;
-requests with effective beam > 1 fail with `FW-UNSUPPORTED`).
+The decoder exposes the alignment-head attention used by AlignAtt through
+`DecodeParams::record_token_attn`. Greedy and sampled decodes record focus
+as tokens are generated. With beam search (for example,
+`FW_BEAM_SIZE=4 fw robot listen`), the decoder first selects a transcript,
+then replays its accepted tokens against the same audio and prompt to recover
+their focus. This adds decoder work on the live step. Rejected hypotheses
+cannot move the commit boundary. The final sampled token is held back when
+its attention was not observed.
 
 The default applies the attention rule at SEGMENT grain: the token-prefix rule yields a
 safe time boundary, and whole segments ending before that boundary commit.
