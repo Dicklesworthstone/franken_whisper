@@ -1462,6 +1462,11 @@ pub struct ListenArgs {
     #[arg(long)]
     pub language: Option<String>,
 
+    /// Translate speech to English on both live lanes. Requires a multilingual
+    /// non-turbo Whisper model (default: multilingual tiny).
+    #[arg(long)]
+    pub translate: bool,
+
     /// End the session after listening for this many seconds, counted from
     /// when capture starts (model loading excluded; 0 = unbounded).
     #[arg(long, default_value_t = 0.0)]
@@ -1656,6 +1661,7 @@ impl ListenArgs {
             fast_model: self.fast_model.clone(),
             custom_vocab: self.vocabulary.resolve()?,
             language: self.language.clone(),
+            translate: self.translate,
             step_ms: self.step_ms,
             buffer,
             vad,
@@ -3077,6 +3083,27 @@ mod tests {
                 request.backend_params.custom_vocab.unwrap().phrases(),
                 &["Kubernetes", "café"]
             );
+        }
+    }
+
+    #[test]
+    fn live_translation_is_available_on_robot_and_tui() {
+        for surface in ["robot", "tui"] {
+            let cli =
+                Cli::try_parse_from(["fw", surface, "listen", "--translate", "--language", "es"])
+                    .unwrap();
+            let args = match cli.command {
+                Command::Robot {
+                    command: RobotCommand::Listen(args),
+                }
+                | Command::Tui {
+                    command: TuiCommand::Listen(args),
+                } => args,
+                _ => panic!("expected listen"),
+            };
+            let config = args.to_listen_config().unwrap();
+            assert!(config.translate);
+            assert_eq!(config.language.as_deref(), Some("es"));
         }
     }
 

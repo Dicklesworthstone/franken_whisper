@@ -434,12 +434,12 @@ warnings identify the missing intervals. A gap followed immediately by EOF
 does not manufacture another utterance or resampler output. The speaker lane
 retains its existing conservative policy of disabling itself after capture loss.
 
-Fast-lane model resolution (`bd-rt-model-provision-ffki`): explicit
+Fast-lane model resolution (`bd-rt-model-provision-ffki`):
 An explicit `--language en` selects the pinned `tiny.en` package by default.
 Other hints select multilingual `tiny`. On a multilingual model, omitting
 the hint or passing `--language auto` detects the first available source
 language and pins it for subsequent steps, endpoints, and quality review.
-English-only fast models pin English at startup. Missing packages fall back to the turbo model with a
+English-only fast models pin English at startup. For transcription, missing packages fall back to the turbo model with a
 `fast_model_fallback` warning (confirm lane then disables itself); provision
 with `fw pull tiny` / `fw pull tiny-en`.
 
@@ -485,6 +485,25 @@ with `fw pull tiny` / `fw pull tiny-en`.
 
 Library note: `ListenConfig`'s library default has persistence OFF; the CLI
 turns it on unless `--no-persist`.
+
+### Live translation to English
+
+`fw robot listen --translate --language es` streams English captions from
+Spanish speech. The same flag works with `fw tui listen`. Omit `--language`
+or pass `--language auto` to detect and pin the source language on the first
+decode. Use `fw pull tiny` to install the default multilingual fast model.
+
+Both live lanes use Whisper's translation task. To confirm translated
+utterances, pass a separate multilingual model such as
+`--quality-model /models/ggml-small.bin`. Automatic turbo confirmation is
+disabled during translation. An English-only or turbo fast model fails before
+capture starts. An incompatible explicit quality model emits
+`quality_model_unavailable` and the fast translation continues.
+
+Translation sessions publish `task: "translate"` and `output_language: "en"`
+in `listen.session_start` and the final stored result's `raw_output`. The
+stored result's `language` describes the source speech; committed and
+corrected text contain the English output. Timestamps refer to source audio.
 
 ### Domain vocabulary
 

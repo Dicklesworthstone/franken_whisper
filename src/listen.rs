@@ -904,6 +904,8 @@ pub struct ListenConfig {
     /// Native phrase-continuation bias shared by fast and confirmation lanes.
     pub custom_vocab: Option<crate::native_engine::tokenizer::CustomVocabulary>,
     pub language: Option<String>,
+    /// Translate source speech to English on both decoding lanes.
+    pub translate: bool,
     pub step_ms: u64,
     pub buffer: SessionBufferConfig,
     pub vad: StreamingVadConfig,
@@ -1542,6 +1544,7 @@ impl Default for ListenConfig {
             fast_model: None,
             custom_vocab: None,
             language: None,
+            translate: false,
             step_ms: 300,
             buffer: SessionBufferConfig::default(),
             vad: StreamingVadConfig::default(),
@@ -2362,9 +2365,10 @@ fn resolve_fast_model_path(
     String,
     Option<String>,
 )> {
-    let default_spec = match config.language.as_deref() {
-        Some("en") => "tiny.en",
-        _ => "tiny",
+    let default_spec = if !config.translate && config.language.as_deref() == Some("en") {
+        "tiny.en"
+    } else {
+        "tiny"
     };
     let spec = config.fast_model.as_deref().unwrap_or(default_spec).trim();
     let pinned_model = pinned_fast_lane_model(spec);
@@ -2380,6 +2384,8 @@ fn resolve_fast_model_path(
             None,
         )),
         Err(cancelled @ FwError::Cancelled(_)) => Err(cancelled),
+        // The installed fallback is turbo, a transcription-only model.
+        Err(missing) if config.translate => Err(missing),
         Err(missing) => {
             // Fallback contract: session MUST start when the default
             // release package is present; degraded latency beats refusal.
@@ -2429,7 +2435,22 @@ fn resolve_fast_model(
         }
     };
     let model = source.load_with_checkpoint(&checkpoint)?;
+    if config.translate {
+        require_translation_model(&model.loaded().hparams)?;
+    }
     Ok((model, label, warning))
+}
+
+/// Check the loaded shape so aliases, custom names, and quantizations obey
+/// the same task contract. Turbo's pruned 4-layer decoder was trained for
+/// transcription and can silently return source-language text for translation.
+fn require_translation_model(model: &crate::native_engine::WhisperHParams) -> FwResult<()> {
+    if !model.is_multilingual() || (model.n_audio_layer == 32 && model.n_text_layer == 4) {
+        return Err(FwError::Unsupported(
+            "live translation requires a multilingual non-turbo Whisper model; use `fw pull tiny` or provide an explicit multilingual checkpoint".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// (source, capture-backend label, device label, optional fallback warning).
@@ -2727,12 +2748,14 @@ fn confirm_decode_params(
     job: &ConfirmJob,
     previous_confirmed: &str,
     carry_prompt: bool,
+    translate: bool,
     custom_vocab: Option<&crate::native_engine::tokenizer::CustomVocabulary>,
     n_threads: usize,
 ) -> crate::native_engine::decode::DecodeParams {
     use crate::native_engine::decode::{AudioCtxPolicy, DecodeParams};
     DecodeParams {
         language: job.language.clone(),
+        translate,
         timestamps: true,
         audio_ctx: AudioCtxPolicy::Full,
         bypass_transcript_cache: true,
@@ -3349,6 +3372,7 @@ fn serialized_listen_event(value: &serde_json::Value) -> FwResult<String> {
 pub(crate) struct ListenPersistSink {
     store: crate::storage::RunStore,
     run_id: String,
+    translate: bool,
     pending_segments: Vec<crate::storage::ListenSegmentRow>,
     pending_events: Vec<crate::storage::ListenEventRow>,
     /// Closed utterance text since the last successful transaction. Durable
@@ -3377,6 +3401,7 @@ impl ListenPersistSink {
         started_at_rfc3339: &str,
         input_path_label: &str,
         request_json: &str,
+        translate: bool,
     ) -> FwResult<Self> {
         let store = crate::storage::RunStore::open(db_path)?;
         store.listen_open_run(&crate::storage::ListenRunOpen {
@@ -3388,6 +3413,7 @@ impl ListenPersistSink {
         Ok(Self {
             store,
             run_id: run_id.to_owned(),
+            translate,
             pending_segments: Vec::new(),
             pending_events: Vec::new(),
             pending_transcript: String::new(),
@@ -3663,13 +3689,18 @@ impl ListenPersistSink {
         // transaction supplies the complete authoritative transcript from
         // SQLite, including any retained suffix or quality corrections.
         // Segments stay empty: their table is the authoritative store.
+        let raw_output = if self.translate {
+            serde_json::json!({"task": "translate", "output_language": "en"})
+        } else {
+            serde_json::json!({})
+        };
         let result_json = serde_json::json!({
             "backend": "native_listen",
             "transcript": "",
             "language": language,
             "segments": [],
             "acceleration": null,
-            "raw_output": {},
+            "raw_output": raw_output,
             "artifact_paths": [],
         })
         .to_string();
@@ -4042,7 +4073,13 @@ pub fn run_listen_session(
             Ok(())
         }
     };
-    let confirm_label = resolve_confirm_lane(&config.quality_model, &fast_model_label);
+    // Auto confirmation only offers turbo, which cannot confirm translations.
+    let confirm_label =
+        if config.translate && matches!(config.quality_model, QualityModelSetting::Auto) {
+            None
+        } else {
+            resolve_confirm_lane(&config.quality_model, &fast_model_label)
+        };
     let available_threads = crate::native_engine::effective_compute_threads(None);
     let speaker_threads = if config.diarization.is_some() {
         (available_threads / if confirm_label.is_some() { 3 } else { 2 }).max(1)
@@ -4094,6 +4131,7 @@ pub fn run_listen_session(
         let spec_owned = spec.clone();
         let custom_vocab = config.custom_vocab.clone();
         let carry_prompt = config.buffer.prompt_carry;
+        let translate = config.translate;
         let mut loaded: Option<(
             std::sync::Arc<crate::native_engine::NativeWhisperModel>,
             String,
@@ -4119,7 +4157,12 @@ pub fn run_listen_session(
                                 source.load_with_checkpoint(&checkpoint)
                             })
                             .and_then(std::convert::identity)
-                            .map(|m| (m, spec_owned.clone()))
+                            .and_then(|m| {
+                                if translate {
+                                    require_translation_model(&m.loaded().hparams)?;
+                                }
+                                Ok((m, spec_owned.clone()))
+                            })
                         });
                     match resolved {
                         Ok(pair) => {
@@ -4138,6 +4181,7 @@ pub fn run_listen_session(
                 job,
                 prev_confirmed,
                 carry_prompt,
+                translate,
                 custom_vocab.as_ref(),
                 confirm_lane_threads,
             );
@@ -4257,6 +4301,7 @@ fn run_prepared_listen_session(
         "fast_model": config.fast_model,
         "custom_vocab": config.custom_vocab,
         "language": config.language,
+        "translate": config.translate,
         "step_ms": config.step_ms,
         "policy": match config.policy {
             ListenPolicy::AlignAtt => "alignatt",
@@ -4287,6 +4332,7 @@ fn run_prepared_listen_session(
             &now_ts(),
             &input_label,
             &request_json,
+            config.translate,
         ) {
             Ok(sink) => Some(sink),
             Err(error) => {
@@ -4360,12 +4406,12 @@ fn run_prepared_listen_session(
                 "gate_db": config.vad.gate_db,
             }),
         };
-        emit_seq!(robot::listen_session_start_value(
-            &run_id,
-            seq,
-            &now_ts(),
-            &info
-        ));
+        let mut session_start = robot::listen_session_start_value(&run_id, seq, &now_ts(), &info);
+        if config.translate {
+            session_start["task"] = serde_json::json!("translate");
+            session_start["output_language"] = serde_json::json!("en");
+        }
+        emit_seq!(session_start);
         if let Some(message) = &fallback_warning {
             emit_seq!(robot::listen_warning_value(
                 &run_id,
@@ -4563,6 +4609,7 @@ fn run_prepared_listen_session(
         // keep-back audio is never re-transcribed; linguistic continuity
         // comes from the prompt carry instead).
         let mut fast_params = DecodeParams {
+            translate: config.translate,
             timestamps: true,
             // Auto tracks Full's text on JFK slices with a smaller encoder
             // context (see audio_ctx_auto_probe and bd-rt-audio-ctx-auto-empty-4c2i).
@@ -5987,6 +6034,93 @@ mod tests {
     }
 
     #[test]
+    fn live_translation_pins_the_source_language_and_marks_english_output() {
+        use crate::capture::MockStep;
+        let directory = tempfile::tempdir().unwrap();
+        let config = ListenConfig {
+            persist: true,
+            db_path: directory.path().join("translated.sqlite3"),
+            translate: true,
+            language: Some("auto".to_owned()),
+            step_ms: 20,
+            ..capture_gap_config()
+        };
+        let prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::Deliver(vec![0.2; 640]),
+                MockStep::End,
+            ],
+        );
+        let mut calls = 0;
+        let mut events = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, params, _check| {
+                assert!(params.translate);
+                assert_eq!(params.language.as_deref(), (calls > 0).then_some("es"));
+                calls += 1;
+                let mut output =
+                    live_decode_output(&[(0.0, pcm.len() as f64 / 16_000.0, "good morning")], &[]);
+                output.language = Some("es".to_owned());
+                Ok(output)
+            },
+        )
+        .unwrap();
+        assert!(calls >= 2, "exercise the first and a later decode");
+        assert_eq!(events[0]["task"], "translate");
+        assert_eq!(events[0]["output_language"], "en");
+        let store = crate::storage::RunStore::open(&config.db_path).unwrap();
+        let run = store
+            .load_run_details(events[0]["run_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.transcript, "good morning");
+        let request_json = store
+            .stored_request_json(events[0]["run_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let request: serde_json::Value = serde_json::from_str(&request_json).unwrap();
+        assert_eq!(request["translate"], true);
+        assert_eq!(request["language"], "auto");
+    }
+
+    #[test]
+    fn live_translation_checks_loaded_model_geometry_independent_of_quantization() {
+        let mut model = crate::native_engine::WhisperHParams {
+            n_vocab: 51_864,
+            n_audio_ctx: 1_500,
+            n_audio_state: 384,
+            n_audio_head: 6,
+            n_audio_layer: 4,
+            n_text_ctx: 448,
+            n_text_state: 384,
+            n_text_head: 6,
+            n_text_layer: 4,
+            n_mels: 80,
+            ftype: 1,
+        };
+        assert!(require_translation_model(&model).is_err());
+        model.n_vocab = 51_865;
+        assert!(require_translation_model(&model).is_ok());
+        model.n_vocab = 51_866;
+        model.n_audio_layer = 32;
+        for ftype in [1, 7] {
+            model.ftype = ftype;
+            assert!(require_translation_model(&model).is_err());
+        }
+        model.n_text_layer = 32;
+        assert!(require_translation_model(&model).is_ok());
+    }
+
+    #[test]
     fn automatic_language_is_pinned_for_later_steps_and_quality_review() {
         use crate::capture::MockStep;
 
@@ -6429,6 +6563,7 @@ mod tests {
                 "2026-08-27T00:00:00Z",
                 "test-input",
                 r#"{"kind":"listen-test"}"#,
+                false,
             )
             .expect("open listen persistence sink"),
         );
@@ -6491,6 +6626,7 @@ mod tests {
                 "2026-08-27T00:00:00Z",
                 "test-input",
                 r#"{"kind":"listen-test"}"#,
+                false,
             )
             .expect("open listen persistence sink"),
         );
@@ -6706,8 +6842,9 @@ mod tests {
             ));
             std::fs::create_dir_all(&dir).expect("create persistence fixture directory");
             let db_path = dir.join("listen.sqlite3");
-            let sink = ListenPersistSink::open(&db_path, run_id, Self::TS, "stdin-pcm", "{}")
-                .expect("open live persistence");
+            let sink =
+                ListenPersistSink::open(&db_path, run_id, Self::TS, "stdin-pcm", "{}", false)
+                    .expect("open live persistence");
             Self {
                 db_path,
                 run_id: run_id.to_owned(),
@@ -8091,6 +8228,7 @@ mod tests {
             "2026-08-26T00:00:00Z",
             "test-input",
             r#"{"kind":"listen-test"}"#,
+            false,
         )
         .expect("open listen persistence sink");
         let inspection = crate::storage::BlockingConnection::open(db_path.display().to_string())
@@ -9257,7 +9395,9 @@ mod tests {
             (true, "", None),
             (false, "", None),
         ] {
-            let params = confirm_decode_params(&job, previous, carry_prompt, Some(&vocabulary), 3);
+            let params =
+                confirm_decode_params(&job, previous, carry_prompt, true, Some(&vocabulary), 3);
+            assert!(params.translate);
             assert_eq!(params.initial_prompt.as_deref(), expected_prompt);
             assert_eq!(params.custom_vocab.as_ref(), Some(&vocabulary));
             assert_eq!(params.language.as_deref(), Some("ja"));
@@ -9265,7 +9405,8 @@ mod tests {
             assert_eq!(params.audio_ctx, AudioCtxPolicy::Full);
             assert_eq!(params.n_threads, 3);
         }
-        let defaults = confirm_decode_params(&job, "previous utterance", true, None, 1);
+        let defaults = confirm_decode_params(&job, "previous utterance", true, false, None, 1);
+        assert!(!defaults.translate);
         assert!(defaults.custom_vocab.is_none());
         assert_eq!(
             defaults.initial_prompt.as_deref(),
