@@ -3,8 +3,8 @@
 //
 // Progress plumbing: the engine's per-window heartbeat and live-transcript
 // feed arrive through two process-wide C callbacks. The trampolines capture
-// nothing (a C function pointer in Swift cannot); the opaque ctx is a single
-// process-lifetime HookBox whose closures the app swaps per run.
+// nothing (a C function pointer in Swift cannot). Admission keeps the
+// current workspace's opaque ctx alive until both callback slots quiesce.
 
 import FwCore
 import Foundation
@@ -31,10 +31,103 @@ enum EngineError: LocalizedError {
     }
 }
 
-/// Process-lifetime box the C trampolines bounce through. The closures must
-/// be fast and non-blocking: they run on the engine's decode thread.
+/// The ABI exposes one pair of callbacks and one sticky batch-cancel flag.
+final class NativeEngineAdmission: @unchecked Sendable {
+    static let shared = NativeEngineAdmission(installCallbacks: { EngineHooks.install($0) }) { cancelled in
+        if cancelled { fw_request_cancel() } else { fw_reset_cancel() }
+    }
+
+    private let condition = NSCondition()
+    private var active: EngineHooks?
+    private var calls = 0
+    private var waiting: [UUID] = []
+    private let setNativeCancellation: @Sendable (Bool) -> Void
+    private let installCallbacks: @Sendable (EngineHooks?) -> Void
+
+    init(installCallbacks: @escaping @Sendable (EngineHooks?) -> Void = { _ in },
+         setNativeCancellation: @escaping @Sendable (Bool) -> Void) {
+        self.installCallbacks = installCallbacks
+        self.setNativeCancellation = setNativeCancellation
+    }
+
+    var callbackOwner: EngineHooks? {
+        condition.lock()
+        defer { condition.unlock() }
+        return active
+    }
+
+    /// No owner holds admission across a Swift suspension. The fast and
+    /// quality handles in one workspace can still execute concurrently.
+    func enter(_ workspace: EngineHooks, cancellation: LiveDecodeCancellation? = nil) throws {
+        condition.lock()
+        var ticket: UUID?
+        defer {
+            if let ticket, let index = waiting.firstIndex(of: ticket) {
+                waiting.remove(at: index)
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        while true {
+            if cancellation?.isCancelled ?? workspace.batchCancelled {
+                throw EngineError.native(code: 6, message: "Cancelled before native engine admission.")
+            }
+            let available = active == nil || (active === workspace && calls > 0)
+            if available && waiting.first == ticket { break }
+            // A stream of same-window previews must not starve a waiting window.
+            if ticket == nil {
+                let id = UUID()
+                waiting.append(id)
+                ticket = id
+            }
+            condition.wait()
+        }
+        if active == nil {
+            active = workspace
+            installCallbacks(workspace)
+            setNativeCancellation(workspace.batchCancelled)
+        }
+        calls += 1
+    }
+
+    func leave(_ workspace: EngineHooks) {
+        condition.lock()
+        defer { condition.unlock() }
+        precondition(active === workspace && calls > 0)
+        calls -= 1
+        if calls == 0 {
+            // Keep active retained and refuse even this owner's new work
+            // while the native setters wait for in-flight callbacks. A
+            // callback can request cancellation, so never wait under lock.
+            condition.unlock()
+            installCallbacks(nil)
+            condition.lock()
+            active = nil
+            setNativeCancellation(false)
+            condition.broadcast()
+        }
+    }
+
+    func setCancelled(_ cancelled: Bool, for workspace: EngineHooks) {
+        condition.lock()
+        defer { condition.unlock() }
+        workspace.batchCancelled = cancelled
+        if active === workspace { setNativeCancellation(cancelled) }
+        condition.broadcast()
+    }
+
+    func wakeCancelledLiveCalls() {
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+/// Handlers belong to a single workspace. Native worker threads can emit a
+/// callback from a different thread than the one that entered the ABI.
 final class EngineHooks: @unchecked Sendable {
-    static let shared = EngineHooks()
+    // Accessed only under this workspace's admission gate condition.
+    fileprivate var batchCancelled = false
     private let lock = NSLock()
     private var spanHandler: (@Sendable (String, Double) -> Void)?
     private var segmentsHandler: (@Sendable (String) -> Void)?
@@ -56,16 +149,20 @@ final class EngineHooks: @unchecked Sendable {
         handler?(span, value)
     }
 
-    fileprivate func fire(segmentsJSON: String) {
+    func fire(segmentsJSON: String) {
         lock.lock()
         let handler = segmentsHandler
         lock.unlock()
         handler?(segmentsJSON)
     }
 
-    /// Installed once per process, before the first engine call.
-    fileprivate static let install: Void = {
-        let ctx = Unmanaged.passUnretained(EngineHooks.shared).toOpaque()
+    fileprivate static func install(_ owner: EngineHooks?) {
+        guard let owner else {
+            fw_set_progress_callback(nil, nil)
+            fw_set_segments_callback(nil, nil)
+            return
+        }
+        let ctx = Unmanaged.passUnretained(owner).toOpaque()
         fw_set_progress_callback(
             { ctx, span, value in
                 guard let ctx, let span else { return }
@@ -78,7 +175,7 @@ final class EngineHooks: @unchecked Sendable {
                 Unmanaged<EngineHooks>.fromOpaque(ctx).takeUnretainedValue()
                     .fire(segmentsJSON: String(cString: json))
             }, ctx)
-    }()
+    }
 }
 
 struct StageInfo: Decodable {
@@ -145,7 +242,10 @@ final class LiveDecodeCancellation: @unchecked Sendable {
     fileprivate let token = fw_live_cancel_create()
 
     var isCancelled: Bool { fw_live_cancel_requested(token) }
-    func cancel() { fw_live_cancel_request(token) }
+    func cancel() {
+        fw_live_cancel_request(token)
+        NativeEngineAdmission.shared.wakeCancelledLiveCalls()
+    }
     deinit { fw_live_cancel_free(token) }
 }
 
@@ -156,6 +256,9 @@ final class LiveDecodeCancellation: @unchecked Sendable {
 /// leave this type. Load and run are long BLOCKING calls that park one
 /// cooperative-pool thread — the same accepted tradeoff as FrankenTTS.
 actor Engine {
+    nonisolated let hooks: EngineHooks
+    init(hooks: EngineHooks = EngineHooks()) { self.hooks = hooks }
+
     private var handle: OpaquePointer?
     private var loadedModel: URL?
     private var failedQualityLoadSession: String?
@@ -189,10 +292,11 @@ actor Engine {
         if handle != nil, loadedModel == requestedModel { return }
         // The physical-device profiler and realtime lane can request different
         // model files. A non-nil handle is idempotent only for the same file.
+        try NativeEngineAdmission.shared.enter(hooks, cancellation: cancellation)
+        defer { NativeEngineAdmission.shared.leave(hooks) }
         if let handle { fw_engine_close(handle) }
         handle = nil
         loadedModel = nil
-        _ = EngineHooks.install
         let opened = withExtendedLifetime(cancellation) {
             fw_engine_open_with_cancel(modelPath.path, cancellation?.token)
         }
@@ -208,12 +312,16 @@ actor Engine {
     /// Authenticate + load the Sortformer diarizer (receipt + package paths).
     func loadSortformer(receipt: URL, package: URL) throws {
         guard let handle else { throw EngineError.invalid("engine not loaded") }
+        try NativeEngineAdmission.shared.enter(hooks)
+        defer { NativeEngineAdmission.shared.leave(hooks) }
         let code = fw_engine_load_sortformer(handle, receipt.path, package.path)
         guard code == 0 else { throw EngineError.lastFromNative(code: code) }
     }
 
     func loadDenoiser(at path: URL) throws {
         guard let handle else { throw EngineError.invalid("engine not loaded") }
+        try NativeEngineAdmission.shared.enter(hooks)
+        defer { NativeEngineAdmission.shared.leave(hooks) }
         let code = fw_engine_load_denoiser(handle, path.path)
         guard code == 0 else { throw EngineError.lastFromNative(code: code) }
     }
@@ -235,6 +343,8 @@ actor Engine {
     func stage(pcm samples: [Float], denoise: Bool) throws -> StageInfo {
         guard let handle else { throw EngineError.invalid("engine not loaded") }
         var out: UnsafeMutablePointer<CChar>?
+        try NativeEngineAdmission.shared.enter(hooks)
+        defer { NativeEngineAdmission.shared.leave(hooks) }
         let code = samples.withUnsafeBufferPointer { buffer in
             fw_stage_pcm(handle, buffer.baseAddress, buffer.count, denoise, &out)
         }
@@ -245,6 +355,8 @@ actor Engine {
     func stage(fileData: Data, ext: String, denoise: Bool) throws -> StageInfo {
         guard let handle else { throw EngineError.invalid("engine not loaded") }
         var out: UnsafeMutablePointer<CChar>?
+        try NativeEngineAdmission.shared.enter(hooks)
+        defer { NativeEngineAdmission.shared.leave(hooks) }
         let code = fileData.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             fw_stage_audio_file(
                 handle, raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
@@ -259,6 +371,8 @@ actor Engine {
     func run(options: RunOptions) throws -> Transcription {
         guard let handle else { throw EngineError.invalid("engine not loaded") }
         var out: UnsafeMutablePointer<CChar>?
+        try NativeEngineAdmission.shared.enter(hooks)
+        defer { NativeEngineAdmission.shared.leave(hooks) }
         let code = fw_run_prepared(handle, options.json, &out)
         return try Self.takeJSON(Transcription.self, code: code, out: out)
     }
@@ -272,6 +386,8 @@ actor Engine {
     ) throws -> LiveDecodeResult {
         guard let handle else { throw EngineError.invalid("engine not loaded") }
         var out: UnsafeMutablePointer<CChar>?
+        try NativeEngineAdmission.shared.enter(hooks, cancellation: cancellation)
+        defer { NativeEngineAdmission.shared.leave(hooks) }
         let code = withExtendedLifetime(cancellation) {
             samples.withUnsafeBufferPointer { buffer in
                 fw_live_decode_pcm_with_cancel(
@@ -316,11 +432,11 @@ actor Engine {
     /// the engine's checkpoints. Deliberately nonisolated — the whole point
     /// is to interrupt a call currently holding the actor.
     nonisolated func requestCancel() {
-        fw_request_cancel()
+        NativeEngineAdmission.shared.setCancelled(true, for: hooks)
     }
 
     nonisolated func resetCancel() {
-        fw_reset_cancel()
+        NativeEngineAdmission.shared.setCancelled(false, for: hooks)
     }
 
     private static func takeJSON<T: Decodable>(

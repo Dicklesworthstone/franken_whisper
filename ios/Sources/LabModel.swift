@@ -205,11 +205,11 @@ final class LabModel {
     let store = ModelStore.shared
     let recorder = AudioRecorder()
     let history = TranscriptHistoryStore.shared
-    private let engine = Engine()
+    private let engine: Engine
     /// A separate resident tiny model for realtime/keyboard work. Keeping it
     /// independent prevents the full-accuracy large-v3-turbo lane from being
     /// weakened or unloaded when the low-latency lane is used.
-    private let liveEngine = Engine()
+    private let liveEngine: Engine
 
     // ── Engine state ───────────────────────────────────────────────────────
     enum EngineState: Equatable {
@@ -414,6 +414,9 @@ final class LabModel {
             UIApplication.shared.endBackgroundTask($0)
         }
     ) {
+        let hooks = EngineHooks()
+        self.engine = Engine(hooks: hooks)
+        self.liveEngine = Engine(hooks: hooks)
         self.acquireFinishTime = acquireFinishTime
         self.releaseFinishTime = releaseFinishTime
     }
@@ -522,7 +525,7 @@ final class LabModel {
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
-            EngineHooks.shared.set(span: nil, segments: nil)
+            self.engine.hooks.set(span: nil, segments: nil)
         }
 
         func appendReceipt(_ object: [String: Any]) throws {
@@ -614,7 +617,7 @@ final class LabModel {
                 "receipt_path": receiptURL.path,
             ])
 
-            EngineHooks.shared.set(
+            self.engine.hooks.set(
                 span: { span, value in spans.record(span: span, value: value) },
                 segments: nil
             )
@@ -1053,7 +1056,7 @@ final class LabModel {
 
         // The keyboard arrives through an external URL, so it can bypass all
         // of LabView's disabled controls. Never let it overlap the batch
-        // engine (both lanes use EngineHooks.shared), an in-flight import, or
+        // engine (both lanes share workspace callbacks), an in-flight import, or
         // an ordinary recording. Most importantly, rejecting the handoff must
         // not stop and discard that unrelated recording.
         guard runTask == nil, !isImporting, !micRequestInFlight,
@@ -1267,7 +1270,7 @@ final class LabModel {
             self.liveSessionExpiresAt = Date().addingTimeInterval(Self.liveSessionDuration)
             self.liveEndSessionRequested = false
             self.lastHandledDictationCommandID = DictationBridge.readCommand()?.id ?? ""
-            EngineHooks.shared.set(span: nil, segments: nil)
+            self.engine.hooks.set(span: nil, segments: nil)
             self.beginArmedUtterance()
 
             let serviceID = self.liveServiceID
@@ -2104,7 +2107,7 @@ final class LabModel {
             await drainingQuality?.value
             defer {
                 self.history.endBatch(historyBatch)
-                EngineHooks.shared.set(span: nil, segments: nil)
+                self.engine.hooks.set(span: nil, segments: nil)
                 Task { @MainActor in
                     self.runTask = nil
                     UIApplication.shared.isIdleTimerDisabled = false
@@ -2195,6 +2198,7 @@ final class LabModel {
     }
 
     func cancelRun() {
+        guard runTask != nil else { return }
         engine.requestCancel()
     }
 
@@ -2300,7 +2304,7 @@ final class LabModel {
     /// the decode thread; they hop to the main actor and drop stale updates.
     private func installHooks(gen: Int, forLoad: Bool, recovery: BatchTranscriptRecovery? = nil,
                               onCompletedWindow: (@MainActor @Sendable () -> Void)? = nil) {
-        EngineHooks.shared.set(
+        self.engine.hooks.set(
             span: { [weak self] span, value in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == gen else { return }
