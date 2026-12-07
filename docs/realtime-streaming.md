@@ -210,6 +210,21 @@ unconfirmed jobs drops the OLDEST with a `confirm_lag` warning; session end
 waits at most `--confirm-drain-sec` (default 10 s) before abandoning in-flight
 jobs with a `confirm_drain_timeout` warning.
 
+Confidence comparison retains the measured confidence of source segments
+backing the fast lane's committed text, including incremental and word-grain
+commits. Mutable previews do not contribute. The utterance mean gives each
+contributing source segment one vote, matching the quality lane's segment
+mean; grouping several segments into one delta does not change their weight.
+For valid quality output, when either lane lacks complete confidence evidence
+in `[0, 1]`, only the confidence-difference criterion is skipped. Text WER and
+edit-distance tolerances still confirm matching text, correct disagreements,
+and recover speech missing from the fast transcript. Live verdicts expose
+`drift.confidence_delta: null` in that case; a measured match remains numeric
+zero. Missing metadata therefore cannot manufacture a confidence correction
+or increase adaptive holdback by itself. Non-finite quality confidence remains
+a malformed decoder result and emits `confirm_job_failed`, preserving the fast
+transcript and previous trusted prompt.
+
 Unlimited unpaced `--source file-replay` (no `--realtime-pace`,
 `--max-seconds 0`) is the deterministic evaluation mode: a full queue makes
 the fast lane wait instead of dropping the oldest job, and normal EOF drains

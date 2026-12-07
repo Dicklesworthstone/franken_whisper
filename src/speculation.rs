@@ -892,6 +892,27 @@ impl CorrectionTracker {
         quality_segments: Vec<TranscriptionSegment>,
         quality_latency_ms: u64,
     ) -> FwResult<CorrectionDecision> {
+        self.submit_quality_result_with_confidence_comparison(
+            window_id,
+            quality_model_id,
+            quality_segments,
+            quality_latency_ms,
+            true,
+        )
+    }
+
+    /// Compare complete text when a live decoder may lack confidence evidence.
+    /// Disabling confidence comparison leaves WER, edit distance, and the
+    /// always-correct policy intact. The legacy numeric confidence drift is
+    /// unavailable evidence in that case; callers must omit it or emit null.
+    pub(crate) fn submit_quality_result_with_confidence_comparison(
+        &mut self,
+        window_id: u64,
+        quality_model_id: &str,
+        quality_segments: Vec<TranscriptionSegment>,
+        quality_latency_ms: u64,
+        compare_confidence: bool,
+    ) -> FwResult<CorrectionDecision> {
         self.tolerance.validate()?;
 
         let seq = *self.window_to_seq.get(&window_id).ok_or_else(|| {
@@ -917,7 +938,8 @@ impl CorrectionTracker {
 
         let needs_correction = self.tolerance.always_correct
             || drift.wer_approx > self.tolerance.max_wer
-            || drift.confidence_delta > self.tolerance.max_confidence_delta
+            || (compare_confidence
+                && drift.confidence_delta > self.tolerance.max_confidence_delta)
             || drift.text_edit_distance > self.tolerance.max_edit_distance;
 
         let decision = if needs_correction {
@@ -1624,6 +1646,60 @@ mod tests {
             end_sec: None,
             confidence,
             speaker: None,
+        }
+    }
+
+    #[test]
+    fn optional_confidence_comparison_preserves_text_and_default_tracker_rules() {
+        let tracker_with_partial = |always_correct| {
+            let mut tracker = CorrectionTracker::with_history(
+                CorrectionTolerance {
+                    always_correct,
+                    ..CorrectionTolerance::default()
+                },
+                CorrectionHistory::PendingOnly,
+            );
+            tracker.register_partial(PartialTranscript::new(
+                1,
+                1,
+                "fast".to_owned(),
+                vec![seg("same words", None)],
+                0,
+                "2026-12-07T00:00:00Z".to_owned(),
+            ));
+            tracker
+        };
+
+        // Existing callers retain their original confidence comparison.
+        let mut legacy = tracker_with_partial(false);
+        assert!(matches!(
+            legacy
+                .submit_quality_result(1, "quality", vec![seg("same words", Some(0.9))], 0)
+                .unwrap(),
+            CorrectionDecision::Correct { .. }
+        ));
+
+        for (text, always_correct, expect_correct) in [
+            ("same words", false, false),
+            ("different speech", false, true),
+            ("same words", true, true),
+        ] {
+            let mut tracker = tracker_with_partial(always_correct);
+            let decision = tracker
+                .submit_quality_result_with_confidence_comparison(
+                    1,
+                    "quality",
+                    vec![seg(text, Some(0.9))],
+                    0,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                matches!(decision, CorrectionDecision::Correct { .. }),
+                expect_correct
+            );
+            assert!(tracker.get_partial(1).is_none());
+            assert_eq!(tracker.stats().windows_processed, 1);
         }
     }
 

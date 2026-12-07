@@ -959,6 +959,8 @@ pub fn emit_transcript_correct(
 /// engine agreed). Distinct from the speculative-window `transcript.confirm`
 /// (which carries `window_id`/`seq` bookkeeping): the listen variant keys on
 /// `utterance_id` and always follows its `utterance_end`.
+/// Confidence drift is null when either lane lacks measured evidence;
+/// text comparison still decides confirmation or correction.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn listen_transcript_confirm_value(
@@ -968,10 +970,11 @@ pub fn listen_transcript_confirm_value(
     utterance_id: u32,
     quality_model_id: &str,
     drift_wer: f64,
-    drift_confidence_delta: f64,
+    drift_confidence_delta: impl Into<Option<f64>>,
     drift_edit_distance: usize,
     latency_ms: u64,
 ) -> serde_json::Value {
+    let drift_confidence_delta = drift_confidence_delta.into();
     json!({
         "event": "transcript.confirm",
         "schema_version": ROBOT_SCHEMA_VERSION,
@@ -998,6 +1001,8 @@ pub fn listen_transcript_confirm_value(
 /// choose whether the corrected text supersedes what they acted on.
 /// Persistence note (bd-rt-persist-a66y interplay): stored segments prefer
 /// the corrected version when one arrives before the run finalizes.
+/// Confidence drift is null when either lane lacks measured evidence;
+/// text comparison can still correct or recover the utterance.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn listen_transcript_correct_value(
@@ -1009,10 +1014,11 @@ pub fn listen_transcript_correct_value(
     segments: &[crate::model::TranscriptionSegment],
     quality_model_id: &str,
     drift_wer: f64,
-    drift_confidence_delta: f64,
+    drift_confidence_delta: impl Into<Option<f64>>,
     drift_edit_distance: usize,
     latency_ms: u64,
 ) -> serde_json::Value {
+    let drift_confidence_delta = drift_confidence_delta.into();
     json!({
         "event": "transcript.correct",
         "schema_version": ROBOT_SCHEMA_VERSION,
@@ -3153,6 +3159,10 @@ pub fn robot_schema_value() -> serde_json::Value {
                     "emitted_by": "fw robot listen confirm lane, after the utterance's utterance_end",
                     "keyed_by": "utterance_id",
                     "required": LISTEN_TRANSCRIPT_CONFIRM_REQUIRED_FIELDS,
+                    "confidence_delta": {
+                        "type": ["number", "null"],
+                        "description": "Measured absolute segment-mean confidence difference; null when either lane lacks complete confidence evidence. Text tolerances still apply.",
+                    },
                     "example": listen_transcript_confirm_value(
                         "run-123", 7, "2026-02-22T00:00:04Z", 1, "large-v3-turbo", 0.0, 0.03, 0, 812,
                     ),
@@ -3201,6 +3211,10 @@ pub fn robot_schema_value() -> serde_json::Value {
                     "emitted_by": "fw robot listen confirm lane, after the utterance's utterance_end",
                     "keyed_by": "utterance_id",
                     "required": LISTEN_TRANSCRIPT_CORRECT_REQUIRED_FIELDS,
+                    "confidence_delta": {
+                        "type": ["number", "null"],
+                        "description": "Measured absolute segment-mean confidence difference; null when either lane lacks complete confidence evidence. Text tolerances still apply.",
+                    },
                     "example": listen_transcript_correct_value(
                         "run-123",
                         8,
@@ -8404,6 +8418,43 @@ mod tests {
             assert_eq!(keys, expected, "{event_name} live emitter fields");
             assert!(value.get("window_id").is_none());
         }
+    }
+
+    #[test]
+    fn live_confirm_lane_reports_unknown_confidence_as_null() {
+        let confirm = super::listen_transcript_confirm_value(
+            "run-live", 9, "t", 2, "turbo", 0.0, None::<f64>, 0, 40,
+        );
+        let correct = super::listen_transcript_correct_value(
+            "run-live",
+            10,
+            "t",
+            2,
+            1,
+            &[],
+            "turbo",
+            1.0,
+            None::<f64>,
+            12,
+            90,
+        );
+        let schema = robot_schema_value();
+        for (name, value) in [
+            ("transcript.confirm", confirm),
+            ("transcript.correct", correct),
+        ] {
+            assert!(value["drift"]["confidence_delta"].is_null());
+            assert_eq!(
+                schema["events"][name]["live_variant"]["confidence_delta"]["type"],
+                json!(["number", "null"])
+            );
+            assert!(value["drift"]["wer_approx"].is_number());
+            assert!(value["drift"]["text_edit_distance"].is_number());
+        }
+        let known = super::listen_transcript_confirm_value(
+            "run-live", 11, "t", 3, "turbo", 0.0, Some(0.03), 0, 40,
+        );
+        assert_eq!(known["drift"]["confidence_delta"], 0.03);
     }
 
     #[test]
