@@ -993,6 +993,7 @@ impl ListenConfig {
     /// Validate the complete live-session numeric contract before model
     /// resolution, capture startup, persistence, or event emission.
     pub fn validate(&self) -> FwResult<()> {
+        let _ = crate::native_engine::tokenizer::requested_language_code(self.language.as_deref())?;
         if let Some(diarization) = &self.diarization {
             diarization.validate()?;
         }
@@ -3985,6 +3986,7 @@ struct PreparedListenSession {
     capture: OpenedCapture,
     resampler: Option<crate::capture::StreamingResampler>,
     fast_model_label: String,
+    initial_language: Option<&'static str>,
     fallback_warning: Option<String>,
     confirm_label: Option<String>,
     confirm_lane: Option<ConfirmLane>,
@@ -4026,6 +4028,13 @@ pub fn run_listen_session(
 
     // Model first: session_start marks "ready" (agents key on it).
     let (model, fast_model_label, fallback_warning) = resolve_fast_model(config, is_cancelled)?;
+    // Resolve the actual model's vocabulary before opening capture. Automatic
+    // detection starts unpinned on multilingual models; English-only models
+    // supply their known language even though their decode output omits it.
+    let initial_language = model
+        .loaded()
+        .tokenizer
+        .resolve_decode_language(config.language.as_deref())?;
     let checkpoint = || -> FwResult<()> {
         if is_cancelled() {
             Err(FwError::Cancelled("listen session interrupted".to_owned()))
@@ -4160,6 +4169,7 @@ pub fn run_listen_session(
             capture: (capture, capture_backend, device_label, capture_warning),
             resampler,
             fast_model_label,
+            initial_language,
             fallback_warning,
             confirm_label,
             confirm_lane,
@@ -4184,6 +4194,7 @@ fn run_prepared_listen_session(
         capture: (mut capture, capture_backend, device_label, capture_warning),
         mut resampler,
         fast_model_label,
+        initial_language,
         fallback_warning,
         confirm_label,
         confirm_lane,
@@ -4391,7 +4402,7 @@ fn run_prepared_listen_session(
             3.0,
             crate::native_engine::mel::SAMPLE_RATE as u32,
         );
-        let mut pinned_language = config.language.clone();
+        let mut pinned_language = initial_language.map(str::to_owned);
 
         // Session state.
         let mut utterance_id: u32 = 0;
@@ -5857,6 +5868,7 @@ mod tests {
                     .expect("fixture resampler")
             }),
             fast_model_label: "injected-fast".to_owned(),
+            initial_language: None,
             fallback_warning: None,
             confirm_label: None,
             confirm_lane: None,
@@ -5972,6 +5984,51 @@ mod tests {
                         && event.payload["reason"] == "capture_gap")
             );
         }
+    }
+
+    #[test]
+    fn automatic_language_is_pinned_for_later_steps_and_quality_review() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig {
+            language: Some("auto".to_owned()),
+            step_ms: 1,
+            ..capture_gap_config()
+        };
+        let mut prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.2; SAMPLE_RATE / 2]),
+                MockStep::Deliver(vec![0.2; SAMPLE_RATE / 2]),
+                MockStep::End,
+            ],
+        );
+        let (sent, observed) = std::sync::mpsc::channel();
+        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+            sent.send(job.language.clone()).unwrap();
+            DecodeOutcome::Segments(vec![segment(&job.committed_text)], "quality".to_owned())
+        });
+        prepared.confirm_label = Some("quality".to_owned());
+        prepared.confirm_lane = Some(ConfirmLane::spawn(1, ConfirmBackpressure::Block, decoder));
+        let mut languages = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |_| Ok(()),
+            &|| false,
+            prepared,
+            &mut |_, params, _| {
+                languages.push(params.language.clone());
+                let mut output = live_decode_output(&[(0.0, 0.4, "hola")], &[]);
+                output.language = Some("es".to_owned());
+                Ok(output)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            languages,
+            [None, Some("es".to_owned()), Some("es".to_owned())]
+        );
+        assert_eq!(observed.try_recv().unwrap().as_deref(), Some("es"));
     }
 
     #[test]
@@ -11600,6 +11657,25 @@ mod adaptive_contract_tests {
         assert_eq!(error.error_code(), "FW-INVALID-REQUEST");
         assert!(error.to_string().contains("capture_buffer_sec"));
         assert!(!emitted, "invalid config emitted a session event");
+    }
+
+    #[test]
+    fn unknown_listen_language_fails_before_model_resolution() {
+        let config = ListenConfig {
+            language: Some("not-a-language".to_owned()),
+            fast_model: Some("missing-model.bin".to_owned()),
+            ..ListenConfig::default()
+        };
+        let error = run_listen_session(
+            &config,
+            &mut |_| panic!("invalid session reached output"),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            FwError::InvalidRequest(message) if message.contains("not-a-language")
+        ));
     }
 
     #[test]

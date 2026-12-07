@@ -435,8 +435,11 @@ does not manufacture another utterance or resampler output. The speaker lane
 retains its existing conservative policy of disabling itself after capture loss.
 
 Fast-lane model resolution (`bd-rt-model-provision-ffki`): explicit
-`--language en` ⇒ pinned `tiny.en` package; unset/non-en ⇒ multilingual `tiny`
-(detect-and-pin). Missing packages fall back to the turbo model with a
+An explicit `--language en` selects the pinned `tiny.en` package by default.
+Other hints select multilingual `tiny`. On a multilingual model, omitting
+the hint or passing `--language auto` detects the first available source
+language and pins it for subsequent steps, endpoints, and quality review.
+English-only fast models pin English at startup. Missing packages fall back to the turbo model with a
 `fast_model_fallback` warning (confirm lane then disables itself); provision
 with `fw pull tiny` / `fw pull tiny-en`.
 

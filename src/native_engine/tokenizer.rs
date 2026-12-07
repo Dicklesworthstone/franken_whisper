@@ -88,6 +88,22 @@ pub const LANGUAGES: &[(&str, i32, &str)] = &[
     ("su",  98, "sundanese"),      ("yue", 99, "cantonese"),
 ];
 
+/// Parse a caller's language hint independently of the model vocabulary.
+pub(crate) fn requested_language_code(language: Option<&str>) -> FwResult<Option<&'static str>> {
+    let Some(requested) = language.filter(|&code| code != "auto") else {
+        return Ok(None);
+    };
+    LANGUAGES
+        .iter()
+        .find(|(code, _, _)| *code == requested)
+        .map(|(code, _, _)| Some(*code))
+        .ok_or_else(|| {
+            FwError::InvalidRequest(format!(
+                "unknown native source-language code {requested:?}; use a supported language code or auto"
+            ))
+        })
+}
+
 /// Non-speech symbol strings, ported verbatim from whisper.cpp's
 /// `non_speech_tokens` const (`whisper.cpp` lines 6131-6136). These are matched
 /// against the vocabulary (both bare and `' '`-prefixed) to build the suppress
@@ -850,20 +866,7 @@ impl Tokenizer {
         &self,
         language: Option<&str>,
     ) -> FwResult<Option<&'static str>> {
-        let language = match language {
-            None | Some("auto") => None,
-            Some(requested) => Some(
-                LANGUAGES
-                    .iter()
-                    .find(|(code, _, _)| *code == requested)
-                    .map(|(code, _, _)| *code)
-                    .ok_or_else(|| {
-                        FwError::InvalidRequest(format!(
-                            "unknown native source-language code {requested:?}; use a supported language code or auto"
-                        ))
-                    })?,
-            ),
-        };
+        let language = requested_language_code(language)?;
         if !self.is_multilingual() {
             return Ok(Some("en"));
         }
