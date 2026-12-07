@@ -4,10 +4,12 @@ import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { MODELS } from "./model-manifest.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
-import { savedTranscriptControls } from "./saved-transcripts.js?v=@SITEV@";
+import { transcriptEditor } from "./transcript-editor.js?v=@SITEV@";
+import { editSavedText, savedTranscriptControls } from "./saved-transcripts.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
 let saved;
+let editor;
 
 const state = {
   worker: null,
@@ -54,7 +56,7 @@ function appendSegments(box, segments) {
 function renderSegments(result) {
   const box = $("demo-output");
   box.textContent = "";
-  appendSegments(box, result.segments);
+  appendSegments(box, editor.rows(result.segments));
   if (!result.segments.length) {
     box.textContent = "(no speech detected)";
   }
@@ -90,7 +92,7 @@ function markdownExport() {
       : null,
     "",
   ].filter((l) => l !== null);
-  for (const seg of result.segments) {
+  for (const seg of editor.rows(result.segments)) {
     lines.push(`**[${fmtTime(seg.start_sec)} → ${fmtTime(seg.end_sec)}]** ${seg.text.trim()}`);
     lines.push("");
   }
@@ -104,7 +106,7 @@ function esc(s) {
 function htmlExport() {
   const { result, fileName } = state;
   const title = `${result.incomplete ? "Incomplete transcript" : "Transcript"} — ${esc(fileName)}`;
-  const rows = result.segments
+  const rows = editor.rows(result.segments)
     .map(
       (seg) =>
         `      <div class="seg"><span class="t">[${fmtTime(seg.start_sec)} → ${fmtTime(seg.end_sec)}]</span> ${esc(seg.text.trim())}</div>`,
@@ -197,13 +199,14 @@ function savedMeta(run, reason = "", wallMs = 0) {
   return { context: { fileName: run.name, modelId: run.modelId, requestedLanguage: run.requestedLanguage, complete: !reason, reason }, wallMs };
 }
 
-function showResult(fileName, result, wallMs, modelId, requestedLanguage) {
+function showResult(fileName, result, wallMs, modelId, requestedLanguage, edits = [], persist = null) {
   state.fileName = fileName;
   state.result = { ...result, modelId, requestedLanguage };
   state.wallMs = wallMs;
   $("draft-wrap").hidden = true;
   $("completed-label").textContent = `${result.incomplete ? "Incomplete" : "Completed"} transcript · ${fileName}`;
   $("completed-label").hidden = false;
+  editor.open(result.incomplete ? [] : result.segments, edits, persist);
   renderSegments(result);
   for (const format of ["md", "html", "srt", "vtt"]) $(`demo-export-${format}`).disabled = false;
 }
@@ -309,7 +312,7 @@ function bootWorker(localModel = null) {
       setStatus(`${source} Record audio or choose a recording.`, "ok");
     } else if (m.type === "result" && run && m.id === run.id) {
       state.activeFile = null;
-      showResult(run.name, m.result, m.wall_ms, run.modelId, run.requestedLanguage);
+      showResult(run.name, m.result, m.wall_ms, run.modelId, run.requestedLanguage, [], run.writer?.editText);
       run.writer?.finish(savedMeta(run, "", m.wall_ms), state.result);
       const language = languageNote(m.result, run.modelId, run.requestedLanguage);
       setStatus(`Transcribed ${run.name} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s${language}.`, "ok");
@@ -441,9 +444,11 @@ function selectModel() {
 }
 
 function init() {
+  editor = transcriptEditor(() => renderSegments(state.result), fmtTime);
   saved = savedTranscriptControls("lightweight", () => !state.activeFile && !state.recorder, row => {
     const result = row.result ?? { segments: row.segments, incomplete: row.context.reason };
-    showResult(row.context.fileName, result, row.wallMs, row.context.modelId, row.context.requestedLanguage);
+    showResult(row.context.fileName, result, row.wallMs, row.context.modelId, row.context.requestedLanguage,
+      row.context.textEdits, (index, previous, text) => editSavedText(row.id, index, previous, text));
   });
   selectModel();
   $("demo-model").addEventListener("change", selectModel);
@@ -479,7 +484,7 @@ function init() {
 
   for (const format of ["srt", "vtt"]) {
     $(`demo-export-${format}`).addEventListener("click", () => {
-      download(`${exportStem()}.${format}`, captionFile(state.result.segments, format),
+      download(`${exportStem()}.${format}`, captionFile(editor.rows(state.result.segments), format),
         format === "vtt" ? "text/vtt" : "application/x-subrip");
     });
   }

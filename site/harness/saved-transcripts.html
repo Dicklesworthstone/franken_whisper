@@ -11,7 +11,7 @@
 <p id="saved-status"></p>
 <pre id="result"></pre>
 <script type="module">
-import { savedTranscriptControls } from "../saved-transcripts.js";
+import { savedTranscriptControls, editSavedText } from "../saved-transcripts.js";
 
 const el = id => document.getElementById(id);
 const assert = (condition, message) => { if (!condition) throw Error(message); };
@@ -46,6 +46,14 @@ try {
   await open();
   assert(restored.context.complete && restored.result.language === "es" &&
     restored.result.segments[0].text === "Texto final", "Lost the authoritative result");
+  assert(await writer.editText(0, null, "Texto revisado") === "saved", "Correction failed");
+  assert(await editSavedText(restored.id, 0, null, "Stale edit") === "changed", "Concurrent correction lost");
+  await open();
+  assert(restored.context.textEdits[0][1] === "Texto revisado" && restored.result.segments[0].text === "Texto final",
+    "Reopen lost reviewed or original text");
+  assert(await writer.editText(0, "Texto revisado", null) === "saved", "Undo failed");
+  await open();
+  assert(!restored.context.textEdits.length, "Restored text still has an override");
   el("saved-remove").click();
   await until(() => el("saved-panel").hidden);
   await writer.finish(meta, result);

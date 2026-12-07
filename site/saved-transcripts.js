@@ -78,6 +78,11 @@ export function transcriptWriter(kind, notify) {
     append(meta, segments) { return save(meta, segments, false); },
     replacePrefix(meta, segments) { return save(meta, segments, false, true); },
     finish(meta, result) { return save(meta, result, true); },
+    editText(index, previous, text) {
+      const task = queue.then(() => exists ? editSavedText(id, index, previous, text) : "missing");
+      queue = task.catch(() => {});
+      return task;
+    },
     rename(label, name) {
       const task = queue.then(() => exists && renameSavedSpeaker(id, label, name));
       queue = task.catch(() => {});
@@ -103,6 +108,31 @@ export async function renameSavedSpeaker(id, label, name) {
   };
   await done(tx);
   return updated;
+}
+
+// Apply a single correction in the metadata transaction. Changes to other
+// rows survive concurrent edits, and a removed run stays removed.
+export async function editSavedText(id, index, previous, text) {
+  const tx = (await database()).transaction("runs", "readwrite");
+  const runs = tx.objectStore("runs"), lookup = runs.get(id);
+  let outcome = "missing";
+  lookup.onsuccess = () => {
+    const row = lookup.result;
+    if (!row?.context.complete) return;
+    const edits = new Map(row.context.textEdits);
+    const current = edits.get(index) ?? null;
+    if (current !== previous && current !== text) {
+      outcome = "changed";
+      return;
+    }
+    if (text === null) edits.delete(index);
+    else edits.set(index, text);
+    row.context.textEdits = [...edits];
+    runs.put(row);
+    outcome = "saved";
+  };
+  await done(tx);
+  return outcome;
 }
 
 async function list(kind) {

@@ -172,6 +172,18 @@
         </div>
         <p id="saved-status" class="micro" role="status"></p>
         <p class="label" id="completed-label" hidden></p>
+        <details id="transcript-editor" hidden>
+          <summary>Correct transcript text</summary>
+          <label for="edit-segment">Segment</label>
+          <select id="edit-segment" class="text-input"></select>
+          <label for="edit-words">Transcript text</label>
+          <textarea id="edit-words" class="text-input" rows="3"></textarea>
+          <div class="row">
+            <button type="button" id="edit-apply" class="btn">Apply correction</button>
+            <button type="button" id="edit-undo" class="btn" disabled>Restore original words</button>
+          </div>
+          <p id="edit-status" class="micro" role="status"></p>
+        </details>
         <div class="output transcript" id="demo-output" aria-label="Transcript"></div>
         <div class="row">
           <button id="demo-export-md" class="btn" disabled>Download Markdown</button>

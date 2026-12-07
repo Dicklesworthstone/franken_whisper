@@ -143,6 +143,31 @@ function complete(worker, id, text) {
   } });
 }
 
+test("lightweight corrections stay with their recording and exports", async () => {
+  const ui = await application();
+  const worker = ui.boot();
+  const first = await ui.choose("talk.wav", worker);
+  complete(worker, first, "uncorrected");
+  const editor = ui.element("transcript-editor");
+  editor.open = true;
+  editor.emit("toggle");
+  ui.element("edit-words").value = "Bernoulli";
+  ui.element("edit-apply").click();
+  assert.match(ui.element("demo-output").textContent, /Bernoulli/);
+  for (const format of ["md", "html", "srt", "vtt"]) {
+    const { text } = await ui.download(format);
+    assert.match(text, /Bernoulli/);
+    assert.doesNotMatch(text, /uncorrected/);
+  }
+  const second = await ui.choose("talk.wav", worker);
+  complete(worker, second, "Different recording.");
+  editor.open = true;
+  editor.emit("toggle");
+  assert.equal(ui.element("edit-words").value, "Different recording.");
+  assert.equal(ui.element("edit-undo").disabled, true);
+  assert.doesNotMatch((await ui.download("vtt")).text, /Bernoulli/);
+});
+
 test("an invalid vocabulary can be corrected without losing the loaded English model", async () => {
   const ui = await application();
   const worker = ui.boot();

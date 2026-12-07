@@ -4,10 +4,12 @@ import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
 import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
-import { savedTranscriptControls, renameSavedSpeaker } from "./saved-transcripts.js?v=@SITEV@";
+import { transcriptEditor } from "./transcript-editor.js?v=@SITEV@";
+import { editSavedText, savedTranscriptControls, renameSavedSpeaker } from "./saved-transcripts.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
 let saved;
+let editor;
 
 function selectedModels() {
   const models = ["whisper"];
@@ -535,6 +537,8 @@ function restoreSaved(row) {
     if (name) state.nameMap.set(label, name);
     else state.nameMap.delete(label);
   }
+  editor.open(row.context.complete ? originalRows(state.result) : [], row.context.textEdits,
+    (index, previous, text) => editSavedText(row.id, index, previous, text));
   setReviewSource(null, (label, name) => renameSavedSpeaker(row.id, label, name));
   renderResult();
 }
@@ -557,6 +561,7 @@ function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
       turns: [],
     };
     state.resultContext = resultContext(active, false, reason);
+    editor.open([]);
     state.wallMs = Math.max(0, performance.now() - active.startedAt);
     state.nameMap = new Map();
     active.writer?.finish(savedMetadata(active, state.resultContext), state.result);
@@ -780,6 +785,7 @@ function handle(m) {
       state.resultContext = resultContext(active, true);
       state.wallMs = Number.isFinite(m.wall_ms) ? Math.max(0, m.wall_ms) : performance.now() - active.startedAt;
       state.nameMap = buildSpeakerNameMap(m.result, active.names);
+      editor.open(originalRows(state.result), [], active.writer?.editText);
       setReviewSource(active.file, active.writer ? (label, name) => active.writer.rename(label, name) : null);
       active.writer?.finish({ context: state.resultContext, wallMs: state.wallMs }, state.result);
       finishRunCalibration();
@@ -835,8 +841,12 @@ function handle(m) {
 
 // ---- rendering -------------------------------------------------------------
 
-function transcriptRows(result) {
+function originalRows(result) {
   return result.diarized === false ? result.segments : result.speaker_segments;
+}
+
+function transcriptRows(result) {
+  return editor.rows(originalRows(result));
 }
 
 function renderResult(refreshReview = true) {
@@ -1170,6 +1180,7 @@ async function startRun() {
 }
 
 function init() {
+  editor = transcriptEditor(() => renderResult(false), fmtTime);
   saved = savedTranscriptControls("turbo", () => !state.busy && !state.recorder, restoreSaved);
   $("review-player").addEventListener("timeupdate", () => {
     const audio = $("review-player");

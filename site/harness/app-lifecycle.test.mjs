@@ -275,12 +275,15 @@ async function application(audioOptions = {}) {
   const audioInput = new vm.SourceTextModule(readFileSync(audioInputURL, "utf8"), { context });
   const captionsURL = new URL("../captions.js", import.meta.url);
   const captions = new vm.SourceTextModule(readFileSync(captionsURL, "utf8"), { context });
+  const editorURL = new URL("../transcript-editor.js", import.meta.url);
+  const editor = new vm.SourceTextModule(readFileSync(editorURL, "utf8"), { context });
   const savedURL = new URL("../saved-transcripts.js", import.meta.url);
   const saved = new vm.SourceTextModule(readFileSync(savedURL, "utf8"), { context });
   await app.link((specifier) => {
     const resolved = new URL(specifier, APP_URL);
     if (fileURLToPath(resolved) === fileURLToPath(audioInputURL)) return audioInput;
     if (fileURLToPath(resolved) === fileURLToPath(captionsURL)) return captions;
+    if (fileURLToPath(resolved) === fileURLToPath(editorURL)) return editor;
     if (fileURLToPath(resolved) === fileURLToPath(savedURL)) return saved;
     if (fileURLToPath(resolved) === fileURLToPath(MICROPHONE_URL)) return microphone;
     assert.equal(fileURLToPath(resolved), fileURLToPath(MANIFEST_URL));
@@ -392,6 +395,38 @@ test("reviewing a speaker name updates every export without another decode", asy
   input.value = "";
   await input.emit("change");
   assert.match((await ui.exported("vtt")).text, /SPEAKER_00/);
+});
+
+test("correcting a speaker segment updates every export and preserves timestamps and original words", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  const transcript = result("First voice.");
+  transcript.speaker_segments.push({ start_sec: 3, end_sec: 5, text: "The wrong name.", speaker: "SPEAKER_01" });
+  ui.reply(worker, request, { type: "result", result: transcript, wall_ms: 100 });
+  const panel = ui.element("transcript-editor");
+  assert.equal(panel.hidden, false);
+  panel.open = true;
+  await panel.emit("toggle");
+  const picker = ui.element("edit-segment");
+  assert.equal(picker.children.length, 2);
+  picker.value = "1";
+  await picker.emit("change");
+  const input = ui.element("edit-words");
+  assert.equal(input.value, "The wrong name.");
+  input.value = "  Dr. Solé <speaks>.  ";
+  await ui.click("edit-apply");
+  assert.equal(transcript.speaker_segments[1].text, "The wrong name.");
+  assert.match(ui.element("output").textContent, /Dr. Solé <speaks>/);
+  for (const format of ["md", "html", "srt", "vtt"]) {
+    const { text } = await ui.exported(format);
+    assert.match(text, /Dr. Solé/);
+    assert.match(text, /First voice/);
+    assert.doesNotMatch(text, /wrong name/);
+    if (format === "vtt") assert.match(text, /00:00:03\.000 --> 00:00:05\.000\nSPEAKER_01: Dr. Solé &lt;speaks&gt;/);
+  }
+  await ui.click("edit-undo");
+  assert.match((await ui.exported("vtt")).text, /The wrong name/);
+  assert.equal(worker.messages.filter(m => m.type === "transcribe").length, 1);
 });
 
 test("the full playground passes local model files only after explicit selection", async () => {

@@ -264,6 +264,18 @@
               <div id="result-meta" class="kv"></div>
             </div>
             <div id="output" class="output transcript" aria-live="polite"></div>
+            <details id="transcript-editor" hidden>
+              <summary>Correct transcript text</summary>
+              <label for="edit-segment">Segment</label>
+              <select id="edit-segment" class="text-input"></select>
+              <label for="edit-words">Transcript text</label>
+              <textarea id="edit-words" class="text-input" rows="3"></textarea>
+              <div class="row">
+                <button type="button" id="edit-apply" class="btn">Apply correction</button>
+                <button type="button" id="edit-undo" class="btn" disabled>Restore original words</button>
+              </div>
+              <p id="edit-status" class="micro" role="status"></p>
+            </details>
             <details id="speaker-review" hidden>
               <summary>Review speaker names</summary>
               <p class="micro">Listen to a sample and edit a name to update every line and export for that speaker.</p>
