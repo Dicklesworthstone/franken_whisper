@@ -14,14 +14,11 @@ karaoke glow/pop animation. The burned H.264/QuickTime export can be shared or
 saved to Photos. FrankenWhisper refuses to fabricate karaoke timing when a
 decoder result does not contain real alignment data.
 
-With history enabled, file, video, and recording transcriptions save the first
-completed speech window to Recent transcripts. Further windows refresh that
-partial transcript at most once every 15 seconds. If the app closes early,
-reopen Recent transcripts to read or export the last saved progress. Finishing
-the run replaces the partial with the final transcript. Turning history off
-during a run discards its checkpoint and stops saving that run. The library
-retains the newest 20 Markdown transcripts for up to 14 days. Source media,
-prompts, and word-level timing stay out of history. Device backups exclude it.
+Finished batch transcripts also enter a private, bounded recent-results library:
+the newest 20 Markdown transcripts are retained for up to 14 days and can be
+copied, shared, or deleted individually. Source audio/video, prompts, and
+word-level timing are never copied into that history, and its files are excluded
+from device backups.
 
 ## Building
 
