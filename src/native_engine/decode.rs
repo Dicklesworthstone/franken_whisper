@@ -3624,12 +3624,7 @@ pub(crate) fn transcribe_source_with_window_hook(
                 checkpoint,
                 on_window,
                 |mel_threads| {
-                    mel::log_mel_spooled_with_checkpoint(
-                        source,
-                        &m.filters,
-                        mel_threads,
-                        checkpoint,
-                    )
+                    mel::recognition_mel_spooled(source, &m.filters, mel_threads, checkpoint)
                 },
             )
         },
@@ -3704,9 +3699,7 @@ fn transcribe_samples_uncached(
         params,
         checkpoint,
         on_window,
-        |mel_threads| {
-            mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)
-        },
+        |mel_threads| mel::recognition_mel(samples_16k_mono, &m.filters, mel_threads, checkpoint),
     )
 }
 
@@ -3716,7 +3709,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     params: &DecodeParams,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     on_window: Option<WindowHook<'_>>,
-    prepare_mel: impl FnOnce(usize) -> FwResult<M>,
+    prepare_mel: impl FnOnce(usize) -> FwResult<Option<(usize, M)>>,
 ) -> FwResult<DecodeOutput> {
     if n_samples == 0 {
         return Err(FwError::InvalidRequest(
@@ -3750,7 +3743,30 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // `FW_MEL_THREADS` (inside `log_mel`) overrides the band count.
     let mel_threads = super::host_parallelism().min(16);
     let t_mel = crate::native_engine::plat::Instant::now();
-    let full_mel = prepare_mel(mel_threads)?;
+    let Some((probe_frame, full_mel)) = prepare_mel(mel_threads)? else {
+        checkpoint()?;
+        return Ok(DecodeOutput {
+            segments: Vec::new(),
+            language: if tk.is_multilingual() {
+                used_language
+            } else {
+                None
+            },
+            windows: Vec::new(),
+            dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
+            work: DecodeWorkStats::default(),
+            word_timings: params.word_timestamps.then(Vec::new),
+        });
+    };
+    // For auto-detection, start the first encoder window at the same source
+    // position as the language-only API. The whole-recording mel remains on
+    // the input clock, so partials, words and segment times need no rebasing.
+    let first_seek_cs = if used_language.is_none() {
+        probe_frame as i64
+    } else {
+        0
+    };
     super::perf_span("mel", t_mel.elapsed().as_secs_f64() * 1e3, "");
 
     // Window bounds in centiseconds: seek runs [0, seek_end) where seek_end is
@@ -3999,7 +4015,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         // in flight / waiting on `res_rx`), or None when nothing is prefetched.
         let mut prefetched: Option<usize> = None;
 
-        let mut seek_cs: i64 = 0;
+        let mut seek_cs = first_seek_cs;
         // Set for one iteration when retrying a failed window with the carried prompt
         // cleared (FW_RETRY_FAILED_WINDOW). Reset once the window completes.
         let mut force_empty_prompt = false;
@@ -4043,7 +4059,12 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             let real_frames = usize::try_from((seek_end_cs - seek_cs).max(0))
                 .unwrap_or(0)
                 .min(FRAMES_PER_CHUNK);
-            let enc_ctx = resolve_window_enc_ctx(params, real_frames, seek_cs == 0, tail_truncate);
+            let enc_ctx = resolve_window_enc_ctx(
+                params,
+                real_frames,
+                seek_cs == first_seek_cs,
+                tail_truncate,
+            );
             let mel_frames = enc_ctx * 2;
             let cfg = cfg.for_window(mel_frames, real_frames);
             if mel_frames < FRAMES_PER_CHUNK {
@@ -5302,7 +5323,7 @@ pub struct LanguageDetection {
     pub multilingual: bool,
 }
 
-/// Detect the spoken language from the first 30 s window — exactly the
+/// Detect the spoken language from the first 30 s window with signal — the
 /// inputs and decision rule the decode loop uses for auto-detection (window-0
 /// encode, one decoder step on `<|startoftranscript|>`, first strict argmax
 /// over the language tokens in [`LANGUAGES`] order), without decoding any
@@ -5310,14 +5331,15 @@ pub struct LanguageDetection {
 ///
 /// # Errors
 ///
-/// Propagates mel/encoder/decoder failures and `checkpoint` cancellation.
+/// Rejects digitally silent input on multilingual models. Propagates
+/// mel/encoder/decoder failures and `checkpoint` cancellation.
 pub fn detect_language_samples(
     m: &LoadedModel,
     samples_16k_mono: &[f32],
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<LanguageDetection> {
     detect_language_with_frontend(m, checkpoint, |mel_threads| {
-        mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)
+        mel::recognition_mel(samples_16k_mono, &m.filters, mel_threads, checkpoint)
     })
 }
 
@@ -5331,14 +5353,14 @@ pub(crate) fn detect_language_source(
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<LanguageDetection> {
     detect_language_with_frontend(m, checkpoint, |mel_threads| {
-        mel::log_mel_spooled_with_checkpoint(source, &m.filters, mel_threads, checkpoint)
+        mel::recognition_mel_spooled(source, &m.filters, mel_threads, checkpoint)
     })
 }
 
 fn detect_language_with_frontend<M: mel::MelSource>(
     m: &LoadedModel,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-    prepare_mel: impl FnOnce(usize) -> FwResult<M> + Send,
+    prepare_mel: impl FnOnce(usize) -> FwResult<Option<(usize, M)>> + Send,
 ) -> FwResult<LanguageDetection> {
     if !m.tokenizer.is_multilingual() {
         return Ok(LanguageDetection {
@@ -5353,11 +5375,20 @@ fn detect_language_with_frontend<M: mel::MelSource>(
     let threads = super::effective_compute_threads(None);
     let logits = super::with_compute_threads(threads, || {
         let mel_threads = super::host_parallelism().min(16);
-        let full_mel = prepare_mel(mel_threads)?;
-        let frames = FRAMES_PER_CHUNK.min(full_mel.n_frames());
+        let (probe_frame, full_mel) = prepare_mel(mel_threads)?.ok_or_else(|| {
+            FwError::InvalidRequest(
+                "cannot detect a spoken language in digitally silent audio".into(),
+            )
+        })?;
+        let frames = FRAMES_PER_CHUNK.min(full_mel.n_frames().saturating_sub(probe_frame));
         // A language-only probe reports no encoder provenance.
         let (enc, _execution) = encoder::forward_from_mel_source(
-            &m.encoder, &full_mel, 0, frames, threads, checkpoint,
+            &m.encoder,
+            &full_mel,
+            probe_frame,
+            frames,
+            threads,
+            checkpoint,
         )?;
         let mut st = DecoderState::new(&m.decoder, &enc)?;
         decoder::forward_step(&m.decoder, &mut st, &[m.tokenizer.sot], checkpoint)
@@ -10739,6 +10770,11 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ");
             eprintln!("{name}: {} segs, text={joined:?}", out.segments.len());
+            if name.ends_with("_silence") {
+                assert!(out.segments.is_empty() && out.dropped_windows.is_empty());
+                assert_eq!(out.work, DecodeWorkStats::default());
+                assert!(out.language.is_none());
+            }
             // No runaway output (a repetition loop on non-speech would balloon the
             // segment count) and every timestamp stays finite/ordered.
             assert!(

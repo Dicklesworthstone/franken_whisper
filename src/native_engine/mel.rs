@@ -101,6 +101,82 @@ pub const HOP: usize = 160;
 pub const N_SAMPLES_30S: usize = SAMPLE_RATE * 30;
 /// Mel frames produced per 30 s chunk (`N_SAMPLES_30S / HOP`).
 pub const FRAMES_PER_CHUNK: usize = N_SAMPLES_30S / HOP; // 3000
+
+// Probe the original PCM, before normalization or padding. A single nonzero
+// sample keeps the recording eligible for recognition, regardless of gain.
+const SIGNAL_PROBE_BLOCK: usize = 16_384;
+
+fn first_signal(
+    samples: &[f32],
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<usize>> {
+    for (block, pcm) in samples.chunks(SIGNAL_PROBE_BLOCK).enumerate() {
+        checkpoint()?;
+        if let Some(index) = pcm.iter().position(|&sample| sample != 0.0) {
+            return Ok(Some(block * SIGNAL_PROBE_BLOCK + index));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn first_source_signal(
+    source: &mut dyn PcmSource,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<usize>> {
+    let len = source.n_samples();
+    let mut block = vec![0.0; len.min(SIGNAL_PROBE_BLOCK)];
+    for start in (0..len).step_by(SIGNAL_PROBE_BLOCK) {
+        checkpoint()?;
+        let count = (len - start).min(block.len());
+        source.read_samples(start, &mut block[..count], checkpoint)?;
+        if let Some(index) = block[..count].iter().position(|&sample| sample != 0.0) {
+            return Ok(Some(start + index));
+        }
+    }
+    Ok(None)
+}
+
+// Preserve the original first window unless it contains no signal at all.
+// Then keep half a second of context in front of the first nonzero sample.
+fn language_probe_frame(first_sample: usize) -> usize {
+    if first_sample < N_SAMPLES_30S {
+        0
+    } else {
+        (first_sample - SAMPLE_RATE / 2) / HOP
+    }
+}
+
+pub(crate) fn recognition_mel(
+    samples: &[f32],
+    filters: &MelFilterbank,
+    threads: usize,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<(usize, Mel)>> {
+    let Some(index) = first_signal(samples, checkpoint)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        language_probe_frame(index),
+        log_mel_with_checkpoint(samples, filters, threads, checkpoint)?,
+    )))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn recognition_mel_spooled(
+    source: &mut dyn PcmSource,
+    filters: &MelFilterbank,
+    threads: usize,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<(usize, SpooledMel)>> {
+    let Some(index) = first_source_signal(source, checkpoint)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        language_probe_frame(index),
+        log_mel_spooled_with_checkpoint(source, filters, threads, checkpoint)?,
+    )))
+}
 /// One-sided FFT bin count: `N_FFT/2 + 1`, i.e. bin_0 .. bin_nyquist.
 pub const N_FREQ_BINS: usize = N_FFT / 2 + 1; // 201
 
@@ -3020,6 +3096,53 @@ mod tests {
             output.copy_from_slice(&self.samples[sample_offset..sample_offset + output.len()]);
             checkpoint()
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn source_and_resident_language_probes_preserve_even_a_single_quiet_sample() {
+        let mut samples = vec![-0.0; N_SAMPLES_30S + SIGNAL_PROBE_BLOCK];
+        let run = |samples: &[f32]| {
+            let mut source = TestPcmSource {
+                samples,
+                reads: Vec::new(),
+            };
+            let index = first_signal(samples, &|| Ok(())).unwrap();
+            assert_eq!(first_source_signal(&mut source, &|| Ok(())).unwrap(), index);
+            assert!(
+                source
+                    .reads
+                    .iter()
+                    .all(|(_, len)| *len <= SIGNAL_PROBE_BLOCK)
+            );
+            index.map(language_probe_frame)
+        };
+        assert_eq!(run(&samples), None);
+        for (index, frame) in [
+            (0, 0),
+            (SIGNAL_PROBE_BLOCK, 0),
+            (N_SAMPLES_30S - 1, 0),
+            (N_SAMPLES_30S, FRAMES_PER_CHUNK - 50),
+            (N_SAMPLES_30S + HOP, FRAMES_PER_CHUNK - 49),
+        ] {
+            samples[index] = f32::from_bits(1);
+            assert_eq!(run(&samples), Some(frame));
+            samples[index] = 0.0;
+        }
+        let cancel = || Err(FwError::Cancelled("probe cancelled".into()));
+        assert!(matches!(
+            first_signal(&samples, &cancel),
+            Err(FwError::Cancelled(_))
+        ));
+        let mut source = TestPcmSource {
+            samples: &samples,
+            reads: Vec::new(),
+        };
+        assert!(matches!(
+            first_source_signal(&mut source, &cancel),
+            Err(FwError::Cancelled(_))
+        ));
+        assert!(source.reads.is_empty());
     }
 
     #[test]
