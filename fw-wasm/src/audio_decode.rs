@@ -1,5 +1,5 @@
-//! In-memory audio decode for the browser: bytes (mp3/m4a/wav) → 16 kHz mono
-//! f32, via symphonia (pure Rust, wasm-clean).
+//! In-memory audio decode for browser and Apple imports: MP3, M4A/AAC, WAV,
+//! FLAC, and Ogg/Vorbis bytes → 16 kHz mono f32 via symphonia.
 //!
 //! STREAMING by construction: each decoded packet is downmixed to mono and
 //! fed through an incremental linear resampler immediately, so the only
@@ -24,7 +24,7 @@
 #![cfg(any(target_arch = "wasm32", target_os = "ios", test))]
 
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{CODEC_TYPE_FLAC, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -40,6 +40,11 @@ pub const TARGET_RATE: u32 = 16_000;
 /// a named error (never an allocator abort). Two hours of 16 kHz mono f32 is
 /// ~460 MB next to ~2.4 GB of resident model weights.
 pub const MAX_OUTPUT_SAMPLES: usize = 2 * 60 * 60 * TARGET_RATE as usize;
+
+// FLAC's maximum block is 65,535 frames; the other supported codecs use
+// smaller packets. Bound the additional interleaved and downmix buffers
+// independently of recording duration, including malformed packet metadata.
+const MAX_PACKET_FRAMES: usize = 65_536;
 
 /// Incremental twin of `audio::resample_mono_linear` (bit-identical output;
 /// see module docs). Feed mono source chunks with [`Self::push`], then call
@@ -114,7 +119,9 @@ impl StreamingResampler {
 
     fn push(&mut self, mono: &[f32]) -> FwResult<()> {
         self.tail.extend_from_slice(mono);
-        self.src_len += mono.len();
+        self.src_len = self.src_len.checked_add(mono.len()).ok_or_else(|| {
+            FwError::InvalidRequest("audio source frame count overflowed".to_string())
+        })?;
         self.emit_ready()
     }
 
@@ -172,6 +179,9 @@ pub fn decode_to_16k_mono_with_checkpoint(
     mut checkpoint: impl FnMut() -> FwResult<()>,
 ) -> FwResult<Vec<f32>> {
     checkpoint()?;
+    // WAV data lengths are exact, unlike duration estimates in unindexed
+    // VBR MP3 files. Identify WAV by its container, not a filename hint.
+    let is_wave = bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WAVE");
     let mss = MediaSourceStream::new(
         Box::new(std::io::Cursor::new(bytes)),
         symphonia::core::io::MediaSourceStreamOptions::default(),
@@ -190,30 +200,52 @@ pub fn decode_to_16k_mono_with_checkpoint(
         .map_err(|e| FwError::InvalidRequest(format!("audio probe failed: {e}")))?;
     let mut format = probed.format;
 
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| FwError::InvalidRequest("no decodable audio track".to_string()))?;
+    // A container may put an unsupported track before usable audio. Prefer
+    // its default track, then try the remaining tracks with the audio registry.
+    let (track, mut decoder) = format
+        .default_track()
+        .into_iter()
+        .chain(format.tracks())
+        .find_map(|track| {
+            get_codecs()
+                .make(&track.codec_params, &DecoderOptions::default())
+                .ok()
+                .map(|decoder| (track, decoder))
+        })
+        .ok_or_else(|| {
+            FwError::InvalidRequest(
+                "no supported audio track; use MP3, M4A/AAC, WAV, FLAC, or Ogg/Vorbis".to_string(),
+            )
+        })?;
     let track_id = track.id;
-    let mut decoder = get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| FwError::InvalidRequest(format!("unsupported codec: {e}")))?;
+    // FLAC STREAMINFO and WAV data lengths describe the full stream. Other
+    // formats can estimate duration from early packets, so they cannot prove
+    // truncation. Keep default non-gapless decoding for the same reason:
+    // MPEG gapless trimming can discard the valid tail of an unindexed VBR.
+    let declared_frames = track
+        .codec_params
+        .n_frames
+        .filter(|frames| *frames > 0 && (is_wave || track.codec_params.codec == CODEC_TYPE_FLAC));
+    let time_base = track.codec_params.time_base;
 
     let mut resampler: Option<StreamingResampler> = None;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut mono_chunk: Vec<f32> = Vec::new();
-    let mut src_rate_seen: u32 = 0;
+    let mut source_format = None;
     loop {
         checkpoint()?;
         let packet = match format.next_packet() {
             Ok(p) => p,
-            // End of stream: symphonia signals it as an IoError with
-            // UnexpectedEof (or ResetRequired on some containers).
+            // Only EOF completes a stream. A reset (for example chained Ogg)
+            // must not turn a decoded prefix into a successful full import.
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
             }
-            Err(SymphoniaError::ResetRequired) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                return Err(FwError::InvalidRequest(
+                    "audio stream changed; chained recordings are not supported".to_string(),
+                ));
+            }
             Err(e) => {
                 return Err(FwError::InvalidRequest(format!("demux failed: {e}")));
             }
@@ -226,15 +258,26 @@ pub fn decode_to_16k_mono_with_checkpoint(
                 let spec = *audio_buf.spec();
                 let channels = spec.channels.count();
                 if channels == 0 || spec.rate == 0 {
-                    continue;
-                }
-                if src_rate_seen == 0 {
-                    src_rate_seen = spec.rate;
-                    resampler = Some(StreamingResampler::new(spec.rate, TARGET_RATE));
-                } else if spec.rate != src_rate_seen {
                     return Err(FwError::InvalidRequest(
-                        "mid-stream sample-rate changes are not supported".to_string(),
+                        "decoded audio has an invalid sample rate or channel layout".to_string(),
                     ));
+                }
+                if audio_buf.capacity() > MAX_PACKET_FRAMES {
+                    return Err(FwError::InvalidRequest(
+                        "decoded audio packet exceeds the frame limit".to_string(),
+                    ));
+                }
+                if let Some((rate, layout)) = source_format {
+                    if spec.rate != rate || spec.channels != layout {
+                        return Err(FwError::InvalidRequest(
+                            "sample rate or channel layout changed during audio import".to_string(),
+                        ));
+                    }
+                } else {
+                    // Read the decoded specification: AAC may carry its
+                    // channels only in codec configuration, not track metadata.
+                    source_format = Some((spec.rate, spec.channels));
+                    resampler = Some(StreamingResampler::new(spec.rate, TARGET_RATE));
                 }
                 let buf = sample_buf.get_or_insert_with(|| {
                     SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec)
@@ -244,6 +287,11 @@ pub fn decode_to_16k_mono_with_checkpoint(
                 }
                 buf.copy_interleaved_ref(audio_buf);
                 let interleaved = buf.samples();
+                if !interleaved.iter().all(|sample| sample.is_finite()) {
+                    return Err(FwError::InvalidRequest(
+                        "decoded audio contains a non-finite sample".to_string(),
+                    ));
+                }
                 // Downmix THIS PACKET to mono (mean over channels — the
                 // parent `audio::downmix_to_mono` reference semantics).
                 let frames = interleaved.len() / channels;
@@ -262,14 +310,17 @@ pub fn decode_to_16k_mono_with_checkpoint(
                         mono_chunk.push(sum / channels as f32);
                     }
                 }
+                if !mono_chunk.iter().all(|sample| sample.is_finite()) {
+                    return Err(FwError::InvalidRequest(
+                        "audio downmix produced a non-finite sample".to_string(),
+                    ));
+                }
                 if let Some(rs) = resampler.as_mut() {
                     rs.push(&mono_chunk)?;
                 }
             }
-            // Recoverable per-packet decode errors: skip the packet, keep the
-            // stream (matches the parent decoder's tolerance for damaged
-            // frames in otherwise-valid files).
-            Err(SymphoniaError::DecodeError(_)) => continue,
+            // Skipping corrupt packets silently shortens the source clock,
+            // moving every later word/caption before its actual audio time.
             Err(e) => {
                 return Err(FwError::InvalidRequest(format!("decode failed: {e}")));
             }
@@ -280,6 +331,25 @@ pub fn decode_to_16k_mono_with_checkpoint(
             "decoded zero audio samples".to_string(),
         ));
     };
+    if let Some(frames) = declared_frames {
+        let expected = match time_base {
+            Some(base) if base.denom != 0 => {
+                u128::from(frames) * u128::from(base.numer) * u128::from(rs.src_rate)
+                    / u128::from(base.denom)
+            }
+            Some(_) => {
+                return Err(FwError::InvalidRequest(
+                    "invalid audio time base".to_string(),
+                ));
+            }
+            None => u128::from(frames),
+        };
+        if (rs.src_len as u128) < expected {
+            return Err(FwError::InvalidRequest(
+                "recording ended before its declared audio length".to_string(),
+            ));
+        }
+    }
     let out = rs.finish()?;
     checkpoint()?;
     if out.is_empty() {
@@ -319,4 +389,355 @@ pub fn leading_silence_samples(samples: &[f32]) -> usize {
     };
     let start = (first_sound * FRAME).saturating_sub(PRE_ROLL);
     if start < MIN_TRIM { 0 } else { start }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::io::Cursor;
+    use std::process::Command;
+
+    fn pcm_wav(
+        rate: u32,
+        channels: u16,
+        frames: usize,
+        mut sample: impl FnMut(usize, u16) -> i16,
+    ) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(&mut bytes, spec).unwrap();
+        for frame in 0..frames {
+            for channel in 0..channels {
+                writer.write_sample(sample(frame, channel)).unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+        bytes.into_inner()
+    }
+
+    /// FFmpeg is a required test dependency. Fixtures are synthesized locally
+    /// from deterministic PCM and never stored as repository audio assets.
+    fn encode(wav: &[u8], extension: &str, encoder_args: &[&str]) -> Vec<u8> {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("synthetic.wav");
+        let output = directory.path().join(format!("encoded.{extension}"));
+        std::fs::write(&input, wav).unwrap();
+        let encoded = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+            .arg(input)
+            .args(encoder_args)
+            .args(["-map_metadata", "-1", "-threads", "1"])
+            .arg(&output)
+            .output()
+            .expect("ffmpeg is required for portable audio import tests");
+        assert!(
+            encoded.status.success(),
+            "ffmpeg could not create the {extension} fixture: {}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        std::fs::read(output).unwrap()
+    }
+
+    fn sample(frame: usize, channel: u16) -> i16 {
+        let value = (((frame % 129) as i32 - 64) * 300) as i16;
+        if channel == 0 { value } else { value / 2 }
+    }
+
+    fn reference_resample(mono: &[f32], rate: u32) -> Vec<f32> {
+        let length = (mono.len() as f64 * f64::from(TARGET_RATE) / f64::from(rate)).ceil();
+        (0..length as usize)
+            .map(|index| {
+                let position = index as f64 * f64::from(rate) / f64::from(TARGET_RATE);
+                let left = (position.floor() as usize).min(mono.len() - 1);
+                let right = (left + 1).min(mono.len() - 1);
+                let fraction = (position - position.floor()) as f32;
+                mono[left] + (mono[right] - mono[left]) * fraction
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flac_preserves_downmixed_samples_and_source_duration() {
+        let frames = 9_607;
+        let wav = pcm_wav(44_100, 2, frames, sample);
+        let flac = encode(&wav, "flac", &["-c:a", "flac"]);
+        // The misleading filename hint must not defeat container probing.
+        let actual = decode_to_16k_mono(flac, "wav").unwrap();
+        let mono: Vec<_> = (0..frames)
+            .map(|frame| {
+                (f32::from(sample(frame, 0)) / 32_768.0 + f32::from(sample(frame, 1)) / 32_768.0)
+                    * 0.5
+            })
+            .collect();
+        assert_eq!(actual, reference_resample(&mono, 44_100));
+    }
+
+    #[test]
+    fn common_formats_decode_stereo_at_native_rate() {
+        let wav = pcm_wav(44_100, 2, 44_100, sample);
+        for (extension, encoder) in [
+            ("wav", "pcm_s16le"),
+            ("flac", "flac"),
+            ("ogg", "libvorbis"),
+            ("mp3", "libmp3lame"),
+            ("aac", "aac"),
+            ("m4a", "aac"),
+        ] {
+            let bytes = encode(&wav, extension, &["-c:a", encoder]);
+            let samples = decode_to_16k_mono(bytes, extension)
+                .unwrap_or_else(|error| panic!("{extension}: {error}"));
+            assert!(
+                (14_000..18_000).contains(&samples.len()),
+                "{extension}: {} samples",
+                samples.len()
+            );
+            assert!(
+                samples.iter().all(|sample| sample.is_finite()),
+                "{extension}"
+            );
+            assert!(
+                samples.iter().any(|sample| sample.abs() > 0.1),
+                "{extension}"
+            );
+        }
+    }
+
+    #[test]
+    fn usable_audio_track_after_an_unsupported_track_is_selected() {
+        let wav = pcm_wav(44_100, 2, 44_100, sample);
+        let bytes = encode(
+            &wav,
+            "mp4",
+            &[
+                "-map", "0:a", "-map", "0:a", "-c:a:0", "libopus", "-c:a:1", "aac",
+            ],
+        );
+        let format = get_probe()
+            .format(
+                &Hint::new(),
+                MediaSourceStream::new(Box::new(Cursor::new(bytes.clone())), Default::default()),
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
+            .unwrap()
+            .format;
+        assert_eq!(format.tracks().len(), 2);
+        assert!(
+            get_codecs()
+                .make(&format.tracks()[0].codec_params, &DecoderOptions::default())
+                .is_err()
+        );
+        let samples = decode_to_16k_mono(bytes, "mp4").unwrap();
+        assert!((14_000..18_000).contains(&samples.len()));
+        assert!(samples.iter().any(|sample| sample.abs() > 0.1));
+    }
+
+    #[test]
+    fn corrupt_aac_packet_cannot_shorten_the_recording_silently() {
+        let wav = pcm_wav(44_100, 2, 44_100, sample);
+        let mut bytes = encode(&wav, "m4a", &["-c:a", "aac"]);
+        assert!(decode_to_16k_mono(bytes.clone(), "m4a").is_ok());
+        let mut format = get_probe()
+            .format(
+                &Hint::new(),
+                MediaSourceStream::new(Box::new(Cursor::new(bytes.clone())), Default::default()),
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
+            .unwrap()
+            .format;
+        format.next_packet().unwrap();
+        let packet = format.next_packet().unwrap();
+        // The second stereo AAC packet starts with a channel-pair element.
+        // Change it to a single-channel element while retaining its payload
+        // and container duration; the decoder must reject that inconsistency.
+        assert_eq!(packet.buf()[0] >> 5, 1);
+        let offset = bytes
+            .windows(packet.buf().len())
+            .position(|data| data == packet.buf())
+            .unwrap();
+        bytes[offset] &= 0x1f;
+        let Err(error) = decode_to_16k_mono(bytes, "m4a") else {
+            panic!("corrupt AAC packet was silently skipped");
+        };
+        assert!(error.to_string().contains("decode failed"), "{error}");
+    }
+
+    #[test]
+    fn truncated_lossless_recordings_are_not_successful_imports() {
+        let wav = pcm_wav(16_000, 2, 5_000, sample);
+        for (extension, bytes) in [
+            ("wav", wav.clone()),
+            ("flac", encode(&wav, "flac", &["-c:a", "flac"])),
+        ] {
+            assert_eq!(
+                decode_to_16k_mono(bytes.clone(), extension).unwrap().len(),
+                5_000
+            );
+            let truncated = bytes[..bytes.len() - 41].to_vec();
+            assert!(
+                decode_to_16k_mono(truncated, extension).is_err(),
+                "{extension}: truncated recording was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn chained_ogg_is_not_silently_truncated_at_the_first_stream() {
+        let first = pcm_wav(16_000, 1, 8_000, sample);
+        let second = pcm_wav(44_100, 2, 22_050, sample);
+        let mut chained = encode(&first, "ogg", &["-c:a", "libvorbis"]);
+        chained.extend(encode(&second, "ogg", &["-c:a", "libvorbis"]));
+        let error = decode_to_16k_mono(chained, "ogg").unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn non_finite_float_wav_samples_are_rejected() {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bytes = Cursor::new(Vec::new());
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::new(&mut bytes, spec).unwrap();
+            for value in [0.25, invalid, -0.25] {
+                writer.write_sample(value).unwrap();
+            }
+            writer.finalize().unwrap();
+            let error = decode_to_16k_mono(bytes.into_inner(), "wav").unwrap_err();
+            assert!(error.to_string().contains("non-finite"), "{error}");
+        }
+    }
+
+    #[test]
+    fn cancellation_is_checked_before_probe_and_between_packets() {
+        let cancelled = || FwError::InvalidRequest("cancelled by test".to_string());
+        let error =
+            decode_to_16k_mono_with_checkpoint(Vec::new(), "", || Err(cancelled())).unwrap_err();
+        assert!(error.to_string().contains("cancelled by test"));
+
+        let wav = pcm_wav(16_000, 2, 20_000, sample);
+        let flac = encode(&wav, "flac", &["-c:a", "flac"]);
+        let mut checks = 0;
+        let error = decode_to_16k_mono_with_checkpoint(flac, "flac", || {
+            checks += 1;
+            if checks == 3 {
+                Err(cancelled())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(checks, 3);
+        assert!(error.to_string().contains("cancelled by test"));
+    }
+
+    #[test]
+    fn unindexed_vbr_duration_estimates_do_not_drop_or_reject_audio() {
+        for overestimated in [false, true] {
+            let mut noise = 4192_u32;
+            let mut value = 0_i16;
+            let wav = pcm_wav(16_000, 2, 80_000, |frame, channel| {
+                if channel == 0 {
+                    let noisy = if overestimated {
+                        frame >= 16_000
+                    } else {
+                        frame < 16_000
+                    };
+                    value = if noisy {
+                        noise ^= noise << 13;
+                        noise ^= noise >> 17;
+                        noise ^= noise << 5;
+                        (((noise >> 16) as i32 - 32_768) * 24_000 / 32_768) as i16
+                    } else if overestimated {
+                        0
+                    } else {
+                        (15_000.0 * (std::f64::consts::TAU * 440.0 * frame as f64 / 16_000.0).sin())
+                            as i16
+                    };
+                }
+                if channel == 0 { value } else { value / 2 }
+            });
+            let mp3 = encode(
+                &wav,
+                "mp3",
+                &[
+                    "-c:a",
+                    "libmp3lame",
+                    "-q:a",
+                    "2",
+                    "-write_xing",
+                    "0",
+                    "-id3v2_version",
+                    "0",
+                ],
+            );
+            let format = get_probe()
+                .format(
+                    &Hint::new(),
+                    MediaSourceStream::new(Box::new(Cursor::new(mp3.clone())), Default::default()),
+                    &FormatOptions::default(),
+                    &MetadataOptions::default(),
+                )
+                .unwrap()
+                .format;
+            let estimated = format
+                .default_track()
+                .unwrap()
+                .codec_params
+                .n_frames
+                .unwrap();
+            assert_ne!(estimated, 81_216);
+            assert_eq!(estimated > 81_216, overestimated);
+            let samples = decode_to_16k_mono(mp3, "mp3").unwrap();
+            assert_eq!(samples.len(), 81_216);
+            assert!(samples[64_000..].iter().any(|sample| sample.abs() > 0.1));
+        }
+    }
+
+    #[test]
+    fn resampling_is_independent_of_packet_boundaries() {
+        let mono: Vec<_> = (0..11_111)
+            .map(|frame| f32::from(sample(frame, 0)) / 32_768.0)
+            .collect();
+        for rate in [8_000, 16_000, 22_050, 44_100, 48_000, 96_000] {
+            let expected = reference_resample(&mono, rate);
+            for chunk in [1, 7, 257, 4_096] {
+                let mut stream = StreamingResampler::new(rate, TARGET_RATE);
+                for samples in mono.chunks(chunk) {
+                    stream.push(samples).unwrap();
+                    assert!(stream.tail.len() <= chunk + 1);
+                }
+                assert_eq!(
+                    stream.finish().unwrap(),
+                    expected,
+                    "rate={rate}, chunk={chunk}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leading_silence_remains_on_the_original_recording_clock() {
+        let wav = pcm_wav(16_000, 1, 40_000, |frame, channel| {
+            if frame < 32_000 {
+                0
+            } else {
+                sample(frame, channel)
+            }
+        });
+        let flac = encode(&wav, "flac", &["-c:a", "flac"]);
+        let samples = decode_to_16k_mono(flac, "flac").unwrap();
+        assert_eq!(samples.len(), 40_000);
+        assert_eq!(leading_silence_samples(&samples), 24_000);
+    }
 }

@@ -1,8 +1,44 @@
-// Preserve the WASM decoding path for its native formats. Web Audio also
-// decodes voice notes in containers such as WebM or Ogg when the OS supports them.
-const browserExtensions = new Set(["flac", "oga", "ogg", "opus", "weba", "webm"]);
-const browserTypes = new Set(["audio/flac", "audio/x-flac", "audio/ogg", "audio/opus",
-  "audio/webm", "video/webm", "application/ogg"]);
+// Preserve the WASM decoding path for its native formats, including its
+// corruption and source-clock checks. Web Audio handles WebM and Opus where
+// the browser supports them; it is never a retry after a native decode error.
+const browserExtensions = new Set(["opus", "weba", "webm"]);
+const browserTypes = new Set(["audio/opus", "audio/webm", "video/webm"]);
+const nativeExtensions = new Set(["mp3", "m4a", "mp4", "aac", "wav", "flac", "ogg", "oga"]);
+const nativeTypes = new Set(["audio/mpeg", "audio/mp4", "video/mp4", "audio/aac",
+  "audio/wav", "audio/wave", "audio/x-wav", "audio/flac", "audio/x-flac", "audio/ogg", "application/ogg"]);
+
+function asciiAt(bytes, offset, text) {
+  if (offset + text.length > bytes.length) return false;
+  for (let i = 0; i < text.length; i++) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function firstOggCodec(bytes) {
+  if (!asciiAt(bytes, 0, "OggS")) return null;
+  // The first identification packet is on the beginning-of-stream page.
+  // Inspect its actual lacing boundary, so text in a later packet cannot
+  // misroute a damaged native recording to the tolerant browser decoder.
+  if (bytes.length < 27 || bytes[4] !== 0 || (bytes[5] & 3) !== 2) return "unknown";
+  const segments = bytes[26];
+  const payload = 27 + segments;
+  if (payload > bytes.length) return "unknown";
+  let length = 0;
+  let complete = false;
+  for (let i = 0; i < segments; i++) {
+    const size = bytes[27 + i];
+    length += size;
+    if (size < 255) {
+      complete = true;
+      break;
+    }
+  }
+  if (!complete || payload + length > bytes.length) return "unknown";
+  if (length >= 8 && asciiAt(bytes, payload, "OpusHead")) return "opus";
+  if (length >= 7 && asciiAt(bytes, payload, "\x01vorbis")) return "vorbis";
+  return "unknown";
+}
 
 export function pcm16Header(frames, rate) {
   if (!Number.isSafeInteger(frames) || frames < 0 || frames * 2 > 0xffffffff - 36 ||
@@ -31,7 +67,13 @@ export async function readAudioInput(file, isCurrent) {
   const mime = (file.type || "").toLowerCase().split(";")[0].trim();
   const bytes = await file.arrayBuffer();
   if (!isCurrent()) return null;
-  if (!browserExtensions.has(ext) && !browserTypes.has(mime)) return { buf: bytes, ext };
+  const view = new Uint8Array(bytes);
+  const ogg = firstOggCodec(view);
+  const native = nativeExtensions.has(ext) || nativeTypes.has(mime) ||
+    asciiAt(view, 0, "fLaC") || (asciiAt(view, 0, "RIFF") && asciiAt(view, 8, "WAVE"));
+  const browser = ogg === "opus" ||
+    (ogg === null && !native && (browserExtensions.has(ext) || browserTypes.has(mime)));
+  if (!browser) return { buf: bytes, ext };
 
   if (!globalThis.OfflineAudioContext) {
     throw new Error("This browser cannot decode this format locally. Choose a WAV, MP3, or M4A recording.");

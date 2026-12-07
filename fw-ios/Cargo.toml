@@ -44,9 +44,8 @@ sha2 = "0.10"
 thiserror = "2.0"
 tracing = "0.1"
 tempfile = "3.17.1"
-# In-crate mp3/m4a/wav decode for imported files (pure Rust; the same feature
-# set the browser lane pins — no ogg/flac/vorbis, which iOS files never are).
-symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4", "wav", "pcm"] }
+# In-crate common-audio decode for imported files, shared with the browser.
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "flac", "vorbis", "wav", "pcm"] }
 
 # Same target-gated dep the parent declares: the mounted Sortformer
 # conformance sources use rustix's no-follow open on unix-family targets
