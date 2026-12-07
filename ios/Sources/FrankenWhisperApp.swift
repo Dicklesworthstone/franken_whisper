@@ -86,6 +86,8 @@ private struct CatalystWindowFreedom: UIViewControllerRepresentable {
 
 struct WhisperCommandActions {
     let importFile: () -> Void
+    let saveTranscript: () -> Void
+    let canSaveTranscript: Bool
     let toggleRecording: () -> Void
     let transcribe: () -> Void
     let stop: () -> Void
@@ -112,6 +114,9 @@ private struct WhisperCommands: Commands {
         CommandMenu("Transcription") {
             Button("Open Audio…") { actions?.importFile() }
                 .keyboardShortcut("o", modifiers: [.command])
+            Button("Save Transcript As…") { actions?.saveTranscript() }
+                .keyboardShortcut("s", modifiers: [.command])
+                .disabled(actions?.canSaveTranscript != true)
 
             Divider()
 

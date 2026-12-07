@@ -206,6 +206,30 @@ final class TranscriptRecoveryTests: XCTestCase {
         XCTAssertEqual(TranscriptExport.text(from: completed, context: context), "saved speech")
     }
 
+    func testFileExportKeepsTheChosenFormatAndPartialSourceName() throws {
+        let recovery = BatchTranscriptRecovery()
+        recovery.append([TranscriptSegment(startSec: 0, endSec: 1, text: "saved speech",
+                                           speaker: nil, confidence: nil)])
+        let partial = try XCTUnwrap(recovery.recover(
+            language: "en", audioSeconds: 10, skippedLeadingSeconds: 2, reason: "Stopped"))
+        let context = ExportContext(sourceName: "imports/team:meeting.wav", wallSeconds: 4,
+                                    names: [:], translatedToEnglish: false)
+        for format in TranscriptFormat.allCases {
+            let file = TranscriptFile(result: partial, context: context, format: format)
+            XCTAssertEqual(file.suggestedFilename, "team-meeting-partial-transcript." + format.fileExtension)
+            XCTAssertEqual(String(decoding: file.data, as: UTF8.self),
+                           TranscriptExport.content(format, from: partial, context: context))
+        }
+        var complete = partial
+        complete.interruptionReason = nil
+        var edited = context
+        edited.sourceName = String(repeating: "語", count: 200) + ".m4a"
+        let completeFile = TranscriptFile(result: complete, context: edited, format: .srt)
+        XCTAssertLessThan(completeFile.suggestedFilename.utf8.count, 255)
+        XCTAssertTrue(completeFile.suggestedFilename.hasSuffix("-transcript.srt"))
+        XCTAssertFalse(completeFile.suggestedFilename.contains("partial"))
+    }
+
     func testRecoverySnapshotDoesNotDependOnMainActorCallbackDelivery() throws {
         let recovery = BatchTranscriptRecovery()
         let callbacksFinished = DispatchGroup()

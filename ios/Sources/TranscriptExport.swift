@@ -1,7 +1,6 @@
 // Transcript export. The headline formats mirror the website's exports —
 // a self-contained dark HTML page and GitHub-flavored Markdown, both built
-// with the user's speaker names — plus plain text. SRT and JSON are niche
-// interchange formats and live behind the "More formats" menu.
+// with the user's speaker names — plus plain text, SRT, and JSON.
 //
 // Everything is built from the same segments the UI renders, so what you
 // share is exactly what you saw.
@@ -18,10 +17,6 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
     case json = "JSON"
     var id: String { rawValue }
 
-    /// The segmented picker's formats; SRT/JSON ride in the "More" menu.
-    static let primary: [TranscriptFormat] = [.html, .markdown, .text]
-    static let niche: [TranscriptFormat] = [.srt, .json]
-
     var fileExtension: String {
         switch self {
         case .html: "html"
@@ -29,6 +24,15 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
         case .text: "txt"
         case .srt: "srt"
         case .json: "json"
+        }
+    }
+
+    var contentType: UTType {
+        switch self {
+        case .html: .html
+        case .json: .json
+        case .text: .plainText
+        case .markdown, .srt: UTType(filenameExtension: fileExtension, conformingTo: .plainText) ?? .plainText
         }
     }
 
@@ -265,27 +269,61 @@ enum TranscriptExport {
     }
 }
 
-/// A shareable transcript file for ShareLink. Each format exports under its
-/// real UTType (HTML as public.html, JSON as public.json) so receiving apps
-/// treat the file correctly instead of as generic plain text.
+/// Capture the selected run and its speaker labels when a transfer is requested.
+/// SwiftUI can construct these values while laying out the results; serialize
+/// the transcript only when the share destination or save dialog requests it.
 struct TranscriptFile: Transferable {
-    let content: String
-    let baseName: String
+    let result: Transcription
+    let context: ExportContext
     let format: TranscriptFormat
+
+    var suggestedFilename: String {
+        let component = (context.sourceName as NSString).lastPathComponent as NSString
+        let separators = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:\\"))
+        let cleaned = component.deletingPathExtension.components(separatedBy: separators)
+            .filter { !$0.isEmpty }.joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        // Stay below the filesystem component limit, including multibyte names.
+        var stem = ""
+        var bytes = 0
+        for character in cleaned {
+            let length = String(character).utf8.count
+            guard bytes + length <= 160 else { break }
+            stem.append(character)
+            bytes += length
+        }
+        if stem.isEmpty { stem = "FrankenWhisper" }
+        let suffix = result.isPartial ? "-partial-transcript" : "-transcript"
+        return stem + suffix + "." + format.fileExtension
+    }
+
+    var data: Data {
+        Data(TranscriptExport.content(format, from: result, context: context).utf8)
+    }
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .html) { try write($0) }
             .exportingCondition { $0.format == .html }
+        FileRepresentation(exportedContentType: TranscriptFormat.markdown.contentType) { try write($0) }
+            .exportingCondition { $0.format == .markdown }
+        FileRepresentation(exportedContentType: TranscriptFormat.srt.contentType) { try write($0) }
+            .exportingCondition { $0.format == .srt }
         FileRepresentation(exportedContentType: .json) { try write($0) }
             .exportingCondition { $0.format == .json }
         FileRepresentation(exportedContentType: .plainText) { try write($0) }
     }
 
     private static func write(_ file: TranscriptFile) throws -> SentTransferredFile {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(file.baseName)-\(UUID().uuidString.prefix(6))")
-            .appendingPathExtension(file.format.fileExtension)
-        try Data(file.content.utf8).write(to: url)
-        return SentTransferredFile(url)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            let url = directory.appendingPathComponent(file.suggestedFilename)
+            try file.data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return SentTransferredFile(url)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
     }
 }

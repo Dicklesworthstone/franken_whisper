@@ -58,6 +58,8 @@ struct LabView: View {
     @State private var showHistory = false
     @State private var showAdvancedDecoding = false
     @State private var exportFormat: TranscriptFormat = .html
+    @State private var fileToSave: TranscriptFile?
+    @State private var showFileExporter = false
     @State private var textEntryFrames: [LabTextEntry: CGRect] = [:]
     @FocusState private var focusedTextEntry: LabTextEntry?
     @Environment(\.scenePhase) private var scenePhase
@@ -246,6 +248,19 @@ struct LabView: View {
                 model.reportFileImportError(error)
             }
         }
+        .fileExporter(
+            isPresented: $showFileExporter,
+            item: fileToSave,
+            contentTypes: fileToSave.map { [$0.format.contentType] } ?? [],
+            defaultFilename: fileToSave?.suggestedFilename,
+            onCompletion: { outcome in
+                fileToSave = nil
+                if case .failure(let error) = outcome {
+                    model.lastError = "Could not save the transcript: \(error.localizedDescription)"
+                }
+            },
+            onCancellation: { fileToSave = nil }
+        )
         .onChange(of: pickedVideoItem) { _, item in
             guard let item else { return }
             Task {
@@ -371,6 +386,8 @@ struct LabView: View {
             \.whisperCommands,
             WhisperCommandActions(
                 importFile: { showFileImporter = true },
+                saveTranscript: { if let result = model.result { saveTranscript(result) } },
+                canSaveTranscript: model.result?.segments.isEmpty == false,
                 toggleRecording: { model.toggleRecording() },
                 transcribe: {
                     focusedTextEntry = nil
@@ -1225,48 +1242,37 @@ struct LabView: View {
         .accessibilityLabel("Caption controls for \(video.name)")
     }
 
-    /// A styled web page and GitHub Markdown are the headline exports (they
-    /// carry the speaker names and the lab look); SRT and JSON are niche
-    /// interchange formats and live behind "More".
+    private func saveTranscript(_ result: Transcription) {
+        guard !result.segments.isEmpty else { return }
+        fileToSave = TranscriptFile(result: result, context: model.exportContext, format: exportFormat)
+        showFileExporter = true
+    }
+
     @ViewBuilder private func exportControls(_ result: Transcription) -> some View {
-        Picker("Format", selection: $exportFormat) {
-            ForEach(TranscriptFormat.primary) { format in
-                Text(format.rawValue).tag(format)
+        Picker("Export format", selection: $exportFormat) {
+            ForEach(TranscriptFormat.allCases) { format in
+                Text(format.menuLabel).tag(format)
             }
         }
-        .pickerStyle(.segmented)
-        .frame(width: 190)
+        .pickerStyle(.menu)
+        .accessibilityIdentifier("fw.exportFormat")
+
+        Button {
+            saveTranscript(result)
+        } label: {
+            Label("Save As…", systemImage: "folder")
+        }
+        .buttonStyle(GhostButtonStyle())
+        .accessibilityIdentifier("fw.saveTranscript")
+        .disabled(result.segments.isEmpty)
 
         ShareLink(
-            item: TranscriptFile(
-                content: TranscriptExport.content(
-                    exportFormat, from: result, context: model.exportContext),
-                baseName: result.isPartial ? "frankenwhisper-partial-transcript" : "frankenwhisper-transcript",
-                format: exportFormat),
+            item: TranscriptFile(result: result, context: model.exportContext, format: exportFormat),
             preview: SharePreview("Transcript (\(exportFormat.rawValue))")
         ) {
             Label("Share", systemImage: "square.and.arrow.up")
         }
         .buttonStyle(GhostButtonStyle(tint: Lab.emerald))
-        .disabled(result.segments.isEmpty)
-
-        Menu {
-            ForEach(TranscriptFormat.niche) { format in
-                ShareLink(
-                    item: TranscriptFile(
-                        content: TranscriptExport.content(
-                            format, from: result, context: model.exportContext),
-                        baseName: result.isPartial ? "frankenwhisper-partial-transcript" : "frankenwhisper-transcript",
-                        format: format),
-                    preview: SharePreview("Transcript (\(format.rawValue))")
-                ) {
-                    Label(format.menuLabel, systemImage: "doc.text")
-                }
-            }
-        } label: {
-            Label("More", systemImage: "ellipsis.circle")
-        }
-        .buttonStyle(GhostButtonStyle())
         .disabled(result.segments.isEmpty)
     }
 
