@@ -1115,6 +1115,7 @@ The **JSON** sidecar includes the engine's full `transcript`, `video` and `run` 
 |------|---------|-------------|
 | `[URL]...` / `--url <U>` | — | Video or playlist URLs (positional or repeated `--url`) |
 | `--batch-file <F>` | — | File with one URL per line (`#`/`;`/`]` comments and blanks ignored) |
+| `--speaker-hints-for VIDEO_ID=FILE` | — | Apply known-speaker intervals or an answered speaker review to one video. Supply each desired binding on every run, including offline runs. Reviews must match the normalized recording. Changing a document reprocesses its video. The JSON records the applied interval digest in `run.speaker_hint_document_sha256`. |
 | `--output-dir <DIR>` | `youtube_transcripts` | Destination for markdown, JSON, and `audio/` |
 | `--offline` | `false` | Resume every video in the output manifest using local files. Omit URLs and `--batch-file`. |
 | `--model <M>` | backend-specific | Model name or path forwarded to the engine |

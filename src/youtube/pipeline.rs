@@ -37,7 +37,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{FwError, FwResult};
 use crate::model::{
-    BackendKind, BackendParams, InputSource, TranscribeRequest, TranscriptionSegment,
+    BackendKind, BackendParams, DiarizationRequest, InputSource, TranscribeRequest,
+    TranscriptionSegment,
 };
 use crate::orchestrator::{CancellationToken, FrankenWhisperEngine, RunCancel};
 
@@ -418,6 +419,9 @@ impl YoutubeEventEmitter {
     }
 }
 
+/// Each video ID owns its parsed supervision or a diagnostic for that document.
+pub type YoutubeSpeakerHints = BTreeMap<String, Result<DiarizationRequest, String>>;
+
 /// Options controlling a YouTube ingestion run.
 #[derive(Debug, Clone)]
 pub struct YoutubeRunOptions {
@@ -444,6 +448,9 @@ pub struct YoutubeRunOptions {
     pub backend: BackendKind,
     /// Enable diarization.
     pub diarize: bool,
+    /// Supervision bound to an exact video ID. A document error blocks only
+    /// that video in a keep-going run. Source filenames are never retained.
+    pub speaker_hints: YoutubeSpeakerHints,
     /// Max concurrent downloads.
     pub concurrency: usize,
     /// Keep the downloaded audio files after transcription.
@@ -468,13 +475,17 @@ impl YoutubeRunOptions {
     /// version also invalidates results when shipped defaults are upgraded.
     /// Model specs identify selections, not bytes of a replaced custom file.
     fn request_fingerprint(&self) -> String {
+        self.request_fingerprint_with_params(&BackendParams::default())
+    }
+
+    fn request_fingerprint_with_params(&self, params: &BackendParams) -> String {
         use sha2::Digest as _;
 
         let mut request = serde_json::json!({
             "schema": "youtube-request-v1",
             "version": env!("CARGO_PKG_VERSION"),
             "backend": self.backend,
-            "backend_params": BackendParams::default(),
+            "backend_params": params,
             "model": self.model,
             "native_default_model": self.model.as_deref().filter(|model| !model.is_empty())
                 .is_none().then(crate::native_engine::configured_or_release_model_spec),
@@ -535,6 +546,58 @@ pub struct FailedSource {
     pub input: String,
     pub code: &'static str,
     pub error: String,
+}
+
+/// Only matched, successfully loaded documents may contribute backend params
+/// or a resume identity. Leave rejected recordings' previous state intact.
+fn prepare_speaker_hints<'a>(
+    opts: &'a YoutubeRunOptions,
+    videos: &[VideoRef],
+    summary: &mut YoutubeRunSummary,
+) -> FwResult<BTreeMap<&'a str, (BackendParams, String)>> {
+    let mut supervised = BTreeMap::new();
+    if opts.speaker_hints.is_empty() {
+        return Ok(supervised);
+    }
+    if !opts.diarize {
+        return Err(FwError::InvalidRequest(
+            "YouTube speaker hints require diarization".to_owned(),
+        ));
+    }
+    let discovered: std::collections::HashSet<_> =
+        videos.iter().map(|video| video.id.as_str()).collect();
+    for (id, hints) in &opts.speaker_hints {
+        if summary.cancelled || (opts.abort_on_error && !summary.failed_sources.is_empty()) {
+            break;
+        }
+        let (code, error) = match hints {
+            _ if !discovered.contains(id.as_str()) => (
+                "FW-INVALID-REQUEST",
+                "no discovered video matches this speaker-hints binding".to_owned(),
+            ),
+            Err(error) => ("FW-INVALID-REQUEST", error.clone()),
+            Ok(hints) => match hints.validate(u64::MAX) {
+                Err(error) => (error.code.as_str(), error.to_string()),
+                Ok(()) => {
+                    let params = BackendParams {
+                        acoustic_diarization: (hints != &DiarizationRequest::default())
+                            .then(|| hints.clone()),
+                        ..BackendParams::default()
+                    };
+                    let fingerprint = opts.request_fingerprint_with_params(&params);
+                    supervised.insert(id.as_str(), (params, fingerprint));
+                    continue;
+                }
+            },
+        };
+        summary.failed_sources.push(FailedSource {
+            kind: "speaker_hints",
+            input: id.clone(),
+            code,
+            error,
+        });
+    }
+    Ok(supervised)
 }
 
 /// Parse a batch file: one URL per line, ignoring blank lines and comments
@@ -785,6 +848,7 @@ fn run_with_source(
             "model": opts.model,
             "language": opts.language,
             "diarize": opts.diarize,
+            "speaker_hint_video_count": opts.speaker_hints.len(),
             "keep_audio": opts.keep_audio,
             "retry_failed": opts.retry_failed,
             "abort_on_error": opts.abort_on_error,
@@ -889,16 +953,25 @@ fn run_with_info_body(
         cancelled: discovery.cancelled,
         ..YoutubeRunSummary::default()
     };
+    let supervised = prepare_speaker_hints(opts, &videos, &mut summary)?;
     for source in &summary.failed_sources {
         events.emit("source_failed", serde_json::to_value(source)?)?;
     }
-    let request_fingerprint = opts.request_fingerprint();
+    let default_fingerprint = opts.request_fingerprint();
+    let fingerprint_for = |id: &str| {
+        supervised
+            .get(id)
+            .map_or(default_fingerprint.as_str(), |(_, fingerprint)| {
+                fingerprint.as_str()
+            })
+    };
+    let eligible = |id: &str| !opts.speaker_hints.contains_key(id) || supervised.contains_key(id);
     let stop_after_discovery =
         summary.cancelled || (opts.abort_on_error && !summary.failed_sources.is_empty());
     for v in &videos {
         manifest.upsert_discovered(v);
-        if !stop_after_discovery {
-            manifest.bind_request(&v.id, &request_fingerprint);
+        if !stop_after_discovery && eligible(&v.id) {
+            manifest.bind_request(&v.id, fingerprint_for(&v.id));
             manifest.recover_missing_outputs(v, &manifest_path)?;
         }
     }
@@ -917,6 +990,9 @@ fn run_with_info_body(
     let mut to_process: Vec<DownloadWork> = Vec::new();
     let mut abort_before_work = false;
     for v in &videos {
+        if !eligible(&v.id) {
+            continue;
+        }
         let state = manifest
             .entries
             .get(&v.id)
@@ -1091,7 +1167,8 @@ fn run_with_info_body(
                 // honored. This keeps one terminal manifest rewrite per video
                 // without sacrificing artifact reuse.
                 events.emit("transcribing", serde_json::json!({ "id": video.id }))?;
-                let result = transcribe_and_render(&engine, opts, manifest_metadata, &meta, &audio_path);
+                let params = supervised.get(video.id.as_str()).map(|(params, _)| params);
+                let result = transcribe_and_render(&engine, opts, params, manifest_metadata, &meta, &audio_path);
                 if let Err(error) = &result
                     && let Some(recovery) = error.recovery()
                 {
@@ -1099,7 +1176,7 @@ fn run_with_info_body(
                         opts,
                         &meta,
                         events.run_id(),
-                        &request_fingerprint,
+                        fingerprint_for(&video.id),
                         recovery,
                     ) {
                         Ok(path) => PartialTranscriptOutput::Saved {
@@ -1895,6 +1972,7 @@ fn write_partial_transcript(
 fn transcribe_and_render(
     engine: &FrankenWhisperEngine,
     opts: &YoutubeRunOptions,
+    params: Option<&BackendParams>,
     manifest_metadata: bool,
     meta: &VideoMeta,
     audio_path: &Path,
@@ -1917,7 +1995,7 @@ fn transcribe_and_render(
             .join(".franken_whisper")
             .join("storage.sqlite3"),
         timeout_ms: None,
-        backend_params: BackendParams::default(),
+        backend_params: params.cloned().unwrap_or_default(),
     };
 
     let report = engine.transcribe(request)?;
@@ -1970,6 +2048,14 @@ fn transcribe_and_render(
 
     let t_render = std::time::Instant::now();
     let (mut markdown, mut json) = render::render_transcript(&input, &report.result.transcript);
+    if let Some(hash) = report
+        .result
+        .diarization
+        .as_ref()
+        .and_then(|diarization| diarization.hint_document_sha256.as_deref())
+    {
+        json["run"]["speaker_hint_document_sha256"] = serde_json::json!(hash);
+    }
     if manifest_metadata {
         markdown.push_str("\nSource metadata was recovered from the local ingestion manifest. Channel, date, and duration were unavailable offline.\n");
         json["video"]["metadata_source"] = serde_json::json!("manifest_only");
@@ -2107,6 +2193,7 @@ mod tests {
             language: None,
             backend: BackendKind::Auto,
             diarize: false,
+            speaker_hints: BTreeMap::new(),
             concurrency: 1,
             keep_audio: false,
             retry_failed: false,
@@ -2115,6 +2202,57 @@ mod tests {
             naming_style: naming::NamingStyle::Slug,
             robot_events: YoutubeRobotEvents::Off,
         }
+    }
+
+    #[test]
+    fn video_supervision_retains_review_binding_for_the_diarization_engine() {
+        use crate::model::{
+            KnownSpeakerPolicy, SpeakerAttributionQuery, SpeakerAttributionQueryReason,
+            SpeakerQueryAnswer, SpeakerReviewDocument, speaker_attribution_query_sha256,
+        };
+
+        let input_hash = "a".repeat(64);
+        let mut query = SpeakerAttributionQuery {
+            query_id_sha256: String::new(),
+            start_ms: 100,
+            end_ms: 500,
+            reason: SpeakerAttributionQueryReason::UnknownAttribution,
+            candidate_speaker_refs: Vec::new(),
+            suggested_policy: KnownSpeakerPolicy::SoftEnrollment,
+        };
+        query.query_id_sha256 = speaker_attribution_query_sha256(&input_hash, &query);
+        let answer = SpeakerQueryAnswer {
+            query_id_sha256: query.query_id_sha256.clone(),
+            speaker_ref: "participant".to_owned(),
+            confidence: 0.9,
+            policy: KnownSpeakerPolicy::HardMustLink,
+        };
+        let review = SpeakerReviewDocument {
+            schema_version: "speaker-review-v1".to_owned(),
+            normalized_input_sha256: input_hash.clone(),
+            queries: vec![query],
+            answers: vec![answer],
+            known_intervals: Vec::new(),
+        };
+        let request = DiarizationRequest {
+            known_intervals: review.compile_intervals().unwrap(),
+            speaker_review: Some(review),
+            ..DiarizationRequest::default()
+        };
+        let mut opts = opts_with_urls(Vec::new());
+        opts.diarize = true;
+        opts.speaker_hints
+            .insert("reviewed".to_owned(), Ok(request));
+        let mut summary = YoutubeRunSummary::default();
+        let prepared =
+            prepare_speaker_hints(&opts, &[vr("reviewed"), vr("other")], &mut summary).unwrap();
+        assert!(summary.failed_sources.is_empty());
+        assert!(!prepared.contains_key("other"));
+        let (params, key) = &prepared["reviewed"];
+        assert_ne!(key, &opts.request_fingerprint());
+        let hints = params.acoustic_diarization.as_ref().unwrap();
+        hints.validate_recording_input(&input_hash).unwrap();
+        assert!(hints.validate_recording_input(&"b".repeat(64)).is_err());
     }
 
     #[test]

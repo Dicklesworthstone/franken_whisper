@@ -134,6 +134,93 @@ fn successful_robot_events(run: CliRun) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn youtube_speaker_hints_are_scoped_and_reprocess_only_the_changed_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let file = dir.path().join("hints.json");
+    let binding = format!("SPEAKER0001={}", file.display());
+    let invoke = |bindings: &[&str]| {
+        let mut args = vec![
+            "https://www.youtube.com/watch?v=SPEAKER0001",
+            "https://www.youtube.com/watch?v=SPEAKER0002",
+            "--output-dir",
+            out.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--model",
+            "mock-model",
+            "--robot",
+        ];
+        for binding in bindings {
+            args.extend(["--speaker-hints-for", binding]);
+        }
+        run_mock_youtube(&args, dir.path(), None)
+    };
+    let manifest = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(out.join(".fw_youtube_manifest.json")).unwrap())
+            .unwrap()
+    };
+    let hint = |name: &str| {
+        serde_json::json!({
+            "schema_version": "speaker-hints-v1",
+            "known_intervals": [{
+                "speaker_ref": name, "start_ms": 0, "end_ms": 6000,
+                "confidence": 1.0, "policy": "hard_must_link",
+            }]
+        })
+    };
+    successful_robot_events(invoke(&[]));
+    let initial = manifest();
+    let mut previous_key = initial["entries"]["SPEAKER0001"]["request_fingerprint"].clone();
+    for name in ["participant-a", "participant-b"] {
+        std::fs::write(&file, hint(name).to_string()).unwrap();
+        let events = successful_robot_events(invoke(&[&binding]));
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["done"], serde_json::json!(["SPEAKER0001"]));
+        assert_eq!(terminal["skipped"], serde_json::json!(["SPEAKER0002"]));
+        let current = manifest();
+        assert_eq!(
+            current["entries"]["SPEAKER0002"],
+            initial["entries"]["SPEAKER0002"]
+        );
+        let entry = &current["entries"]["SPEAKER0001"];
+        assert_ne!(entry["request_fingerprint"], previous_key);
+        previous_key = entry["request_fingerprint"].clone();
+        let sidecar: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(entry["state"]["json_path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sidecar["run"]["speaker_hint_document_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert!(
+            sidecar["utterances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["speaker"] == name)
+        );
+    }
+    let stable = manifest();
+    let repeat = successful_robot_events(invoke(&[&binding]));
+    assert_eq!(repeat.last().unwrap()["done"], serde_json::json!([]));
+    std::fs::write(&file, "invalid JSON").unwrap();
+    let unknown = format!("OTHERID={}", file.display());
+    let failed = invoke(&[&binding, &unknown]);
+    assert!(!failed.status.success());
+    let terminal: serde_json::Value =
+        serde_json::from_str(failed.stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(terminal["failed_sources"].as_array().unwrap().len(), 2);
+    assert_eq!(terminal["done"], serde_json::json!([]));
+    assert_eq!(terminal["skipped"], serde_json::json!(["SPEAKER0002"]));
+    assert_eq!(manifest(), stable);
+}
+
+#[test]
 fn youtube_preserves_bridge_transcript_without_segment_timestamps() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");

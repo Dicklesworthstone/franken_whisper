@@ -1048,6 +1048,15 @@ pub struct YoutubeArgs {
     #[arg(long, conflicts_with = "diarize")]
     pub no_diarize: bool,
 
+    /// Apply a speaker-hints-v1 or recording-bound speaker-review-v1 file to
+    /// this exact video ID. Repeat for other videos in the same batch.
+    #[arg(
+        long = "speaker-hints-for",
+        value_name = "VIDEO_ID=FILE",
+        conflicts_with = "no_diarize"
+    )]
+    pub speaker_hints_for: Vec<String>,
+
     /// Maximum concurrent downloads.
     #[arg(long, default_value_t = 3)]
     pub concurrency: usize,
@@ -1107,6 +1116,35 @@ impl From<YoutubeNamingStyleArg> for crate::youtube::naming::NamingStyle {
 }
 
 impl YoutubeArgs {
+    fn video_speaker_hints(&self) -> FwResult<crate::youtube::pipeline::YoutubeSpeakerHints> {
+        let mut by_id = std::collections::BTreeMap::new();
+        for binding in &self.speaker_hints_for {
+            let (id, file) = binding
+                .split_once('=')
+                .filter(|(_, path)| !path.is_empty())
+                .ok_or_else(|| {
+                    FwError::InvalidRequest("--speaker-hints-for requires VIDEO_ID=FILE".to_owned())
+                })?;
+            let id = crate::youtube::ytdlp::validate_video_id(id.to_owned()).map_err(|_| {
+                FwError::InvalidRequest(
+                    "--speaker-hints-for requires a valid YouTube video ID".to_owned(),
+                )
+            })?;
+            if by_id.contains_key(&id) {
+                return Err(FwError::InvalidRequest(format!(
+                    "duplicate speaker-hints binding for video {id}"
+                )));
+            }
+            let hints = read_speaker_hints(Path::new(file)).map(|loaded| DiarizationRequest {
+                known_intervals: loaded.known_intervals,
+                speaker_review: loaded.speaker_review,
+                ..DiarizationRequest::default()
+            });
+            by_id.insert(id, hints.map_err(|error| error.to_string()));
+        }
+        Ok(by_id)
+    }
+
     /// Build the pipeline options, validating that at least one input source
     /// was supplied. Positional and `--url` URLs are merged.
     pub fn to_options(&self) -> FwResult<crate::youtube::pipeline::YoutubeRunOptions> {
@@ -1131,6 +1169,7 @@ impl YoutubeArgs {
             language: self.language.clone(),
             backend: self.backend,
             diarize: self.diarize || !self.no_diarize,
+            speaker_hints: self.video_speaker_hints()?,
             concurrency: self.concurrency,
             keep_audio: !self.no_keep_audio,
             retry_failed: !self.no_retry,

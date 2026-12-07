@@ -868,7 +868,7 @@ fn non_empty_json_string(value: serde_json::Value) -> Option<String> {
 /// artifact naming. The renderer appends this value to a path component, so
 /// accepting separators, controls, whitespace, or an unbounded string here
 /// would violate the path-ownership contract downstream.
-pub(super) fn validate_video_id(id: String) -> FwResult<String> {
+pub(crate) fn validate_video_id(id: String) -> FwResult<String> {
     if !id.is_empty()
         && id.len() <= MAX_VIDEO_ID_BYTES
         && id
