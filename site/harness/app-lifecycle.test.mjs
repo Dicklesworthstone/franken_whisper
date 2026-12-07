@@ -275,10 +275,13 @@ async function application(audioOptions = {}) {
   const audioInput = new vm.SourceTextModule(readFileSync(audioInputURL, "utf8"), { context });
   const captionsURL = new URL("../captions.js", import.meta.url);
   const captions = new vm.SourceTextModule(readFileSync(captionsURL, "utf8"), { context });
+  const savedURL = new URL("../saved-transcripts.js", import.meta.url);
+  const saved = new vm.SourceTextModule(readFileSync(savedURL, "utf8"), { context });
   await app.link((specifier) => {
     const resolved = new URL(specifier, APP_URL);
     if (fileURLToPath(resolved) === fileURLToPath(audioInputURL)) return audioInput;
     if (fileURLToPath(resolved) === fileURLToPath(captionsURL)) return captions;
+    if (fileURLToPath(resolved) === fileURLToPath(savedURL)) return saved;
     if (fileURLToPath(resolved) === fileURLToPath(MICROPHONE_URL)) return microphone;
     assert.equal(fileURLToPath(resolved), fileURLToPath(MANIFEST_URL));
     return manifest;
@@ -352,6 +355,20 @@ function partial(ui, worker, request, text = "Words received before stopping.") 
     segments: [{ start_sec: 0, end_sec: 1, text, speaker: null, confidence: 0.8 }],
   });
 }
+
+test("storage is opt-in and unavailable storage does not interrupt a run or its exports", async () => {
+  for (const enabled of [false, true]) {
+    const ui = await application();
+    ui.element("keep-transcript").checked = enabled;
+    const { worker, request } = await running(ui);
+    partial(ui, worker, request);
+    ui.reply(worker, request, { type: "result", result: result("Final words."), wall_ms: 32 });
+    await nextTurn();
+    assert.equal(ui.element("keep-transcript").disabled, false);
+    assert.equal(ui.element("saved-status").textContent.includes("Could not save"), enabled);
+    assert.match((await ui.exported("srt")).text, /Final words/);
+  }
+});
 
 test("the full playground passes local model files only after explicit selection", async () => {
   const ui = await application();

@@ -211,6 +211,8 @@
 
           <div class="pg-step">
             <p class="label">04 · Run</p>
+            <label><input type="checkbox" id="keep-transcript"> Save this run’s transcript on this device</label>
+            <p class="micro">Save each decoded window so you can recover the words after closing this tab. Audio is never saved with the transcript.</p>
             <div class="row">
               <button id="run" class="btn primary" disabled>Transcribe + diarize</button>
               <button id="stop" class="btn danger" hidden disabled>Stop</button>
@@ -225,6 +227,14 @@
         <!-- Right column: the transcript -->
         <div class="pg-col">
           <p class="label">The transcript</p>
+          <button type="button" id="saved-browse" class="btn">Browse saved transcripts</button>
+          <div id="saved-panel" hidden>
+            <label for="saved-list">Saved on this device</label>
+            <select id="saved-list" class="btn"></select>
+            <button type="button" id="saved-open" class="btn">Open</button>
+            <button type="button" id="saved-remove" class="btn">Remove saved copy</button>
+          </div>
+          <p id="saved-status" class="micro" role="status"></p>
           <p class="note" id="result-placeholder">
             Results land here: every line timestamped and speaker-attributed, with the same
             <code>SPEAKER_00…03</code> labels and fusion rules the CLI emits. The measured

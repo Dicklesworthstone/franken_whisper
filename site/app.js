@@ -4,8 +4,10 @@ import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
 import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
+import { savedTranscriptControls } from "./saved-transcripts.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
+let saved;
 
 function selectedModels() {
   const models = ["whisper"];
@@ -211,6 +213,7 @@ function appendLiveSegments(segments) {
   const live = $("live-transcript");
   document.getElementById("live-cue")?.remove();
   const offset = active.offsetSec;
+  const first = active.segments.length;
   for (const seg of segments) {
     if (!seg || typeof seg.text !== "string") continue;
     // The worker emits decoder windows before speaker attribution. Retain
@@ -233,6 +236,10 @@ function appendLiveSegments(segments) {
     txt.textContent = seg.text;
     row.append(t, txt);
     live.appendChild(row);
+  }
+  if (active.writer && active.segments.length > first) {
+    const context = resultContext(active, false, "Saved during transcription.");
+    active.writer.append(savedMetadata(active, context), active.segments.slice(first));
   }
   if (!live.hidden) {
     appendListeningCue();
@@ -410,6 +417,21 @@ function resultContext(active, complete, reason = "") {
   };
 }
 
+function savedMetadata(active, context) {
+  return { context, wallMs: Math.max(0, performance.now() - active.startedAt),
+    audioSec: active.audioSec == null ? null : active.audioSec + active.offsetSec,
+    offsetSec: active.offsetSec };
+}
+
+function restoreSaved(row) {
+  state.resultContext = row.context;
+  state.wallMs = row.wallMs;
+  state.result = row.result ?? { audio_sec: row.audioSec, skipped_leading_sec: row.offsetSec,
+    speaker_segments: row.segments, turns: [] };
+  state.nameMap = row.context.complete ? buildSpeakerNameMap(state.result, row.context.names) : new Map();
+  renderResult();
+}
+
 function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
   const active = state.activeRun;
   if (!active) return;
@@ -429,6 +451,7 @@ function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
     state.resultContext = resultContext(active, false, reason);
     state.wallMs = Math.max(0, performance.now() - active.startedAt);
     state.nameMap = new Map();
+    active.writer?.finish(savedMetadata(active, state.resultContext), state.result);
     renderResult();
   } else if (state.result) {
     // A failed new attempt must not erase a previous successful transcript.
@@ -649,6 +672,7 @@ function handle(m) {
       state.resultContext = resultContext(active, true);
       state.wallMs = Number.isFinite(m.wall_ms) ? Math.max(0, m.wall_ms) : performance.now() - active.startedAt;
       state.nameMap = buildSpeakerNameMap(m.result, active.names);
+      active.writer?.finish({ context: state.resultContext, wallMs: state.wallMs }, state.result);
       finishRunCalibration();
       state.activeRun = null;
       state.run = null;
@@ -876,6 +900,8 @@ function refreshModelSelection() {
 function maybeEnableRun() {
   state.modelsReady = selectedModels().every((id) => state.loadedModels.has(id));
   const recording = state.recorder !== null;
+  $("saved-open").disabled = state.busy || recording;
+  $("keep-transcript").disabled = state.busy;
   $("diarize").disabled = state.busy || state.loadingModels || recording;
   $("clean-audio").disabled = state.busy || state.loadingModels || recording;
   $("run").disabled = !(state.modelsReady && state.file && !state.busy && !state.loadingModels && !recording);
@@ -964,6 +990,7 @@ async function startRun() {
   const names = parseSpeakerNames($("speaker-names").value);
   const active = {
     operationId: state.nextOperationId++,
+    writer: saved.begin(),
     workerGeneration: state.workerGeneration,
     fileName: file.name,
     names,
@@ -1028,6 +1055,7 @@ async function startRun() {
 }
 
 function init() {
+  saved = savedTranscriptControls("turbo", () => !state.busy && !state.recorder, restoreSaved);
   $("license").textContent =
     `${MODELS.whisper.label}: ${MODELS.whisper.license} · ${MODELS.sortformer.label}: ${MODELS.sortformer.license}`;
 
