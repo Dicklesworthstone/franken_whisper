@@ -573,6 +573,11 @@ test("actual worker serializes loading and carries each operation ID through cal
       context.__fwStage("audio:decode");
       return JSON.stringify({ audio_sec: 12, skipped_leading_sec: 2, denoised: denoise });
     },
+    run_prepared_transcript(prompt, language) {
+      assert.equal(prompt, "Vocabulary");
+      assert.equal(language, "fr");
+      return JSON.stringify({ audio_sec: 14, diarized: false, segments: [], speaker_segments: [], turns: [] });
+    },
     run_prepared(prompt) {
       context.__fwStage("whisper:decode");
       context.__fwSegments(JSON.stringify([{ start_sec: 0, end_sec: 1, text: prompt, speaker: null }]));
@@ -676,4 +681,24 @@ test("actual worker serializes loading and carries each operation ID through cal
       assert.ok(types.includes(expected), `operation ${operationId} carries ${expected}`);
     }
   }
+
+  self.onmessage({ data: { type: "clear-cache" } });
+  self.onmessage({ data: { type: "load-models", diarize: false, denoise: false } });
+  const send = (operationId, diarize, denoise) => self.onmessage({ data: {
+    type: "transcribe", operationId, prompt: "Vocabulary", language: "fr", diarize, denoise,
+    audio: new ArrayBuffer(1), ext: "wav",
+  } });
+  send(104, false, false);
+  send(105, true, false);
+  send(106, false, true);
+  await waitUntil(() => messages.some((m) => m.operationId === 106 && m.type === "error"), "selected model checks");
+  assert.deepEqual(modelLoads, ["whisper", "sortformer", "denoiser", "whisper"]);
+  assert.equal(messages.find((m) => m.operationId === 104 && m.type === "result").result.diarized, false);
+  assert.equal(messages.find((m) => m.operationId === 104 && m.type === "audio-meta").denoised, false);
+  assert.match(messages.find((m) => m.operationId === 105 && m.type === "error").message, /not loaded/);
+  self.onmessage({ data: { type: "load-models", diarize: false, denoise: true } });
+  send(107, false, true);
+  await waitUntil(() => messages.some((m) => m.operationId === 107 && m.type === "result"), "optional denoiser loads");
+  assert.deepEqual(modelLoads.slice(3), ["whisper", "denoiser"]);
+  assert.equal(messages.find((m) => m.operationId === 107 && m.type === "audio-meta").denoised, true);
 });

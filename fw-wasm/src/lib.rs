@@ -406,10 +406,33 @@ mod wasm_api {
         initial_prompt: Option<String>,
         language: Option<String>,
     ) -> Result<String, JsValue> {
+        transcribe_staged(initial_prompt, language, true)
+    }
+
+    /// Transcribe the staged PCM with Whisper alone, retaining the original
+    /// file timebase, decoder gaps, language selection and vocabulary prompt.
+    /// Speaker projection and its alignment pass are unnecessary on this route.
+    ///
+    /// # Errors
+    ///
+    /// Missing staged audio, missing Whisper weights, or a decoder failure.
+    #[wasm_bindgen]
+    pub fn run_prepared_transcript(
+        initial_prompt: Option<String>,
+        language: Option<String>,
+    ) -> Result<String, JsValue> {
+        transcribe_staged(initial_prompt, language, false)
+    }
+
+    fn transcribe_staged(
+        initial_prompt: Option<String>,
+        language: Option<String>,
+        diarize: bool,
+    ) -> Result<String, JsValue> {
         let (samples, offset_sec) = PCM
             .with(|slot| slot.borrow_mut().take())
             .ok_or_else(|| js_err("no audio prepared: call decode_audio first"))?;
-        run_fused(&samples, offset_sec, initial_prompt, language)
+        run_staged(&samples, offset_sec, initial_prompt, language, diarize)
     }
 
     /// Compatibility wrapper over [`decode_audio`] + [`run_prepared`] (the
@@ -430,11 +453,12 @@ mod wasm_api {
         run_prepared(initial_prompt, language)
     }
 
-    fn run_fused(
+    fn run_staged(
         samples: &[f32],
         offset_sec: f64,
         initial_prompt: Option<String>,
         language: Option<String>,
+        diarize: bool,
     ) -> Result<String, JsValue> {
         let processed_audio_sec = samples.len() as f64 / 16_000.0;
 
@@ -453,8 +477,8 @@ mod wasm_api {
             // instead of silently applying large-v3 alignment heads. The
             // deployed large-v3-turbo route is uniquely identified by its
             // four decoder layers and retains DTW.
-            let word_timestamps =
-                !(model.hparams.n_text_layer == 32 && model.hparams.n_text_state == 1_280);
+            let word_timestamps = diarize
+                && !(model.hparams.n_text_layer == 32 && model.hparams.n_text_state == 1_280);
             let params = DecodeParams {
                 timestamps: true,
                 word_timestamps,
@@ -466,6 +490,27 @@ mod wasm_api {
             fw_stage("whisper:decode");
             decode::transcribe_samples(model, samples, &params, &|| Ok(())).map_err(js_err)
         })?;
+
+        if !diarize {
+            let mut segments = out.segments;
+            for segment in &mut segments {
+                segment.start_sec = segment.start_sec.map(|time| time + offset_sec);
+                segment.end_sec = segment.end_sec.map(|time| time + offset_sec);
+            }
+            fw_stage("done");
+            return Ok(serde_json::json!({
+                "language": out.language,
+                "segments": segments,
+                "turns": [],
+                "speaker_segments": [],
+                "diarized": false,
+                "dropped_windows": out.dropped_windows.len(),
+                "audio_sec": processed_audio_sec + offset_sec,
+                "processed_audio_sec": processed_audio_sec,
+                "skipped_leading_sec": offset_sec,
+            })
+            .to_string());
+        }
 
         let diarization = DIARIZER.with(|slot| {
             let slot = slot.borrow();
@@ -550,6 +595,7 @@ mod wasm_api {
         fw_stage("done");
         Ok(serde_json::json!({
             "language": out.language,
+            "diarized": true,
             "segments": projection.segments,
             "turns": turns,
             "speaker_segments": speaker_segments,

@@ -143,6 +143,7 @@ async function loadDenoiser() {
   feedClock();
   wasm.load_denoiser(new Uint8Array(await file.arrayBuffer()));
   denoiserReady = true;
+  post("denoiser-ready");
 }
 
 async function loadSortformer() {
@@ -170,17 +171,18 @@ async function route(e) {
       // parked workers only ever serve compute.
       await armThreadPool();
       await loadWhisper();
-      await loadSortformer();
-      await loadDenoiser();
-      post("ready", { version: wasm.version(), lane, threads });
+      if (m.diarize !== false) await loadSortformer();
+      if (m.denoise !== false) await loadDenoiser();
+      post("ready", { version: wasm.version(), lane, threads, sortformerReady, denoiserReady });
       break;
     }
     case "transcribe": {
       if (!Number.isSafeInteger(m.operationId) || m.operationId <= 0) {
         throw new Error("transcription requires a positive operationId");
       }
-      if (!whisperReady || !sortformerReady) {
-        throw new Error("models not loaded yet");
+      const diarize = m.diarize !== false;
+      if (!whisperReady || (diarize && !sortformerReady) || (m.denoise !== false && !denoiserReady)) {
+        throw new Error("The models selected for this recording are not loaded.");
       }
       feedClock();
       const t0 = performance.now();
@@ -196,7 +198,8 @@ async function route(e) {
         denoised: meta.denoised === true,
       });
       feedClock();
-      const result = JSON.parse(wasm.run_prepared(m.prompt ?? undefined, m.language ?? undefined));
+      const run = diarize ? wasm.run_prepared : wasm.run_prepared_transcript;
+      const result = JSON.parse(run(m.prompt ?? undefined, m.language ?? undefined));
       feedClock();
       post("result", { result, wall_ms: Math.round(performance.now() - t0) });
       break;
@@ -205,6 +208,7 @@ async function route(e) {
       await loaderMod.clearModels();
       whisperReady = false;
       sortformerReady = false;
+      denoiserReady = false;
       post("cache-cleared", {});
       break;
     }
