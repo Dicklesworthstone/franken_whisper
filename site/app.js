@@ -1,6 +1,7 @@
 // franken_whisper playground driver: consent → verified downloads → fused
 // transcribe+diarize → speaker-attributed transcript + exports.
 import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
+import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
@@ -758,6 +759,8 @@ function renderResult() {
   if (!transcriptRows(r).length) box.textContent = "(no speech detected)";
   $("download-md").hidden = false;
   $("download-html").hidden = false;
+  $("download-srt").hidden = false;
+  $("download-vtt").hidden = false;
 }
 
 // ---- exports ---------------------------------------------------------------
@@ -980,6 +983,8 @@ async function startRun() {
   $("load-models").disabled = true;
   $("download-md").hidden = true;
   $("download-html").hidden = true;
+  $("download-srt").hidden = true;
+  $("download-vtt").hidden = true;
   $("result-wrap").hidden = true;
   $("result-placeholder").hidden = false;
   hideRunProgress();
@@ -1120,6 +1125,17 @@ function init() {
   $("run").addEventListener("click", startRun);
   $("stop").addEventListener("click", stopRun);
 
+  for (const format of ["srt", "vtt"]) {
+    $(`download-${format}`).addEventListener("click", () => {
+      const context = state.resultContext;
+      if (!state.result || !context) return;
+      const label = context.complete && state.result.diarized !== false
+        ? (speaker) => displaySpeaker(speaker, state.nameMap) : undefined;
+      const filename = `${context.fileName}${context.complete ? "" : ".incomplete"}.${format}`;
+      download(filename, captionFile(transcriptRows(state.result), format, label),
+        format === "vtt" ? "text/vtt" : "application/x-subrip");
+    });
+  }
   $("download-md").addEventListener("click", exportMd);
   $("download-html").addEventListener("click", exportHtml);
 

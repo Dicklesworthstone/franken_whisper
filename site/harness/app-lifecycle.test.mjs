@@ -271,8 +271,11 @@ async function application(audioOptions = {}) {
     context,
     identifier: APP_URL.href,
   });
+  const captionsURL = new URL("../captions.js", import.meta.url);
+  const captions = new vm.SourceTextModule(readFileSync(captionsURL, "utf8"), { context });
   await app.link((specifier) => {
     const resolved = new URL(specifier, APP_URL);
+    if (fileURLToPath(resolved) === fileURLToPath(captionsURL)) return captions;
     if (fileURLToPath(resolved) === fileURLToPath(MICROPHONE_URL)) return microphone;
     assert.equal(fileURLToPath(resolved), fileURLToPath(MANIFEST_URL));
     return manifest;
@@ -318,7 +321,7 @@ async function application(audioOptions = {}) {
       }
     },
     async exported(format) {
-      await this.click(format === "md" ? "download-md" : "download-html");
+      await this.click(`download-${format}`);
       const download = downloads.at(-1);
       assert.ok(download, "the real export handler must create a download");
       return { name: download.name, text: await download.blob.text() };
@@ -396,6 +399,32 @@ test("stop preserves received words as incomplete MD and HTML without assigning 
   }
   assert.match(markdown.text, /Actual <words> & nothing invented\./);
   assert.match(html.text, /Actual &lt;words&gt; &amp; nothing invented\./);
+});
+
+test("caption downloads preserve source time, speaker names, and text boundaries", async () => {
+  const ui = await application();
+  ui.element("speaker-names").value = "Alice";
+  const { worker, request } = await running(ui);
+  const transcript = result();
+  transcript.speaker_segments[0] = {
+    start_sec: 3599.9996, end_sec: 3602.1009, speaker: "SPEAKER_00", text: "Line\n\n<two> & three",
+  };
+  ui.reply(worker, request, { type: "result", result: transcript, wall_ms: 2000 });
+  const srt = await ui.exported("srt");
+  const vtt = await ui.exported("vtt");
+  assert.equal(srt.name, "meeting.wav.srt");
+  assert.equal(srt.text, "1\n01:00:00,000 --> 01:00:02,101\nAlice: Line &lt;two&gt; &amp; three\n\n");
+  assert.equal(vtt.text, "WEBVTT\n\n1\n01:00:00.000 --> 01:00:02.101\nAlice: Line &lt;two&gt; &amp; three\n\n");
+});
+
+test("recovered caption files contain only received words and carry an incomplete filename", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  partial(ui, worker, request, "Saved words.");
+  await ui.click("stop");
+  const vtt = await ui.exported("vtt");
+  assert.equal(vtt.name, "meeting.wav.incomplete.vtt");
+  assert.match(vtt.text, /00:00:02\.\d{3} --> 00:00:03\.\d{3}\nSaved words\./);
 });
 
 test("retired worker messages cannot overwrite recovery or the next completed run", async () => {

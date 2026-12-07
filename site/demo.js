@@ -1,5 +1,6 @@
 // franken_whisper in-browser demo: pick an mp3/m4a/wav, transcribe with the
 // wasm engine (tiny.en, serial build), export .md or styled .html.
+import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
@@ -165,6 +166,8 @@ function bootWorker() {
       renderSegments(m.result);
       $("demo-export-md").disabled = false;
       $("demo-export-html").disabled = false;
+      $("demo-export-srt").disabled = false;
+      $("demo-export-vtt").disabled = false;
       refreshInputs();
       $("demo-stop").hidden = true;
     } else if (m.type === "error") {
@@ -275,6 +278,12 @@ function init() {
     void transcribeFile(file);
   });
 
+  for (const format of ["srt", "vtt"]) {
+    $(`demo-export-${format}`).addEventListener("click", () => {
+      download(`${state.fileName}.${format}`, captionFile(state.result.segments, format),
+        format === "vtt" ? "text/vtt" : "application/x-subrip");
+    });
+  }
   $("demo-export-md").addEventListener("click", () => {
     download(`${state.fileName}.transcript.md`, markdownExport(), "text/markdown");
   });
