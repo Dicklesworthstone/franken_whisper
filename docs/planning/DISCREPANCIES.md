@@ -595,3 +595,31 @@
   establish corpus WER, a measured hallucination reduction, or a performance
   improvement; real-model qualification remains separate.
 - **Review date:** 2026-12-06
+
+## DISC-023: Explicit native history limits retain decoder generation capacity
+
+- **Previous behavior:** A nonnegative `--max-context` could exceed half the
+  model's text context. A long initial prompt or rolling history could then
+  exhaust positional capacity during prefill or partway through generation,
+  failing the transcription request.
+- **Corrected behavior:** Explicit nonnegative limits are capped at
+  `n_text_ctx/2`, matching whisper.cpp's
+  [history-budget calculation](https://github.com/ggml-org/whisper.cpp/blob/197887742188b0ca0368e350b6815e57a80e1375/src/whisper.cpp#L7100-L7102).
+  That history budget already includes `sot_prev`. The remaining positions
+  accommodate the longest four-token SOT/language/task/no-timestamps suffix
+  and the existing `n_text_ctx/2 - 4` generation budget, including the last
+  forwarded token in greedy and beam decoding.
+- **Compatibility:** Unset and negative requests retain the model limit and
+  existing tiny.en policy; zero still disables carry. Smaller explicit limits
+  retain their behavior. Truncation preserves the existing static-prompt and
+  rolling-tail ordering. Generation length and request token budgets do not
+  change. Oversized limits may now use less history than a previously
+  successful short decode, so transcript equivalence is not claimed for them.
+- **Evidence scope:** Model-free tests cover request-limit semantics and use
+  the actual synthetic decoder, multilingual prompt builder, and carried-prompt
+  helpers to fill a 32-position context through the complete continuation.
+  Cases include limits just above half, at full capacity, and `i32::MAX`,
+  with and without a static initial prompt. The next token still reaches the
+  decoder's real context-limit error. These tests do not measure speech
+  accuracy, long-form WER, or performance.
+- **Review date:** 2026-12-07

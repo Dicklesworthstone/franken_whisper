@@ -1917,7 +1917,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("literal.vtt");
 
-        write_vtt(&path, &result).expect("write VTT");
+        write_vtt(&path, &result.segments).expect("write VTT");
 
         // WebVTT decodes character references once. In particular, spoken
         // entity syntax must retain its ampersand after that decoding, and a

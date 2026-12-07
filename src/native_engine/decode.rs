@@ -335,7 +335,9 @@ pub struct DecodeParams {
     /// avoid its measured failed-window re-decode. An explicit negative value
     /// restores the original `n_text_ctx/2` carry policy; `Some(0)` disables
     /// carrying entirely (per-request equivalent of `FW_NO_CONTEXT`), and
-    /// `Some(n)` caps the carry at `n` tokens.
+    /// `Some(n)` caps the carry at `min(n, n_text_ctx/2)` tokens, including the
+    /// previous-context marker. This leaves room for the per-window prompt
+    /// suffix and the structural generation budget.
     pub max_context: Option<i32>,
     /// Emit timestamp tokens and split the transcript into timed segments.
     /// When `false`, each window yields a single segment spanning the window.
@@ -1263,6 +1265,18 @@ fn seeded_prompt_past(prompt: Option<&str>, tokenizer: &Tokenizer) -> Vec<i32> {
     match prompt {
         Some(p) if !p.is_empty() => tokenizer.encode(p),
         _ => Vec::new(),
+    }
+}
+
+/// Bound history, including `sot_prev`, to half the decoder context. The other
+/// half holds up to four SOT-sequence tokens and the structural
+/// `n_text_ctx/2 - 4` generation steps. whisper.cpp applies the same model cap
+/// even when `n_max_text_ctx` requests more history.
+fn max_prompt_context(params: &DecodeParams, n_text_ctx: usize) -> usize {
+    let model_limit = n_text_ctx / 2;
+    match params.max_context {
+        Some(n) if n >= 0 => usize::try_from(n).unwrap_or(model_limit).min(model_limit),
+        _ => model_limit,
     }
 }
 
@@ -3747,13 +3761,9 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         // mirroring upstream's `params.max_tokens > 0` gate.
         max_tokens: user_max_tokens,
     };
-    // Prompt context cap (whisper.cpp 6927): n_text_ctx/2.
-    // whisper `--max-context` / `n_max_text_ctx`: < 0 (or unset) → default
-    // n_text_ctx/2; 0 → no prompt carried; n → cap at n (whisper.cpp semantics).
-    let max_prompt_ctx = match params.max_context {
-        Some(n) if n >= 0 => usize::try_from(n).unwrap_or(n_text_ctx / 2),
-        _ => n_text_ctx / 2,
-    };
+    // Explicit history cannot consume the positions reserved for generation.
+    // Unset/negative retain the model limit; zero still disables prompt carry.
+    let max_prompt_ctx = max_prompt_context(params, n_text_ctx);
     // tiny.en's carried prompt is the proven cause of its segment-timestamp
     // failed-window retry. Suppress only cross-window carry by default; an
     // explicit request or operator override retains the historical behavior.
@@ -10335,6 +10345,91 @@ mod tests {
             BEAM_PUNCTUATION_VARIANTS.contains(&beam.as_str()),
             "beam=5 produced an unreviewed punctuation variant: {beam}"
         );
+    }
+
+    #[test]
+    fn max_context_preserves_default_negative_zero_and_smaller_requests() {
+        for (requested, expected) in [
+            (None, 224),
+            (Some(i32::MIN), 224),
+            (Some(-1), 224),
+            (Some(0), 0),
+            (Some(1), 1),
+            (Some(37), 37),
+            (Some(224), 224),
+            (Some(225), 224),
+            (Some(i32::MAX), 224),
+        ] {
+            let params = DecodeParams {
+                max_context: requested,
+                ..DecodeParams::default()
+            };
+            assert_eq!(max_prompt_context(&params, 448), expected);
+        }
+    }
+
+    #[test]
+    fn max_context_leaves_room_for_full_multilingual_decoder_continuation() {
+        let weights = decoder::tests::synthetic_weights(0x0C07_EA17);
+        let n_text_ctx = weights.n_text_ctx();
+        assert_eq!(n_text_ctx, 32);
+        let enc = super::super::Mat::zeros(4, weights.n_state());
+        let n_max_tokens = (n_text_ctx / 2).saturating_sub(4).max(1);
+        // Use the production multilingual prompt builder, remapping only its
+        // special-token IDs into the sixteen-token synthetic decoder.
+        let mut tk = Tokenizer::from_vocab(&hp(51_865), Vec::new());
+        tk.sot = 0;
+        tk.transcribe = 2;
+        tk.translate = 3;
+        tk.no_timestamps = 4;
+        tk.sot_prev = 5;
+        let seed: Vec<i32> = (0..96).map(|i| 6 + i % 8).collect();
+
+        for requested in [17, 32, i32::MAX] {
+            for carry_initial_prompt in [false, true] {
+                let params = DecodeParams {
+                    max_context: Some(requested),
+                    carry_initial_prompt,
+                    ..DecodeParams::default()
+                };
+                let budget = max_prompt_context(&params, n_text_ctx);
+                let (static_prompt, rolling_prompt) =
+                    split_carried_prompt(seed.clone(), &params, budget);
+                let mut prompt =
+                    carried_prompt_tokens(tk.sot_prev, &static_prompt, &rolling_prompt, budget);
+                let sot_position = prompt.len();
+                assert_eq!(prompt[0], tk.sot_prev);
+                assert_eq!(
+                    &prompt[1..],
+                    &seed[seed.len() - (sot_position - 1)..],
+                    "truncation must retain the newest history in its original order"
+                );
+                let suffix = tk.sot_sequence(Some("en"), false, false);
+                assert_eq!(suffix.len(), 4);
+                prompt.extend_from_slice(&suffix);
+
+                let mut state = DecoderState::new(&weights, &enc).unwrap();
+                decoder::forward_prefill(
+                    &weights,
+                    &mut state,
+                    &prompt,
+                    sot_position,
+                    &|| Ok(()),
+                )
+                .unwrap();
+                // The production loops can forward every selected token,
+                // including their final structural-budget iteration.
+                for _ in 0..n_max_tokens {
+                    decoder::forward_step(&weights, &mut state, &[6], &|| Ok(())).unwrap();
+                }
+                assert_eq!(state.len(), n_text_ctx);
+                assert!(matches!(
+                    decoder::forward_step(&weights, &mut state, &[6], &|| Ok(())),
+                    Err(FwError::InvalidRequest(_))
+                ));
+                assert_eq!(state.len(), n_text_ctx);
+            }
+        }
     }
 
     #[test]
