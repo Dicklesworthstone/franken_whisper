@@ -1,7 +1,7 @@
 // franken_whisper playground driver: consent → verified downloads → fused
 // transcribe+diarize → speaker-attributed transcript + exports.
 import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
-import { MicrophoneRecorder } from "./microphone.js?v=@SITEV@";
+import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
 
@@ -908,6 +908,7 @@ async function startRecording() {
       if (state.recorder !== recorder) return;
       state.recorder = null;
       acceptFile(file);
+      offerRecordingDownload($("save-recording"), file);
       refreshModelSelection();
       const notice = reason === "limit" ? "Recording limit reached. " :
         reason === "interrupted" ? "Microphone interrupted. Captured audio saved. " : "";

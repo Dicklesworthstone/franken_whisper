@@ -23,7 +23,13 @@
           <label for="demo-file">Transcribe an MP3, M4A, or WAV recording</label>
           <input id="demo-file" type="file" accept=".m4a,.mp3,.wav,audio/mpeg,audio/mp4,audio/wav,audio/x-wav" disabled>
         </div>
-        <p class="status" id="demo-status" role="status">Load the model to choose a recording. Audio stays in this tab.</p>
+        <div class="row">
+          <button id="record-audio" class="btn" disabled>Record audio</button>
+          <span id="record-duration" class="kv" aria-label="Recording duration"></span>
+          <a id="save-recording" class="btn" hidden>Save recording</a>
+        </div>
+        <p class="micro" id="record-status" role="status"></p>
+        <p class="status" id="demo-status" role="status">Load the model to record or choose audio. Audio stays in this tab.</p>
         <div class="output transcript" id="demo-output" aria-label="Transcript"></div>
         <div class="row">
           <button id="demo-export-md" class="btn" disabled>Download Markdown</button>

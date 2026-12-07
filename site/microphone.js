@@ -173,3 +173,10 @@ export class MicrophoneRecorder {
     }
   }
 }
+
+export function offerRecordingDownload(link, file) {
+  if (link.href?.startsWith("blob:")) URL.revokeObjectURL(link.href);
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.hidden = false;
+}

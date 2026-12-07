@@ -1,11 +1,14 @@
 // franken_whisper in-browser demo: pick an mp3/m4a/wav, transcribe with the
 // wasm engine (tiny.en, serial build), export .md or styled .html.
+import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
+
 const $ = (id) => document.getElementById(id);
 
 const state = {
   worker: null,
   ready: false,
   busy: false,
+  recorder: null,
   fileName: null,
   pendingName: null,
   result: null,
@@ -106,13 +109,21 @@ function download(name, text, mime) {
 
 // ---- wiring --------------------------------------------------------------
 
+function refreshInputs() {
+  $("demo-file").disabled = !state.ready || state.busy || !!state.recorder;
+  const recorder = state.recorder;
+  const button = $("record-audio");
+  button.disabled = recorder ? recorder.stopping : !state.ready || state.busy || !MicrophoneRecorder.supported();
+  button.textContent = recorder ? (recorder.running ? "Finish recording" : "Cancel microphone request") : "Record audio";
+}
+
 function retireWorker(message, kind) {
   const worker = state.worker;
   state.worker = null;
   worker?.terminate();
   state.ready = false;
   state.busy = false;
-  $("demo-file").disabled = true;
+  refreshInputs();
   $("demo-start").disabled = false;
   $("demo-stop").hidden = true;
   setStatus(message, kind);
@@ -142,9 +153,9 @@ function bootWorker() {
         `Loading tiny.en: ${m.phase} (${pct}%)`);
     } else if (m.type === "ready") {
       state.ready = true;
-      $("demo-file").disabled = false;
+      refreshInputs();
       $("demo-stop").hidden = true;
-      setStatus("Ready. Choose an English recording.", "ok");
+      setStatus("Ready. Record audio or choose an English recording.", "ok");
     } else if (m.type === "result" && state.busy) {
       state.busy = false;
       state.fileName = state.pendingName;
@@ -154,7 +165,7 @@ function bootWorker() {
       renderSegments(m.result);
       $("demo-export-md").disabled = false;
       $("demo-export-html").disabled = false;
-      $("demo-file").disabled = false;
+      refreshInputs();
       $("demo-stop").hidden = true;
     } else if (m.type === "error") {
       retireWorker(`Error: ${m.message}. Load the model to retry.`, "err");
@@ -168,34 +179,100 @@ function bootWorker() {
   };
 }
 
+async function handleRecording() {
+  const status = $("record-status");
+  if (state.recorder) {
+    if (state.recorder.running) {
+      state.recorder.stop();
+      status.textContent = "Finishing recording…";
+    } else {
+      state.recorder.cancel();
+      state.recorder = null;
+      status.textContent = "Microphone request cancelled.";
+    }
+    refreshInputs();
+    return;
+  }
+  if (!state.ready || state.busy) return;
+  const recorder = new MicrophoneRecorder({
+    onProgress({ seconds }) {
+      if (state.recorder === recorder) $("record-duration").textContent = fmtTime(seconds);
+    },
+    onComplete({ file, reason }) {
+      if (state.recorder !== recorder) return;
+      state.recorder = null;
+      offerRecordingDownload($("save-recording"), file);
+      const notice = reason === "interrupted" ? "Microphone interrupted. " :
+        reason === "limit" ? "Recording limit reached. " : "";
+      status.textContent = notice + "WAV recording available to save.";
+      refreshInputs();
+      void transcribeFile(file);
+    },
+    onError(error) {
+      if (state.recorder !== recorder) return;
+      state.recorder = null;
+      status.textContent = error.message ?? String(error);
+      refreshInputs();
+    },
+  });
+  state.recorder = recorder;
+  $("record-duration").textContent = "";
+  status.textContent = "Waiting for microphone access…";
+  refreshInputs();
+  try {
+    if (await recorder.start() && state.recorder === recorder) {
+      status.textContent = "Recording locally.";
+      refreshInputs();
+    }
+  } catch (error) {
+    recorder.onError(error);
+  }
+}
+
+async function transcribeFile(file) {
+  if (!file || !state.ready || state.busy || state.recorder) return;
+  const worker = state.worker;
+  state.busy = true;
+  state.pendingName = file.name;
+  refreshInputs();
+  $("demo-stop").hidden = false;
+  setStatus(`Transcribing ${file.name}…`);
+  try {
+    const ext = (file.name.split(".").pop() || "").toLowerCase();
+    const buf = await file.arrayBuffer();
+    if (state.worker !== worker) return;
+    worker.postMessage({ type: "transcribe", id: 1, audio: buf, ext }, [buf]);
+  } catch (error) {
+    if (state.worker !== worker) return;
+    state.busy = false;
+    refreshInputs();
+    $("demo-stop").hidden = true;
+    setStatus(`Could not submit the recording: ${error.message ?? error}`, "err");
+  }
+}
+
 function init() {
   $("demo-start").addEventListener("click", bootWorker);
   $("demo-stop").addEventListener("click", () => {
     retireWorker("Stopped. Load the model to start again.", "warn");
   });
 
-  $("demo-file").addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
-    if (!file || !state.ready || state.busy) return;
-    const worker = state.worker;
-    state.busy = true;
-    state.pendingName = file.name;
-    e.target.value = "";
-    $("demo-file").disabled = true;
-    $("demo-stop").hidden = false;
-    setStatus(`Transcribing ${file.name}…`);
-    try {
-      const ext = (file.name.split(".").pop() || "").toLowerCase();
-      const buf = await file.arrayBuffer();
-      if (state.worker !== worker) return;
-      worker.postMessage({ type: "transcribe", id: 1, audio: buf, ext }, [buf]);
-    } catch (error) {
-      if (state.worker !== worker) return;
-      state.busy = false;
-      $("demo-file").disabled = false;
-      $("demo-stop").hidden = true;
-      setStatus(`Could not submit the recording: ${error.message ?? error}`, "err");
-    }
+  $("record-audio").addEventListener("click", handleRecording);
+  globalThis.addEventListener("pagehide", () => {
+    state.recorder?.cancel();
+    state.recorder = null;
+    $("record-duration").textContent = "";
+    refreshInputs();
+  });
+  if (!MicrophoneRecorder.supported()) {
+    $("record-status").textContent = "Microphone capture is unavailable in this browser. Choose an audio file to transcribe.";
+  }
+  refreshInputs();
+
+  $("demo-file").addEventListener("change", (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    void transcribeFile(file);
   });
 
   $("demo-export-md").addEventListener("click", () => {
