@@ -275,7 +275,7 @@ pub struct DecodeParams {
     /// `--carry-initial-prompt`, whisper.cpp `prompt_past0`): its last
     /// `max(1, max_prompt_ctx - 1)` tokens prefix each carried prompt and the
     /// rolling decoded context fills the remaining budget. `false` (default)
-    /// seeds only the first window, byte-identical to before.
+    /// seeds the rolling history once, so older prompt tokens age out as new text arrives.
     pub carry_initial_prompt: bool,
     /// Optional bounded BPE-prefix continuation bias, independent of prompt
     /// context. The first token stays acoustically selected; no-speech windows
@@ -1316,6 +1316,26 @@ fn carried_prompt_tokens(
     carried.extend_from_slice(prompt_static);
     carried.extend_from_slice(&prompt_past[prompt_past.len() - take..]);
     carried
+}
+
+/// Seed the next window from the rolling tokens actually used by this accepted
+/// attempt. The static prefix is supplied separately on each carried prompt.
+/// An empty or static-only prefill discards older rolling history after a reset.
+fn update_rolling_prompt(
+    history: &mut Vec<i32>,
+    carried: &[i32],
+    static_len: usize,
+    accepted_text: impl Iterator<Item = i32>,
+    budget: usize,
+) {
+    history.clear();
+    if let Some(rolling) = carried.get(1 + static_len..) {
+        history.extend_from_slice(rolling);
+    }
+    history.extend(accepted_text);
+    if history.len() > budget {
+        history.drain(..history.len() - budget);
+    }
 }
 
 /// Default-OFF: on a window that fails to close any timestamp (`result_len == 0`,
@@ -4610,18 +4630,13 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 }
                 segments.extend(win_segments);
 
-                // Update rolling context: the decoded text tokens (whisper.cpp
-                // 7617-7622), capped to the prompt budget.
-                prompt_past.clear();
-                for &t in result_tokens {
-                    if !tk.is_special(t) {
-                        prompt_past.push(t);
-                    }
-                }
-                if prompt_past.len() > max_prompt_ctx {
-                    let drop = prompt_past.len() - max_prompt_ctx;
-                    prompt_past.drain(0..drop);
-                }
+                update_rolling_prompt(
+                    &mut prompt_past,
+                    &prompt[..sot_position],
+                    prompt_static.len(),
+                    result_tokens.iter().copied().filter(|&t| !tk.is_special(t)),
+                    max_prompt_ctx,
+                );
             } else if is_no_speech {
                 prompt_past.clear();
             }
@@ -9609,10 +9624,12 @@ mod tests {
     fn gated_beam_attention_keeps_the_selected_transcript() {
         assert!(!DecodeParams::default().record_token_attn);
         assert!(!DecodeParams::default().record_token_attn_text);
-        let (Some(loaded), Some(samples)) = (load_tiny_en(), load_jfk_samples()) else {
-            eprintln!("SKIP beam attention parity: tiny.en or jfk.wav missing");
+        let Some(loaded) = load_tiny_en() else {
+            eprintln!("SKIP beam attention parity: tiny.en missing");
             return;
         };
+        let samples = read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk_cut8.bin"))
+            .expect("decode checked-in JFK speech fixture");
         let mut params = DecodeParams {
             beam_size: Some(4),
             bypass_transcript_cache: true,
@@ -10459,6 +10476,69 @@ mod tests {
             split_carried_prompt(Vec::new(), &params, 224),
             (Vec::new(), Vec::new())
         );
+    }
+
+    #[test]
+    fn accepted_windows_preserve_only_used_rolling_history() {
+        const PREV: i32 = 99;
+        let mut history = vec![10, 11];
+        let first = carried_prompt_tokens(PREV, &[], &history, 6);
+        update_rolling_prompt(&mut history, &first, 0, [20, 21].into_iter(), 6);
+        let second = carried_prompt_tokens(PREV, &[], &history, 6);
+        assert_eq!(second, [PREV, 10, 11, 20, 21]);
+
+        update_rolling_prompt(&mut history, &second, 0, [30, 31].into_iter(), 6);
+        let third = carried_prompt_tokens(PREV, &[], &history, 6);
+        assert_eq!(third, [PREV, 11, 20, 21, 30, 31]);
+
+        // A static prefix displaces the oldest rolling tokens. Its tokens are
+        // never copied back into history or prepended twice on the next window.
+        let fixed = [70, 71];
+        let carried = carried_prompt_tokens(PREV, &fixed, &history, 6);
+        assert_eq!(carried, [PREV, 70, 71, 21, 30, 31]);
+        update_rolling_prompt(&mut history, &carried, fixed.len(), [40].into_iter(), 6);
+        assert_eq!(history, [21, 30, 31, 40]);
+
+        // tiny.en can suppress just the rolling portion. A hot retry or an
+        // explicit reset can omit the entire carried prompt.
+        let static_only = carried_prompt_tokens(PREV, &fixed, &[], 6);
+        update_rolling_prompt(&mut history, &static_only, fixed.len(), [50].into_iter(), 6);
+        assert_eq!(history, [50]);
+        update_rolling_prompt(&mut history, &[], fixed.len(), [60].into_iter(), 6);
+        assert_eq!(history, [60]);
+        update_rolling_prompt(&mut history, &[], 0, [80].into_iter(), 0);
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn gated_initial_prompt_ages_across_actual_decoder_windows() {
+        let Some(model) = load_tiny_en() else {
+            eprintln!("SKIP rolling prompt: tiny.en missing");
+            return;
+        };
+        let speech = read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk_cut8.bin"))
+            .expect("decode checked-in speech fixture");
+        let audio = speech.repeat(5); // 40 seconds, with a 10-second second window.
+        let initial = " public service".repeat(12);
+        let seed_len = seeded_prompt_past(Some(&initial), &model.tokenizer).len();
+        let params = DecodeParams {
+            initial_prompt: Some(initial),
+            carry_initial_prompt: false,
+            max_context: Some(96),
+            max_text_ctx: Some(3),
+            timestamps: false,
+            no_speech_threshold_milli: Some(1_000),
+            temperature_fallback: Some(false),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        assert!(seed_len > 4 && seed_len + 5 < 96);
+        let output = transcribe_samples(&model, &audio, &params, &noop).unwrap();
+        assert_eq!(output.work.decoder_prefill_calls, 2);
+        let suffix_len = model.tokenizer.sot_sequence(Some("en"), false, false).len();
+        // Each real prefill contains SOT-prev, every seed token, and its SOT
+        // suffix. A decoder that clears history loses the seed on window two.
+        assert!(output.work.decoder_prefill_tokens >= 2 * (1 + seed_len + suffix_len));
     }
 
     #[test]
