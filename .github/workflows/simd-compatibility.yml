@@ -66,6 +66,11 @@ jobs:
             orchestrator::tests::native_timeout_token_ \
             backend::tests::native_timeout_ \
             native_engine::decode::tests::wav_window_ \
+            first_unclosed_window_reports_gap_but_rescued_text_does_not \
+            accepted_control_only_windows_report_actual_unemitted_intervals \
+            independent_windows_preserve_first_and_tail_gaps_in_source_order \
+            empty_first_window_quality_gap_never_retracts_fast_words \
+            streaming_ ffmpeg_command_source_ command_capture_ \
             audio::tests::native_transcription_window_ \
             listen::tests::live_latency_ \
             listen::tests::live_repeated_warning_summary_ \
@@ -75,6 +80,28 @@ jobs:
             storage::tests::runtime_context_storage_executes_sql_without_regranting_caller_caps
           cargo test --locked --test cli_integration "${features[@]}" -- \
             robot_backend_previews_persist_in_stream_order_without_changing_the_final_result --exact
+
+  windows-live-capture:
+    name: Windows streaming capture and process cleanup
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust and prepare pinned dependencies
+        shell: bash
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          bash scripts/prepare_release_siblings.sh
+      - name: Exercise streaming pipes, EOF, failure, and descendant cleanup
+        run: cargo test --locked --lib -- streaming_ ffmpeg_command_source_ command_capture_
 
   host-live-abi:
     name: Stable live C ABI with tiny.en

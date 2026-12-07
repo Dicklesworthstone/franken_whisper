@@ -969,6 +969,7 @@ const PROCESS_TREE_TOKENS_ENV: &str = "FRANKEN_WHISPER_PROCESS_TREE_TOKENS";
 /// How a spawned child's process tree is owned and later terminated.
 struct ProcessTreeOwnership {
     /// The child roots a fresh Unix process group (`process_group(0)`).
+    #[cfg(unix)]
     owns_process_group: bool,
     /// Unique token stamped into the child's environment. Every descendant
     /// inherits it, including one that `setsid`s out of the process group,
@@ -1024,9 +1025,7 @@ fn configure_descendant_process_tree(command: &mut Command) -> ProcessTreeOwners
     #[cfg(not(unix))]
     {
         let _ = command;
-        ProcessTreeOwnership {
-            owns_process_group: false,
-        }
+        ProcessTreeOwnership {}
     }
 }
 
@@ -2004,7 +2003,6 @@ fn append_streaming_stderr_tail(tail: &mut Vec<u8>, chunk: &[u8], capacity: usiz
     }
 }
 
-#[cfg(not(windows))]
 fn drain_streaming_stderr<R: Read>(mut pipe: R, tail: &std::sync::Mutex<Vec<u8>>, capacity: usize) {
     let mut buf = [0u8; 1024];
     loop {
@@ -2047,10 +2045,11 @@ fn bounded_text_tail(text: &str, max_bytes: usize) -> String {
 ///
 /// stderr is drained continuously (a child that logs megabytes can never
 /// wedge us) with only the tail retained; [`StreamingChild::kill`] terminates
-/// and reaps the complete owned process group (idempotent), and dropping the
+/// and reaps the complete owned process tree (idempotent), and dropping the
 /// handle does the same — no zombies or pipe-holding descendants, matching
-/// `run_command_cancellable`'s ownership semantics.
-#[cfg(not(windows))]
+/// `run_command_cancellable`'s ownership semantics. Windows retains its Job
+/// Object wrapper after the root exits; taking its pipes never unwraps that
+/// tree authority.
 impl std::fmt::Debug for StreamingChild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamingChild")
@@ -2060,7 +2059,6 @@ impl std::fmt::Debug for StreamingChild {
     }
 }
 
-#[cfg(not(windows))]
 pub struct StreamingChild {
     child: ManagedChild,
     stdout: Option<std::process::ChildStdout>,
@@ -2072,51 +2070,6 @@ pub struct StreamingChild {
     reaped: bool,
 }
 
-#[cfg(windows)]
-pub struct StreamingChild {
-    _never_constructed: std::convert::Infallible,
-}
-
-// Shared capture code needs the same interface on every target. Windows
-// spawning still returns Unsupported, so this uninhabited handle cannot reach
-// any of these methods and does not imply Windows streaming-process support.
-#[cfg(windows)]
-impl std::fmt::Debug for StreamingChild {
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self._never_constructed {}
-    }
-}
-
-#[cfg(windows)]
-impl StreamingChild {
-    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
-        match self._never_constructed {}
-    }
-
-    #[must_use]
-    pub fn rendered_command(&self) -> &str {
-        match self._never_constructed {}
-    }
-
-    pub fn try_wait(&mut self) -> FwResult<Option<std::process::ExitStatus>> {
-        match self._never_constructed {}
-    }
-
-    pub fn kill(&mut self) -> FwResult<Option<std::process::ExitStatus>> {
-        match self._never_constructed {}
-    }
-
-    pub(crate) fn finish_after_stdout_eof(&mut self, _max_wait: Duration) -> FwResult<()> {
-        match self._never_constructed {}
-    }
-
-    #[must_use]
-    pub fn stderr_tail(&self) -> String {
-        match self._never_constructed {}
-    }
-}
-
-#[cfg(not(windows))]
 impl StreamingChild {
     /// Take the live stdout pipe (once). The caller owns read pacing;
     /// blocking reads unblock promptly after [`Self::kill`] closes the pipe.
@@ -2132,10 +2085,18 @@ impl StreamingChild {
 
     /// Non-blocking exit probe.
     pub fn try_wait(&mut self) -> FwResult<Option<std::process::ExitStatus>> {
-        self.child.try_wait().map_err(FwError::Io)
+        #[cfg(not(windows))]
+        let status = self.child.try_wait();
+        // Probe only the root here. JobObjectChild::try_wait also consumes a
+        // completion-port notification; draining those during repeated root
+        // probes can strand the job-wide wait used by kill(). The retained
+        // outer wrapper still owns every descendant and handles termination.
+        #[cfg(windows)]
+        let status = self.child.inner_mut().try_wait();
+        status.map_err(FwError::Io)
     }
 
-    /// Terminate and reap the complete owned process group. Idempotent;
+    /// Terminate and reap the complete owned process tree. Idempotent;
     /// returns the root exit status when cleanup ran on this call.
     pub fn kill(&mut self) -> FwResult<Option<std::process::ExitStatus>> {
         if self.reaped {
@@ -2144,11 +2105,11 @@ impl StreamingChild {
         if let Err(error) = terminate_descendant_process_tree(&mut self.child, &self.process_tree) {
             // A descendant may still own stderr. Detach instead of converting
             // the cleanup failure into an unbounded join; Drop will retry the
-            // process-group cleanup once more.
+            // process-tree cleanup once more.
             let _ = self.stderr_join.take();
             return Err(error);
         }
-        let status = self.child.try_wait().map_err(FwError::Io)?.ok_or_else(|| {
+        let status = self.try_wait()?.ok_or_else(|| {
             process_tree_cleanup_error(
                 "the streaming root was not reaped after process-tree termination",
             )
@@ -2171,7 +2132,7 @@ impl StreamingChild {
     pub(crate) fn finish_after_stdout_eof(&mut self, max_wait: Duration) -> FwResult<()> {
         let deadline = Instant::now() + max_wait;
         loop {
-            match self.child.try_wait() {
+            match self.try_wait() {
                 Ok(Some(status)) => {
                     let cleanup = self.kill().map(drop);
                     let stderr = self.stderr_tail();
@@ -2206,10 +2167,7 @@ impl StreamingChild {
                 }
                 Err(error) => {
                     let cleanup = self.kill().map(drop);
-                    return Err(merge_process_tree_cleanup_result(
-                        FwError::Io(error),
-                        cleanup,
-                    ));
+                    return Err(merge_process_tree_cleanup_result(error, cleanup));
                 }
             }
         }
@@ -2227,7 +2185,6 @@ impl StreamingChild {
     }
 }
 
-#[cfg(not(windows))]
 impl Drop for StreamingChild {
     fn drop(&mut self) {
         if let Err(error) = self.kill() {
@@ -2239,19 +2196,9 @@ impl Drop for StreamingChild {
 /// Spawn `program args...` with a live stdout pipe and continuously-drained
 /// bounded stderr. See [`StreamingChild`].
 ///
-/// Windows: not yet supported — the Job-Object child wrapper does not expose
-/// pipe handles the way `std::process::Child` does; live ffmpeg capture on
-/// Windows lands with that plumbing (the cpal WASAPI source is the primary
-/// Windows path regardless).
-#[cfg(windows)]
-pub fn spawn_streaming_stdout(_program: &str, _args: &[String]) -> FwResult<StreamingChild> {
-    Err(FwError::Unsupported(
-        "streaming subprocess capture is not yet supported on Windows; use the cpal capture backend"
-            .to_owned(),
-    ))
-}
-
-#[cfg(not(windows))]
+/// On Windows the root is assigned to its Job Object while suspended, just
+/// like bounded command execution. The wrapper's safe pipe accessors preserve
+/// ownership of the job for every success, error, cancellation, and drop path.
 pub fn spawn_streaming_stdout(program: &str, args: &[String]) -> FwResult<StreamingChild> {
     if !command_exists(program) {
         return Err(FwError::CommandMissing {
@@ -2273,6 +2220,7 @@ pub fn spawn_streaming_stdout(program: &str, args: &[String]) -> FwResult<Stream
         ));
     }
     let process_tree = configure_descendant_process_tree(&mut command);
+    #[cfg(unix)]
     if !process_tree.owns_process_group {
         return Err(FwError::Unsupported(
             "streaming subprocess capture requires a fresh caller-owned process group".to_owned(),
@@ -2287,8 +2235,10 @@ pub fn spawn_streaming_stdout(program: &str, args: &[String]) -> FwResult<Stream
             FwError::Io(error)
         }
     })?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    #[cfg(not(windows))]
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    #[cfg(windows)]
+    let (stdout, stderr) = (child.stdout().take(), child.stderr().take());
     let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let stderr_join = stderr.map(|pipe| {
         let tail = std::sync::Arc::clone(&stderr_tail);
@@ -3657,7 +3607,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn streaming_stderr_drain_retries_interrupted_reads() {
         struct InterruptedOnce {
@@ -3688,6 +3637,128 @@ mod tests {
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(tail, b"retained after interrupt");
+    }
+
+    #[test]
+    fn streaming_large_stderr_does_not_block_live_stdout() {
+        use std::io::Read as _;
+
+        let command = platform_command(
+            "i=0; while [ \"$i\" -lt 2048 ]; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' >&2; i=$((i+1)); done; printf ready; sleep 30",
+            "$chunk = 'x' * 8192; for ($i = 0; $i -lt 16; $i++) { [Console]::Error.Write($chunk) }; [Console]::Out.Write('ready'); [Console]::Out.Flush(); Start-Sleep -Seconds 30",
+        );
+        let mut child = super::spawn_streaming_stdout(command.program, &command.args)
+            .expect("spawn noisy producer");
+        let mut stdout = child.take_stdout().expect("live stdout pipe");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut ready = [0u8; 5];
+            let result = stdout.read_exact(&mut ready).map(|()| ready);
+            let _ = ready_tx.send(result);
+        });
+        let ready = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("stderr must be drained while stdout is still live")
+            .expect("read readiness marker");
+        assert_eq!(&ready, b"ready");
+        assert!(child.try_wait().expect("probe live producer").is_none());
+        child.kill().expect("reap producer and finish stderr drain");
+        reader.join().expect("stdout reader completes");
+        let tail = child.stderr_tail();
+        assert!(tail.len() <= super::STREAMING_STDERR_TAIL_BYTES);
+        assert!(tail.contains('x'), "producer stderr must remain available");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_streaming_child_drop_terminates_live_descendants() {
+        use std::io::Read as _;
+
+        let directory = tempfile::tempdir().expect("temporary pid directory");
+        let pid_path = directory.path().join("windows-streaming-drop.pid");
+        let args = windows_descendant_fixture(
+            &pid_path,
+            "[Console]::Out.Write('ready'); [Console]::Out.Flush(); Wait-Process -Id $child.Id",
+        );
+        let mut child = super::spawn_streaming_stdout("powershell.exe", &args)
+            .expect("spawn streaming process tree");
+        let mut stdout = child.take_stdout().expect("streaming stdout");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut ready = [0u8; 5];
+            let result = stdout.read_exact(&mut ready).map(|()| ready);
+            let _ = ready_tx.send(result);
+        });
+        let ready = ready_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("descendant readiness must arrive before the timeout")
+            .expect("read descendant readiness marker");
+        assert_eq!(&ready, b"ready");
+        reader.join().expect("readiness reader completes");
+        assert!(child.try_wait().expect("root still running").is_none());
+        let (pid, start_time) = windows_descendant_identity(&pid_path);
+        assert!(windows_process_identity_is_alive(pid, start_time));
+
+        drop(child);
+        assert_windows_descendant_reaped(&pid_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_streaming_child_retains_job_after_root_exit_and_repeated_probes() {
+        let directory = tempfile::tempdir().expect("temporary pid directory");
+        let pid_path = directory.path().join("windows-streaming-root-exit.pid");
+        let args = windows_descendant_fixture(&pid_path, "exit 0");
+        let mut child = super::spawn_streaming_stdout("powershell.exe", &args)
+            .expect("spawn streaming process tree");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("probe root") {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "root did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success());
+        let (pid, start_time) = windows_descendant_identity(&pid_path);
+        assert!(windows_process_identity_is_alive(pid, start_time));
+        for _ in 0..16 {
+            assert_eq!(child.try_wait().expect("repeat root probe"), Some(status));
+        }
+
+        assert_eq!(child.kill().expect("terminate retained job"), Some(status));
+        assert!(child.kill().expect("idempotent cleanup").is_none());
+        assert_windows_descendant_reaped(&pid_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_streaming_child_repeated_root_only_probes_preserve_cleanup() {
+        let command = platform_command("exit 0", "exit 0");
+        let mut child = super::spawn_streaming_stdout(command.program, &command.args)
+            .expect("spawn root-only streaming producer");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("probe root-only producer") {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "root did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success());
+        // There is no live descendant to create fresh completion messages
+        // during kill. Repeated probes must preserve the finished job's
+        // notifications for the wrapper's cleanup wait.
+        for _ in 0..16 {
+            assert_eq!(
+                child.try_wait().expect("repeat root-only probe"),
+                Some(status)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(child.kill().expect("clean up finished job"), Some(status));
+        assert!(child.kill().expect("idempotent cleanup").is_none());
     }
 
     #[cfg(unix)]

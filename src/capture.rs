@@ -3433,14 +3433,13 @@ mod tests {
         assert!(error.to_string().contains("capture ring capacity"));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_command_capture_refuses_before_program_lookup() {
+    fn command_capture_missing_program_reports_missing_dependency() {
         let error =
             FfmpegCaptureSource::open_with_command("definitely-missing-capture-producer", &[], 1.0)
-                .expect_err("Windows streaming capture must refuse before resolving the program");
-        assert!(matches!(error, FwError::Unsupported(_)));
-        assert!(error.to_string().contains("use the cpal capture backend"));
+                .expect_err("an absent capture producer cannot start");
+        assert!(matches!(error, FwError::CommandMissing { .. }));
+        assert_eq!(error.error_code(), "FW-CMD-MISSING");
     }
 
     #[test]
@@ -3501,27 +3500,48 @@ mod tests {
         drop(release_tx);
     }
 
-    // ---- subprocess-backed source (unix-only helpers; sh is universal) ----
+    // ---- subprocess-backed source (real platform pipes, no audio device) ----
 
-    #[cfg(not(windows))]
+    fn capture_command(unix_script: &str, windows_script: &str) -> (&'static str, Vec<String>) {
+        if cfg!(windows) {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoLogo".to_owned(),
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    windows_script.to_owned(),
+                ],
+            )
+        } else {
+            ("sh", vec!["-c".to_owned(), unix_script.to_owned()])
+        }
+    }
+
     #[test]
     fn ffmpeg_command_source_streams_incrementally_before_child_exit() {
         // Fake producer: emits 1600 samples of s16le, sleeps long, then would
         // emit more — incremental delivery must hand us the first batch while
         // the child still lives, and stop() must kill + reap without hanging.
-        let script = "dd if=/dev/zero bs=3200 count=1 2>/dev/null; sleep 30";
-        let args: Vec<String> = vec!["-c".into(), script.into()];
-        let mut src = FfmpegCaptureSource::open_with_command("sh", &args, 1.0).unwrap();
-        let mut out = vec![0f32; 4096];
+        let (program, args) = capture_command(
+            "dd if=/dev/zero bs=3200 count=1 2>/dev/null; sleep 30",
+            "$out = [Console]::OpenStandardOutput(); $out.Write((New-Object byte[] 3200), 0, 3200); $out.Flush(); Start-Sleep -Seconds 30",
+        );
+        let mut src = FfmpegCaptureSource::open_with_command(program, &args, 1.0).unwrap();
+        let mut out = vec![f32::NAN; 1600];
         let started = Instant::now();
         let mut frames = 0usize;
-        while frames == 0 && started.elapsed() < Duration::from_secs(5) {
-            frames = src
-                .read(&mut out, Duration::from_millis(100))
-                .unwrap()
-                .frames;
+        while frames < out.len() && started.elapsed() < Duration::from_secs(5) {
+            let read = src
+                .read(&mut out[frames..], Duration::from_millis(100))
+                .unwrap();
+            assert!(!read.ended, "the producer is still waiting for stop");
+            frames += read.frames;
         }
         assert_eq!(frames, 1600, "first batch must arrive while the child runs");
+        assert!(out.iter().all(|sample| *sample == 0.0));
+        assert!(src.child.as_mut().unwrap().try_wait().unwrap().is_none());
         let t_stop = Instant::now();
         src.stop().expect("stop subprocess capture");
         assert!(
@@ -3531,14 +3551,13 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn ffmpeg_command_source_surfaces_stderr_tail_on_failure() {
-        let args: Vec<String> = vec![
-            "-c".into(),
-            "printf abcd; echo device gone >&2; exit 3".into(),
-        ];
-        let mut src = FfmpegCaptureSource::open_with_command("sh", &args, 1.0).unwrap();
+        let (program, args) = capture_command(
+            "printf abcd; echo device gone >&2; exit 3",
+            "$out = [Console]::OpenStandardOutput(); $out.Write([byte[]](97, 98, 99, 100), 0, 4); $out.Flush(); [Console]::Error.WriteLine('device gone'); exit 3",
+        );
+        let mut src = FfmpegCaptureSource::open_with_command(program, &args, 1.0).unwrap();
         src.join.take().unwrap().join().unwrap();
         let mut out = vec![0f32; 64];
         let read = src.read(&mut out, Duration::ZERO).unwrap();
@@ -3568,18 +3587,43 @@ mod tests {
         assert!(src.read(&mut out, Duration::ZERO).unwrap().ended);
     }
 
-    #[cfg(not(windows))]
+    #[test]
+    fn ffmpeg_command_source_preserves_pcm_before_successful_eof() {
+        let (program, args) = capture_command(
+            "printf '\\000\\100\\000\\300'",
+            "$out = [Console]::OpenStandardOutput(); $out.Write([byte[]](0, 64, 0, 192), 0, 4); $out.Flush(); exit 0",
+        );
+        let mut src = FfmpegCaptureSource::open_with_command(program, &args, 1.0).unwrap();
+        let mut samples = Vec::new();
+        let mut out = [0.0; 16];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let read = src.read(&mut out, Duration::from_millis(50)).unwrap();
+            samples.extend_from_slice(&out[..read.frames]);
+            if read.ended {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "producer did not reach clean EOF"
+            );
+        }
+        assert_eq!(samples, vec![0.5, -0.5]);
+        assert!(src.read(&mut out, Duration::ZERO).unwrap().ended);
+        src.stop()
+            .expect("successful EOF cleanup remains idempotent");
+    }
+
     #[test]
     fn streaming_child_kill_reaps_no_zombie() {
-        let args: Vec<String> = vec!["-c".into(), "sleep 30".into()];
-        let mut child = crate::process::spawn_streaming_stdout("sh", &args).unwrap();
+        let (program, args) = capture_command("sleep 30", "Start-Sleep -Seconds 30");
+        let mut child = crate::process::spawn_streaming_stdout(program, &args).unwrap();
         let status = child.kill().unwrap();
         assert!(status.is_some(), "kill must reap and return the status");
         // Second kill is a no-op.
         assert!(child.kill().unwrap().is_none());
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn streaming_child_missing_program_maps_to_command_missing() {
         let err = crate::process::spawn_streaming_stdout("definitely-not-a-real-binary-fw", &[])

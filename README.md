@@ -3440,6 +3440,14 @@ The interactive TUI (`--features tui`) provides a three-pane interface:
 | macOS | `avfoundation` | `:0` | First audio input device |
 | Windows | `dshow` | `audio=default` | DirectShow |
 
+Live ffmpeg capture also works on Windows. Install ffmpeg on `PATH`, then use
+`fw robot listen --capture-backend ffmpeg --mic-device "audio=YOUR_DIRECTSHOW_DEVICE"`,
+replacing the device placeholder with the name reported by
+`ffmpeg -list_devices true -f dshow -i dummy`. The live source delivers PCM while
+ffmpeg is running, reports its stderr tail if capture fails, and terminates the
+owned process tree when the session stops. The default `auto` backend continues
+to try cpal/WASAPI first.
+
 The batch microphone flow:
 
 1. Spawn ffmpeg with `-f <format> -i <device> -t <seconds> -ar 16000 -ac 1 -c:a pcm_s16le <output>`
