@@ -13,7 +13,7 @@
       <a href="./#playground">← High-accuracy transcription and speaker labels</a>
       <h1 id="title">Lightweight transcription</h1>
       <p class="lede">Turn a recording into a timestamped transcript on this device.
-        Use the English model or let the multilingual model detect the spoken language.
+        Transcribe speech in its original language or use the multilingual model to translate it into English.
         Download your model once to browser storage, or open a verified copy from your device.</p>
       <div class="panel pg-col">
         <div class="pg-step">
@@ -128,6 +128,13 @@
             <option value="yo">Yoruba</option>
           </select>
           <p class="micro" id="language-unavailable" hidden>This engine supports automatic language detection only.</p>
+        </div>
+        <div class="pg-step" id="speech-task-field" hidden>
+          <label for="speech-task">Caption language</label>
+          <select id="speech-task" class="btn" disabled>
+            <option value="transcribe">Keep the spoken language</option>
+            <option value="translate">Translate into English</option>
+          </select>
         </div>
         <div class="row">
           <button id="demo-start" class="btn primary">Load English model (78 MB)</button>

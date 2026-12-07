@@ -93,13 +93,13 @@ async function application(microphoneClass = null) {
 
   return {
     element,
-    boot(canPinLanguage = false) {
+    boot(canPinLanguage = false, canTranslate = false) {
       element("demo-start").click();
       const worker = workers.at(-1);
       worker.emit({ type: "booted", version: "fixture" });
       const init = worker.messages.at(-1);
       assert.equal(init.type, "init");
-      worker.emit({ type: "ready", id: init.id, canPinLanguage, version: "fixture" });
+      worker.emit({ type: "ready", id: init.id, canPinLanguage, canTranslate, version: "fixture" });
       return worker;
     },
     selectModel(file) {
@@ -218,7 +218,7 @@ test("lightweight multilingual selection retains each result's actual model and 
   }
 });
 
-test("a language choice is captured for every microphone draft and the final decode", async () => {
+test("a microphone keeps its spoken language and translation task through drafts, final decode and export", async () => {
   let recorder;
   class Recorder {
     static supported() { return true; }
@@ -231,13 +231,18 @@ test("a language choice is captured for every microphone draft and the final dec
   const model = ui.element("demo-model"), language = ui.element("spoken-language");
   model.value = "tiny";
   model.emit("change");
-  const worker = ui.boot(true);
+  const worker = ui.boot(true, true);
+  const task = ui.element("speech-task");
+  assert.equal(ui.element("speech-task-field").hidden, false);
+  task.value = "translate";
   assert.equal(language.disabled, false);
   language.value = "es";
   ui.element("live-captions").checked = true;
   ui.element("record-audio").click();
   await nextTurn();
   assert.equal(language.disabled, true);
+  assert.equal(task.disabled, true);
+  task.value = "transcribe";
   language.value = "de"; // An external DOM change cannot change an active capture.
   for (let index = 1; index <= 2; index++) {
     recorder.frames = 8 * 16000 * index;
@@ -245,6 +250,7 @@ test("a language choice is captured for every microphone draft and the final dec
     await nextTurn();
     const draft = worker.messages.at(-1);
     assert.equal(draft.language, "es");
+    assert.equal(draft.task, "translate");
     assert.ok(!draft.reportWindows);
     worker.emit({ type: "result", id: draft.id, result: {
       segments: [{ start_sec: 1, end_sec: 2, text: "Borrador." }],
@@ -255,16 +261,24 @@ test("a language choice is captured for every microphone draft and the final dec
   await nextTurn();
   const final = worker.messages.at(-1);
   assert.equal(final.language, "es");
+  assert.equal(final.task, "translate");
   assert.equal(final.reportWindows, true);
   complete(worker, final.id, "Final.");
   assert.match((await ui.download("md")).text, /Pinned language: es/);
+  assert.match((await ui.download("md")).text, /English translation/);
+  assert.equal((await ui.download("vtt")).name, "mic.wav.en.vtt");
 
+  task.value = "translate";
   const file = await ui.choose("next.wav", worker);
+  assert.equal(worker.messages.at(-1).task, "translate");
+  task.value = "transcribe";
   assert.equal(worker.messages.at(-1).language, "de");
   language.value = "fr";
   partial(worker, file, windowOne);
   ui.element("demo-stop").click();
   assert.match((await ui.download("html")).text, /Pinned language: de/);
+  assert.match((await ui.download("html")).text, /Incomplete English translation/);
+  assert.equal((await ui.download("srt")).name, "next.wav.en.incomplete.srt");
   assert.doesNotMatch((await ui.download("html")).text, /Detected language|Pinned language: fr/);
 });
 
@@ -274,10 +288,13 @@ test("an older engine keeps automatic multilingual transcription available", asy
   model.value = "tiny";
   model.emit("change");
   const worker = ui.boot(false);
+  assert.ok(ui.element("speech-task-field").hidden);
+  ui.element("speech-task").value = "translate";
   assert.ok(ui.element("spoken-language").disabled);
   assert.equal(ui.element("language-unavailable").hidden, false);
   await ui.choose("auto.wav", worker);
   assert.equal(worker.messages.at(-1).language, null);
+  assert.equal(worker.messages.at(-1).task, "transcribe");
 });
 
 test("Stop preserves only the active English file's received windows and source-time downloads", async () => {

@@ -175,6 +175,7 @@ export function savedTranscriptControls(kind, canRestore, restore) {
       const option = document.createElement("option");
       option.value = row.id;
       option.textContent = row.context.fileName + " · " + (row.context.complete ? "complete" : "incomplete") +
+        (row.context.task === "translate" ? " · English translation" : "") +
         " · " + new Date(row.started).toLocaleString();
       picker.appendChild(option);
     }
