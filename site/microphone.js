@@ -1,3 +1,5 @@
+import { pcm16Header } from "./audio-input.js?v=@SITEV@";
+
 // Capture PCM and emit a WAV accepted by the same decoder as uploaded files.
 // Browser MediaRecorder defaults often produce WebM/Opus, which this WASM
 // build cannot decode. AudioWorklet avoids that format dependency.
@@ -138,27 +140,27 @@ export class MicrophoneRecorder {
     this.finish(this.stopReason ?? message.reason);
   }
 
+  // Snapshots reference only the selected packet range. Capturing continues
+  // while a worker reads this immutable Blob, including on a slow decoder.
+  wavBetween(start, end) {
+    if (this.closed || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+        start < 0 || end <= start || end > this.frames) throw new RangeError("Invalid microphone sample range.");
+    const parts = [pcm16Header(end - start, this.sampleRate)];
+    for (let i = Math.floor(start / PACKET_FRAMES); i * PACKET_FRAMES < end; i++) {
+      const packet = this.packets[i];
+      const first = Math.max(0, start - i * PACKET_FRAMES);
+      const last = Math.min(packet.byteLength / 2, end - i * PACKET_FRAMES);
+      parts.push(new Uint8Array(packet, first * 2, (last - first) * 2));
+    }
+    return new Blob(parts, { type: "audio/wav" });
+  }
+
   finish(reason) {
     const seconds = this.frames / this.sampleRate;
-    const bytes = this.frames * 2;
-    const packets = this.packets;
+    const audio = this.wavBetween(0, this.frames);
     this.cancel();
-    const header = new ArrayBuffer(44);
-    const view = new DataView(header);
-    for (const [offset, text] of [[0, "RIFF"], [8, "WAVE"], [12, "fmt "], [36, "data"]]) {
-      for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
-    }
-    view.setUint32(4, 36 + bytes, true);
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, this.sampleRate, true);
-    view.setUint32(28, this.sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    view.setUint32(40, bytes, true);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const file = new File([header, ...packets], `microphone-${stamp}.wav`, { type: "audio/wav" });
+    const file = new File([audio], `microphone-${stamp}.wav`, { type: "audio/wav" });
     this.onComplete({ file, seconds, reason });
   }
 

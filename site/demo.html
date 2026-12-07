@@ -24,6 +24,7 @@
           <input id="demo-file" type="file" accept=".m4a,.mp3,.wav,.webm,.weba,.ogg,.oga,.opus,.flac,audio/*" disabled>
         </div>
         <p class="micro">MP3, M4A, and WAV are supported. WebM, Ogg, Opus, and FLAC use this browser’s audio decoder.</p>
+        <label><input id="live-captions" type="checkbox" checked> Show a live draft while recording</label>
         <div class="row">
           <button id="record-audio" class="btn" disabled>Record audio</button>
           <span id="record-duration" class="kv" aria-label="Recording duration"></span>
@@ -31,6 +32,11 @@
         </div>
         <p class="micro" id="record-status" role="status"></p>
         <p class="status" id="demo-status" role="status">Load the model to record or choose audio. Audio stays in this tab.</p>
+        <section id="draft-wrap" aria-labelledby="draft-label" hidden>
+          <p class="label" id="draft-label">Live draft</p>
+          <div id="draft-segments" class="output transcript" role="log" aria-live="polite" aria-labelledby="draft-label"></div>
+        </section>
+        <p class="label" id="completed-label" hidden></p>
         <div class="output transcript" id="demo-output" aria-label="Transcript"></div>
         <div class="row">
           <button id="demo-export-md" class="btn" disabled>Download Markdown</button>

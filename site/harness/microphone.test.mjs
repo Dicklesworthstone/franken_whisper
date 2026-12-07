@@ -9,7 +9,7 @@ async function recorder(options = {}) {
   const audio = microphoneFixture(options);
   const timers = new Map();
   const context = vm.createContext({
-    ...audio.globals, URL,
+    ...audio.globals, URL, Blob,
     setTimeout(fn, ms) { const id = Symbol(); timers.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
   });
@@ -17,7 +17,12 @@ async function recorder(options = {}) {
   const module = new vm.SourceTextModule(readFileSync(url, "utf8"), {
     context, identifier: url.href, initializeImportMeta: (meta) => { meta.url = url.href; },
   });
-  await module.link(() => { throw new Error("unexpected recorder import"); });
+  const inputURL = new URL("../audio-input.js", import.meta.url);
+  const input = new vm.SourceTextModule(readFileSync(inputURL, "utf8"), { context });
+  await module.link((specifier) => {
+    assert.equal(new URL(specifier, url).pathname, inputURL.pathname);
+    return input;
+  });
   await module.evaluate();
   const progress = [], completions = [], errors = [];
   const capture = new module.namespace.MicrophoneRecorder({
@@ -294,4 +299,18 @@ test("processor death before the first packet reports an error without an empty 
   assert.equal(r.completions.length, 0);
   assert.match(r.errors[0].message, /processor stopped/);
   assertReleased(r);
+});
+
+test("live snapshots can span packet boundaries without consuming the final WAV", async () => {
+  const r = await recorder();
+  await r.capture.start();
+  const node = r.audio.nodes[0];
+  for (let i = 0; i < 32; i++) node.feed(new Float32Array(128).fill(i < 16 ? 1 : -1));
+  await flush();
+  const snapshot = new DataView(await r.capture.wavBetween(2047, 2050).arrayBuffer());
+  assert.equal(snapshot.getUint32(40, true), 6);
+  assert.deepEqual([44, 46, 48].map(index => snapshot.getInt16(index, true)), [32767, -32768, -32768]);
+  r.capture.stop();
+  await flush();
+  assert.equal(r.completions[0].file.size, 44 + 4096 * 2);
 });
