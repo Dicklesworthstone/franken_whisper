@@ -664,6 +664,14 @@ impl RunCancel {
         self.flag.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// A token for a caller-driven operation, including its subprocesses.
+    pub(crate) fn token(self) -> CancellationToken {
+        CancellationToken {
+            run_cancel: Some(self),
+            ..CancellationToken::unbounded()
+        }
+    }
+
     fn error() -> FwError {
         FwError::Cancelled("run cancelled by its caller".to_owned())
     }

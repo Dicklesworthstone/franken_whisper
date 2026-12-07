@@ -159,6 +159,33 @@ if [ "$WANT_VERSION" -eq 1 ]; then
   exit 0
 fi
 
+# A two-worker barrier for the fail-fast integration test. Make one download
+# active before its peer fails. The sentinel records natural completion so
+# the test does not depend on measuring wall-clock time.
+if [ -n "${STUB_ABORT_SYNC_DIR:-}" ]; then
+  case "$LAST_URL" in
+    *ABORTSLOW01*)
+      if [ "$WANT_DOWNLOAD" -eq 1 ]; then
+        touch "$STUB_ABORT_SYNC_DIR/started"
+        sleep 15
+        touch "$STUB_ABORT_SYNC_DIR/completed"
+        exit 1
+      fi
+      ;;
+    *ABORTFAIL01*)
+      for ((i = 0; i < 300; i++)); do
+        if [ -f "$STUB_ABORT_SYNC_DIR/started" ]; then
+          echo "ERROR: Private video" >&2
+          exit 1
+        fi
+        sleep 0.05
+      done
+      echo "ERROR: peer download never started" >&2
+      exit 1
+      ;;
+  esac
+fi
+
 # ---- catalog search (bd-m7fv) ---------------------------------------------
 if [ "$WANT_SEARCH" -eq 1 ]; then
   require_simulation

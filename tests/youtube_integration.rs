@@ -625,6 +625,70 @@ fn youtube_robot_abort_on_transcription_failure_exits_nonzero_and_persists_failu
 
 #[cfg(unix)]
 #[test]
+fn youtube_abort_stops_an_inflight_sibling_download_without_spending_its_retry_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+        .args([
+            "youtube",
+            "run",
+            "https://www.youtube.com/watch?v=ABORTSLOW01",
+            "https://www.youtube.com/watch?v=ABORTFAIL01",
+            "--concurrency",
+            "2",
+            "--batch-size",
+            "2",
+            "--abort-on-error",
+            "--robot",
+            "--output-dir",
+        ])
+        .arg(&out)
+        .env("FRANKEN_WHISPER_STATE_DIR", dir.path())
+        .env("FRANKEN_WHISPER_YTDLP_BIN", stub_path())
+        .env("STUB_ABORT_SYNC_DIR", dir.path())
+        .output()
+        .expect("run fail-fast CLI");
+    assert!(!output.status.success());
+    assert_ne!(output.status.code(), Some(130));
+    assert!(
+        dir.path().join("started").is_file(),
+        "sibling reached download"
+    );
+    assert!(
+        !dir.path().join("completed").exists(),
+        "aborted download ran to completion"
+    );
+    let events: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .expect("robot output")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("robot event"))
+        .collect();
+    let terminal = events.last().expect("terminal event");
+    assert_eq!(terminal["event"], "youtube.run_complete");
+    assert_eq!(terminal["cancelled"], false);
+    let failed = terminal["failed"].as_array().expect("failed videos");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["id"], "ABORTFAIL01");
+    assert!(
+        failed[0]["error"]
+            .as_str()
+            .expect("error")
+            .contains("private")
+    );
+
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(out.join(".fw_youtube_manifest.json")).expect("manifest"),
+    )
+    .expect("valid manifest");
+    assert_eq!(
+        manifest["entries"]["ABORTSLOW01"]["state"]["state"],
+        "pending"
+    );
+    assert_eq!(manifest["entries"]["ABORTFAIL01"]["state"]["attempts"], 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn youtube_real_sigint_exits_130() {
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("out");
@@ -699,4 +763,9 @@ fn youtube_real_sigint_exits_130() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let stdout = String::from_utf8(output.stdout).expect("robot output");
+    let terminal: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().expect("terminal line")).expect("terminal JSON");
+    assert_eq!(terminal["event"], "youtube.run_complete");
+    assert_eq!(terminal["cancelled"], true);
 }

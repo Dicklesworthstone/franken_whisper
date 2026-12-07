@@ -10,7 +10,7 @@
 //!
 //! The actual transcription is cancel-correct *inside the engine*: the
 //! orchestrator owns an asupersync runtime and threads a `CancellationToken`
-//! (which honors the global Ctrl+C [`ShutdownController`]) through every
+//! (which honors the global Ctrl+C [`crate::cli::ShutdownController`]) through every
 //! pipeline stage. This outer orchestration deliberately does **not** wrap a
 //! second asupersync runtime around [`FrankenWhisperEngine::transcribe`]:
 //! that call builds and `block_on`s its own runtime, so nesting one inside an
@@ -35,12 +35,11 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cli::ShutdownController;
 use crate::error::{FwError, FwResult};
 use crate::model::{
     BackendKind, BackendParams, InputSource, TranscribeRequest, TranscriptionSegment,
 };
-use crate::orchestrator::{CancellationToken, FrankenWhisperEngine};
+use crate::orchestrator::{CancellationToken, FrankenWhisperEngine, RunCancel};
 
 use super::naming::{self, OutputPaths};
 use super::render::{self, RenderInput, RenderRun, RenderVideo, RenderWindowStats};
@@ -577,6 +576,22 @@ struct DownloadResult {
     outcome: Result<(PathBuf, VideoMeta), String>,
 }
 
+/// Stop subprocesses and retry sleeps before the thread scope joins on early
+/// return, fail-fast, or unwind. A fully drained wave disarms the guard so
+/// later waves can reuse the same run-scoped cancellation source.
+struct DownloadWaveGuard {
+    cancel: RunCancel,
+    drained: bool,
+}
+
+impl Drop for DownloadWaveGuard {
+    fn drop(&mut self) {
+        if !self.drained {
+            self.cancel.cancel();
+        }
+    }
+}
+
 /// Download-stage work selected from manifest state plus on-disk evidence.
 /// A reusable audio artifact still needs one metadata fetch for rendering, but
 /// it must not invoke yt-dlp's download path again.
@@ -829,6 +844,7 @@ fn run_with_info_body(
     // batch_size > 0 partitions work into waves so downloaded-but-untranscribed
     // audio cannot accumulate unbounded while the sequential transcription
     // consumer lags behind parallel download workers. 0 = single wave (history).
+    let download_cancel = RunCancel::new();
     let batches = partition_batches(to_process, opts.batch_size);
     'waves: for batch in batches {
         let mut abort_remaining = false;
@@ -842,6 +858,10 @@ fn run_with_info_body(
         let info_arc = std::sync::Arc::new(info.clone());
 
         std::thread::scope(|scope| -> FwResult<()> {
+            let mut wave = DownloadWaveGuard {
+                cancel: download_cancel,
+                drained: false,
+            };
             for _ in 0..concurrency {
                 let tx = tx.clone();
                 let work = std::sync::Arc::clone(&work);
@@ -849,11 +869,8 @@ fn run_with_info_body(
                 let info = std::sync::Arc::clone(&info_arc);
                 let events = std::sync::Arc::clone(events);
                 scope.spawn(move || {
-                    let dl_token = CancellationToken::unbounded();
-                    loop {
-                        if ShutdownController::is_shutting_down() {
-                            break;
-                        }
+                    let dl_token = download_cancel.token();
+                    while dl_token.checkpoint().is_ok() {
                         let next = {
                             let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
                             guard.next()
@@ -992,6 +1009,9 @@ fn run_with_info_body(
                     }
                 }
             }
+            // A signal can stop every producer before it sends a result.
+            summary.cancelled |= token.checkpoint().is_err();
+            wave.drained = !summary.cancelled && !abort_remaining;
             Ok(())
         })?;
         // Cancellation and fail-fast abort both abandon later waves, but only
