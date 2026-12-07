@@ -11,6 +11,7 @@ self.onmessage = (e) => {
 };
 
 let ensureModel;
+let readLocalEnglishModel;
 let tinyWeights;
 let wasm = null;
 
@@ -44,8 +45,8 @@ globalThis.__fwSegments = (json) => {
 async function route(e) {
   const { type, id } = e.data;
   try {
-    if (type === "init") {
-      const bytes = await modelBytes();
+    if (type === "init" || type === "init-local") {
+      const bytes = type === "init-local" ? await readLocalEnglishModel(e.data.file) : await modelBytes();
       feedClock();
       const t0 = performance.now();
       const info = JSON.parse(wasm.load_model(bytes));
@@ -84,6 +85,7 @@ async function route(e) {
       import("./model-manifest.js?v=@SITEV@"),
     ]);
     ensureModel = loader.ensureModel;
+    readLocalEnglishModel = loader.readLocalEnglishModel;
     tinyWeights = manifest.MODELS["tiny-en"].weights;
     await mod.default({ module_or_path: new URL("./pkg/fw_wasm_bg.wasm?v=@SITEV@", self.location.href) });
     wasm = mod;

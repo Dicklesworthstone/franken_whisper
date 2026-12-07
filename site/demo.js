@@ -213,12 +213,16 @@ function retireWorker(message, kind) {
   state.activeFile = null;
   refreshInputs();
   $("demo-start").disabled = false;
+  $("local-model-file").disabled = false;
   $("demo-stop").hidden = true;
   setStatus(recovered ? `${message} Incomplete transcript available to download.` : message, kind);
 }
 
-function bootWorker() {
+function bootWorker(localModel = null) {
+  if (state.worker) return;
+  const usingLocalModel = localModel !== null;
   $("demo-start").disabled = true;
+  $("local-model-file").disabled = true;
   $("demo-stop").hidden = false;
   setStatus("Starting the transcription engine…");
   let worker;
@@ -246,8 +250,13 @@ function bootWorker() {
       return;
     }
     if (m.type === "booted") {
-      setStatus("Loading the English model…");
-      worker.postMessage({ type: "init", id: 0 });
+      setStatus(usingLocalModel ? "Verifying and loading the local English model…" : "Loading the English model…");
+      try {
+        worker.postMessage(usingLocalModel ? { type: "init-local", id: 0, file: localModel } : { type: "init", id: 0 });
+      } catch (error) {
+        retireWorker(`Could not start model loading: ${error.message ?? error}. Choose the model again.`, "err");
+      }
+      localModel = null;
     } else if (m.type === "model-progress") {
       const pct = Math.floor((m.loaded / m.total) * 100);
       setStatus(m.phase === "download" ? `Downloading tiny.en: ${pct}% of 78 MB` :
@@ -256,7 +265,8 @@ function bootWorker() {
       state.ready = true;
       refreshInputs();
       $("demo-stop").hidden = true;
-      setStatus("Ready. Record audio or choose an English recording.", "ok");
+      const source = usingLocalModel ? "Local English model verified for this tab." : "Ready.";
+      setStatus(`${source} Record audio or choose an English recording.`, "ok");
     } else if (m.type === "result" && run && m.id === run.id) {
       state.activeFile = null;
       showResult(run.name, m.result, m.wall_ms);
@@ -264,7 +274,9 @@ function bootWorker() {
       refreshInputs();
       $("demo-stop").hidden = true;
     } else if (m.type === "error") {
-      retireWorker(`Error: ${m.message}. Load the model to retry.`, "err");
+      const detail = String(m.message).replace(/[.]+$/, "");
+      const retry = usingLocalModel && m.id === 0 ? "Choose a local model file to retry." : "Load the model to retry.";
+      retireWorker(`Error: ${detail}. ${retry}`, "err");
     }
   };
   worker.onerror = (event) => {
@@ -361,7 +373,12 @@ async function transcribeFile(file, microphoneDraft = []) {
 }
 
 function init() {
-  $("demo-start").addEventListener("click", bootWorker);
+  $("demo-start").addEventListener("click", () => bootWorker());
+  $("local-model-file").addEventListener("change", (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = ""; // Allow selecting the same file again after Stop or an error.
+    if (file) bootWorker(file);
+  });
   $("demo-stop").addEventListener("click", () => {
     retireWorker("Stopped. Load the model to start again.", "warn");
   });

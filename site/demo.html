@@ -13,11 +13,16 @@
       <a href="./#playground">← Multilingual transcription and speaker labels</a>
       <h1 id="title">English transcription</h1>
       <p class="lede">Turn a recording into a timestamped transcript on this device.
-        Whisper tiny.en downloads once and uses about 78 MB of browser storage.</p>
+        Download Whisper tiny.en once to browser storage, or choose a model file from your device.</p>
       <div class="panel pg-col">
         <div class="row">
           <button id="demo-start" class="btn primary">Load English model (78 MB)</button>
           <button id="demo-stop" class="btn" hidden>Stop</button>
+        </div>
+        <div class="pg-step">
+          <label for="local-model-file">Open a local English model</label>
+          <input id="local-model-file" type="file" accept=".bin" aria-describedby="local-model-hint">
+          <p class="micro" id="local-model-hint">Use your copy of <code>ggml-tiny.en.bin</code> or <a href="https://github.com/Dicklesworthstone/franken_whisper/releases/download/whisper-tiny-en-f16-v1/ggml-tiny.en.bin">download the pinned model (78 MB)</a>. This tab verifies the file before using it.</p>
         </div>
         <div class="pg-step">
           <label for="demo-file">Transcribe an audio file</label>

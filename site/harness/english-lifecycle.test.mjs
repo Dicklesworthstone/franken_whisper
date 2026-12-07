@@ -2,6 +2,7 @@
 // Run with node --experimental-vm-modules --test site/harness/english-lifecycle.test.mjs
 import assert from "node:assert/strict";
 import { resolveObjectURL } from "node:buffer";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -94,6 +95,13 @@ async function application() {
       assert.equal(init.type, "init");
       worker.emit({ type: "ready", id: init.id, version: "fixture" });
       return worker;
+    },
+    selectModel(file) {
+      const input = element("local-model-file");
+      assert.ok(!input.disabled);
+      input.files = [file];
+      input.emit("change");
+      return workers.at(-1);
     },
     async choose(name, worker) {
       const input = element("demo-file");
@@ -222,10 +230,47 @@ test("a completed English run replaces its previews and ignores replies from ear
   assert.doesNotMatch(ui.element("demo-output").textContent, /Stale|After completion|window|first result/);
 });
 
-test("the English worker forwards native window callbacks only for the requesting file decode", async () => {
-  const emitted = [];
+test("local model selection supports Stop, retry and the normal file transcription flow", async () => {
+  const ui = await application();
+  const model = new File(["local bytes"], "renamed.bin");
+  const cancelled = ui.selectModel(model);
+  assert.equal(ui.element("demo-stop").hidden, false);
+  assert.equal(ui.element("demo-start").disabled, true);
+  assert.equal(ui.element("demo-file").disabled, true);
+  cancelled.emit({ type: "booted" });
+  const init = cancelled.messages.at(-1);
+  assert.equal(init.type, "init-local");
+  assert.equal(await init.file.text(), "local bytes");
+  ui.element("demo-stop").click();
+  cancelled.emit({ type: "ready", id: init.id });
+  assert.equal(ui.element("demo-file").disabled, true);
+
+  const failed = ui.selectModel(model);
+  failed.emit({ type: "booted" });
+  failed.emit({ type: "error", id: 0, message: "Choose an unmodified copy of ggml-tiny.en.bin." });
+  assert.match(ui.element("demo-status").textContent, /ggml-tiny\.en\.bin/);
+  assert.equal(ui.element("demo-start").disabled, false);
+  const verified = ui.selectModel(model);
+  verified.emit({ type: "booted" });
+  verified.emit({ type: "ready", id: verified.messages.at(-1).id });
+  assert.match(ui.element("demo-status").textContent, /local.+verified.+tab/i);
+  const id = await ui.choose("meeting.wav", verified);
+  complete(verified, id, "Local transcription.");
+  assert.match((await ui.download("md")).text, /Local transcription/);
+});
+
+const pinnedModel = Buffer.from("pinned model fixture");
+async function serialWorker() {
+  const emitted = [], loaded = [];
+  const offlineAccess = [];
+  function unavailable(kind) {
+    offlineAccess.push(kind);
+    throw new Error(`${kind} unavailable`);
+  }
   const context = vm.createContext({
-    URL, performance, console,
+    URL, URLSearchParams, performance, console,
+    fetch() { unavailable("network"); },
+    navigator: { storage: { getDirectory() { unavailable("OPFS"); } } },
     location: { href: "https://fixture.invalid/fw-worker.js" },
     postMessage(message) { emitted.push(structuredClone(message)); },
   });
@@ -240,17 +285,27 @@ test("the English worker forwards native window callbacks only for the requestin
     dependencies.set(path, module);
   }
   await boundary("pkg/fw_wasm.js", {
-    default() {}, version: () => "test", set_now_micros() {}, load_model: () => "{}",
+    default() {}, version: () => "test", set_now_micros() {},
+    load_model(bytes) { loaded.push(Buffer.from(bytes)); return "{}"; },
     transcribe_audio(bytes) {
       context.__fwSegments?.(JSON.stringify([windowOne]));
       if (bytes[0] === 2) throw new Error("decode failed after the first window");
       return JSON.stringify({ audio_sec: 10, segments: [windowTwo], dropped_windows: 0 });
     },
   });
-  await boundary("loader.js", { ensureModel: async () => ({
-    getFileHandle: async () => ({ getFile: async () => new Blob(["model fixture"]) }),
-  }) });
-  await boundary("model-manifest.js", { MODELS: { "tiny-en": { weights: { name: "tiny" } } } });
+  await boundary("model-manifest.js", {
+    MODELS: { "tiny-en": { weights: {
+      name: "ggml-tiny.en.bin", bytes: pinnedModel.length,
+      sha256: createHash("sha256").update(pinnedModel).digest("hex"),
+    } } }, CHUNK_BYTES: 4, ENDPOINT_BYTES: 4,
+  });
+  // Load the shipped verifier and hash. Only the test's manifest pin and WASM are fixtures.
+  for (const path of ["sha256.js", "loader.js"]) {
+    const module = new vm.SourceTextModule(readFileSync(new URL("../" + path, import.meta.url), "utf8"), { context });
+    await module.link((specifier) => dependencies.get(specifier.slice(2).split("?")[0]));
+    await module.evaluate();
+    dependencies.set(path, module);
+  }
   const url = new URL("../fw-worker.js", import.meta.url);
   const entry = new vm.SourceTextModule(readFileSync(url, "utf8"), {
     context, identifier: url.href,
@@ -264,7 +319,56 @@ test("the English worker forwards native window callbacks only for the requestin
   await entry.evaluate();
   await nextTurn();
   assert.equal(emitted.at(-1).type, "booted");
+  return { context, emitted, loaded, offlineAccess };
+}
+
+test("local tiny.en bytes must match the full pin before entering WASM, without OPFS or fetch", async () => {
+  const { context, emitted, loaded, offlineAccess } = await serialWorker();
+  const corrupt = Buffer.from(pinnedModel);
+  corrupt[Math.floor(corrupt.length / 2)] ^= 1;
+  let reads = 0;
+  const badSize = { size: 0, arrayBuffer() { throw new Error("unexpected read"); } };
+  const truncatedRead = { size: pinnedModel.length, async arrayBuffer() { return new ArrayBuffer(1); } };
+  const unreadable = { size: pinnedModel.length, async arrayBuffer() { throw new Error("read denied"); } };
+  for (const [file, message] of [
+    [badSize, /wrong size/i], [new File([corrupt], "ggml-tiny.en.bin"), /unmodified/i],
+    [truncatedRead, /unmodified/i], [unreadable, /readable copy/i],
+  ]) {
+    context.onmessage({ data: { type: "init-local", id: 0, file } });
+    await nextTurn();
+    assert.equal(emitted.at(-1).type, "error");
+    assert.match(emitted.at(-1).message, message);
+    assert.equal(loaded.length, 0);
+  }
+  const readable = { size: pinnedModel.length, async arrayBuffer() {
+    assert.equal(++reads, 1, "must load the verified bytes without rereading the file");
+    return Uint8Array.from(pinnedModel).buffer;
+  } };
+  context.onmessage({ data: { type: "init-local", id: 0, file: readable } });
+  await nextTurn();
+  assert.equal(emitted.at(-1).type, "ready");
+  assert.deepEqual(loaded, [pinnedModel]);
+  assert.deepEqual(offlineAccess, []);
+});
+
+test("the download option reports unavailable storage and a local selection can recover", async () => {
+  const { context, emitted, loaded, offlineAccess } = await serialWorker();
   context.onmessage({ data: { type: "init", id: 0 } });
+  await nextTurn();
+  assert.equal(emitted.at(-1).type, "error");
+  assert.match(emitted.at(-1).message, /OPFS/);
+  assert.deepEqual(offlineAccess, ["OPFS"]);
+  assert.equal(loaded.length, 0);
+  context.onmessage({ data: { type: "init-local", id: 0, file: new File([pinnedModel], "copy.bin") } });
+  await nextTurn();
+  assert.equal(emitted.at(-1).type, "ready");
+  assert.deepEqual(loaded, [pinnedModel]);
+  assert.deepEqual(offlineAccess, ["OPFS"]);
+});
+
+test("the English worker forwards native window callbacks only for the requesting file decode", async () => {
+  const { context, emitted } = await serialWorker();
+  context.onmessage({ data: { type: "init-local", id: 0, file: new File([pinnedModel], "renamed.bin") } });
   await nextTurn();
   assert.equal(emitted.at(-1).type, "ready");
 

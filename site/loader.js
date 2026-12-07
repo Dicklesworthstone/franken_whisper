@@ -77,6 +77,25 @@ async function digestFileRange(file, start, end) {
   return hasher.hex();
 }
 
+// tiny.en is small enough to pass to load_model as a single byte array.
+// Verify that very array so a selected file never needs a second read or OPFS.
+export async function readLocalEnglishModel(file) {
+  const spec = MODELS["tiny-en"].weights;
+  if (file?.size !== spec.bytes) {
+    throw new Error(`Choose ${spec.name} (${spec.bytes.toLocaleString("en-US")} bytes). The selected file has the wrong size.`);
+  }
+  let bytes;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    throw new Error(`Could not read the selected file. Choose a readable copy of ${spec.name}.`);
+  }
+  if (bytes.length !== spec.bytes || new Sha256().update(bytes).hex() !== spec.sha256) {
+    throw new Error(`This file does not match the verified English model. Choose an unmodified copy of ${spec.name}.`);
+  }
+  return bytes;
+}
+
 /** Cheap warm-start proof: exact size + head/tail digests recorded by a past
  * full verification. Falls back to (and `?fullverify` forces) the full pin. */
 async function cachedFileValid(dir, spec) {
