@@ -109,16 +109,23 @@
         <div class="pg-col">
           <div class="pg-step">
             <p class="label">01 · The models</p>
+            <label class="micro">
+              <input type="checkbox" id="diarize" checked>
+              Identify speakers with Sortformer (additional 492 MB)
+            </label>
+            <label class="micro">
+              <input type="checkbox" id="denoise" checked>
+              Clean up audio with FastEnhancer (additional 0.8 MB)
+            </label>
             <div class="row">
-              <button id="load-models" class="btn primary" disabled><span>Load both models (1.3 GB)</span></button>
+              <button id="load-models" class="btn primary" disabled><span>Load selected models</span></button>
               <button id="clear-cache" class="btn danger" title="Remove the downloaded models from this browser's cache">Clear cache</button>
             </div>
             <p><a href="./demo.html">English transcription with tiny.en (78 MB)</a></p>
             <div id="consent" class="consent" hidden>
-              <p id="consent-text">The models use about 1.3 GB of browser storage (Whisper
-                large-v3-turbo q8_0 + Sortformer). Cached files are verified and reused;
+              <p id="consent-text">The selected models total <strong id="selection-size"></strong>. Cached files are verified and reused;
                 missing files download from this site's own origin and are checked against
-                SHA-256 pins. Desktop recommended: the engine needs roughly 1.5 GB of tab memory.</p>
+                SHA-256 pins. Desktop recommended: the full pipeline needs roughly 1.5 GB of tab memory.</p>
               <div class="row">
                 <button id="consent-yes" class="btn primary">Load models</button>
                 <button id="consent-no" class="btn">Not now</button>
@@ -176,15 +183,9 @@
             <input id="speaker-names" class="text-input" type="text" maxlength="300"
               placeholder="e.g. Jeff Emanuel (host), Dr. Sarah Chen (guest)"
               aria-label="Speaker names and titles, comma-separated, in speaking order if known">
-            <label class="micro" style="display:flex;align-items:center;gap:0.5rem;cursor:pointer">
-              <input type="checkbox" id="denoise" checked>
-              Clean up the audio first (FastEnhancer neural denoiser; on by default, helps
-              noisy recordings; long recordings can spend roughly one quarter of their
-              duration here)
-            </label>
             <p class="micro">Names help twice. They feed Whisper's decoding prompt, the same
               mechanism as the CLI's <code>--prompt</code>, so names and titles come out
-              spelled right. They also replace the anonymous <code>SPEAKER_00…03</code> labels,
+              spelled right. With speaker identification enabled they also replace the anonymous <code>SPEAKER_00…03</code> labels,
               assigned in order of first appearance. The voices themselves are matched by
               sound alone, so check the speaking order before starting. Each run uses the
               recording, language, clean-up setting, and names selected when you start it.
@@ -222,8 +223,8 @@
             </div>
             <div class="run-bar"><div id="run-bar-fill"></div></div>
             <div id="live-transcript" class="live-transcript" aria-live="polite" hidden></div>
-            <p class="micro">Words appear as each 30-second window finishes; speaker labels
-              are attributed at the end, once the diarizer has heard the whole recording.
+            <p class="micro">Words appear as each 30-second window finishes. With speaker identification enabled,
+              labels appear once the diarizer has heard the whole recording.
               Running locally in this tab; leaving it in the background is fine.</p>
           </div>
           <div id="result-wrap" hidden>

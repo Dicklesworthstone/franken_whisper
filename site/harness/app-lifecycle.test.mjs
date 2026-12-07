@@ -530,6 +530,53 @@ test("worker failure recovers actual partial output and offers a cached-model re
   assert.equal(ui.element("run").disabled, true);
 });
 
+test("a Whisper-only run skips optional downloads and exports complete source-time segments", async () => {
+  const ui = await application();
+  const worker = ui.workers[0];
+  worker.emit({ type: "booted", version: "fixture", lane: "serial" });
+  for (const id of ["diarize", "denoise"]) {
+    ui.element(id).checked = false;
+    await ui.element(id).emit("change");
+  }
+  await ui.click("load-models");
+  assert.match(ui.element("selection-size").textContent, /874 MB/);
+  await ui.click("consent-yes");
+  assert.deepEqual(worker.messages.at(-1), { type: "load-models", diarize: false, denoise: false });
+  worker.emit({ type: "ready", version: "fixture", sortformerReady: false, denoiserReady: false });
+  await ui.choose(file("interview.wav"));
+  await ui.click("run");
+  const request = ui.request();
+  assert.equal(request.diarize, false);
+  assert.equal(request.denoise, false);
+  ui.reply(worker, request, {
+    type: "result",
+    result: {
+      diarized: false, audio_sec: 15, dropped_windows: 0, turns: [], speaker_segments: [],
+      segments: [{ start_sec: 10, end_sec: 15, text: "A complete answer." }],
+    },
+  });
+  assert.match(ui.element("output").textContent, /00:10–00:15A complete answer/);
+  assert.match(ui.element("result-meta").textContent, /speaker identification off/);
+  for (const format of ["md", "html"]) {
+    const { text, name } = await ui.exported(format);
+    assert.match(text, /00:10–00:15/);
+    assert.match(text, /A complete answer/);
+    assert.doesNotMatch(text, /UNKNOWN|Sortformer|incomplete/i);
+    assert.doesNotMatch(name, /incomplete/);
+  }
+
+  ui.element("diarize").checked = true;
+  await ui.element("diarize").emit("change");
+  assert.equal(ui.element("run").disabled, true);
+  await ui.click("load-models");
+  await ui.click("consent-yes");
+  worker.emit({ type: "error", command: "load-models", message: "Sortformer storage quota exceeded" });
+  ui.element("diarize").checked = false;
+  await ui.element("diarize").emit("change");
+  assert.equal(ui.element("run").disabled, false, "Whisper survives an optional model failure");
+  assert.match(ui.element("output").textContent, /A complete answer/);
+});
+
 async function waitUntil(predicate, description) {
   for (let turns = 0; turns < 50 && !predicate(); turns += 1) await nextTurn();
   assert.ok(predicate(), description);

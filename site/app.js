@@ -4,7 +4,16 @@ import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
 
-const COMBINED_TOTAL = totalBytes("whisper") + totalBytes("sortformer");
+function selectedModels() {
+  const models = ["whisper"];
+  if ($("diarize").checked) models.push("sortformer");
+  if ($("denoise").checked) models.push("denoiser");
+  return models;
+}
+
+function selectionBytes() {
+  return selectedModels().reduce((sum, id) => sum + totalBytes(id), 0);
+}
 const DENOISER_STALL_MS = 180_000;
 
 const state = {
@@ -13,6 +22,7 @@ const state = {
   nextOperationId: 1,
   booted: false,
   modelsReady: false,
+  loadedModels: new Set(),
   loadingModels: false,
   busy: false,
   file: null,
@@ -241,7 +251,7 @@ function runEstimates(run) {
     run.windowSecs.length > 0
       ? run.windowSecs.reduce((a, b) => a + b, 0) / run.windowSecs.length
       : run.cal.whisperRate * secPerWindow;
-  const sortTotal = run.cal.sortformerRate * run.audioSec;
+  const sortTotal = state.activeRun?.diarize ? run.cal.sortformerRate * run.audioSec : 0;
   let remaining;
   if (run.phase === "whisper") {
     const windowsLeft = Math.max(0, run.windowsTotal - run.windowsDone);
@@ -370,6 +380,7 @@ function resetWorker(notice, kind, restart = true) {
   state.worker = null;
   state.workerGeneration += 1;
   retired?.terminate();
+  state.loadedModels.clear();
   state.booted = false;
   state.modelsReady = false;
   state.loadingModels = false;
@@ -483,10 +494,12 @@ function handle(m) {
       const bar = $("progress-bar");
       const text = $("progress-text");
       $("progress-wrap").hidden = false;
-      // Combined progress across both models: whisper first, then sortformer.
-      const base = m.model === "sortformer" ? totalBytes("whisper") : 0;
+      const files = selectedModels().flatMap((id) => [MODELS[id].weights, ...MODELS[id].sidecars]);
+      const index = files.findIndex((spec) => spec.name === m.file);
+      const base = files.slice(0, Math.max(0, index)).reduce((sum, spec) => sum + spec.bytes, 0);
+      const total = selectionBytes();
       const done = base + (m.loaded ?? 0);
-      const pct = Math.min(100, Math.floor((done / COMBINED_TOTAL) * 100));
+      const pct = Math.min(100, Math.floor((done / total) * 100));
       bar.style.width = `${pct}%`;
       const phase = m.phase === "rehash" ? "resuming (re-hashing banked bytes)" : m.phase;
       // Live rate + remaining-time estimate (EMA over deltas, per file).
@@ -506,7 +519,7 @@ function handle(m) {
           d.lastLoaded = m.loaded;
         }
         if (d.rate > 1) {
-          const remainingBytes = COMBINED_TOTAL - done;
+          const remainingBytes = total - done;
           eta = ` · ${fmtBytes(d.rate)}/s · about ${fmtDur(remainingBytes / d.rate)} left`;
         }
       }
@@ -585,15 +598,23 @@ function handle(m) {
       break;
     }
     case "whisper-ready": {
-      setStatus("Whisper loaded. Fetching the diarizer…");
+      state.loadedModels.add("whisper");
+      setStatus("Whisper loaded.");
       break;
     }
     case "sortformer-ready": {
+      state.loadedModels.add("sortformer");
       setStatus("Sortformer loaded.");
       break;
     }
+    case "denoiser-ready": {
+      state.loadedModels.add("denoiser");
+      break;
+    }
     case "ready": {
-      state.modelsReady = true;
+      state.loadedModels.add("whisper");
+      if (m.sortformerReady !== false) state.loadedModels.add("sortformer");
+      if (m.denoiserReady !== false) state.loadedModels.add("denoiser");
       state.loadingModels = false;
       state.recoveryNotice = null;
       state.lane = m.lane ?? "serial";
@@ -604,7 +625,7 @@ function handle(m) {
         m.lane === "threaded"
           ? `threaded engine, ${m.threads} workers`
           : "serial engine (this browser gets the single-thread build)";
-      setStatus(`Both models ready (${laneNote}). Pick a recording.`, "ok");
+      setStatus(`Selected models ready (${laneNote}). Pick a recording.`, "ok");
       maybeEnableRun();
       break;
     }
@@ -612,7 +633,8 @@ function handle(m) {
       const active = state.activeRun;
       if (!m.result || !Number.isFinite(m.result.audio_sec) || m.result.audio_sec < 0 ||
           !Array.isArray(m.result.speaker_segments) || !Array.isArray(m.result.turns) ||
-          m.result.speaker_segments.some((segment) => !segment || typeof segment.text !== "string")) {
+          !Array.isArray(transcriptRows(m.result)) ||
+          transcriptRows(m.result).some((segment) => !segment || typeof segment.text !== "string")) {
         interruptRun("The engine returned an invalid transcript result.", { restartEngine: true });
         break;
       }
@@ -633,10 +655,9 @@ function handle(m) {
       break;
     }
     case "cache-cleared": {
-      state.modelsReady = false;
+      state.loadedModels.clear();
       state.loadingModels = false;
-      $("load-models").disabled = false;
-      $("load-models").querySelector("span").textContent = "Load both models (1.3 GB)";
+      refreshModelSelection();
       setStatus("Cache cleared. Models will re-download on next load.");
       maybeEnableRun();
       break;
@@ -672,6 +693,10 @@ function handle(m) {
 
 // ---- rendering -------------------------------------------------------------
 
+function transcriptRows(result) {
+  return result.diarized === false ? result.segments : result.speaker_segments;
+}
+
 function renderResult() {
   const r = state.result;
   const context = state.resultContext;
@@ -681,6 +706,7 @@ function renderResult() {
   $("result-placeholder").hidden = true;
   $("result-wrap").hidden = false;
   const named = state.nameMap.size > 0;
+  const attributed = context.complete && r.diarized !== false;
   const notice = $("result-notice");
   notice.hidden = context.complete;
   notice.textContent = context.complete ? "" :
@@ -688,8 +714,8 @@ function renderResult() {
     "the recording was not fully processed and speaker attribution is unavailable.";
   $("result-meta").textContent = context.complete
     ? `${context.fileName} · ${fmtTime(r.audio_sec)} of audio · ${(state.wallMs / 1000).toFixed(1)} s wall ` +
-      `(${rt}× realtime on this machine) · ${speakers.size} speaker(s) · ` +
-      `${r.turns.length} turns` +
+      `(${rt}× realtime on this machine) · ` +
+      (attributed ? `${speakers.size} speaker(s) · ${r.turns.length} turns` : "speaker identification off") +
       (named ? " · names assigned by first appearance" : "") +
       ((r.skipped_leading_sec ?? 0) > 0.5
         ? ` · skipped ${fmtDur(r.skipped_leading_sec)} of leading silence`
@@ -700,14 +726,14 @@ function renderResult() {
 
   const box = $("output");
   box.textContent = "";
-  for (const seg of r.speaker_segments) {
+  for (const seg of transcriptRows(r)) {
     const row = document.createElement("div");
     row.className = "seg";
     const t = document.createElement("span");
     t.className = "t";
     t.textContent = `${fmtTime(seg.start_sec)}–${fmtTime(seg.end_sec)}`;
     row.appendChild(t);
-    if (context.complete) {
+    if (attributed) {
       const spk = document.createElement("span");
       spk.className = `spk ${speakerClass(seg.speaker)}`;
       spk.textContent = displaySpeaker(seg.speaker, state.nameMap);
@@ -721,7 +747,7 @@ function renderResult() {
     row.appendChild(txt);
     box.appendChild(row);
   }
-  if (!r.speaker_segments.length) box.textContent = "(no speech detected)";
+  if (!transcriptRows(r).length) box.textContent = "(no speech detected)";
   $("download-md").hidden = false;
   $("download-html").hidden = false;
 }
@@ -739,10 +765,10 @@ function exportMd() {
       ? "- Status: complete"
       : `- **Status: incomplete.** ${context.reason}`,
     context.complete
-      ? "- Engine: franken_whisper wasm (Whisper large-v3-turbo + Sortformer diarization)"
+      ? (r.diarized === false ? "- Engine: franken_whisper wasm (Whisper large-v3-turbo)" : "- Engine: franken_whisper wasm (Whisper large-v3-turbo + Sortformer diarization)")
       : "- Engine: franken_whisper wasm (received Whisper large-v3-turbo transcript windows)",
     context.complete
-      ? `- Audio: ${r.audio_sec.toFixed(1)} s · transcribed + diarized in ${(state.wallMs / 1000).toFixed(1)} s in this browser`
+      ? `- Audio: ${r.audio_sec.toFixed(1)} s · ${r.diarized === false ? "transcribed" : "transcribed + diarized"} in ${(state.wallMs / 1000).toFixed(1)} s in this browser`
       : `- Stopped after ${(state.wallMs / 1000).toFixed(1)} s; only received text is included. The recording was not fully processed and speaker attribution is unavailable.`,
     context.complete && state.nameMap.size > 0
       ? `- Speaker names were assigned to detected voices in order of first appearance (${[...state.nameMap.entries()].map(([k, v]) => `${k} = ${v}`).join(", ")})`
@@ -752,8 +778,8 @@ function exportMd() {
       : null,
     "",
   ].filter((l) => l !== null);
-  for (const seg of r.speaker_segments) {
-    const attribution = context.complete ? ` ${displaySpeaker(seg.speaker, state.nameMap)}` : "";
+  for (const seg of transcriptRows(r)) {
+    const attribution = context.complete && r.diarized !== false ? ` ${displaySpeaker(seg.speaker, state.nameMap)}` : "";
     lines.push(
       `**[${fmtTime(seg.start_sec)}–${fmtTime(seg.end_sec)}]${attribution}:** ${seg.text.trim()}`,
     );
@@ -773,11 +799,11 @@ function exportHtml() {
   const context = state.resultContext;
   if (!r || !context) return;
   const title = `${context.complete ? "Transcript" : "Incomplete transcript"} — ${context.fileName}`;
-  const rows = r.speaker_segments
+  const rows = transcriptRows(r)
     .map((seg) => {
       const m = /^SPEAKER_(\d+)$/.exec(seg.speaker ?? "");
       const color = m ? SPK_COLORS[Number(m[1]) % 4] : "#94a3b8";
-      const attribution = context.complete
+      const attribution = context.complete && r.diarized !== false
         ? ` <span class="spk" style="color:${color};border-color:${color}66">${esc(displaySpeaker(seg.speaker, state.nameMap))}</span>`
         : "";
       return `      <div class="seg"><span class="t">${fmtTime(seg.start_sec)}–${fmtTime(seg.end_sec)}</span>${attribution} ${esc(seg.text.trim())}</div>`;
@@ -798,7 +824,7 @@ function exportHtml() {
 </style></head><body><main>
   <h1>${esc(title)}</h1>
   <div class="meta">${context.complete
-    ? `franken_whisper wasm (large-v3-turbo + Sortformer) · ${r.audio_sec.toFixed(1)} s of audio · processed in ${(state.wallMs / 1000).toFixed(1)} s in the browser`
+    ? `franken_whisper wasm (large-v3-turbo${r.diarized === false ? "" : " + Sortformer"}) · ${r.audio_sec.toFixed(1)} s of audio · processed in ${(state.wallMs / 1000).toFixed(1)} s in the browser`
     : `franken_whisper wasm · received transcript windows · ${(state.wallMs / 1000).toFixed(1)} s elapsed`}</div>
 ${context.complete ? "" : `  <p class="notice"><strong>Incomplete transcript.</strong> ${esc(context.reason)} Only received text is included. The recording was not fully processed and speaker attribution is unavailable.</p>`}
 ${rows}
@@ -818,7 +844,18 @@ function download(name, text, mime) {
 
 // ---- input wiring ----------------------------------------------------------
 
+function refreshModelSelection() {
+  maybeEnableRun();
+  $("selection-size").textContent = fmtBytes(selectionBytes());
+  setLoadButton(state.modelsReady ? "Models loaded ✓" : `Load models (${fmtBytes(selectionBytes())})`,
+    !state.booted || state.modelsReady || state.loadingModels || state.busy);
+  $("run").textContent = $("diarize").checked ? "Transcribe + diarize" : "Transcribe";
+}
+
 function maybeEnableRun() {
+  state.modelsReady = selectedModels().every((id) => state.loadedModels.has(id));
+  $("diarize").disabled = state.busy || state.loadingModels;
+  $("denoise").disabled = state.busy || state.loadingModels;
   $("run").disabled = !(state.modelsReady && state.file && !state.busy && !state.loadingModels);
   $("stop").hidden = !state.busy;
   $("stop").disabled = !state.busy;
@@ -845,6 +882,7 @@ async function startRun() {
     prompt: names.length ? `Speakers: ${names.join(", ")}.` : undefined,
     language: $("language").value === "auto" ? undefined : $("language").value,
     denoise: $("denoise").checked,
+    diarize: $("diarize").checked,
     startedAt: performance.now(),
     submitted: false,
     audioSec: null,
@@ -884,6 +922,7 @@ async function startRun() {
         prompt: active.prompt,
         language: active.language,
         denoise: active.denoise,
+        diarize: active.diarize,
       }, [buf]);
     } catch (error) {
       active.submitted = false;
@@ -919,7 +958,9 @@ function init() {
     setStatus("loading models (verified cache first; missing downloads resume where they left off)…");
     maybeEnableRun();
     try {
-      state.worker.postMessage({ type: "load-models" });
+      state.worker.postMessage({
+        type: "load-models", diarize: $("diarize").checked, denoise: $("denoise").checked,
+      });
     } catch (error) {
       workerFailed(error.message ?? String(error));
     }
@@ -970,6 +1011,15 @@ function init() {
     }
   });
 
+  for (const id of ["diarize", "denoise"]) {
+    $(id).addEventListener("change", () => {
+      refreshModelSelection();
+      if (state.booted && !state.busy && !state.loadingModels) {
+        setStatus(state.modelsReady ? "Selected models ready. Pick a recording." : "Load the selected models to continue.");
+      }
+    });
+  }
+  refreshModelSelection();
   $("run").addEventListener("click", startRun);
   $("stop").addEventListener("click", stopRun);
 
