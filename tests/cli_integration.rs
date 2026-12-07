@@ -6295,6 +6295,87 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
 
 #[cfg(unix)]
 #[test]
+fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("recording.wav");
+    generate_voiced_wav_without_ffmpeg(&input, 3_000);
+    let stub = write_whisper_cpp_stub_binary(&dir.path().join("bin"));
+    let mut original_code = None;
+    for surface in ["first-window", "json", "robot", "human"] {
+        let sentinel = dir.path().join(surface);
+        if surface == "first-window" {
+            std::fs::write(&sentinel, b"fail immediately").unwrap();
+        }
+        let mut args = match surface {
+            "robot" => vec!["robot", "run"],
+            "human" => vec!["transcribe"],
+            _ => vec!["transcribe", "--json"],
+        };
+        args.extend([
+            "--input",
+            input.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--no-persist",
+            "--speculative",
+            "--fast-model",
+            "tiny",
+            "--quality-model",
+            "large",
+            "--speculative-window-ms",
+            "1000",
+            "--speculative-overlap-ms",
+            "0",
+            "--offset-ms",
+            "250",
+            "--no-adaptive",
+            "--always-correct",
+        ]);
+        let output = run_fw_with_stub_env(
+            &args,
+            &[
+                ("FW_TEST_STUB_QUALITY_MODEL", "large"),
+                ("FW_TEST_STUB_QUALITY_SENTINEL", sentinel.to_str().unwrap()),
+            ],
+            None,
+            &stub,
+            &dir.path().join("state"),
+        );
+        assert_eq!(output.status.code(), Some(1), "surface {surface}");
+        if surface == "human" {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                stdout.contains("Partial transcript") && stdout.contains("reviewed words"),
+                "{stdout}"
+            );
+            assert!(!stdout.contains("fast preview"));
+            continue;
+        }
+        let events = ndjson_lines(&output);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["event"], "run_error", "{events:?}");
+        if surface == "first-window" {
+            assert!(terminal.get("recovery").is_none(), "{terminal}");
+            assert!(terminal["code"].as_str().is_some());
+            original_code = terminal["code"].as_str().map(str::to_owned);
+            continue;
+        }
+        assert_eq!(terminal["code"].as_str(), original_code.as_deref());
+        let recovery = &terminal["recovery"];
+        assert_eq!(recovery["status"], "incomplete");
+        assert_eq!(recovery["failed_stage"], "backend");
+        assert_eq!(recovery["completed_stage"], "speculative_quality_windows");
+        assert_eq!(recovery["transcript"], "reviewed words");
+        assert_eq!(recovery["segments"].as_array().unwrap().len(), 1);
+        let segment = &recovery["segments"][0];
+        assert_eq!(segment["start_sec"], 0.25);
+        assert_eq!(segment["end_sec"], 0.75);
+        assert_eq!(segment["text"], "reviewed words");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn speculative_cli_applies_source_window_once_and_preserves_quality_language() {
     let dir = tempdir().expect("tempdir");
     let input_wav = dir.path().join("window_source.wav");

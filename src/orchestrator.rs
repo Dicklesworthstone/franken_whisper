@@ -3457,25 +3457,24 @@ async fn execute_backend_speculative(
     let run_id = log.run_id.clone();
     let per_invocation_timeout = budget_duration(backend_budget_ms);
 
-    /// Internal carry value: the speculation pipeline's inner result is
-    /// reified as a `Result` so the wrapping stage-supervisor closure
-    /// can always succeed with the stats / merged segments / lane telemetry,
-    /// regardless of whether the pipeline itself errored mid-run.
-    type SpecOutcome = (
-        FwResult<crate::model::TranscriptionResult>,
-        crate::speculation::SpeculationStats,
-        Vec<crate::model::TranscriptionSegment>,
-        SpeculativeLaneTelemetry,
-    );
+    enum SpeculativeProgress {
+        Event(RunEvent),
+        Reviewed(Vec<crate::model::TranscriptionSegment>),
+    }
 
-    // Speculation events are forwarded into the run's event log the moment the
-    // pipeline produces them, so fast-lane partials reach NDJSON consumers
-    // while the quality lane of the same window is still decoding (bd-r4dy).
-    let outcome: FwResult<SpecOutcome> = run_stage_with_token_budget_streaming(
+    // The supervisor drains progress even if its final checkpoint rejects
+    // the worker's result. Keep the reviewed prefix available on that path.
+    let mut merged = Vec::new();
+    let outcome = run_stage_with_token_budget_streaming(
         "backend",
         backend_budget_ms,
         cancel_token,
-        &mut |event: RunEvent| log.push(&event.stage, &event.code, &event.message, event.payload),
+        &mut |progress| match progress {
+            SpeculativeProgress::Event(event) => {
+                log.push(&event.stage, &event.code, &event.message, event.payload);
+            }
+            SpeculativeProgress::Reviewed(segments) => merged = segments,
+        },
         move |publish| {
             let tok = cancel_token;
             tok.checkpoint()?;
@@ -3491,9 +3490,13 @@ async fn execute_backend_speculative(
             })?;
             let source_range =
                 speculative_source_range((duration_sec * 1000.0).round() as u64, audio_window);
+            let publish: Arc<dyn Fn(SpeculativeProgress) + Send + Sync> = publish.into();
+            let publish_event = Arc::clone(&publish);
             let mut pipeline =
                 crate::streaming::SpeculativeStreamingPipeline::new(spec_config.clone(), run_id)
-                    .with_event_sink(Box::new(move |event| publish(event.clone())));
+                    .with_event_sink(Box::new(move |event| {
+                        publish_event(SpeculativeProgress::Event(event.clone()));
+                    }));
 
             // Per-lane requests override the model name AND force the backend
             // kind to the resolved sticky value.
@@ -3532,6 +3535,8 @@ async fn execute_backend_speculative(
                     per_invocation_timeout,
                     Some(&tok),
                 )?;
+                // A lane finishing after cancellation cannot authorize new text.
+                tok.checkpoint()?;
                 telemetry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3559,42 +3564,41 @@ async fn execute_backend_speculative(
                 Ok(segments)
             };
 
-            let inner_result = pipeline.process_duration_with_lanes(
-                source_range.end - source_range.start,
-                &normalized_wav.display().to_string(),
-                || tok.checkpoint(),
-                |window| {
-                    crate::audio::slice_pcm_wav_to_temp_path(
-                        &normalized_wav,
-                        &backend_dir,
-                        source_range.start.saturating_add(window.start_ms),
-                        source_range.start.saturating_add(window.end_ms),
+            let inner_result = process_reviewed_speculative_windows(
+                &mut pipeline,
+                |pipeline| {
+                    pipeline.process_duration_with_lanes(
+                        source_range.end - source_range.start,
+                        &normalized_wav.display().to_string(),
+                        || tok.checkpoint(),
+                        |window| {
+                            crate::audio::slice_pcm_wav_to_temp_path(
+                                &normalized_wav,
+                                &backend_dir,
+                                source_range.start.saturating_add(window.start_ms),
+                                source_range.start.saturating_add(window.end_ms),
+                            )
+                            .map(|path| SpeculativeWindowSlice { path, window })
+                        },
+                        |slice| run_lane(SpeculativeLane::Fast, &fast_req, slice),
+                        |slice| run_lane(SpeculativeLane::Quality, &quality_req, slice),
                     )
-                    .map(|path| SpeculativeWindowSlice { path, window })
                 },
-                |slice| run_lane(SpeculativeLane::Fast, &fast_req, slice),
-                |slice| run_lane(SpeculativeLane::Quality, &quality_req, slice),
+                |segments| publish(SpeculativeProgress::Reviewed(segments)),
             );
-
-            // Always carry stats + merged segments out, so the outer handler
-            // can report progress regardless of whether the pipeline failed.
             let stats = pipeline.stats();
-            let mut merged = pipeline.merged_transcript();
-            crate::streaming::dedupe_seam_repeats(&mut merged);
-            crate::streaming::repair_seam_overlaps(&mut merged);
             let telemetry = telemetry
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok((inner_result, stats, merged, telemetry))
+            Ok((inner_result, stats, telemetry))
         },
     );
 
-    let (inner_result, stats, merged, telemetry) = match outcome {
+    let (inner_result, stats, telemetry) = match outcome {
         Ok(value) => value,
         Err(error) => {
-            // The stage supervisor itself failed (stage-budget timeout, panic,
-            // …). Speculation events published before the failure were already
-            // forwarded; just emit the terminal backend.* event.
+            // The supervisor has joined the worker and delivered its progress,
+            // including any prefix recovered during worker unwinding.
             let code = stage_failure_code("backend", &error);
             log.push(
                 "backend",
@@ -3607,13 +3611,17 @@ async fn execute_backend_speculative(
                     "resolved_backend": resolved_backend.as_str(),
                 }),
             );
-            return Err(error);
+            return Err(with_reviewed_speculative_prefix(
+                error,
+                &log.run_id,
+                resolved_backend,
+                merged,
+            ));
         }
     };
 
-    let inner_result = inner_result.and_then(|spec_result| {
-        conformance::validate_segment_invariants(&merged).map(|()| spec_result)
-    });
+    let inner_result =
+        inner_result.and_then(|()| conformance::validate_segment_invariants(&merged));
 
     surface_dropped_window_diagnostics(pcx, log, &telemetry.quality_dropped_windows, inter);
 
@@ -3706,9 +3714,69 @@ async fn execute_backend_speculative(
                     "windows_processed_before_failure": stats.windows_processed,
                 }),
             );
-            Err(error)
+            Err(with_reviewed_speculative_prefix(
+                error,
+                &log.run_id,
+                resolved_backend,
+                merged,
+            ))
         }
     }
+}
+
+/// Publish only resolved windows. A fast preview for the failing window stays
+/// provisional. If a later lane panics, the supervisor receives the previously
+/// reviewed prefix before its usual worker-panic handling runs.
+fn process_reviewed_speculative_windows(
+    pipeline: &mut crate::streaming::SpeculativeStreamingPipeline,
+    run: impl FnOnce(
+        &mut crate::streaming::SpeculativeStreamingPipeline,
+    ) -> FwResult<crate::model::TranscriptionResult>,
+    publish: impl FnOnce(Vec<crate::model::TranscriptionSegment>),
+) -> FwResult<()> {
+    let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(pipeline)));
+    let mut merged = match &mut outcome {
+        Ok(Ok(result)) => std::mem::take(&mut result.segments),
+        _ => pipeline.merged_transcript(),
+    };
+    crate::streaming::dedupe_seam_repeats(&mut merged);
+    crate::streaming::repair_seam_overlaps(&mut merged);
+    publish(merged);
+    outcome
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        .map(drop)
+}
+
+fn with_reviewed_speculative_prefix(
+    error: FwError,
+    run_id: &str,
+    backend: crate::model::BackendKind,
+    segments: Vec<crate::model::TranscriptionSegment>,
+) -> FwError {
+    if !segments
+        .iter()
+        .any(|segment| !segment.text.trim().is_empty())
+        || conformance::validate_segment_invariants(&segments).is_err()
+    {
+        return error;
+    }
+    let transcript = segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    error.with_recovery(crate::model::RecoverableTranscript {
+        schema_version: "franken-whisper-recoverable-transcript-v1",
+        status: crate::model::RecoveryStatus::Incomplete,
+        run_id: run_id.to_owned(),
+        failed_stage: "backend".to_owned(),
+        completed_stage: "speculative_quality_windows".to_owned(),
+        backend: backend.as_str().to_owned(),
+        // Aggregate language telemetry can include an unfinished window.
+        language: None,
+        transcript,
+        segments,
+    })
 }
 
 /// Clamp one requested source interval before scheduling speculative windows.
@@ -9102,6 +9170,73 @@ mod tests {
             diarization: None,
             raw_output: json!({"private_model_state": "must-not-leak"}),
             artifact_paths: vec!["temporary-backend-output.json".to_owned()],
+        }
+    }
+
+    #[test]
+    fn speculative_worker_failure_retains_reviewed_windows_and_the_original_error() {
+        for panic_in_quality in [false, true] {
+            let mut reviewed = Vec::new();
+            let outcome = run_stage_with_timeout_streaming(
+                "backend",
+                std::time::Duration::from_secs(5),
+                || FwError::StageTimeout {
+                    stage: "backend".to_owned(),
+                    budget_ms: 5_000,
+                },
+                &mut |segments| reviewed = segments,
+                move |publish| {
+                    let config = crate::streaming::SpeculativeConfig {
+                        window_size_ms: 1_000,
+                        overlap_ms: 0,
+                        adaptive: false,
+                        ..Default::default()
+                    };
+                    let mut pipeline = crate::streaming::SpeculativeStreamingPipeline::new(
+                        config,
+                        "prefix".to_owned(),
+                    );
+                    super::process_reviewed_speculative_windows(
+                        &mut pipeline,
+                        |pipeline| {
+                            pipeline.process_duration_with_lanes(
+                                2_500,
+                                "fixture",
+                                || Ok(()),
+                                |window| Ok(window.window_id),
+                                |_| Ok(recovery_transcript_fixture("fast preview").segments),
+                                |&id| {
+                                    if id == 0 {
+                                        return Ok(
+                                            recovery_transcript_fixture("reviewed words").segments
+                                        );
+                                    }
+                                    assert!(!panic_in_quality, "injected quality worker panic");
+                                    Err(FwError::Cancelled("stopped during review".to_owned()))
+                                },
+                            )
+                        },
+                        publish,
+                    )
+                },
+            );
+            let error = super::with_reviewed_speculative_prefix(
+                outcome.unwrap_err(),
+                "prefix",
+                BackendKind::WhisperCpp,
+                reviewed,
+            );
+            let expected = if panic_in_quality {
+                "FW-BACKEND-UNAVAILABLE"
+            } else {
+                "FW-CANCELLED"
+            };
+            assert_eq!(error.error_code(), expected);
+            let snapshot = error.recovery().unwrap();
+            assert_eq!(snapshot.transcript, "reviewed words");
+            assert_eq!(snapshot.segments.len(), 1);
+            assert_eq!(snapshot.segments[0].speaker.as_deref(), Some("SPEAKER_01"));
+            assert_eq!(snapshot.completed_stage, "speculative_quality_windows");
         }
     }
 

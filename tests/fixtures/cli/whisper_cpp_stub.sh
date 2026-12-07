@@ -48,4 +48,17 @@ fi
 if [[ -n "${FW_TEST_STUB_QUALITY_MODEL:-}" && "${model}" == "${FW_TEST_STUB_QUALITY_MODEL}" ]]; then
   language_json="${FW_TEST_STUB_QUALITY_LANGUAGE_JSON:-null}"
 fi
-printf '{"text":"stub transcript","language":%s,"segments":[{"start":0.0,"end":0.5,"text":"stub transcript","speaker":"SPEAKER_00","confidence":0.9}]}\n' "${language_json}" > "${out_prefix}.json"
+transcript="stub transcript"
+if [[ -n "${FW_TEST_STUB_QUALITY_SENTINEL:-}" ]]; then
+  if [[ "${model}" == "${FW_TEST_STUB_QUALITY_MODEL}" ]]; then
+    if [[ -e "${FW_TEST_STUB_QUALITY_SENTINEL}" ]]; then
+      echo "injected quality lane failure" >&2
+      exit 17
+    fi
+    : > "${FW_TEST_STUB_QUALITY_SENTINEL}"
+    transcript="reviewed words"
+  else
+    transcript="fast preview"
+  fi
+fi
+printf '{"text":"%s","language":%s,"segments":[{"start":0.0,"end":0.5,"text":"%s","speaker":"SPEAKER_00","confidence":0.9}]}\n' "${transcript}" "${language_json}" "${transcript}" > "${out_prefix}.json"
