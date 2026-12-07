@@ -1,5 +1,10 @@
 import Foundation
 import Observation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 struct TranscriptHistoryEntry: Codable, Equatable, Identifiable {
     let id: UUID
@@ -181,21 +186,17 @@ final class TranscriptHistoryStore {
             byteCount: data.count, fileName: fileName
         )
         let previousEntries = entries
-        let retired: TranscriptHistoryEntry?
         let removed: [TranscriptHistoryEntry]
         if let index {
-            retired = entries[index]
+            removed = [entries[index]]
             entries[index] = entry
             recalculateStorage()
-            removed = []
         } else {
-            retired = nil
             entries.insert(entry, at: 0)
-            removed = prune(now: stableCreatedAt, deleteRemoved: false)
+            removed = prune(now: stableCreatedAt)
         }
         do {
-            try persistManifest(retiring: retired)
-            for removedEntry in removed { removeDocument(for: removedEntry) }
+            try persistManifest(retiring: removed)
         } catch {
             entries = previousEntries
             try? fileManager.removeItem(at: url)
@@ -224,8 +225,7 @@ final class TranscriptHistoryStore {
         let removed = entries.remove(at: index)
         recalculateStorage()
         do {
-            try persistManifest()
-            removeDocument(for: removed)
+            try persistManifest(retiring: [removed])
         } catch {
             entries.insert(removed, at: index)
             recalculateStorage()
@@ -237,8 +237,7 @@ final class TranscriptHistoryStore {
         entries.removeAll(keepingCapacity: false)
         recalculateStorage()
         do {
-            try persistManifest()
-            for entry in removed { removeDocument(for: entry) }
+            try persistManifest(retiring: removed)
         } catch {
             entries = removed
             recalculateStorage()
@@ -266,7 +265,8 @@ final class TranscriptHistoryStore {
             storageBytes = 0
             return
         }
-        pendingRemoval = manifest.pendingRemoval ?? []
+        pendingRemoval = remainingFiles(manifest.pendingRemoval ?? [],
+                                        protecting: Set(manifest.entries.map(\.id)))
         var seenIDs = Set<UUID>()
         entries = manifest.entries.filter { entry in
             guard seenIDs.insert(entry.id).inserted, Self.isValidMetadata(entry),
@@ -276,17 +276,16 @@ final class TranscriptHistoryStore {
                   values.isRegularFile == true, values.fileSize == entry.byteCount else { return false }
             return true
         }
-        let removed = prune(now: now, deleteRemoved: false)
+        let removed = prune(now: now)
         do {
-            try persistManifest()
-            for entry in removed { removeDocument(for: entry) }
+            try persistManifest(retiring: removed)
         } catch {
             // The previous manifest and every referenced document remain intact.
         }
     }
 
     @discardableResult
-    private func prune(now: Date, deleteRemoved: Bool = true) -> [TranscriptHistoryEntry] {
+    private func prune(now: Date) -> [TranscriptHistoryEntry] {
         entries.sort {
             if $0.createdAt == $1.createdAt { return $0.id.uuidString < $1.id.uuidString }
             return $0.createdAt > $1.createdAt
@@ -308,42 +307,41 @@ final class TranscriptHistoryStore {
         }
         entries = kept
         storageBytes = bytes
-        if deleteRemoved { for entry in removed { removeDocument(for: entry) } }
         return removed
-    }
-
-    private func removeDocument(for entry: TranscriptHistoryEntry) {
-        guard Self.isOwnedFileName(entry.fileName, id: entry.id) else { return }
-        try? fileManager.removeItem(at: directory.appendingPathComponent(entry.fileName))
     }
 
     private func recalculateStorage() {
         storageBytes = entries.reduce(0) { $0 + $1.byteCount }
     }
 
-    private func persistManifest(retiring entry: TranscriptHistoryEntry? = nil) throws {
-        var retired = pendingRemoval
-        if let entry { retired.append(RetiredFile(id: entry.id, fileName: entry.fileName)) }
+    private func persistManifest(retiring removed: [TranscriptHistoryEntry]) throws {
+        let retired = pendingRemoval + removed.map { RetiredFile(id: $0.id, fileName: $0.fileName) }
         let manifest = Manifest(schema: Self.manifestSchema, entries: entries,
                                 pendingRemoval: retired.isEmpty ? nil : retired)
         let data = try encoder.encode(manifest)
         try data.write(to: directory.appendingPathComponent(Self.manifestName),
                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
 
-        // The manifest records exactly which old file this operation superseded.
-        // A crash between publication and unlink resumes cleanup on next load.
-        // Never sweep unclaimed files or unlink anything in the active manifest.
-        let activeIDs = Set(entries.map(\.id))
-        pendingRemoval = retired.filter { file in
+        // Publish removals first. After interruption, reload only retries the
+        // explicitly retired files, protecting every entry in the manifest.
+        pendingRemoval = remainingFiles(retired, protecting: Set(entries.map(\.id)))
+    }
+
+    var hasPendingRemoval: Bool { !pendingRemoval.isEmpty }
+
+    func retryRemoval() {
+        pendingRemoval = remainingFiles(pendingRemoval, protecting: Set(entries.map(\.id)))
+    }
+
+    private func remainingFiles(_ retired: [RetiredFile], protecting activeIDs: Set<UUID>) -> [RetiredFile] {
+        retired.filter { file in
             guard Self.isOwnedFileName(file.fileName, id: file.id),
                   !activeIDs.contains(file.id) else { return false }
-            do {
-                try fileManager.removeItem(at: directory.appendingPathComponent(file.fileName))
-                return false
-            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
-                return false
-            } catch {
-                return true
+            // unlink never descends into a directory, even if another process
+            // has replaced the retired document with one since publication.
+            return directory.appendingPathComponent(file.fileName).withUnsafeFileSystemRepresentation { path in
+                guard let path else { return true }
+                return unlink(path) != 0 && errno != ENOENT
             }
         }
     }

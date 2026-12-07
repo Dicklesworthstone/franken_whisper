@@ -49,6 +49,11 @@ struct TranscriptHistoryLibrary: View {
                     .tint(Lab.emerald)
                     .accessibilityHint("Turning this off keeps future results out of the library. Existing entries are kept.")
                 privacyNote
+                if history.hasPendingRemoval {
+                    StatusLine(kind: .warn, text: "Some removed transcript files still need to be erased from this device.")
+                    Button("Retry file removal") { history.retryRemoval() }
+                        .buttonStyle(GhostButtonStyle())
+                }
                 if history.entries.isEmpty {
                     ContentUnavailableView(
                         "No recent transcripts",
@@ -233,6 +238,10 @@ private struct HistoryRedactionSheet: View {
                     Button("Redact", role: .destructive) {
                         do {
                             try history.redact(phrase, in: entry)
+                            dismiss()
+                        } catch TranscriptHistoryError.cleanupPending {
+                            // The replacement is visible; retry erasing its
+                            // predecessor from the library's removal control.
                             dismiss()
                         } catch {
                             errorMessage = error.localizedDescription

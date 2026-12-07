@@ -117,6 +117,49 @@ final class TranscriptHistoryTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
     }
 
+    func testInterruptedClearAndRetentionRetryOwnedFilesOnReload() throws {
+        for expire in [false, true] {
+            let directory = try temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let now = Date()
+            let store = TranscriptHistoryStore(directory: directory, now: now)
+            let entry = try store.record(result(markdown: "forgotten words", audioSeconds: 1), createdAt: now)
+            let url = try XCTUnwrap(store.fileURL(for: entry))
+            let later = now.addingTimeInterval(TranscriptHistoryStore.maximumAge + 1)
+            if expire {
+                XCTAssertTrue(TranscriptHistoryStore(directory: directory, now: later).entries.isEmpty)
+            } else {
+                store.deleteAll()
+            }
+            // Recreate the post-publication/pre-unlink state from the durable manifest.
+            try Data("forgotten words".utf8).write(to: url)
+            let restored = TranscriptHistoryStore(directory: directory, now: later)
+            XCTAssertTrue(restored.entries.isEmpty)
+            XCTAssertFalse(restored.hasPendingRemoval)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    func testRemovalRetryCannotRecurseIntoReplacementDirectory() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TranscriptHistoryStore(directory: directory)
+        let entry = try store.record(result(markdown: "remove", audioSeconds: 1))
+        let url = try XCTUnwrap(store.fileURL(for: entry))
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let unrelated = url.appendingPathComponent("owner.txt")
+        try Data("keep".utf8).write(to: unrelated)
+        store.delete(entry)
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertTrue(store.hasPendingRemoval)
+        store.retryRemoval()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+        try FileManager.default.removeItem(at: url)
+        store.retryRemoval()
+        XCTAssertFalse(store.hasPendingRemoval)
+    }
+
     func testHistoryRejectsEmptyOrNonFiniteResults() throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
