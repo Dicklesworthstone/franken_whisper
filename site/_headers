@@ -26,6 +26,12 @@
 /app.js
   Cache-Control: no-cache
 
+/microphone.js
+  Cache-Control: no-cache
+
+/microphone-worklet.js
+  Cache-Control: no-cache
+
 /chrome.js
   Cache-Control: no-cache
 

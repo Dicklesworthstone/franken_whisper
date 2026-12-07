@@ -1,0 +1,175 @@
+// Capture PCM and emit a WAV accepted by the same decoder as uploaded files.
+// Browser MediaRecorder defaults often produce WebM/Opus, which this WASM
+// build cannot decode. AudioWorklet avoids that format dependency.
+const MAX_SECONDS = 5 * 60;
+const MAX_BYTES = 32 * 1024 * 1024;
+
+export class MicrophoneRecorder {
+  static supported() {
+    return globalThis.isSecureContext === true &&
+      typeof globalThis.navigator?.mediaDevices?.getUserMedia === "function" &&
+      typeof globalThis.AudioContext === "function" &&
+      typeof globalThis.AudioWorkletNode === "function";
+  }
+
+  constructor({ onProgress, onComplete, onError }) {
+    this.onProgress = onProgress;
+    this.onComplete = onComplete;
+    this.onError = onError;
+    this.closed = false;
+    this.running = false;
+    this.stopping = false;
+    this.context = null;
+    this.stream = null;
+    this.source = null;
+    this.node = null;
+    this.stopTimer = null;
+    this.limitTimer = null;
+    this.interrupted = () => this.stop("interrupted");
+  }
+
+  async start() {
+    if (this.closed || this.context) return false;
+    if (!MicrophoneRecorder.supported()) {
+      throw new Error("Microphone recording requires a secure page and a browser with AudioWorklet support.");
+    }
+    try {
+      // Resume inside the click gesture, before awaiting microphone permission.
+      try {
+        this.context = new AudioContext({ sampleRate: 16_000 });
+      } catch (error) {
+        if (error.name !== "NotSupportedError") throw error;
+        this.context = new AudioContext();
+      }
+      const resumed = this.context.resume();
+      const stream = navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      }).then((value) => {
+        // Permission can resolve after Cancel or a failed worklet load.
+        if (this.closed) value.getTracks().forEach((track) => track.stop());
+        else this.stream = value;
+      });
+      await Promise.all([
+        resumed, stream,
+        this.context.audioWorklet.addModule(new URL("./microphone-worklet.js?v=@SITEV@", import.meta.url)),
+      ]);
+      if (this.closed) return false;
+      const rate = this.context.sampleRate;
+      const maxFrames = Math.min(Math.floor(MAX_SECONDS * rate), MAX_BYTES / 2);
+      this.maxFrames = maxFrames;
+      this.sampleRate = rate;
+      this.durationLimit = maxFrames / rate;
+      this.node = new AudioWorkletNode(this.context, "fw-microphone-capture", {
+        numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+        processorOptions: { maxFrames },
+      });
+      this.node.port.onmessage = ({ data }) => this.receive(data);
+      this.node.port.onmessageerror = () => this.fail(new Error("The microphone returned unreadable audio data."));
+      this.node.onprocessorerror = () => this.fail(new Error("The microphone audio processor stopped. Try recording again."));
+      this.source = this.context.createMediaStreamSource(this.stream);
+      for (const track of this.stream.getTracks()) {
+        track.addEventListener("ended", this.interrupted);
+        track.addEventListener("mute", this.interrupted);
+        if (track.readyState === "ended") throw new Error("The microphone disconnected before recording began.");
+      }
+      this.source.connect(this.node);
+      this.node.connect(this.context.destination);
+      this.running = true;
+      this.context.onstatechange = () => {
+        if (this.running && !this.stopping && this.context.state !== "running") this.stop("interrupted");
+      };
+      this.limitTimer = setTimeout(() => this.stop("limit"), this.durationLimit * 1000);
+      this.onProgress({ seconds: 0, level: 0, limit: this.durationLimit });
+      return true;
+    } catch (error) {
+      if (this.closed) return false;
+      this.cancel();
+      throw error;
+    }
+  }
+
+  stop(reason = "stopped") {
+    if (this.closed || this.stopping || !this.running) return;
+    this.stopping = true;
+    this.stopReason = reason;
+    this.stream.getTracks().forEach((track) => track.stop());
+    this.node.port.postMessage({ type: "stop" });
+    // A suspended audio graph must resume to deliver its final worklet message.
+    this.context.resume().catch(() => this.fail(new Error("Recording was interrupted before the audio could be saved.")));
+    this.stopTimer = setTimeout(() => this.fail(new Error("The microphone could not finish saving the recording. Try again.")), 5000);
+  }
+
+  receive(message) {
+    if (this.closed) return;
+    if (message.type === "progress") {
+      this.onProgress({ seconds: message.frames / this.sampleRate, level: message.level, limit: this.durationLimit });
+      return;
+    }
+    if (message.type !== "complete") return;
+    if (!(message.samples instanceof ArrayBuffer) || !Number.isSafeInteger(message.frames) ||
+        message.frames < 0 || message.frames > this.maxFrames || message.samples.byteLength < message.frames * 2) {
+      this.fail(new Error("The microphone returned an invalid audio buffer."));
+      return;
+    }
+    const seconds = message.frames / this.sampleRate;
+    const reason = this.stopReason ?? message.reason;
+    this.cancel();
+    if (message.frames === 0) {
+      this.onError(new Error("No microphone audio was captured. Try recording again."));
+      return;
+    }
+    const header = new ArrayBuffer(44);
+    const view = new DataView(header);
+    for (const [offset, text] of [[0, "RIFF"], [8, "WAVE"], [12, "fmt "], [36, "data"]]) {
+      for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+    }
+    const bytes = message.frames * 2;
+    view.setUint32(4, 36 + bytes, true);
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, this.sampleRate, true);
+    view.setUint32(28, this.sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    view.setUint32(40, bytes, true);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const file = new File([header, new Uint8Array(message.samples, 0, bytes)], `microphone-${stamp}.wav`, { type: "audio/wav" });
+    this.onComplete({ file, seconds, reason });
+  }
+
+  fail(error) {
+    if (this.closed) return;
+    this.cancel();
+    this.onError(error);
+  }
+
+  cancel() {
+    this.closed = true;
+    this.running = false;
+    clearTimeout(this.stopTimer);
+    clearTimeout(this.limitTimer);
+    for (const track of this.stream?.getTracks() ?? []) {
+      track.removeEventListener("ended", this.interrupted);
+      track.removeEventListener("mute", this.interrupted);
+      track.stop();
+    }
+    this.stream = null;
+    this.source?.disconnect();
+    this.source = null;
+    if (this.node) {
+      this.node.port.onmessage = null;
+      this.node.port.onmessageerror = null;
+      this.node.port.close();
+      this.node.disconnect();
+      this.node = null;
+    }
+    if (this.context) {
+      this.context.onstatechange = null;
+      // Tracks and nodes are already stopped. A teardown-only context error
+      // must not discard the finished WAV or reject a pending permission cancel.
+      this.context.close().catch(() => {});
+      this.context = null;
+    }
+  }
+}

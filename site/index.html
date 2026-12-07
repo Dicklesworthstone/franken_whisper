@@ -149,6 +149,17 @@
             <div class="row">
               <button id="sample" class="btn subtle">Use a sample clip (JFK, 11 s)</button>
             </div>
+            <div class="row">
+              <button id="record" class="btn" disabled>Record microphone</button>
+              <button id="record-stop" class="btn primary" hidden disabled>Stop &amp; use recording</button>
+              <button id="record-cancel" class="btn danger" hidden>Cancel recording</button>
+            </div>
+            <div id="record-meter" class="row" hidden>
+              <span id="record-time" class="kv"></span>
+              <meter id="record-level" min="0" max="1" value="0" aria-label="Microphone level"></meter>
+            </div>
+            <p id="record-status" class="micro" role="status"></p>
+            <p class="micro">Record up to 5 minutes locally, then select Transcribe. Microphone audio stays in this tab.</p>
             <p class="micro">Decoded in-tab by Symphonia (pure Rust), downmixed and resampled to
               16 kHz mono. Honest expectation, measured on an M-series desktop: Chrome gets the
               threaded engine at about 1.6 times real time (a 1-minute clip takes about 100

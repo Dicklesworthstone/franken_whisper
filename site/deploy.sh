@@ -35,7 +35,7 @@ rsync -a --exclude build-wasm.sh --exclude deploy.sh --exclude .wrangler --exclu
 
 for f in "$STAGE"/index.html "$STAGE"/app.js "$STAGE"/chrome.js \
          "$STAGE"/engine-worker.js "$STAGE"/loader.js "$STAGE"/demo.html \
-         "$STAGE"/demo.js "$STAGE"/fw-worker.js; do
+         "$STAGE"/demo.js "$STAGE"/fw-worker.js "$STAGE"/microphone.js; do
   [ -f "$f" ] && perl -pi -e "s/\@SITEV\@/$VERSION/g" "$f"
 done
 

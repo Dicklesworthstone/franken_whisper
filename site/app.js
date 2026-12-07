@@ -1,6 +1,7 @@
 // franken_whisper playground driver: consent → verified downloads → fused
 // transcribe+diarize → speaker-attributed transcript + exports.
 import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
+import { MicrophoneRecorder } from "./microphone.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
 
@@ -26,6 +27,7 @@ const state = {
   loadingModels: false,
   busy: false,
   file: null,
+  recorder: null,
   activeRun: null,
   result: null,
   resultContext: null,
@@ -364,7 +366,7 @@ function bootWorker() {
 function setLoadButton(label, disabled) {
   const button = $("load-models");
   button.querySelector("span").textContent = label;
-  button.disabled = disabled;
+  button.disabled = disabled || state.recorder !== null;
 }
 
 function hideRunProgress() {
@@ -856,7 +858,9 @@ function download(name, text, mime) {
 function refreshModelSelection() {
   maybeEnableRun();
   $("selection-size").textContent = fmtBytes(selectionBytes());
-  if (state.worker || !state.recoveryNotice) {
+  if (!state.worker && state.recoveryNotice) {
+    setLoadButton("Retry starting engine", state.busy || state.loadingModels);
+  } else {
     setLoadButton(state.modelsReady ? "Models loaded ✓" : `Load models (${fmtBytes(selectionBytes())})`,
       !state.booted || state.modelsReady || state.loadingModels || state.busy);
   }
@@ -865,23 +869,89 @@ function refreshModelSelection() {
 
 function maybeEnableRun() {
   state.modelsReady = selectedModels().every((id) => state.loadedModels.has(id));
-  $("diarize").disabled = state.busy || state.loadingModels;
-  $("clean-audio").disabled = state.busy || state.loadingModels;
-  $("run").disabled = !(state.modelsReady && state.file && !state.busy && !state.loadingModels);
+  const recording = state.recorder !== null;
+  $("diarize").disabled = state.busy || state.loadingModels || recording;
+  $("clean-audio").disabled = state.busy || state.loadingModels || recording;
+  $("run").disabled = !(state.modelsReady && state.file && !state.busy && !state.loadingModels && !recording);
   $("stop").hidden = !state.busy;
   $("stop").disabled = !state.busy;
-  $("clear-cache").disabled = !state.booted || state.busy || state.loadingModels;
+  $("clear-cache").disabled = !state.booted || state.busy || state.loadingModels || recording;
+  $("record").disabled = !MicrophoneRecorder.supported() || state.busy || state.loadingModels || recording;
+  $("record-stop").hidden = !recording;
+  $("record-stop").disabled = !state.recorder?.running || state.recorder?.stopping;
+  $("record-cancel").hidden = !recording;
+  $("record-meter").hidden = !recording;
+  $("file-input").disabled = recording;
+  $("sample").disabled = recording;
+  $("drop").setAttribute("aria-disabled", String(recording));
+  if (recording) $("load-models").disabled = true;
 }
 
 function acceptFile(file) {
-  if (!file) return;
+  if (!file || state.recorder) return false;
   state.file = file;
+  $("record-status").textContent = "";
   $("drop-hint").textContent = `${file.name} (${fmtBytes(file.size)}), ready.`;
   maybeEnableRun();
+  return true;
+}
+
+async function startRecording() {
+  if (state.recorder || state.busy || state.loadingModels || !MicrophoneRecorder.supported()) return;
+  const recorder = new MicrophoneRecorder({
+    onProgress({ seconds, level, limit }) {
+      if (state.recorder !== recorder) return;
+      $("record-time").textContent = `${fmtTime(seconds)} / ${fmtTime(limit)}`;
+      $("record-level").value = level;
+    },
+    onComplete({ file, seconds, reason }) {
+      if (state.recorder !== recorder) return;
+      state.recorder = null;
+      acceptFile(file);
+      refreshModelSelection();
+      const notice = reason === "limit" ? "Recording limit reached. " :
+        reason === "interrupted" ? "Microphone interrupted. Captured audio saved. " : "";
+      $("record-status").textContent = `${notice}${fmtTime(seconds)} ready. Select Transcribe to process it.`;
+    },
+    onError(error) {
+      if (state.recorder !== recorder) return;
+      state.recorder = null;
+      refreshModelSelection();
+      $("record-status").textContent = `Recording failed. ${error.message ?? error}`;
+    },
+  });
+  state.recorder = recorder;
+  $("consent").hidden = true;
+  $("record-time").textContent = "";
+  $("record-level").value = 0;
+  $("record-status").textContent = "Allow microphone access to start recording.";
+  maybeEnableRun();
+  try {
+    const started = await recorder.start();
+    if (state.recorder !== recorder || !started) return;
+    $("record-status").textContent = "Recording locally. Stop to use the audio for transcription.";
+    maybeEnableRun();
+  } catch (error) {
+    if (state.recorder !== recorder) return;
+    state.recorder = null;
+    refreshModelSelection();
+    $("record-status").textContent = error.name === "NotAllowedError"
+      ? "Microphone access was denied. Allow it in your browser’s site settings, then try again."
+      : `Could not start recording. ${error.message ?? error}`;
+  }
+}
+
+function cancelRecording() {
+  const recorder = state.recorder;
+  if (!recorder) return;
+  state.recorder = null;
+  recorder.cancel();
+  refreshModelSelection();
+  $("record-status").textContent = "Recording cancelled.";
 }
 
 async function startRun() {
-  if (!state.file || state.busy || state.loadingModels || !state.modelsReady || !state.worker) return;
+  if (!state.file || state.busy || state.loadingModels || state.recorder || !state.modelsReady || !state.worker) return;
   const file = state.file;
   const worker = state.worker;
   const names = parseSpeakerNames($("speaker-names").value);
@@ -952,7 +1022,7 @@ function init() {
     `${MODELS.whisper.label}: ${MODELS.whisper.license} · ${MODELS.sortformer.label}: ${MODELS.sortformer.license}`;
 
   $("load-models").addEventListener("click", () => {
-    if (state.busy || state.loadingModels) return;
+    if (state.busy || state.loadingModels || state.recorder) return;
     if (!state.booted || !state.worker) {
       resetWorker("Reload the cached models once the engine is ready.", "warn");
       return;
@@ -961,7 +1031,7 @@ function init() {
     $("load-models").disabled = true;
   });
   $("consent-yes").addEventListener("click", () => {
-    if (state.busy || state.loadingModels || !state.booted || !state.worker) return;
+    if (state.busy || state.loadingModels || state.recorder || !state.booted || !state.worker) return;
     $("consent").hidden = true;
     state.recoveryNotice = null;
     state.loadingModels = true;
@@ -978,10 +1048,10 @@ function init() {
   });
   $("consent-no").addEventListener("click", () => {
     $("consent").hidden = true;
-    $("load-models").disabled = !state.booted || state.modelsReady || state.busy || state.loadingModels;
+    $("load-models").disabled = !state.booted || state.modelsReady || state.busy || state.loadingModels || state.recorder !== null;
   });
   $("clear-cache").addEventListener("click", () => {
-    if (state.busy || state.loadingModels || !state.booted || !state.worker) return;
+    if (state.busy || state.loadingModels || state.recorder || !state.booted || !state.worker) return;
     state.loadingModels = true;
     $("load-models").disabled = true;
     maybeEnableRun();
@@ -994,9 +1064,9 @@ function init() {
 
   const drop = $("drop");
   const input = $("file-input");
-  drop.addEventListener("click", () => input.click());
+  drop.addEventListener("click", () => { if (!state.recorder) input.click(); });
   drop.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") input.click();
+    if (!state.recorder && (e.key === "Enter" || e.key === " ")) input.click();
   });
   drop.addEventListener("dragover", (e) => {
     e.preventDefault();
@@ -1011,14 +1081,17 @@ function init() {
   input.addEventListener("change", () => acceptFile(input.files?.[0]));
 
   $("sample").addEventListener("click", async () => {
+    if (state.recorder) return;
+    const selectedFile = state.file;
     try {
       const resp = await fetch("./assets/samples/jfk-1961.mp3");
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const blob = await resp.blob();
-      acceptFile(new File([blob], "jfk-1961.mp3", { type: "audio/mpeg" }));
+      if (state.file !== selectedFile) return;
+      if (!acceptFile(new File([blob], "jfk-1961.mp3", { type: "audio/mpeg" }))) return;
       setStatus("Sample loaded: JFK inaugural excerpt, 11 seconds, one speaker.", "ok");
     } catch (e) {
-      setStatus(`could not fetch the sample: ${e.message ?? e}`, "err");
+      if (!state.recorder) setStatus(`could not fetch the sample: ${e.message ?? e}`, "err");
     }
   });
 
@@ -1030,6 +1103,18 @@ function init() {
       }
     });
   }
+  if (!MicrophoneRecorder.supported()) {
+    $("record-status").textContent = "Microphone capture is unavailable in this browser. Choose an audio file to transcribe.";
+  }
+  $("record").addEventListener("click", startRecording);
+  $("record-stop").addEventListener("click", () => {
+    if (!state.recorder?.running) return;
+    state.recorder.stop();
+    $("record-status").textContent = "Finishing the recording…";
+    maybeEnableRun();
+  });
+  $("record-cancel").addEventListener("click", cancelRecording);
+  globalThis.addEventListener("pagehide", cancelRecording);
   refreshModelSelection();
   $("run").addEventListener("click", startRun);
   $("stop").addEventListener("click", stopRun);

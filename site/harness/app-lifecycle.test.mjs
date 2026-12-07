@@ -12,9 +12,11 @@ import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { microphoneFixture } from "./microphone-fixture.mjs";
 
 const APP_URL = new URL("../app.js", import.meta.url);
 const MANIFEST_URL = new URL("../model-manifest.js", import.meta.url);
+const MICROPHONE_URL = new URL("../microphone.js", import.meta.url);
 const HTML = readFileSync(new URL("../index.html", import.meta.url), "utf8");
 
 function deferred() {
@@ -55,13 +57,15 @@ function result(text = "Completed words.") {
   };
 }
 
-async function application() {
+async function application(audioOptions = {}) {
   assert.equal(
     typeof vm.SourceTextModule,
     "function",
     "run this harness with node --experimental-vm-modules --test",
   );
 
+  const audio = microphoneFixture(audioOptions);
+  const pageListeners = new Map();
   const elements = new Map();
   const workers = [];
   const downloads = [];
@@ -230,6 +234,8 @@ async function application() {
 
   const localValues = new Map();
   const context = vm.createContext({
+    ...audio.globals,
+    addEventListener(type, callback) { pageListeners.set(type, callback); },
     document,
     Worker: WorkerFixture,
     Blob,
@@ -240,21 +246,26 @@ async function application() {
       getItem: (key) => localValues.get(key) ?? null,
       setItem: (key, value) => localValues.set(key, value),
     },
-    URL: {
-      createObjectURL(blob) {
+    URL: class extends URL {
+      static createObjectURL(blob) {
         const id = `blob:fixture-${blobs.size + 1}`;
         blobs.set(id, blob);
         return id;
-      },
-      revokeObjectURL: (url) => blobs.delete(url),
+      }
+      static revokeObjectURL(url) { blobs.delete(url); }
     },
     setInterval(callback) { intervals.push(callback); return intervals.length; },
-    setTimeout(callback, delay) { timeouts.push({ at: now + delay, callback }); return timeouts.length; },
+    setTimeout(callback, delay) { const timer = { at: now + delay, callback }; timeouts.push(timer); return timer; },
+    clearTimeout(timer) { if (timer) timer.cancelled = true; },
     fetch() { throw new Error("this lifecycle test must not fetch a sample or model"); },
   });
   const manifest = new vm.SourceTextModule(readFileSync(MANIFEST_URL, "utf8"), {
     context,
     identifier: MANIFEST_URL.href,
+  });
+  const microphone = new vm.SourceTextModule(readFileSync(MICROPHONE_URL, "utf8"), {
+    context, identifier: MICROPHONE_URL.href,
+    initializeImportMeta: (meta) => { meta.url = MICROPHONE_URL.href; },
   });
   const app = new vm.SourceTextModule(readFileSync(APP_URL, "utf8"), {
     context,
@@ -262,6 +273,7 @@ async function application() {
   });
   await app.link((specifier) => {
     const resolved = new URL(specifier, APP_URL);
+    if (fileURLToPath(resolved) === fileURLToPath(MICROPHONE_URL)) return microphone;
     assert.equal(fileURLToPath(resolved), fileURLToPath(MANIFEST_URL));
     return manifest;
   });
@@ -269,6 +281,8 @@ async function application() {
   assert.equal(workers.length, 1, "the real app initializes one worker");
 
   return {
+    audio,
+    leave() { pageListeners.get("pagehide")?.(); },
     workers,
     downloads,
     element(id) {
@@ -298,6 +312,7 @@ async function application() {
       now += milliseconds;
       for (const callback of intervals) callback();
       for (const timer of timeouts.splice(0)) {
+        if (timer.cancelled) continue;
         if (timer.at <= now) timer.callback();
         else timeouts.push(timer);
       }
@@ -795,4 +810,89 @@ test("actual worker serializes loading and carries each operation ID through cal
   await waitUntil(() => messages.some((m) => m.operationId === 107 && m.type === "result"), "optional denoiser loads");
   assert.deepEqual(modelLoads.slice(3), ["whisper", "denoiser"]);
   assert.equal(messages.find((m) => m.operationId === 107 && m.type === "audio-meta").denoised, true);
+});
+
+
+test("microphone recording uses the file transcription path and fences other input", async () => {
+  const ui = await application();
+  ui.ready();
+  await ui.choose(file("previous.wav"));
+  await ui.click("record");
+  assert.equal(ui.element("run").disabled, true);
+  assert.equal(ui.element("file-input").disabled, true);
+  assert.equal(ui.element("clear-cache").disabled, true);
+  await ui.choose(file("dropped-during-capture.wav"));
+  assert.match(ui.element("drop-hint").textContent, /previous.wav/);
+  assert.equal(ui.element("record-stop").disabled, false);
+  ui.audio.nodes[0].feed([1, -1, 0.5]);
+  await ui.click("record-stop");
+  await waitUntil(() => ui.element("drop-hint").textContent.startsWith("microphone-"), "WAV must become the selected input");
+  assert.equal(ui.audio.tracks[0].readyState, "ended");
+  assert.equal(ui.element("run").disabled, false);
+  assert.equal(ui.element("record-cancel").hidden, true);
+  await ui.click("run");
+  const request = ui.request();
+  assert.equal(request.ext, "wav");
+  const bytes = new DataView(request.audio);
+  assert.equal(bytes.getUint32(24, true), 48_000);
+  assert.equal(bytes.getUint32(40, true), 6);
+  assert.equal(bytes.getInt16(44, true), 32767);
+  assert.equal(bytes.getInt16(46, true), -32768);
+  assert.equal(ui.element("record").disabled, true);
+  await ui.element("record").emit("click");
+  assert.equal(ui.audio.requests.length, 1, "inference must not start another microphone session");
+  ui.reply(ui.workers[0], request, { type: "result", result: result("Recorded speech."), wall_ms: 10 });
+  assert.match(ui.element("output").textContent, /Recorded speech/);
+  const exported = await ui.exported("md");
+  assert.match(exported.name, /^microphone-.*\.wav\.transcript\.md$/);
+});
+
+test("cancelled microphone permission cannot replace a later file run", async () => {
+  const ui = await application({ pendingPermission: true });
+  ui.ready();
+  await ui.choose(file("meeting.wav"));
+  const pendingStart = ui.click("record");
+  assert.equal(ui.element("record-stop").disabled, true);
+  await ui.click("record-cancel");
+  await ui.click("run");
+  const request = ui.request();
+  const activeStatus = ui.element("status").textContent;
+  ui.audio.requests[0].resolve(ui.audio.requests[0].stream);
+  await pendingStart;
+  assert.equal(ui.audio.tracks[0].readyState, "ended");
+  assert.equal(ui.audio.nodes.length, 0);
+  assert.equal(ui.element("status").textContent, activeStatus);
+  assert.match(ui.element("drop-hint").textContent, /meeting.wav/);
+  assert.equal(ui.element("run").disabled, true);
+  ui.reply(ui.workers[0], request, { type: "result", result: result("The selected file."), wall_ms: 10 });
+  assert.match(ui.element("output").textContent, /The selected file/);
+});
+
+test("cancel and page exit discard the recording without replacing a transcript", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  ui.reply(worker, request, { type: "result", result: result("Keep this result."), wall_ms: 10 });
+  const original = await ui.exported("md");
+  await ui.click("record");
+  ui.audio.nodes[0].feed([0.5]);
+  await ui.click("record-cancel");
+  assert.equal(ui.audio.tracks[0].readyState, "ended");
+  assert.deepEqual(await ui.exported("md"), original);
+  await ui.click("record");
+  ui.leave();
+  assert.equal(ui.audio.tracks[1].readyState, "ended");
+  assert.equal(ui.element("record-cancel").hidden, true);
+  assert.deepEqual(await ui.exported("md"), original);
+});
+
+test("denied permission has an actionable status and leaves file input usable", async () => {
+  const ui = await application({ pendingPermission: true });
+  ui.ready();
+  const pendingStart = ui.click("record");
+  ui.audio.requests[0].reject(new DOMException("denied", "NotAllowedError"));
+  await pendingStart;
+  assert.match(ui.element("record-status").textContent, /site settings/);
+  assert.equal(ui.element("file-input").disabled, false);
+  assert.equal(ui.element("record").disabled, false);
+  assert.equal(ui.audio.contexts[0].closes, 1);
 });
