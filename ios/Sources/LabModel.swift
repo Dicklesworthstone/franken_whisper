@@ -333,6 +333,7 @@ final class LabModel {
     var resultWasTranslated = false
     var wallSeconds: Double = 0
     var runAudioSeconds: Double = 0
+    var stagedWaveformPeaks: [Double] = []
     var estimatedFinishElapsed: TimeInterval?
     var lastError: String?
 
@@ -1984,6 +1985,7 @@ final class LabModel {
         lastError = nil
         wallSeconds = 0
         runAudioSeconds = input.seconds ?? 0
+        stagedWaveformPeaks = []
         estimatedFinishElapsed = nil
         let usesDiarization = diarize && diarizerLoaded
         eta.reset(includesDiarization: usesDiarization)
@@ -2046,6 +2048,7 @@ final class LabModel {
                 guard self.generation == gen else { return }
                 self.liveOffsetSec = stage.skippedLeadingSec
                 self.runAudioSeconds = stage.audioSec
+                self.stagedWaveformPeaks = stage.waveformPeaks ?? []
                 let windows = max(1, Int((stage.audioSec / 30.0).rounded(.up)))
                 self.eta.beginDecodedAudio(
                     seconds: stage.audioSec,

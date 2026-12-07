@@ -935,23 +935,18 @@ struct LabView: View {
 
                 optionsRows
 
-                if case .running = model.runState {
+                switch model.runState {
+                case .running, .staging:
                     WhisperObservatory(
                         state: model.runState,
                         segments: model.liveSegments,
+                        waveformPeaks: model.stagedWaveformPeaks,
+                        audioSeconds: model.runAudioSeconds,
                         started: model.runStarted,
                         estimatedFinishElapsed: model.estimatedFinishElapsed,
                         cancel: model.cancelRun
                     )
-                } else if case .staging = model.runState {
-                    WhisperObservatory(
-                        state: model.runState,
-                        segments: model.liveSegments,
-                        started: model.runStarted,
-                        estimatedFinishElapsed: model.estimatedFinishElapsed,
-                        cancel: model.cancelRun
-                    )
-                } else {
+                default:
                     Button("Transcribe") { model.transcribe() }
                         .buttonStyle(PrimaryButtonStyle())
                         .accessibilityIdentifier("fw.transcribe")

@@ -1,18 +1,17 @@
 import SwiftUI
 
-/// A cinematic, truthful view into the native transcription pipeline.
-/// Animation supplies atmosphere only; every count and stage comes from the
-/// Rust callbacks already used by `LabModel`.
+/// Displays the signal passed to the decoder and its live, timestamped output.
 struct WhisperObservatory: View {
     let state: LabModel.RunState
     let segments: [TranscriptSegment]
+    let waveformPeaks: [Double]
+    let audioSeconds: Double
     let started: Date?
     let estimatedFinishElapsed: TimeInterval?
     let cancel: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.isLuminanceReduced) private var luminanceReduced
 
     private var run: (done: Int, total: Int, stage: String)? {
         guard case .running(let done, let total, let stage) = state else { return nil }
@@ -76,22 +75,11 @@ struct WhisperObservatory: View {
     }
 
     private var observatoryCard: some View {
-        observatoryTimeline
+        observatoryContent
             .padding(18)
             .background { observatoryBackground }
             .overlay { observatoryBorder }
             .shadow(color: accent.opacity(active ? 0.2 : 0.06), radius: 30, y: 14)
-    }
-
-    private var observatoryTimeline: some View {
-        TimelineView(
-            .animation(
-                minimumInterval: animationConstrained ? 1.0 / 12.0 : 1.0 / 24.0,
-                paused: !active || reduceMotion
-            )
-        ) { timeline in
-            observatoryContent(at: timeline.date)
-        }
     }
 
     private var observatoryBackground: some View {
@@ -124,18 +112,24 @@ struct WhisperObservatory: View {
     }
 
     @ViewBuilder
-    private func observatoryContent(at date: Date) -> some View {
+    private var observatoryContent: some View {
         VStack(alignment: .leading, spacing: 16) {
-            header(at: date)
+            TimelineView(.periodic(from: .now, by: 1)) { clock in
+                header(at: clock.date)
+            }
 
             ZStack {
-                chamberCanvas(time: date.timeIntervalSinceReferenceDate)
+                chamberCanvas
                 chamberLabels
             }
             .frame(height: 238)
-            .accessibilityHidden(true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Conditioned audio and decoded speech")
+            .accessibilityValue(signalDescription)
 
-            metrics(at: date)
+            TimelineView(.periodic(from: .now, by: 1)) { clock in
+                metrics(at: clock.date)
+            }
 
             latestSegment
 
@@ -146,8 +140,7 @@ struct WhisperObservatory: View {
                 .buttonStyle(GhostButtonStyle(tint: Lab.danger))
             }
         }
-        .animation(.snappy(duration: 0.35), value: stage)
-        .animation(.easeOut(duration: 0.25), value: segments.count)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.35), value: stage)
     }
 
     @ViewBuilder
@@ -161,19 +154,16 @@ struct WhisperObservatory: View {
                 Text(latest)
                     .font(.system(size: Lab.typeSize(13), weight: .medium))
                     .foregroundStyle(Lab.textPrimary)
-                    .lineLimit(2)
-                    .contentTransition(.opacity)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 
-    private var animationConstrained: Bool {
-        reduceMotion
-            || luminanceReduced
-            || ProcessInfo.processInfo.isLowPowerModeEnabled
-            || ProcessInfo.processInfo.thermalState.rawValue
-                >= ProcessInfo.ThermalState.serious.rawValue
+    private var signalDescription: String {
+        let timeline = "\(segments.count) decoded segments across \(Self.clock(audioSeconds)) of audio."
+        guard let peak = waveformPeaks.max(), peak.isFinite else { return timeline }
+        return "Peak level \(Int((min(1, max(0, peak)) * 100).rounded())) percent of full scale. " + timeline
     }
 
     private func header(at date: Date) -> some View {
@@ -231,11 +221,14 @@ struct WhisperObservatory: View {
     private var chamberLabels: some View {
         VStack {
             HStack {
-                instrumentLabel("AUDIO")
+                instrumentLabel("CONDITIONED AUDIO")
                 Spacer()
-                instrumentLabel("NEURAL FIELD")
+                instrumentLabel(waveformPeaks.isEmpty ? "NO WAVEFORM" : Self.clock(audioSeconds))
+            }
+            Spacer()
+            HStack {
+                instrumentLabel("DECODED SEGMENTS")
                 Spacer()
-                instrumentLabel("WORDS")
             }
             Spacer()
             HStack {
@@ -289,86 +282,49 @@ struct WhisperObservatory: View {
         .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func chamberCanvas(time: TimeInterval) -> some View {
+    private var chamberCanvas: some View {
         Canvas(opaque: false, colorMode: .linear, rendersAsynchronously: true) { context, size in
             let rect = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)
-            let midY = size.height * 0.5
+            context.fill(Path(roundedRect: rect, cornerRadius: 18), with: .color(Color.black.opacity(0.52)))
 
-            context.fill(
-                Path(roundedRect: rect, cornerRadius: 18),
-                with: .linearGradient(
-                    Gradient(colors: [Color.black.opacity(0.52), accent.opacity(0.045)]),
-                    startPoint: .zero,
-                    endPoint: CGPoint(x: size.width, y: size.height)
-                )
-            )
+            let x: CGFloat = 16
+            let width = max(0, size.width - x * 2)
+            let centerY = size.height * 0.30
+            let baseline = CGRect(x: x, y: centerY, width: width, height: 1)
+            context.fill(Path(baseline), with: .color(Lab.textSecondary.opacity(0.35)))
+            if !waveformPeaks.isEmpty {
+                let binWidth = width / CGFloat(waveformPeaks.count)
+                var bars = Path()
+                for (index, peak) in waveformPeaks.enumerated() where peak > 0 {
+                    let amplitude = CGFloat(min(1, peak)) * size.height * 0.16
+                    bars.addRect(CGRect(
+                        x: x + CGFloat(index) * binWidth, y: centerY - amplitude,
+                        width: binWidth * 0.85, height: amplitude * 2
+                    ))
+                }
+                context.fill(bars, with: .color(Lab.cyan))
+            }
 
-            drawWaveguide(context: &context, size: size, midY: midY, time: time)
-            drawNeuralField(context: &context, size: size, time: time)
+            // Live callbacks and staged audio share a time base: both omit
+            // trimmed leading silence. Preserve gaps between decoded segments.
+            let track = CGRect(x: x, y: size.height * 0.63, width: width, height: 12)
+            context.fill(Path(track), with: .color(Lab.textSecondary.opacity(0.12)))
+            if audioSeconds.isFinite && audioSeconds > 0 {
+                var intervals = Path()
+                for segment in segments {
+                    guard let start = segment.startSec, let end = segment.endSec,
+                          start.isFinite, end.isFinite else { continue }
+                    let lower = max(0, start)
+                    let upper = min(audioSeconds, end)
+                    guard lower < upper else { continue }
+                    intervals.addRect(CGRect(
+                        x: x + width * CGFloat(lower / audioSeconds), y: track.minY,
+                        width: width * CGFloat((upper - lower) / audioSeconds), height: track.height
+                    ))
+                }
+                context.fill(intervals, with: .color(Lab.emerald))
+            }
             drawWindows(context: &context, size: size)
-        }
-    }
-
-    private func drawWaveguide(
-        context: inout GraphicsContext,
-        size: CGSize,
-        midY: CGFloat,
-        time: TimeInterval
-    ) {
-        var wave = Path()
-        let sampleCount = 72
-        for index in 0...sampleCount {
-            let fraction = CGFloat(index) / CGFloat(sampleCount)
-            let envelope = sin(.pi * fraction)
-            let realEnergy = CGFloat(min(1, Double(segments.count) / 12.0))
-            let amplitude = 7 + 18 * max(0.18, realEnergy)
-            let phase = CGFloat(time) * (reduceMotion ? 0 : 2.2)
-            let y = midY + sin(fraction * 10 * .pi + phase) * amplitude * envelope
-            let point = CGPoint(x: 16 + fraction * (size.width - 32), y: y)
-            index == 0 ? wave.move(to: point) : wave.addLine(to: point)
-        }
-        context.stroke(
-            wave,
-            with: .linearGradient(
-                Gradient(colors: [Lab.cyan.opacity(0.28), accent, Lab.violet.opacity(0.45)]),
-                startPoint: CGPoint(x: 0, y: midY),
-                endPoint: CGPoint(x: size.width, y: midY)
-            ),
-            lineWidth: 2
-        )
-    }
-
-    private func drawNeuralField(
-        context: inout GraphicsContext,
-        size: CGSize,
-        time: TimeInterval
-    ) {
-        let center = CGPoint(x: size.width * 0.55, y: size.height * 0.48)
-        let count = max(7, min(22, segments.count + 7))
-        var points: [CGPoint] = []
-        for index in 0..<count {
-            let angle = CGFloat(index) * 2.399963 + CGFloat(reduceMotion ? 0 : time * 0.06)
-            let radius = 18 + CGFloat(index % 6) * 8
-            points.append(
-                CGPoint(
-                    x: center.x + cos(angle) * radius,
-                    y: center.y + sin(angle) * radius * 0.72
-                )
-            )
-        }
-        for index in points.indices where index > 0 {
-            var connection = Path()
-            connection.move(to: points[index])
-            connection.addLine(to: points[(index * 5) % index])
-            context.stroke(connection, with: .color(accent.opacity(0.12)), lineWidth: 0.7)
-        }
-        for (index, point) in points.enumerated() {
-            let energized = index < min(points.count, segments.count + 2)
-            let radius: CGFloat = energized ? 3.2 : 2
-            context.fill(
-                Path(ellipseIn: CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)),
-                with: .color((energized ? accent : Lab.textSecondary).opacity(energized ? 0.9 : 0.25))
-            )
         }
     }
 
