@@ -196,6 +196,9 @@ struct LabView: View {
         .sheet(isPresented: $showHistory) {
             TranscriptHistorySheet(history: model.history)
         }
+        .onChange(of: showHistory) { _, isPresented in
+            if isPresented { refreshHistoryRetention() }
+        }
         .onChange(of: showSubtitleStudio) { _, isPresented in
             // The studio's AVPlayer/exporter still owns the current movie.
             // A queued share can safely replace it only after the sheet closes.
@@ -370,6 +373,7 @@ struct LabView: View {
             // switch. Unloading here made every keyboard handoff pay the full
             // hydration cost. Real memory warnings still unload it above.
             if phase == .active, !profilingRequested {
+                refreshHistoryRetention()
                 model.prepareEngines()
                 consumeRequestedAction()
                 consumeStagedMedia()
@@ -464,6 +468,11 @@ struct LabView: View {
         case .models:
             specimenCard
         }
+    }
+
+    private func refreshHistoryRetention() {
+        do { try model.history.refreshRetention() }
+        catch { model.lastError = "Could not update transcript history retention: \(error.localizedDescription)" }
     }
 
     private func consumeStagedMedia() {

@@ -3,6 +3,36 @@ import XCTest
 @testable import FrankenWhisper
 
 final class TranscriptHistoryTests: XCTestCase {
+    @MainActor
+    func testAppWindowsObserveOneHistoryAndOneSavingPreference() {
+        // Only check identity in the installed app. All transcript and
+        // preference mutations in this suite use a test directory or suite.
+        let first = LabModel()
+        let second = LabModel()
+        XCTAssertTrue(first.history === second.history)
+    }
+
+    func testForegroundRetentionRetiresOnlyExpiredEntriesWithoutAnotherSave() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let store = TranscriptHistoryStore(directory: directory, now: now)
+        let oldest = try store.record(result(markdown: "older", audioSeconds: 1), createdAt: now)
+        let newer = try store.record(result(markdown: "newer", audioSeconds: 1), createdAt: now.addingTimeInterval(60))
+        let retiredURL = try XCTUnwrap(store.fileURL(for: oldest))
+        let boundary = now.addingTimeInterval(TranscriptHistoryStore.maximumAge)
+        try store.refreshRetention(now: boundary)
+        XCTAssertEqual(store.entries, [newer, oldest])
+        try store.refreshRetention(now: boundary.addingTimeInterval(1))
+        XCTAssertEqual(store.entries, [newer])
+        XCTAssertEqual(store.storageBytes, newer.byteCount)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: retiredURL.path))
+        try store.refreshRetention(now: boundary.addingTimeInterval(2))
+        let reopened = TranscriptHistoryStore(directory: directory, now: boundary.addingTimeInterval(2))
+        XCTAssertEqual(reopened.entries, [newer])
+        XCTAssertEqual(reopened.text(for: newer), "newer")
+    }
+
     func testHistoryPersistsTranscriptWithoutSourceMediaOrPromptMetadata() throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

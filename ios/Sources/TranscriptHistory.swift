@@ -93,6 +93,9 @@ struct TranscriptHistoryResult {
 
 @Observable
 final class TranscriptHistoryStore {
+    /// Every app window edits the same manifest and observes the same privacy
+    /// preference. Multiple independent snapshots could overwrite each other.
+    @MainActor static let shared = TranscriptHistoryStore()
     static let maximumEntries = 20
     static let maximumAge: TimeInterval = 14 * 24 * 60 * 60
     static let maximumStoredBytes = 8 * 1_024 * 1_024
@@ -331,6 +334,25 @@ final class TranscriptHistoryStore {
 
     func retryRemoval() {
         pendingRemoval = remainingFiles(pendingRemoval, protecting: Set(entries.map(\.id)))
+    }
+
+    /// A long-lived app can outlast the retention period without saving
+    /// another transcript. Retire expired entries when a scene becomes
+    /// active or the library opens, using the same durable deletion journal.
+    func refreshRetention(now: Date = .now) throws {
+        guard entries.contains(where: { now.timeIntervalSince($0.createdAt) > Self.maximumAge }) else {
+            if hasPendingRemoval { retryRemoval() }
+            return
+        }
+        let previous = entries
+        let removed = prune(now: now)
+        do {
+            try persistManifest(retiring: removed)
+        } catch {
+            entries = previous
+            recalculateStorage()
+            throw error
+        }
     }
 
     private func remainingFiles(_ retired: [RetiredFile], protecting activeIDs: Set<UUID>) -> [RetiredFile] {

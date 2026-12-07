@@ -204,7 +204,7 @@ final class LabModel {
     // ── Collaborators ──────────────────────────────────────────────────────
     let store = ModelStore.shared
     let recorder = AudioRecorder()
-    let history = TranscriptHistoryStore()
+    let history = TranscriptHistoryStore.shared
     private let engine = Engine()
     /// A separate resident tiny model for realtime/keyboard work. Keeping it
     /// independent prevents the full-accuracy large-v3-turbo lane from being
