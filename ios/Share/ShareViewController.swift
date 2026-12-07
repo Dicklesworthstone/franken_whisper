@@ -4,16 +4,14 @@ import UniformTypeIdentifiers
 final class ShareViewController: UIViewController {
     private let statusLabel = UILabel()
     private let openButton = UIButton(type: .system)
-    private var stagedURL: URL?
+    private let laterButton = UIButton(type: .system)
+    private let cancelButton = UIButton(type: .system)
+    private var draft: SharedMediaInbox.Draft?
+    private var delivered = false
     private var cancelled = false
 
     deinit {
-        // Covers a sheet dismissed by the system rather than our Cancel
-        // button. A successful handoff clears `stagedURL` first, so only
-        // abandoned private copies are reclaimed here.
-        if let stagedURL {
-            FrankenWhisperSharedStore.discardStagedMedia(at: stagedURL)
-        }
+        draft?.discard()
     }
 
     override func viewDidLoad() {
@@ -40,7 +38,7 @@ final class ShareViewController: UIViewController {
         statusLabel.textAlignment = .center
 
         var configuration = UIButton.Configuration.filled()
-        configuration.title = "Open FrankenWhisper"
+        configuration.title = "Send and open FrankenWhisper"
         configuration.image = UIImage(systemName: "waveform")
         configuration.imagePadding = 8
         configuration.baseBackgroundColor = UIColor(red: 0.04, green: 0.55, blue: 0.44, alpha: 1)
@@ -49,12 +47,14 @@ final class ShareViewController: UIViewController {
         openButton.isEnabled = false
         openButton.addTarget(self, action: #selector(openObservatory), for: .touchUpInside)
 
-        let cancel = UIButton(type: .system)
-        cancel.setTitle("Cancel", for: .normal)
-        cancel.tintColor = UIColor.white.withAlphaComponent(0.62)
-        cancel.addTarget(self, action: #selector(cancelShare), for: .touchUpInside)
+        laterButton.setTitle("Send for later", for: .normal)
+        laterButton.isEnabled = false
+        laterButton.addTarget(self, action: #selector(finishShare), for: .touchUpInside)
+        cancelButton.setTitle("Cancel", for: .normal)
+        cancelButton.tintColor = UIColor.white.withAlphaComponent(0.62)
+        cancelButton.addTarget(self, action: #selector(cancelShare), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [mark, title, statusLabel, openButton, cancel])
+        let stack = UIStackView(arrangedSubviews: [mark, title, statusLabel, openButton, laterButton, cancelButton])
         stack.axis = .vertical
         stack.alignment = .center
         stack.spacing = 16
@@ -75,8 +75,11 @@ final class ShareViewController: UIViewController {
             .compactMap(\.attachments).flatMap { $0 } ?? []
         let supported = [UTType.audio, .movie, .mpeg4Audio]
         guard let pair = providers.lazy.compactMap({ provider -> (NSItemProvider, UTType)? in
-            supported.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) })
-                .map { (provider, $0) }
+            let concrete = provider.registeredTypeIdentifiers.compactMap { UTType($0) }.first(where: { type in
+                supported.contains(where: { type.conforms(to: $0) })
+            })
+            let type = concrete ?? supported.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) })
+            return type.map { (provider, $0) }
         }).first else {
             showFailure("Share one audio or video file to transcribe it.")
             return
@@ -88,18 +91,19 @@ final class ShareViewController: UIViewController {
                 return
             }
             do {
-                let staged = try FrankenWhisperSharedStore.stageMedia(
+                let staged = try FrankenWhisperSharedStore.mediaInbox().prepare(
                     from: url,
                     preferredExtension: pair.1.preferredFilenameExtension
                 )
                 Task { @MainActor [weak self] in
                     guard let self, !self.cancelled else {
-                        FrankenWhisperSharedStore.discardStagedMedia(at: staged)
+                        staged.discard()
                         return
                     }
-                    self.stagedURL = staged
-                    self.statusLabel.text = "Media secured locally. Ready for private transcription."
+                    self.draft = staged
+                    self.statusLabel.text = "Open the file now or send it for the next time you open FrankenWhisper."
                     self.openButton.isEnabled = true
+                    self.laterButton.isEnabled = true
                 }
             } catch {
                 Task { @MainActor in self?.showFailure("Could not stage that file: \(error.localizedDescription)") }
@@ -113,28 +117,48 @@ final class ShareViewController: UIViewController {
     }
 
     @objc private func openObservatory() {
-        guard let url = URL(string: "frankenwhisper://new") else { return }
+        guard let url = URL(string: "frankenwhisper://new"), deliver() else { return }
         openButton.isEnabled = false
+        laterButton.isEnabled = false
         extensionContext?.open(url) { [weak self] opened in
             Task { @MainActor in
                 guard let self else { return }
                 if opened {
-                    self.stagedURL = nil
                     self.extensionContext?.completeRequest(returningItems: nil)
                 } else {
-                    self.showFailure("FrankenWhisper could not be opened. Try again or cancel this share.")
+                    self.statusLabel.text = "File sent. Open FrankenWhisper from your Home Screen to import it."
+                    self.openButton.configuration?.title = "Try opening again"
+                    self.laterButton.setTitle("Done", for: .normal)
                     self.openButton.isEnabled = true
+                    self.laterButton.isEnabled = true
                 }
             }
         }
     }
 
+    private func deliver() -> Bool {
+        if delivered { return true }
+        guard let draft else { return false }
+        do {
+            try FrankenWhisperSharedStore.publishSharedMedia(draft)
+            self.draft = nil
+            delivered = true
+            cancelButton.isHidden = true
+            return true
+        } catch {
+            showFailure(error.localizedDescription)
+            return false
+        }
+    }
+
+    @objc private func finishShare() {
+        if deliver() { extensionContext?.completeRequest(returningItems: nil) }
+    }
+
     @objc private func cancelShare() {
         cancelled = true
-        if let stagedURL {
-            FrankenWhisperSharedStore.discardStagedMedia(at: stagedURL)
-            self.stagedURL = nil
-        }
+        draft?.discard()
+        draft = nil
         extensionContext?.cancelRequest(withError: CocoaError(.userCancelled))
     }
 }

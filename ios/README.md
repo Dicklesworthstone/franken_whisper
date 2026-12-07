@@ -14,6 +14,12 @@ karaoke glow/pop animation. The burned H.264/QuickTime export can be shared or
 saved to Photos. FrankenWhisper refuses to fabricate karaoke timing when a
 decoder result does not contain real alignment data.
 
+From another app’s Share sheet, choose **Transcribe with FrankenWhisper**.
+**Send for later** keeps one audio or video file ready for the next time
+FrankenWhisper can import it. **Send and open FrankenWhisper** also requests an
+immediate app switch. If the host declines the switch, open FrankenWhisper
+manually. If a file is already waiting, import it before sending another.
+
 With history enabled, file, video, and recording transcriptions save the first
 completed speech window to Recent transcripts. Further windows refresh that
 partial transcript at most once every 15 seconds. If the app closes early,

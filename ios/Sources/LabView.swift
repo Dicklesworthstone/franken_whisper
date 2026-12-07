@@ -481,7 +481,9 @@ struct LabView: View {
         // The share extension copied this into the App Group solely for the
         // handoff. LabModel owns the asynchronous read/copy lifecycle and must
         // remove that private staging file afterward, including on failure.
-        model.acceptFile(url: staged, removeSourceAfterImport: true)
+        if model.acceptFile(url: staged, removeSourceAfterImport: true) {
+            destination = .transcribe
+        }
     }
 
     private func consumeRequestedAction() {

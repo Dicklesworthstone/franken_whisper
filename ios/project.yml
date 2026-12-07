@@ -120,6 +120,7 @@ targets:
     sources:
       - Widget
       - Shared/FrankenWhisperSystemState.swift
+      - Shared/SharedMediaInbox.swift
       - path: Sources/PrivacyInfo.xcprivacy
     entitlements:
       path: FrankenWhisperWidgets.entitlements
@@ -148,6 +149,7 @@ targets:
     sources:
       - Share
       - Shared/FrankenWhisperSystemState.swift
+      - Shared/SharedMediaInbox.swift
       - path: Sources/PrivacyInfo.xcprivacy
     entitlements:
       path: FrankenWhisperShare.entitlements
@@ -208,6 +210,7 @@ targets:
       - Shared/DictationBridge.swift
       - Shared/DictationQualityReview.swift
       - Shared/FrankenWhisperSystemState.swift
+      - Shared/SharedMediaInbox.swift
       - Sources/SubtitleTimeline.swift
       - Sources/SubtitleVideoExporter.swift
       - Sources/TranscriptionContract.swift

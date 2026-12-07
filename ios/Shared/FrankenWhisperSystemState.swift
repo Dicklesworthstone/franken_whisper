@@ -79,26 +79,12 @@ enum FrankenWhisperSharedStore {
     /// a merely path-component-safe value such as `.` resolves to the Incoming
     /// directory itself.
     static func isValidStagedMediaName(_ name: String) -> Bool {
-        guard name == (name as NSString).lastPathComponent else { return false }
-        let nameURL = URL(fileURLWithPath: name)
-        let stem = nameURL.deletingPathExtension().lastPathComponent
-        let ext = nameURL.pathExtension
-        return UUID(uuidString: stem) != nil
-            && !ext.isEmpty
-            && ext.count <= 16
-            && ext.allSatisfy { $0.isLetter || $0.isNumber }
+        SharedMediaInbox.isValidName(name)
     }
 
     private static func stagedMediaURL(named name: String, in container: URL) -> URL? {
         guard isValidStagedMediaName(name) else { return nil }
         return incomingDirectory(in: container).appendingPathComponent(name)
-    }
-
-    private static func isRegularStagedFile(_ url: URL) -> Bool {
-        guard let values = try? url.resourceValues(
-            forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        else { return false }
-        return values.isRegularFile == true && values.isSymbolicLink != true
     }
 
     enum RequestedAction: String {
@@ -123,45 +109,30 @@ enum FrankenWhisperSharedStore {
         defaults.synchronize()
     }
 
-    static func stageMedia(from source: URL, preferredExtension: String? = nil) throws -> URL {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: suiteName),
-              let defaults = UserDefaults(suiteName: suiteName)
+    static func mediaInbox() throws -> SharedMediaInbox {
+        guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suiteName)
         else { throw CocoaError(.fileNoSuchFile) }
-        let directory = incomingDirectory(in: container)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let rawExtension = preferredExtension
-            ?? (source.pathExtension.isEmpty ? "audio" : source.pathExtension)
-        let cleanedExtension = rawExtension.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .joined()
-        let ext = String(cleanedExtension.prefix(16)).isEmpty
-            ? "audio"
-            : String(cleanedExtension.prefix(16))
-        let destination = directory.appendingPathComponent("\(UUID().uuidString).\(ext)")
-        defaults.synchronize()
-        let previousName = defaults.string(forKey: stagedMediaKey)
-        try FileManager.default.copyItem(at: source, to: destination)
-        guard isRegularStagedFile(destination) else {
-            try? FileManager.default.removeItem(at: destination)
-            throw CocoaError(.fileReadInvalidFileName)
-        }
-        defaults.set(destination.lastPathComponent, forKey: stagedMediaKey)
-        defaults.synchronize()
-
-        // A completed but never-consumed earlier share should not accumulate
-        // private media forever. Only unlink a name matching this store's
-        // exact UUID grammar; malformed preference data is never a path.
-        if let previousName,
-           previousName != destination.lastPathComponent,
-           let previousURL = stagedMediaURL(named: previousName, in: container),
-           isRegularStagedFile(previousURL) {
-            try? FileManager.default.removeItem(at: previousURL)
-        }
-        return destination
+        return SharedMediaInbox(container: container)
     }
 
-    static func consumeStagedMediaURL() -> URL? {
+    static func publishSharedMedia(_ draft: SharedMediaInbox.Draft) throws {
+        if let defaults = UserDefaults(suiteName: suiteName),
+           let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suiteName) {
+            defaults.synchronize()
+            if let name = defaults.string(forKey: stagedMediaKey),
+               let url = stagedMediaURL(named: name, in: container), SharedMediaInbox.isRegularFile(url) {
+                throw SharedMediaInbox.DeliveryError.occupied
+            }
+        }
+        try mediaInbox().publish(draft)
+    }
+
+    @MainActor private static var importInbox: SharedMediaInbox?
+
+    @MainActor static func consumeStagedMediaURL() -> URL? {
+        if importInbox == nil { importInbox = try? mediaInbox() }
+        if let file = importInbox?.claim() { return file }
+        // Consume an already-sent handoff from the previous app version.
         guard let defaults = UserDefaults(suiteName: suiteName) else { return nil }
         defaults.synchronize()
         guard let name = defaults.string(forKey: stagedMediaKey) else { return nil }
@@ -175,29 +146,8 @@ enum FrankenWhisperSharedStore {
         }
         defaults.removeObject(forKey: stagedMediaKey)
         defaults.synchronize()
-        guard isRegularStagedFile(stagedURL) else { return nil }
+        guard SharedMediaInbox.isRegularFile(stagedURL) else { return nil }
         return stagedURL
-    }
-
-    /// Revoke a share-extension handoff that the user cancelled before opening
-    /// the app. Only remove the pointer when it still names this exact file; a
-    /// newer share must not be invalidated by an older controller finishing.
-    static func discardStagedMedia(at url: URL) {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: suiteName),
-              let validatedURL = stagedMediaURL(named: url.lastPathComponent, in: container),
-              validatedURL.standardizedFileURL == url.standardizedFileURL
-        else { return }
-        if let defaults = UserDefaults(suiteName: suiteName) {
-            defaults.synchronize()
-            if defaults.string(forKey: stagedMediaKey) == validatedURL.lastPathComponent {
-                defaults.removeObject(forKey: stagedMediaKey)
-                defaults.synchronize()
-            }
-        }
-        if isRegularStagedFile(validatedURL) {
-            try? FileManager.default.removeItem(at: validatedURL)
-        }
     }
 
     static func request(_ action: RequestedAction) {
