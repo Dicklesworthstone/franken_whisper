@@ -1527,6 +1527,10 @@ pub(crate) fn apply_native_decode_controls(
     let backend_params = &request.backend_params;
     params.custom_vocab = backend_params.custom_vocab.clone();
     params.suppress_regex = backend_params.suppress_regex.clone();
+    params.suppress_numerals = backend_params
+        .diarization_config
+        .as_ref()
+        .is_some_and(|config| config.suppress_numerals);
     params.tiny_diarize = backend_params.tiny_diarize;
     params.no_gpu = backend_params.no_gpu;
     if let Some(decoding) = backend_params.decoding.as_ref() {
@@ -2211,11 +2215,29 @@ fn native_available(kind: BackendKind) -> bool {
     }
 }
 
+/// The diarization adapter's Whisper checkpoint is distinct from the speaker
+/// model used by other adapters. Speculative requests supply one ASR model per
+/// lane and must keep those two model identities independent.
+fn requested_native_model(kind: BackendKind, request: &TranscribeRequest) -> Option<&str> {
+    if kind == BackendKind::WhisperDiarization
+        && request.backend_params.speculative.is_none()
+        && let Some(spec) = request
+            .backend_params
+            .diarization_config
+            .as_ref()
+            .and_then(|config| config.whisper_model.as_deref())
+            .filter(|spec| !spec.is_empty())
+    {
+        return Some(spec);
+    }
+    request.model.as_deref().filter(|spec| !spec.is_empty())
+}
+
 fn native_available_for_request(kind: BackendKind, request: &TranscribeRequest) -> bool {
     if kind == BackendKind::Auto {
         return false;
     }
-    if let Some(spec) = request.model.as_deref().filter(|spec| !spec.is_empty()) {
+    if let Some(spec) = requested_native_model(kind, request) {
         return native_engine::native_model_available(spec);
     }
     native_available(kind)
@@ -2677,11 +2699,15 @@ struct BackendReadiness {
     reason: Option<String>,
 }
 
-fn unavailable_reason(mode: NativeExecutionMode, request: &TranscribeRequest) -> String {
+fn unavailable_reason(
+    kind: BackendKind,
+    mode: NativeExecutionMode,
+    request: &TranscribeRequest,
+) -> String {
     if matches!(
         mode,
         NativeExecutionMode::NativePreferred | NativeExecutionMode::NativeOnly
-    ) && let Some(spec) = request.model.as_deref().filter(|spec| !spec.is_empty())
+    ) && let Some(spec) = requested_native_model(kind, request)
         && !native_engine::native_model_available(spec)
     {
         return match native_engine::resolve_model(spec) {
@@ -2709,7 +2735,7 @@ fn readiness_for(kind: BackendKind, request: &TranscribeRequest) -> BackendReadi
     if !mode.has_route(native, bridge_available(kind), recovery) {
         return BackendReadiness {
             available: false,
-            reason: Some(unavailable_reason(mode, request)),
+            reason: Some(unavailable_reason(kind, mode, request)),
         };
     }
 
@@ -5382,13 +5408,21 @@ mod tests {
         let mut request = test_request(false);
         request.model = Some("definitely-missing-native-model.bin".to_owned());
 
-        let reason = unavailable_reason(super::NativeExecutionMode::NativeOnly, &request);
+        let reason = unavailable_reason(
+            BackendKind::WhisperCpp,
+            super::NativeExecutionMode::NativeOnly,
+            &request,
+        );
         assert!(reason.contains("requested native model is unavailable"));
         assert!(reason.contains("definitely-missing-native-model.bin"));
 
         request.model = None;
         assert_eq!(
-            unavailable_reason(super::NativeExecutionMode::NativeOnly, &request),
+            unavailable_reason(
+                BackendKind::WhisperCpp,
+                super::NativeExecutionMode::NativeOnly,
+                &request
+            ),
             "native engine unavailable"
         );
     }

@@ -329,6 +329,9 @@ pub struct DecodeParams {
     /// Full-token Rust regular expression applied to text-token bytes before
     /// sampling. The expression cannot suppress control or timestamp tokens.
     pub suppress_regex: Option<String>,
+    /// Mask text tokens containing digits, percent or currency symbols so
+    /// forced alignment can receive model-selected spelled-out numbers.
+    pub suppress_numerals: bool,
     /// Max carried previous-context tokens (whisper `--max-context` /
     /// `n_max_text_ctx`). `None` uses the model policy: normally `n_text_ctx/2`,
     /// while tiny.en segment-timestamp decoding suppresses cross-window carry to
@@ -763,7 +766,7 @@ impl TranscriptionCache {
 /// Configuration the logit filter needs that does not change per step.
 #[derive(Clone, Copy)]
 struct FilterConfig<'a> {
-    regex_suppressed: &'a [i32],
+    suppressed_text: &'a [i32],
     /// Maximum seek advance and timestamp span for this encoder pass.
     window_cs: i64,
     /// Suppress the leading blank (`" "`) + `eot` on the first step
@@ -808,27 +811,41 @@ impl FilterConfig<'_> {
     }
 }
 
-/// Resolve the regular expression once per decode, before computing audio
-/// features. Anchor its parsed form so alternation has whole-token semantics.
-fn regex_suppressed_tokens(
+/// whisper-diarization's ASR alignment vocabulary excludes these symbols.
+fn contains_numeral_symbol(bytes: &[u8]) -> bool {
+    bytes.iter().any(|byte| byte.is_ascii_digit() || matches!(byte, b'%' | b'$'))
+        || bytes.windows(2).any(|pair| pair == "£".as_bytes())
+}
+
+/// Scan text-token bytes once per decode. The regex matches a whole token;
+/// numeral suppression matches anywhere in the piece, including a leading
+/// space or an alphanumeric word. Both masks precede all token selection.
+fn suppressed_text_tokens(
     tk: &Tokenizer,
     params: &DecodeParams,
     checkpoint: &dyn Fn() -> FwResult<()>,
 ) -> FwResult<Vec<i32>> {
     use regex_syntax::hir::{Hir, Look};
 
-    let Some(pattern) = params.suppress_regex.as_deref().filter(|s| !s.is_empty()) else {
+    let pattern = params.suppress_regex.as_deref().filter(|s| !s.is_empty());
+    if pattern.is_none() && !params.suppress_numerals {
         return Ok(Vec::new());
+    }
+    let regex = if let Some(pattern) = pattern {
+        let expr = regex_syntax::ParserBuilder::new()
+            .utf8(false)
+            .build()
+            .parse(pattern)
+            .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?;
+        let anchored = Hir::concat(vec![Hir::look(Look::Start), expr, Hir::look(Look::End)]);
+        Some(
+            regex_automata::meta::Regex::builder()
+                .build_from_hir(&anchored)
+                .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?,
+        )
+    } else {
+        None
     };
-    let expr = regex_syntax::ParserBuilder::new()
-        .utf8(false)
-        .build()
-        .parse(pattern)
-        .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?;
-    let anchored = Hir::concat(vec![Hir::look(Look::Start), expr, Hir::look(Look::End)]);
-    let regex = regex_automata::meta::Regex::builder()
-        .build_from_hir(&anchored)
-        .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?;
 
     let mut suppressed = Vec::new();
     let mut has_text = false;
@@ -837,7 +854,8 @@ fn regex_suppressed_tokens(
             checkpoint()?;
         }
         if let Some(bytes) = tk.token_bytes(id) {
-            if regex.is_match(bytes) {
+            let numeral = params.suppress_numerals && contains_numeral_symbol(bytes);
+            if numeral || regex.as_ref().is_some_and(|regex| regex.is_match(bytes)) {
                 suppressed.push(id);
             } else if !has_text && !bytes.is_empty() && bytes != b" " {
                 has_text = !params.suppress_nst || !tk.non_speech_tokens().contains(&id);
@@ -846,7 +864,12 @@ fn regex_suppressed_tokens(
     }
     if !has_text {
         return Err(FwError::InvalidRequest(
-            "--suppress-regex leaves no selectable initial text token".into(),
+            if params.suppress_numerals {
+                "numeral/token suppression leaves no selectable initial text token"
+            } else {
+                "--suppress-regex leaves no selectable initial text token"
+            }
+            .into(),
         ));
     }
     Ok(suppressed)
@@ -927,7 +950,7 @@ fn process_logits(
         set(&mut logits, tk.sot + 1 + *lang_id);
     }
 
-    for &id in cfg.regex_suppressed {
+    for &id in cfg.suppressed_text {
         set(&mut logits, id);
     }
 
@@ -3701,7 +3724,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         .tokenizer
         .resolve_decode_language(params.language.as_deref())?
         .map(str::to_owned);
-    let regex_suppressed = regex_suppressed_tokens(&m.tokenizer, params, checkpoint)?;
+    let suppressed_text = suppressed_text_tokens(&m.tokenizer, params, checkpoint)?;
 
     let tk = &m.tokenizer;
     let vocabulary = params
@@ -3769,7 +3792,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         .map(|mt| mt.min(n_max_tokens));
 
     let cfg = FilterConfig {
-        regex_suppressed: &regex_suppressed,
+        suppressed_text: &suppressed_text,
         suppress_blank: true,
         window_cs: CHUNK_CS,
         space_token,
@@ -6518,7 +6541,7 @@ mod tests {
     fn base_cfg(tk: &Tokenizer) -> FilterConfig<'static> {
         let space = (0..tk.vocab_size()).find(|&id| tk.token_bytes(id) == Some(b" ".as_slice()));
         FilterConfig {
-            regex_suppressed: &[],
+            suppressed_text: &[],
             suppress_blank: true,
             space_token: space,
             suppress_nst: false,
@@ -6707,18 +6730,62 @@ mod tests {
     }
 
     #[test]
+    fn numeral_mask_composes_with_regex_and_excludes_control_ids() {
+        let pieces = [
+            "two", " 2030", "R2D2", "50%", " %", "$", "£", " £31", "hello", "dos",
+        ];
+        let mut vocab: Vec<Vec<u8>> = pieces.iter().map(|s| s.as_bytes().to_vec()).collect();
+        // The terminal/control ids, even if their byte spelling contains a digit,
+        // must remain governed by the timestamp/EOT rules.
+        vocab.resize(50_256, Vec::new());
+        vocab.push(b"<|42.0|>".to_vec());
+        let tk = Tokenizer::from_vocab(&hp(51_864), vocab);
+        let mut params = DecodeParams {
+            suppress_numerals: true,
+            ..Default::default()
+        };
+        let blocked = suppressed_text_tokens(&tk, &params, &|| Ok(())).unwrap();
+        assert_eq!(blocked, [1, 2, 3, 4, 5, 6, 7]);
+        let cfg = FilterConfig {
+            suppressed_text: &blocked,
+            no_timestamps: true,
+            ..base_cfg(&tk)
+        };
+        let mut logits = zeros(&tk);
+        logits[1] = 100.0;
+        logits[0] = 50.0;
+        let (logits, logprobs) = process_logits(&tk, &cfg, logits, &[9], false, CHUNK_CS, 1);
+        assert_eq!(argmax(&logits, &logprobs).0, 0);
+        assert!(!top_k_logprob_indices(&logprobs, 5).contains(&1));
+        assert_eq!(
+            sample_token_at_temperature(&logits, &logprobs, 0.1, &mut 7).0,
+            0
+        );
+        params.suppress_regex = Some("hello".to_owned());
+        assert_eq!(
+            suppressed_text_tokens(&tk, &params, &|| Ok(())).unwrap(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        params.suppress_numerals = false;
+        assert_eq!(
+            suppressed_text_tokens(&tk, &params, &|| Ok(())).unwrap(),
+            [8]
+        );
+    }
+
+    #[test]
     fn regex_suppression_masks_whole_tokens_before_sampling() {
         let tk = synth_tokenizer();
         let params = DecodeParams {
             suppress_regex: Some("he|hello|world".into()),
             ..DecodeParams::default()
         };
-        let blocked = regex_suppressed_tokens(&tk, &params, &|| Ok(())).unwrap();
+        let blocked = suppressed_text_tokens(&tk, &params, &|| Ok(())).unwrap();
         // "hello" matches despite the earlier short alternative. " world"
         // has a leading space, and this expression cannot match its full bytes.
         assert_eq!(blocked, [2]);
         let cfg = FilterConfig {
-            regex_suppressed: &blocked,
+            suppressed_text: &blocked,
             no_timestamps: true,
             ..base_cfg(&tk)
         };
@@ -6746,17 +6813,17 @@ mod tests {
         };
         for pattern in ["[", "a)|(?:b", ".*"] {
             assert!(matches!(
-                regex_suppressed_tokens(&tk, &params(pattern), &|| Ok(())),
+                suppressed_text_tokens(&tk, &params(pattern), &|| Ok(())),
                 Err(FwError::InvalidRequest(_))
             ));
         }
         let cancel = || Err(FwError::Cancelled("stop".into()));
         assert!(matches!(
-            regex_suppressed_tokens(&tk, &params("hello"), &cancel),
+            suppressed_text_tokens(&tk, &params("hello"), &cancel),
             Err(FwError::Cancelled(_))
         ));
         assert!(
-            regex_suppressed_tokens(&tk, &DecodeParams::default(), &cancel)
+            suppressed_text_tokens(&tk, &DecodeParams::default(), &cancel)
                 .unwrap()
                 .is_empty()
         );
@@ -8058,7 +8125,7 @@ mod tests {
         // the live loop passes on sampled-token index `mt` (pre-push count).
         let tk = synth_tokenizer();
         let cfg = FilterConfig {
-            regex_suppressed: &[],
+            suppressed_text: &[],
             suppress_blank: false,
             space_token: None,
             suppress_nst: false,

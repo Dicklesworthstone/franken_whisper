@@ -12,9 +12,8 @@
 //!
 //! ## Pipeline
 //!
-//! 1. **Transcribe** (identical path to `whisper_cpp_native`): resolve the model
-//!    (`request.model` → `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`), load it, read
-//!    the normalized WAV, decode through the engine.
+//! 1. **Transcribe**: resolve the diarization request's Whisper checkpoint,
+//!    load it, read the normalized WAV, and decode through the native engine.
 //! 2. **Diarize**: assign a speaker to every real segment via the orchestrator's
 //!    heuristic diarizer ([`crate::orchestrator::diarize_segments`]). These are
 //!    provisional labels, so explicit count inputs are reserved for the later
@@ -35,14 +34,11 @@
 //!
 //! ## Model resolution, silence pre-gate, availability
 //!
-//! These policies are identical to
-//! [`whisper_cpp_native`](super::whisper_cpp_native): the model is resolved from
-//! `request.model` then `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`; a cheap energy
-//! pre-gate returns an empty result for pure silence without loading any weights;
-//! and availability **delegates** to
-//! [`whisper_cpp_native::is_available`](super::whisper_cpp_native::is_available)
-//! (the same native engine runs over the same ggml model files, so they must
-//! agree).
+//! A diarization-specific ASR checkpoint takes precedence over the general
+//! model. Speculative decoding selects each lane's own checkpoint. With no
+//! explicit checkpoint, the adapter uses the configured or release default.
+//! The silence pre-gate and default availability probe are shared with
+//! [`whisper_cpp_native`](super::whisper_cpp_native).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -89,15 +85,12 @@ pub fn is_available() -> bool {
     super::whisper_cpp_native::is_available()
 }
 
-/// Resolve the effective model spec for a request. Identical precedence to the
-/// whisper.cpp native engine:
-/// `request.model`, then `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`, then the
-/// authenticated default release-package sentinel.
+/// Use the same request-specific checkpoint as routing and DTW head selection.
 fn effective_model_spec(request: &TranscribeRequest) -> String {
-    if let Some(model) = request.model.clone().filter(|m| !m.is_empty()) {
-        return model;
-    }
-    native_engine::configured_or_release_model_spec()
+    super::requested_native_model(BackendKind::WhisperDiarization, request).map_or_else(
+        native_engine::configured_or_release_model_spec,
+        str::to_owned,
+    )
 }
 
 /// Build the [`decode::DecodeParams`] for a request. Native speaker projection
@@ -667,6 +660,44 @@ mod tests {
             timeout_ms: None,
             backend_params: BackendParams::default(),
         }
+    }
+
+    #[test]
+    fn diarization_model_controls_readiness_inference_and_word_alignment() {
+        let mut req = request();
+        req.backend_params.diarization_config = Some(crate::model::DiarizationConfig {
+            whisper_model: Some("override.ggml".into()),
+            suppress_numerals: true,
+            ..Default::default()
+        });
+        assert!(decode_params(&req).suppress_numerals);
+        assert_eq!(effective_model_spec(&req), "override.ggml");
+        assert_eq!(
+            decode_params(&req).model_hint.as_deref(),
+            Some("override.ggml")
+        );
+        let reason = super::super::unavailable_reason(
+            BackendKind::WhisperDiarization,
+            super::super::NativeExecutionMode::NativeOnly,
+            &req,
+        );
+        assert!(reason.contains("override.ggml"), "{reason}");
+        for other in [BackendKind::WhisperCpp, BackendKind::InsanelyFast] {
+            assert_eq!(
+                super::super::requested_native_model(other, &req),
+                Some("tiny.en")
+            );
+        }
+        req.backend_params.speculative = Some(crate::model::SpeculativeRequest::default());
+        req.model = Some("quality-lane.ggml".into());
+        assert_eq!(effective_model_spec(&req), "quality-lane.ggml");
+        req.backend_params.speculative = None;
+        req.backend_params
+            .diarization_config
+            .as_mut()
+            .unwrap()
+            .whisper_model = Some(String::new());
+        assert_eq!(effective_model_spec(&req), "quality-lane.ggml");
     }
 
     #[test]

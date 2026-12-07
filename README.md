@@ -1559,8 +1559,8 @@ retains its existing energy detection and silence-skip behavior.
 | `--speaker-count-range <MIN..MAX>` | — | Soft bounded count preference; native evidence may disagree or remain unresolved |
 | `--speaker-count-prior <PRIOR>` | — | Soft point prior (`K`) or normalized distribution (`K=P,K=P`); never forces occupancy |
 | `--no-stem` | `false` | Disable external-backend vocal isolation |
-| `--suppress-numerals` | `false` | Spell out numbers for external alignment stability |
-| `--diarization-model <MODEL>` | — | Override the external diarization model |
+| `--suppress-numerals` | `false` | Suppress tokens containing digits, %, $ or £ during native ASR so the decoder can spell out numbers for alignment. The external whisper-diarization adapter forwards the same option. |
+| `--diarization-model <MODEL>` | — | Select the Whisper ASR checkpoint on the whisper-diarization backend. The native adapter uses this before the general model setting. Speculative runs use their fast and quality lane checkpoints. The external insanely-fast adapter uses this option for its speaker pipeline. |
 
 ECAPA fallback is deliberately asymmetric so a missing external result is not
 mistaken for successful fallback:
