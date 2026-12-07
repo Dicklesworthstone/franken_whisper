@@ -62,8 +62,14 @@ export async function onRequest({ request, params }) {
   const headers = request.headers.has("range") ? { range: request.headers.get("range") } : {};
   let last = null;
   for (const url of upstreams) {
-    const resp = await fetch(new Request(url, { method: "GET", headers, redirect: "follow" }));
-    if (resp.ok || resp.status === 206) {
+    let resp;
+    try {
+      resp = await fetch(new Request(url, { method: "GET", headers, redirect: "follow" }));
+    } catch {
+      last = "network error";
+      continue;
+    }
+    if (resp.status === 200 || resp.status === 206) {
       const out = new Headers();
       for (const name of ["content-length", "content-range", "accept-ranges", "etag"]) {
         const value = resp.headers.get(name);
