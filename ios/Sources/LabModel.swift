@@ -387,7 +387,7 @@ final class LabModel {
     private var activeLiveUtteranceID: Int?
     private var activeLiveCommittedSamples = 0
     private var activeLiveLastScheduledSamples = 0
-    private var liveSessionID = ""
+    private(set) var liveSessionID = ""
     private var loadedDictationRecovery = false
     private var liveServiceID = ""
     private var liveRevision = 0

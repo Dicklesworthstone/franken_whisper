@@ -122,7 +122,10 @@ queue or an interrupted pass leaves the original available and shows the
 review status. If the fast decoder fails, capture stops and any already closed
 phrases with retained audio can still be recovered from the quality pass.
 
-You can copy either version. To replace an inserted phrase, select its exact
+You can copy either version. After dictation ends, expand **Transcript with
+available suggestions** to preview and copy the complete dictation with the
+retained corrections in capture order. Unreviewed text stays in the copy.
+To replace an inserted phrase, select its exact
 original in the host field, tap **Refresh** in the review panel and choose
 **Replace selected original**. Undo works by selecting the replacement. These
 actions require the keyboard to verify the document, delivery receipt and

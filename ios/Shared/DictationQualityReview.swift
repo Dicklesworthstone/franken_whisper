@@ -55,6 +55,17 @@ struct DictationQualityReview: Codable, Equatable {
     fileprivate var textBytes: Int {
         original.utf8.count + (candidate?.utf8.count ?? 0) + (reason?.utf8.count ?? 0)
     }
+
+    /// Keep byte-exact ownership even when Swift considers two different
+    /// Unicode encodings equal under canonical equivalence.
+    fileprivate func originalRange(in text: String, after cursor: String.Index,
+                                   sourceOffset: Int) -> Range<String.Index>? {
+        guard startCharacter >= sourceOffset,
+              let lower = text.index(cursor, offsetBy: startCharacter - sourceOffset, limitedBy: text.endIndex),
+              let upper = text.index(lower, offsetBy: original.count, limitedBy: text.endIndex),
+              text[lower..<upper].utf8.elementsEqual(original.utf8) else { return nil }
+        return lower..<upper
+    }
 }
 
 struct DictationQualityHistory: Codable, Equatable {
@@ -62,6 +73,39 @@ struct DictationQualityHistory: Codable, Equatable {
     fileprivate(set) var reviews: [DictationQualityReview] = []
     fileprivate(set) var omittedCount = 0
     fileprivate var latestUtteranceID = -1
+
+    /// Build a separate copy from the immutable fast transcript. All offsets
+    /// refer to the original, including when several missed phrases share
+    /// an insertion point or a correction changes the grapheme count.
+    func reviewedTranscript(for id: String, original: String) -> String? {
+        let edits = reviews.filter { $0.outcome == .corrected }
+        guard id == sessionID, !edits.isEmpty else { return nil }
+        var output = ""
+        var cursor = original.startIndex
+        var offset = 0
+        var separateNext = false
+        func append(_ piece: Substring, separate: Bool) {
+            guard let first = piece.first else { return }
+            if separate, let last = output.last, !last.isWhitespace && !first.isWhitespace {
+                output.append(" ")
+            }
+            output.append(contentsOf: piece)
+        }
+        for edit in edits {
+            guard edit.sessionID == id, let candidate = edit.candidate, !candidate.isEmpty,
+                  let range = edit.originalRange(in: original, after: cursor, sourceOffset: offset) else { return nil }
+            if range.lowerBound > cursor {
+                append(original[cursor..<range.lowerBound], separate: separateNext)
+                separateNext = false
+            }
+            append(candidate[...], separate: separateNext || edit.original.isEmpty)
+            separateNext = edit.original.isEmpty
+            cursor = range.upperBound
+            offset = edit.startCharacter + edit.original.count
+        }
+        append(original[cursor...], separate: separateNext)
+        return output
+    }
 
     fileprivate mutating func record(_ proposed: DictationQualityReview, allowNew: Bool) -> Bool {
         // Reserve phrases in capture order. Completions can arrive in any
@@ -226,14 +270,9 @@ extension DictationQualityReview {
         var sourceOffset = 0
         for edit in (edits + [self]).sorted(by: { $0.startCharacter < $1.startCharacter }) {
             guard edit.sessionID == sessionID, edit.outcome == .corrected, let replacement = edit.candidate,
-                  edit.startCharacter >= sourceOffset,
-                  let lower = snapshot.text.index(cursor, offsetBy: edit.startCharacter - sourceOffset,
-                                                  limitedBy: snapshot.text.endIndex),
-                  let upper = snapshot.text.index(lower, offsetBy: edit.original.count,
-                                                  limitedBy: snapshot.text.endIndex),
-                  snapshot.text[lower..<upper].utf8.elementsEqual(edit.original.utf8)
+                  let range = edit.originalRange(in: snapshot.text, after: cursor, sourceOffset: sourceOffset)
             else { return false }
-            let gap = snapshot.text[cursor..<lower]
+            let gap = snapshot.text[cursor..<range.lowerBound]
             if passedSelection { right.append(contentsOf: gap) } else { left.append(contentsOf: gap) }
             if edit.utteranceID == utteranceID {
                 passedSelection = true
@@ -242,7 +281,7 @@ extension DictationQualityReview {
             } else {
                 left += replacement
             }
-            cursor = upper
+            cursor = range.upperBound
             sourceOffset = edit.startCharacter + edit.original.count
         }
         right.append(contentsOf: snapshot.text[cursor...])

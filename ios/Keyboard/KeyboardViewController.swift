@@ -104,6 +104,7 @@ final class KeyboardViewController: UIInputViewController {
     private struct ReviewContents: View {
         @ObservedObject var history: ReviewHistory
         let currentSession: Bool
+        let completedTranscript: (sessionID: String, text: String)?
         let selectionAction: (DictationQualityReview) -> (String, () -> Void)?
 
         var body: some View {
@@ -112,7 +113,8 @@ final class KeyboardViewController: UIInputViewController {
                     Text("Select the exact original or correction in the document, then tap Refresh to replace, undo, or confirm an interrupted edit.")
                         .font(.footnote)
                 }
-                DictationQualityReviewList(history: history, selectionAction: selectionAction)
+                DictationQualityReviewList(history: history, selectionAction: selectionAction,
+                                           completedTranscript: completedTranscript)
             } else {
                 Text("No phrase reviews available. Your original dictation is available in Dictation options.")
                     .font(.footnote)
@@ -619,6 +621,15 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         refreshReviewHistory(session: session)
+        let completed: (sessionID: String, text: String)?
+        if snapshot.sessionID == session {
+            switch snapshot.state {
+            case .idle, .armed, .failed: completed = (session, snapshot.text)
+            case .listening, .finishing: completed = nil
+            }
+        } else {
+            completed = DictationBridge.readPrevious(sessionID: session).map { ($0.sessionID, $0.text) }
+        }
         let content = AnyView(VStack(spacing: 4) {
             HStack {
                 Text("Phrase review").font(.headline)
@@ -627,7 +638,8 @@ final class KeyboardViewController: UIInputViewController {
                 Button("Done") { [weak self] in self?.closePhraseReview() }
             }
             ScrollView {
-                ReviewContents(history: reviewHistory, currentSession: snapshot.sessionID == session) { [weak self] review in
+                ReviewContents(history: reviewHistory, currentSession: snapshot.sessionID == session,
+                               completedTranscript: completed) { [weak self] review in
                     guard let self else { return nil }
                     return self.selectionAction(review, snapshot: snapshot, history: self.reviewHistory.value?.reviews ?? [])
                 }

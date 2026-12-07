@@ -5,10 +5,39 @@ import UniformTypeIdentifiers
 /// Shared by Live and its keyboard. The keyboard supplies the host-selection action.
 struct DictationQualityReviewList: View {
     let history: DictationQualityHistory
-    var selectionAction: ((DictationQualityReview) -> (String, () -> Void)?)? = nil
+    let selectionAction: ((DictationQualityReview) -> (String, () -> Void)?)?
+    let completedTranscript: (sessionID: String, text: String)?
+    @State private var previewSuggestions = false
+
+    init(history: DictationQualityHistory,
+         selectionAction: ((DictationQualityReview) -> (String, () -> Void)?)? = nil,
+         completedTranscript: (sessionID: String, text: String)? = nil) {
+        self.history = history
+        self.selectionAction = selectionAction
+        self.completedTranscript = completedTranscript
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if let source = completedTranscript, history.reviews.contains(where: { $0.outcome == .corrected }) {
+                DisclosureGroup("Transcript with available suggestions", isExpanded: $previewSuggestions) {
+                    if previewSuggestions {
+                        if let text = history.reviewedTranscript(for: source.sessionID, original: source.text) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(verbatim: text).textSelection(.enabled)
+                                Button("Copy with suggestions") {
+                                    UIPasteboard.general.setItems(
+                                        [[UTType.plainText.identifier: text]], options: [.localOnly: true])
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Text("A suggestion no longer matches the saved dictation. Individual phrases are available below.")
+                                .font(.footnote)
+                        }
+                    }
+                }
+            }
             ForEach(history.reviews.reversed(), id: \.utteranceID) { review in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(status(review)).font(.subheadline.weight(.semibold))

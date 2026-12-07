@@ -707,7 +707,9 @@ struct LabView: View {
 
                 if let history = model.liveQualityHistory, !history.reviews.isEmpty || history.omittedCount > 0 {
                     DisclosureGroup("Phrase review") {
-                        DictationQualityReviewList(history: history)
+                        DictationQualityReviewList(
+                            history: history,
+                            completedTranscript: model.isLiveDictationActive ? nil : (model.liveSessionID, model.liveDictationText))
                     }
                 }
 
@@ -720,7 +722,7 @@ struct LabView: View {
                             Text(previous.text)
                                 .textSelection(.enabled)
                             if let history = model.previousQualityHistory, !history.reviews.isEmpty || history.omittedCount > 0 {
-                                DictationQualityReviewList(history: history)
+                                DictationQualityReviewList(history: history, completedTranscript: (previous.sessionID, previous.text))
                             }
                             Button {
                                 UIPasteboard.general.setItems(

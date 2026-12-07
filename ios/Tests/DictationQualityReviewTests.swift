@@ -65,6 +65,57 @@ final class DictationQualityReviewTests: XCTestCase {
         }
     }
 
+    func testReviewedCopyPreservesUnreviewedTextAndOrdersMissedPhrases() throws {
+        try withDefaults { defaults in
+            let id = "reviewed"
+            DictationQualityStore.begin(sessionID: id, previousSessionID: nil, in: defaults)
+            let original = "👩🏽‍🚀 cafe\u{301} unchanged"
+            let afterName = "👩🏽‍🚀 cafe\u{301}".count
+            let edits = [
+                (0, 0, "", "opening"), (1, 2, "cafe\u{301}", "coffee shop"),
+                (2, afterName, "", "missed"), (3, afterName, "", "phrase"),
+                (4, original.count, "", "ending")
+            ]
+            for (phrase, start, old, _) in edits {
+                XCTAssertTrue(DictationQualityStore.record(
+                    .pending(sessionID: id, utteranceID: phrase, startCharacter: start, original: old),
+                    in: defaults))
+            }
+            for (phrase, start, old, new) in edits.reversed() {
+                XCTAssertTrue(DictationQualityStore.record(
+                    .reviewed(sessionID: id, utteranceID: phrase, startCharacter: start,
+                              original: old, candidate: new, confidence: nil), in: defaults))
+            }
+            let history = try XCTUnwrap(DictationQualityStore.read(sessionID: id, in: defaults))
+            XCTAssertEqual(history.reviewedTranscript(for: id, original: original),
+                           "opening 👩🏽‍🚀 coffee shop missed phrase unchanged ending")
+            XCTAssertNil(history.reviewedTranscript(for: "other", original: original))
+            XCTAssertNil(history.reviewedTranscript(for: id, original: "👩🏽‍🚀 café unchanged"))
+            XCTAssertNil(history.reviewedTranscript(for: id, original: "👩🏽‍🚀"))
+        }
+    }
+
+    func testReviewedCopyHandlesEmptyFastPassAndRejectsOverlappingReplacements() throws {
+        try withDefaults { defaults in
+            let id = "missed"
+            DictationQualityStore.begin(sessionID: id, previousSessionID: nil, in: defaults)
+            for (phrase, start, old, new) in [(1, 0, "", "recovered"), (2, 0, "", "words")] {
+                XCTAssertTrue(DictationQualityStore.record(
+                    .reviewed(sessionID: id, utteranceID: phrase, startCharacter: start,
+                              original: old, candidate: new, confidence: nil), in: defaults))
+            }
+            var history = try XCTUnwrap(DictationQualityStore.read(sessionID: id, in: defaults))
+            XCTAssertEqual(history.reviewedTranscript(for: id, original: ""), "recovered words")
+            for (phrase, start, old) in [(3, 0, "one two"), (4, 4, "two")] {
+                XCTAssertTrue(DictationQualityStore.record(
+                    .reviewed(sessionID: id, utteranceID: phrase, startCharacter: start,
+                              original: old, candidate: "replacement", confidence: nil), in: defaults))
+            }
+            history = try XCTUnwrap(DictationQualityStore.read(sessionID: id, in: defaults))
+            XCTAssertNil(history.reviewedTranscript(for: id, original: "one two"))
+        }
+    }
+
     func testPreviousSessionMayCompleteReservedPhrasesUntilClearedOrSuperseded() throws {
         XCTAssertNil(PreviousDictation(sessionID: "a", text: ""))
         XCTAssertEqual(PreviousDictation(sessionID: "a", text: "", retainEmpty: true)?.sessionID, "a")
