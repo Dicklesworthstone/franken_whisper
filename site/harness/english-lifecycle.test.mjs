@@ -13,7 +13,7 @@ const pageHTML = readFileSync(new URL("../demo.html", import.meta.url), "utf8");
 const windowOne = { start_sec: 7.125, end_sec: 9.5, text: "First window." };
 const windowTwo = { start_sec: 32, end_sec: 33.25, text: "Second window." };
 
-async function application() {
+async function application(microphoneClass = null) {
   const downloads = [];
   const elements = new Map();
   const workers = [];
@@ -74,6 +74,12 @@ async function application() {
   const modules = new Map();
   function load(url) {
     url.search = "";
+    if (microphoneClass && url.pathname.endsWith("/microphone.js") && !modules.has(url.href)) {
+      modules.set(url.href, new vm.SyntheticModule(["MicrophoneRecorder", "offerRecordingDownload"], function () {
+        this.setExport("MicrophoneRecorder", microphoneClass);
+        this.setExport("offerRecordingDownload", () => {});
+      }, { context, identifier: url.href }));
+    }
     if (!modules.has(url.href)) {
       modules.set(url.href, new vm.SourceTextModule(readFileSync(url, "utf8"), {
         context, identifier: url.href, initializeImportMeta(meta) { meta.url = url.href; },
@@ -87,13 +93,13 @@ async function application() {
 
   return {
     element,
-    boot() {
+    boot(canPinLanguage = false) {
       element("demo-start").click();
       const worker = workers.at(-1);
       worker.emit({ type: "booted", version: "fixture" });
       const init = worker.messages.at(-1);
       assert.equal(init.type, "init");
-      worker.emit({ type: "ready", id: init.id, version: "fixture" });
+      worker.emit({ type: "ready", id: init.id, canPinLanguage, version: "fixture" });
       return worker;
     },
     selectModel(file) {
@@ -169,6 +175,68 @@ test("lightweight multilingual selection retains each result's actual model and 
     assert.match(text, /Buenos días/);
     assert.doesNotMatch(text, /Late result/);
   }
+});
+
+test("a language choice is captured for every microphone draft and the final decode", async () => {
+  let recorder;
+  class Recorder {
+    static supported() { return true; }
+    constructor(events) { Object.assign(this, events); recorder = this; }
+    async start() { this.running = true; this.frames = 0; this.sampleRate = 16000; return true; }
+    wavBetween() { return new Blob(["captured audio"]); }
+    stop() { this.running = false; this.onComplete({ file: new File(["final audio"], "mic.wav") }); }
+  }
+  const ui = await application(Recorder);
+  const model = ui.element("demo-model"), language = ui.element("spoken-language");
+  model.value = "tiny";
+  model.emit("change");
+  const worker = ui.boot(true);
+  assert.equal(language.disabled, false);
+  language.value = "es";
+  ui.element("live-captions").checked = true;
+  ui.element("record-audio").click();
+  await nextTurn();
+  assert.equal(language.disabled, true);
+  language.value = "de"; // An external DOM change cannot change an active capture.
+  for (let index = 1; index <= 2; index++) {
+    recorder.frames = 8 * 16000 * index;
+    recorder.onProgress({ seconds: 8 * index, level: 0.2 });
+    await nextTurn();
+    const draft = worker.messages.at(-1);
+    assert.equal(draft.language, "es");
+    assert.ok(!draft.reportWindows);
+    worker.emit({ type: "result", id: draft.id, result: {
+      segments: [{ start_sec: 1, end_sec: 2, text: "Borrador." }],
+    } });
+    await nextTurn();
+  }
+  ui.element("record-audio").click();
+  await nextTurn();
+  const final = worker.messages.at(-1);
+  assert.equal(final.language, "es");
+  assert.equal(final.reportWindows, true);
+  complete(worker, final.id, "Final.");
+  assert.match((await ui.download("md")).text, /Pinned language: es/);
+
+  const file = await ui.choose("next.wav", worker);
+  assert.equal(worker.messages.at(-1).language, "de");
+  language.value = "fr";
+  partial(worker, file, windowOne);
+  ui.element("demo-stop").click();
+  assert.match((await ui.download("html")).text, /Pinned language: de/);
+  assert.doesNotMatch((await ui.download("html")).text, /Detected language|Pinned language: fr/);
+});
+
+test("an older engine keeps automatic multilingual transcription available", async () => {
+  const ui = await application();
+  const model = ui.element("demo-model");
+  model.value = "tiny";
+  model.emit("change");
+  const worker = ui.boot(false);
+  assert.ok(ui.element("spoken-language").disabled);
+  assert.equal(ui.element("language-unavailable").hidden, false);
+  await ui.choose("auto.wav", worker);
+  assert.equal(worker.messages.at(-1).language, null);
 });
 
 test("Stop preserves only the active English file's received windows and source-time downloads", async () => {
@@ -294,7 +362,7 @@ test("local model selection supports Stop, retry and the normal file transcripti
 });
 
 const pinnedModel = Buffer.from("pinned model fixture");
-async function serialWorker() {
+async function serialWorker(staged = {}) {
   const emitted = [], loaded = [];
   const offlineAccess = [];
   function unavailable(kind) {
@@ -319,6 +387,7 @@ async function serialWorker() {
     dependencies.set(path, module);
   }
   await boundary("pkg/fw_wasm.js", {
+    ...staged,
     default() {}, version: () => "test", set_now_micros() {},
     load_model(bytes) { loaded.push(Buffer.from(bytes)); return "{}"; },
     transcribe_audio(bytes) {
@@ -417,6 +486,41 @@ test("the multilingual worker authenticates the chosen variant and rejects other
   assert.equal((await select("tiny", multilingual)).type, "ready");
   assert.deepEqual(loaded, [multilingual]);
   assert.deepEqual(offlineAccess, []);
+});
+
+test("pinned windows use source time exactly once and never leak offsets into another request", async () => {
+  let context, emitted, stagedCalls = 0;
+  ({ context, emitted } = await serialWorker({
+    decode_audio(_bytes, ext, denoise) {
+      assert.equal(ext, "wav");
+      assert.equal(denoise, false);
+      return JSON.stringify({ skipped_leading_sec: 3.25 });
+    },
+    run_prepared_transcript(prompt, language) {
+      assert.equal(prompt, undefined);
+      assert.equal(language, "es");
+      stagedCalls++;
+      context.__fwSegments(JSON.stringify([{ start_sec: 0.25, end_sec: 1, text: "Hola." }]));
+      return JSON.stringify({ language, segments: [{ start_sec: 3.5, end_sec: 4.25, text: "Hola." }] });
+    },
+  }));
+  context.onmessage({ data: { type: "init-local", id: 0, modelId: "tiny",
+    file: new File([Buffer.from(pinnedModel).reverse()], "tiny.bin") } });
+  await nextTurn();
+  assert.equal(emitted.at(-1).canPinLanguage, true);
+  for (const [id, language, reportWindows] of [[1, "es", true], [2, "es", false], [3, null, true]]) {
+    context.onmessage({ data: { type: "transcribe", id, ext: "wav", audio: Uint8Array.of(1).buffer, language, reportWindows } });
+    await nextTurn();
+    const messages = emitted.filter(m => m.id === id);
+    assert.equal(messages.at(-1).type, "result");
+    const preview = messages.filter(m => m.type === "partial-segments");
+    assert.equal(preview.length, reportWindows ? 1 : 0);
+    if (id === 1) {
+      assert.deepEqual(preview[0].segments, [{ start_sec: 3.5, end_sec: 4.25, text: "Hola." }]);
+      assert.deepEqual(messages.at(-1).result.segments, preview[0].segments);
+    } else if (id === 3) assert.deepEqual(preview[0].segments, [windowOne]);
+  }
+  assert.equal(stagedCalls, 2);
 });
 
 test("the English worker forwards native window callbacks only for the requesting file decode", async () => {

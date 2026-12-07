@@ -13,6 +13,7 @@ const state = {
   worker: null,
   ready: false,
   modelId: "tiny-en",
+  canPinLanguage: false,
   recorder: null,
   draft: null,
   pendingDraft: null,
@@ -65,10 +66,15 @@ function exportStem() {
   return state.fileName + (state.result.incomplete ? ".incomplete" : "");
 }
 
+function languageNote(result, modelId, requestedLanguage) {
+  if (requestedLanguage) return ` · Pinned language: ${requestedLanguage}`;
+  return modelId === "tiny" && result.language ? ` · Detected language: ${result.language}` : "";
+}
+
 function resultDescription() {
   const { result, wallMs } = state;
-  if (result.incomplete) return `Incomplete transcript. ${result.incomplete}`;
-  const language = result.modelId === "tiny" && result.language ? ` · Detected language: ${result.language}` : "";
+  const language = languageNote(result, result.modelId, result.requestedLanguage);
+  if (result.incomplete) return `Incomplete transcript. ${result.incomplete}${language}`;
   return `${result.audio_sec.toFixed(1)} s of audio · transcribed in ${(wallMs / 1000).toFixed(1)} s in this browser${language}`;
 }
 
@@ -135,6 +141,9 @@ function download(name, text, mime) {
 
 function refreshInputs() {
   $("keep-transcript").disabled = $("saved-open").disabled = !!state.activeFile || !!state.recorder;
+  $("spoken-language-field").hidden = state.modelId !== "tiny";
+  $("spoken-language").disabled = !state.ready || !state.canPinLanguage || !!state.activeFile || !!state.recorder;
+  $("language-unavailable").hidden = state.modelId !== "tiny" || !state.ready || state.canPinLanguage;
   $("demo-model").disabled = !!state.activeFile || !!state.recorder || (!!state.worker && !state.ready);
   $("live-captions").disabled = !!state.activeFile || !!state.recorder;
   $("demo-file").disabled = !state.ready || !!state.activeFile || !!state.recorder;
@@ -142,6 +151,11 @@ function refreshInputs() {
   const button = $("record-audio");
   button.disabled = recorder ? recorder.stopping : !state.ready || !!state.activeFile || !MicrophoneRecorder.supported();
   button.textContent = recorder ? (recorder.running ? "Finish recording" : "Cancel microphone request") : "Record audio";
+}
+
+function selectedLanguage() {
+  const code = $("spoken-language").value;
+  return state.canPinLanguage && code && code !== "auto" ? code : null;
 }
 
 function closeDraft() {
@@ -163,7 +177,7 @@ function startDraft(recorder, capture) {
     const id = state.nextRequestId++;
     state.pendingDraft = { id, resolve, reject };
     try {
-      worker.postMessage({ type: "transcribe", id, audio, ext: "wav" }, [audio]);
+      worker.postMessage({ type: "transcribe", id, audio, ext: "wav", language: capture.requestedLanguage }, [audio]);
     } catch (error) {
       state.pendingDraft = null;
       reject(error);
@@ -179,12 +193,12 @@ function startDraft(recorder, capture) {
 }
 
 function savedMeta(run, reason = "", wallMs = 0) {
-  return { context: { fileName: run.name, modelId: run.modelId, complete: !reason, reason }, wallMs };
+  return { context: { fileName: run.name, modelId: run.modelId, requestedLanguage: run.requestedLanguage, complete: !reason, reason }, wallMs };
 }
 
-function showResult(fileName, result, wallMs, modelId = state.modelId) {
+function showResult(fileName, result, wallMs, modelId, requestedLanguage) {
   state.fileName = fileName;
-  state.result = { ...result, modelId };
+  state.result = { ...result, modelId, requestedLanguage };
   state.wallMs = wallMs;
   $("draft-wrap").hidden = true;
   $("completed-label").textContent = `${result.incomplete ? "Incomplete" : "Completed"} transcript · ${fileName}`;
@@ -217,7 +231,7 @@ function recover(run, reason) {
   if (!segments.length) return false;
   const origin = run.segments.length ? "Only received decoder windows are included." : "Only the live microphone draft is included.";
   const incomplete = `${reason} ${origin}`;
-  showResult(run.name, { segments, incomplete }, 0, run.modelId);
+  showResult(run.name, { segments, incomplete }, 0, run.modelId, run.requestedLanguage);
   run.writer?.finish(savedMeta(run, incomplete), state.result);
   return true;
 }
@@ -228,6 +242,7 @@ function retireWorker(message, kind) {
   state.worker = null;
   worker?.terminate();
   state.ready = false;
+  state.canPinLanguage = false;
   const recovered = recover(state.activeFile, message);
   state.activeFile = null;
   refreshInputs();
@@ -285,16 +300,18 @@ function bootWorker(localModel = null) {
         `Loading ${modelName} model: ${m.phase} (${pct}%)`);
     } else if (m.type === "ready") {
       state.ready = true;
+      state.canPinLanguage = modelId === "tiny" && m.canPinLanguage === true;
+      if (!state.canPinLanguage) $("spoken-language").value = "auto";
       refreshInputs();
       $("demo-stop").hidden = true;
       const source = usingLocalModel ? `Local ${modelName} model verified for this tab.` : "Ready.";
       setStatus(`${source} Record audio or choose a recording.`, "ok");
     } else if (m.type === "result" && run && m.id === run.id) {
       state.activeFile = null;
-      showResult(run.name, m.result, m.wall_ms, run.modelId);
+      showResult(run.name, m.result, m.wall_ms, run.modelId, run.requestedLanguage);
       run.writer?.finish(savedMeta(run, "", m.wall_ms), state.result);
-      const language = modelId === "tiny" && m.result.language ? ` Detected language: ${m.result.language}.` : "";
-      setStatus(`Transcribed ${run.name} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s.${language}`, "ok");
+      const language = languageNote(m.result, run.modelId, run.requestedLanguage);
+      setStatus(`Transcribed ${run.name} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s${language}.`, "ok");
       refreshInputs();
       $("demo-stop").hidden = true;
     } else if (m.type === "error") {
@@ -329,7 +346,7 @@ async function handleRecording() {
   }
   if (!state.ready || !!state.activeFile) return;
   const capture = { name: "Microphone-" + new Date().toISOString().replace(/[:.]/g, "-"),
-    modelId: state.modelId, microphoneDraft: [], writer: saved.begin() };
+    modelId: state.modelId, requestedLanguage: selectedLanguage(), microphoneDraft: [], writer: saved.begin() };
   const recorder = new MicrophoneRecorder({
     onProgress({ seconds, level }) {
       if (state.recorder !== recorder) return;
@@ -379,7 +396,7 @@ async function handleRecording() {
 async function transcribeFile(file, capture = null) {
   if (!file || !state.ready || !!state.activeFile || state.recorder) return;
   const worker = state.worker;
-  const run = { ...(capture ?? { modelId: state.modelId, microphoneDraft: [], writer: saved.begin() }),
+  const run = { ...(capture ?? { modelId: state.modelId, requestedLanguage: selectedLanguage(), microphoneDraft: [], writer: saved.begin() }),
     id: state.nextRequestId++, name: file.name, segments: [] };
   state.activeFile = run;
   refreshInputs();
@@ -390,7 +407,7 @@ async function transcribeFile(file, capture = null) {
     const input = await readAudioInput(file, current);
     if (!input || !current()) return;
     const { buf, ext } = input;
-    worker.postMessage({ type: "transcribe", id: run.id, audio: buf, ext, reportWindows: true }, [buf]);
+    worker.postMessage({ type: "transcribe", id: run.id, audio: buf, ext, reportWindows: true, language: run.requestedLanguage }, [buf]);
   } catch (error) {
     if (state.worker !== worker || state.activeFile !== run) return;
     recover(run, "Could not submit the recording.");
@@ -407,6 +424,7 @@ function selectModel() {
     retireWorker("Load the selected model to record or choose audio.", "info");
     state.modelId = modelId;
   }
+  refreshInputs();
   const model = MODELS[modelId];
   $("local-model-name").textContent = model.weights.name;
   $("local-model-download").href = model.downloadUrl;
@@ -416,7 +434,7 @@ function selectModel() {
 function init() {
   saved = savedTranscriptControls("lightweight", () => !state.activeFile && !state.recorder, row => {
     const result = row.result ?? { segments: row.segments, incomplete: row.context.reason };
-    showResult(row.context.fileName, result, row.wallMs, row.context.modelId);
+    showResult(row.context.fileName, result, row.wallMs, row.context.modelId, row.context.requestedLanguage);
   });
   selectModel();
   $("demo-model").addEventListener("change", selectModel);

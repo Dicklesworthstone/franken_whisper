@@ -14,6 +14,7 @@ let ensureModel;
 let readLocalTinyModel;
 let models;
 let wasm = null;
+let canPinLanguage = false;
 
 // Feed the engine's host-fed clock before every re-entry so perf spans read
 // real durations (std::time::Instant is a trap on wasm32).
@@ -36,7 +37,15 @@ globalThis.__fwSegments = (json) => {
   if (windowRequest == null) return;
   try {
     const segments = JSON.parse(json);
-    if (Array.isArray(segments) && segments.length) post("partial-segments", { id: windowRequest, segments });
+    if (!Array.isArray(segments) || !segments.length) return;
+    // Staged ASR returns final cues on the source clock, but streams each
+    // window on the trimmed PCM clock. Rebase only the streamed cues.
+    const { id, offsetSec } = windowRequest;
+    for (const segment of segments) {
+      if (Number.isFinite(segment.start_sec)) segment.start_sec += offsetSec;
+      if (Number.isFinite(segment.end_sec)) segment.end_sec += offsetSec;
+    }
+    post("partial-segments", { id, segments });
   } catch {
     // A malformed preview does not invalidate the final decoder result.
   }
@@ -53,7 +62,10 @@ async function route(e) {
       feedClock();
       const t0 = performance.now();
       const info = JSON.parse(wasm.load_model(bytes));
+      canPinLanguage = modelId === "tiny" && typeof wasm.decode_audio === "function" &&
+        typeof wasm.run_prepared_transcript === "function";
       post("ready", {
+        canPinLanguage,
         id,
         info,
         load_ms: Math.round(performance.now() - t0),
@@ -63,9 +75,19 @@ async function route(e) {
       feedClock();
       const t0 = performance.now();
       let result;
-      windowRequest = e.data.reportWindows ? id : null;
+      const audio = new Uint8Array(e.data.audio);
+      const language = e.data.language;
       try {
-        result = JSON.parse(wasm.transcribe_audio(new Uint8Array(e.data.audio), e.data.ext, true));
+        if (language && language !== "auto") {
+          if (!canPinLanguage) throw new Error("This model and engine support automatic language detection only.");
+          const meta = JSON.parse(wasm.decode_audio(audio, e.data.ext, false));
+          windowRequest = e.data.reportWindows ? { id, offsetSec: meta.skipped_leading_sec ?? 0 } : null;
+          feedClock();
+          result = JSON.parse(wasm.run_prepared_transcript(undefined, language));
+        } else {
+          windowRequest = e.data.reportWindows ? { id, offsetSec: 0 } : null;
+          result = JSON.parse(wasm.transcribe_audio(audio, e.data.ext, true));
+        }
       } finally {
         windowRequest = null;
       }
