@@ -954,6 +954,39 @@ file on the default macOS and Windows file systems), on every OS, so a batch is
 accepted or rejected the same way everywhere; one file named twice (`a.wav`,
 `./a.wav`) is just a repeated input.
 
+For a long-running file batch, add an explicit checkpoint and rerun the same
+command after interruption:
+
+```bash
+fw transcribe --inputs-from recordings.txt --checkpoint batch-progress.json \
+  --db transcripts.sqlite3 --json --output-srt > batch-results.ndjson
+```
+
+`--checkpoint FILE` also selects batch mode for a single `--input`. It requires
+persistence. Successful inputs are reused only when their SHA-256 content,
+settings, working directory, and behavior overrides match, and their saved
+request, result, and history still match the checkpoint receipt. An explicitly
+selected or resolved local model file and known native auxiliary assets are
+hashed once per batch invocation. An external model identifier or directory
+whose contents cannot be identified disables reuse with a warning; its inputs
+still run normally. Failed or interrupted inputs retry, and a missing or changed
+saved result triggers fresh inference. Keep input recordings and models unchanged while a batch runs.
+
+On reuse, requested artifact formats are regenerated from the saved result,
+so missing files and files replaced by another run are repaired without
+inference. Existing requested exports are replaced, just as in an ordinary
+transcription. Original recordings, the input list, the database, and the
+checkpoint are protected against output collisions. One process at a time may
+hold a checkpoint; a second process gets an error instead of racing its state.
+
+Results stay in input order. Reused JSON records and robot `run_complete`
+events add `"reused":true` and retain the original run ID. Robot
+`batch.complete` adds a `reused` count; these inputs count as successful, not
+skipped. Reused reports contain the saved result, event history, and replay
+metadata. They explicitly note that transient in-memory evidence was not
+stored. The checkpoint contains run receipts and hashes, not transcript text;
+keep the referenced SQLite database available for resume.
+
 ---
 
 ### Custom vocabulary for domain phrases

@@ -1787,6 +1787,13 @@ pub struct TranscribeArgs {
     #[arg(long, value_name = "FILE")]
     pub inputs_from: Option<PathBuf>,
 
+    /// Save file-batch progress here and resume it on later invocations.
+    /// Completed inputs are reused only when their content and settings match
+    /// a readable persisted result. Failed inputs retry; requested exports are
+    /// regenerated without inference. Requires persistence and file inputs.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["no_persist", "stdin", "mic"])]
+    pub checkpoint: Option<PathBuf>,
+
     /// Read audio bytes from stdin.
     #[arg(long)]
     pub stdin: bool,
@@ -2375,9 +2382,30 @@ pub struct TranscribeBatch {
     /// Input files in processing (and output) order.
     pub inputs: Vec<PathBuf>,
     template: TranscribeRequest,
+    checkpoint: Option<PathBuf>,
+    input_list: Option<PathBuf>,
 }
 
 impl TranscribeBatch {
+    /// Claim the optional durable checkpoint before starting any input.
+    pub fn open_checkpoint(
+        &self,
+        check: &dyn Fn() -> FwResult<()>,
+    ) -> FwResult<Option<crate::batch_checkpoint::BatchCheckpoint>> {
+        self.checkpoint
+            .as_deref()
+            .map(|path| {
+                crate::batch_checkpoint::BatchCheckpoint::open(
+                    path,
+                    &self.template,
+                    &self.inputs,
+                    self.input_list.as_deref(),
+                    check,
+                )
+            })
+            .transpose()
+    }
+
     /// The request for one input: the shared request with `path` as its file.
     #[must_use]
     pub fn request_for(&self, path: &Path) -> TranscribeRequest {
@@ -2602,7 +2630,7 @@ impl TranscribeArgs {
     /// any `--inputs-from` list (even one naming zero or one path).
     #[must_use]
     pub fn is_batch(&self) -> bool {
-        self.input.len() > 1 || self.inputs_from.is_some()
+        self.input.len() > 1 || self.inputs_from.is_some() || self.checkpoint.is_some()
     }
 
     /// Consume batch-mode arguments into the ordered input list plus the
@@ -2619,6 +2647,11 @@ impl TranscribeArgs {
     /// shared flags.
     pub fn into_batch(mut self) -> FwResult<TranscribeBatch> {
         self.validate_decoding_flags()?;
+        if self.checkpoint.is_some() && self.no_persist {
+            return Err(FwError::InvalidRequest(
+                "--checkpoint requires persistence; remove --no-persist".to_owned(),
+            ));
+        }
         if self.stdin || self.mic {
             return Err(FwError::InvalidRequest(
                 "batch mode (repeated --input or --inputs-from) transcribes files; \
@@ -2639,6 +2672,7 @@ impl TranscribeArgs {
         }
         let mut inputs = std::mem::take(&mut self.input);
         let list = self.inputs_from.take();
+        let checkpoint = self.checkpoint.take();
         if let Some(path) = &list {
             inputs.extend(read_input_list(path)?);
         }
@@ -2648,7 +2682,17 @@ impl TranscribeArgs {
         if !template.backend_params.output_formats.is_empty() {
             reject_batch_artifact_collisions(&inputs, list.as_deref(), &template)?;
         }
-        Ok(TranscribeBatch { inputs, template })
+        if checkpoint.is_some() && inputs.is_empty() {
+            return Err(FwError::InvalidRequest(
+                "--checkpoint requires at least one input file".to_owned(),
+            ));
+        }
+        Ok(TranscribeBatch {
+            inputs,
+            template,
+            checkpoint,
+            input_list: list,
+        })
     }
 
     /// Build the request for `input` from every non-input flag.
@@ -3203,6 +3247,7 @@ mod tests {
             vocabulary: CustomVocabularyArgs::default(),
             input: vec![PathBuf::from("test.wav")],
             inputs_from: None,
+            checkpoint: None,
             stdin: false,
             mic: false,
             mic_seconds: 15,
@@ -3367,6 +3412,43 @@ mod tests {
             .expect_err("a batch is not one request")
             .to_string();
         assert!(error.contains("batch mode"), "{error}");
+    }
+
+    #[test]
+    fn checkpoint_selects_single_file_batch_and_requires_persistence() {
+        let cli = Cli::try_parse_from([
+            "fw",
+            "transcribe",
+            "--input",
+            "recording.wav",
+            "--checkpoint",
+            "progress.json",
+        ])
+        .unwrap();
+        let Command::Transcribe(args) = cli.command else {
+            panic!("transcribe command")
+        };
+        assert!(args.is_batch());
+        assert_eq!((*args).into_batch().unwrap().inputs.len(), 1);
+        for flag in ["--no-persist", "--stdin", "--mic"] {
+            assert!(
+                Cli::try_parse_from([
+                    "fw",
+                    "transcribe",
+                    "--input",
+                    "recording.wav",
+                    "--checkpoint",
+                    "progress.json",
+                    flag,
+                ])
+                .is_err(),
+                "{flag}"
+            );
+        }
+        let mut args = minimal_args();
+        args.input.clear();
+        args.checkpoint = Some(PathBuf::from("progress.json"));
+        assert!(args.into_batch().is_err());
     }
 
     #[test]

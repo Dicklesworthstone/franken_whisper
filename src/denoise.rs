@@ -200,7 +200,7 @@ pub fn denoise_enabled() -> bool {
 /// cache (`<cache>/models/denoiser/<file>`). Absent or unpinnable = None
 /// (the stage silently skips — CI and golden fixtures rely on this).
 #[cfg(not(target_arch = "wasm32"))]
-fn artifact_path() -> Option<PathBuf> {
+pub(crate) fn artifact_path() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("FW_DENOISER_PATH") {
         let path = PathBuf::from(path);
         return path.is_file().then_some(path);

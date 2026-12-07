@@ -2924,6 +2924,7 @@ fn transcribe_args_rejects_no_input() {
         vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: Vec::new(),
         inputs_from: None,
+        checkpoint: None,
         stdin: false,
         mic: false,
         mic_seconds: 15,
@@ -3021,6 +3022,7 @@ fn transcribe_args_rejects_multiple_inputs() {
         vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: vec![PathBuf::from("file.wav")],
         inputs_from: None,
+        checkpoint: None,
         stdin: true,
         mic: false,
         mic_seconds: 15,
@@ -3833,6 +3835,7 @@ fn transcribe_args_maps_output_formats_to_backend_params() {
         vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: vec![PathBuf::from("test.wav")],
         inputs_from: None,
+        checkpoint: None,
         stdin: false,
         mic: false,
         mic_seconds: 15,
@@ -5074,6 +5077,7 @@ fn transcribe_args_maps_mic_line_in_envelope_into_request() {
         vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: Vec::new(),
         inputs_from: None,
+        checkpoint: None,
         stdin: false,
         mic: true,
         mic_seconds: 42,
@@ -7276,6 +7280,175 @@ fn batch_fixture_clips(dir: &std::path::Path) -> Vec<PathBuf> {
 
 #[cfg(unix)]
 #[test]
+fn checkpointed_batches_resume_retry_and_repair_outputs_across_cli_surfaces() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for mode in ["human", "json", "robot"] {
+        let directory = tempdir().unwrap();
+        let clips = batch_fixture_clips(directory.path());
+        let missing = directory.path().join("initially-missing.wav");
+        let inputs = [&clips[0], &missing, &clips[2]];
+        let counter = directory.path().join("backend-calls.txt");
+        let model = directory.path().join("ggml-tiny.en.bin");
+        let mut header = vec![0_u8; 48];
+        header[..4].copy_from_slice(&0x6767_6d6c_u32.to_le_bytes());
+        std::fs::write(&model, &header).unwrap();
+        let original_stub = write_whisper_cpp_checksum_stub_binary(directory.path());
+        let stub = directory.path().join("counted-backend.sh");
+        let body = std::fs::read_to_string(original_stub).unwrap();
+        std::fs::write(
+            &stub,
+            format!("#!/bin/bash\nprintf 'attempt\\n' >> \"$FW_CHECKPOINT_TEST_COUNTER\"\n{body}",),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checkpoint = directory.path().join("progress.json");
+        let database = directory.path().join("history.sqlite3");
+        let run = |language: &str| {
+            let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
+            command.current_dir(directory.path());
+            if mode == "robot" {
+                command.args(["robot", "run"]);
+            } else {
+                command.arg("transcribe");
+            }
+            for input in inputs {
+                command.arg("--input").arg(input);
+            }
+            command.args([
+                "--backend",
+                "whisper-cpp",
+                "--no-diarize",
+                "--output-txt",
+                "--language",
+                language,
+            ]);
+            command.args(["--model", "tiny.en"]);
+            command
+                .arg("--checkpoint")
+                .arg(&checkpoint)
+                .arg("--db")
+                .arg(&database);
+            if mode == "json" {
+                command.arg("--json");
+            }
+            command
+                .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub)
+                .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+                .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+                .env("FRANKEN_WHISPER_STATE_DIR", directory.path().join("state"))
+                .env("FRANKEN_WHISPER_MODEL_DIR", directory.path())
+                .env("FW_CHECKPOINT_TEST_COUNTER", &counter)
+                .output()
+                .unwrap()
+        };
+        let calls = || std::fs::read_to_string(&counter).unwrap().lines().count();
+
+        let first = run("en");
+        assert_eq!(
+            first.status.code(),
+            Some(1),
+            "{mode}: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(calls(), 2, "failed input must not reach the backend");
+        let completed_text = std::fs::read_to_string(directory.path().join("a.txt")).unwrap();
+
+        generate_voiced_wav_without_ffmpeg(&missing, 275);
+        let second = run("en");
+        assert!(
+            second.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(calls(), 3, "only the previously failed input should run");
+        if mode == "json" {
+            let records = ndjson_lines(&second);
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0]["reused"], true);
+            assert!(records[1].get("reused").is_none());
+            assert_eq!(records[2]["reused"], true);
+            for (index, record) in records.iter().enumerate() {
+                assert_eq!(record["index"], index);
+            }
+        }
+
+        // A regular file can be stale, not merely absent. Every requested
+        // artifact must be rebuilt from the authoritative reused result.
+        std::fs::write(
+            directory.path().join("a.txt"),
+            "wrong transcript from another run",
+        )
+        .unwrap();
+        std::fs::rename(
+            directory.path().join("c.txt"),
+            directory.path().join("retained-c.txt"),
+        )
+        .unwrap();
+        let third = run("en");
+        assert!(
+            third.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&third.stderr)
+        );
+        assert_eq!(
+            calls(),
+            3,
+            "resume and artifact repair must not perform inference"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("a.txt")).unwrap(),
+            completed_text
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("c.txt")).unwrap(),
+            std::fs::read(directory.path().join("retained-c.txt")).unwrap()
+        );
+        if mode == "robot" {
+            let records = ndjson_lines(&third);
+            let completed: Vec<_> = records
+                .iter()
+                .filter(|row| row["event"] == "run_complete")
+                .collect();
+            assert_eq!(completed.len(), 3);
+            for (index, record) in completed.iter().enumerate() {
+                assert_eq!(record["batch"]["index"], index);
+                assert_eq!(record["reused"], true);
+            }
+            assert!(!records.iter().any(|row| row["event"] == "stage"));
+            assert_eq!(records.last().unwrap()["reused"], 3);
+            assert_eq!(records.last().unwrap()["status"], "ok");
+        } else if mode == "human" {
+            assert_eq!(
+                String::from_utf8(third.stdout)
+                    .unwrap()
+                    .matches("Resumed stored run")
+                    .count(),
+                3
+            );
+        }
+
+        let changed_settings = run("fr");
+        assert!(
+            changed_settings.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&changed_settings.stderr)
+        );
+        assert_eq!(calls(), 6, "changed settings must perform fresh inference");
+        header.extend_from_slice(b"changed selected named model weights");
+        std::fs::write(model, header).unwrap();
+        let changed_model = run("fr");
+        assert!(
+            changed_model.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&changed_model.stderr)
+        );
+        assert_eq!(calls(), 9, "changed resolved model must invalidate reuse");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn post_asr_storage_failure_delivers_recovery_across_cli_surfaces_and_stays_failed() {
     let directory = tempdir().expect("tempdir");
     let state_root = directory.path().join("state");
@@ -8212,6 +8385,26 @@ fn recoverable_transcript_error_schema_accepts_incomplete_and_rejects_success_cl
     let mut invalid = value;
     invalid["recovery"]["artifact_paths"] = json!(["temporary.wav"]);
     assert!(schema_violation(&schema, &schema, &invalid, "$").is_some());
+}
+
+#[test]
+fn checkpoint_reuse_fields_have_typed_optional_robot_schema_entries() {
+    let schema = robot_event_schema_fixture();
+    let catalog = franken_whisper::robot::robot_schema_value();
+    for (event, valid, invalid) in [
+        ("run_complete", json!(true), json!("true")),
+        ("batch.complete", json!(2), json!(-1)),
+    ] {
+        let mut record = catalog["events"][event]["example"].clone();
+        assert!(schema_violation(&schema, &schema, &record, "$").is_none());
+        record["reused"] = valid;
+        assert!(schema_violation(&schema, &schema, &record, "$").is_none());
+        record["reused"] = invalid;
+        assert!(schema_violation(&schema, &schema, &record, "$").is_some());
+        record.as_object_mut().unwrap().remove("reused");
+        record["unexpected_resume_field"] = json!(true);
+        assert!(schema_violation(&schema, &schema, &record, "$").is_some());
+    }
 }
 
 /// Real `fw robot run` output (single input, batch, error) validates against

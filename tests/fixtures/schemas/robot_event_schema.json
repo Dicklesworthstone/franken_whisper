@@ -246,6 +246,9 @@
         },
         "batch": {
           "$ref": "#/$defs/batch"
+        },
+        "reused": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -868,6 +871,10 @@
             "FW-BATCH-INCOMPLETE",
             "FW-CANCELLED"
           ]
+        },
+        "reused": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false

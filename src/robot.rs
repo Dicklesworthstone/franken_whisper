@@ -520,6 +520,15 @@ pub fn emit_robot_batch_complete(report: &RunReport, item: &BatchItem) -> FwResu
     emit_line(&complete)
 }
 
+/// A checkpoint hit has the normal completed-result shape and explicitly
+/// reports that it reused an earlier run instead of performing inference.
+pub fn emit_robot_batch_reused(report: &RunReport, item: &BatchItem) -> FwResult<()> {
+    let mut complete = BorrowedComplete::new(report);
+    complete.batch = Some(item);
+    complete.reused = Some(true);
+    emit_line(&complete)
+}
+
 /// Emit `run_error` for one batch input.
 pub fn emit_robot_batch_error(error: &FwError, item: &BatchItem) -> FwResult<()> {
     let mut value = run_error_value_from_fw(error);
@@ -2451,12 +2460,20 @@ fn batch_capability_value() -> Value {
         "flags": {
             "--input PATH": "repeatable; two or more select batch mode",
             "--inputs-from FILE": "one path per line, `-` reads stdin; always batch mode",
+            "--checkpoint FILE": "durable automatic resume for file inputs; requires persistence; selects batch mode even for one input",
         },
         "input_order": "every --input, then each --inputs-from line; blank lines skipped",
         "model_loads": "once per process; every input reuses the authenticated, parsed models",
         "per_input_result": "identical to a single-input run with the same flags",
         "transcribe_json": transcribe_json,
         "robot_run": robot_run,
+        "checkpoint": {
+            "identity": "input SHA-256 plus canonical settings, working directory, local model content and behavior overrides",
+            "authority": "a receipt must match the readable SQLite request, result and history",
+            "retry": "incomplete, failed, changed and missing results run again",
+            "exports": "requested artifacts are regenerated from the authenticated saved result without inference",
+            "reused": "reused records and run_complete add reused:true; batch.complete includes a reused count",
+        },
         "failure_isolation": "a failed input does not stop the batch; a panicking input fails alone with FW-CONTRACT-VIOLATION in unwinding builds (the shipped release binary aborts on any panic)",
         "timeout": "--timeout SEC bounds each input separately: an input that exceeds it fails alone and the batch goes on; there is no whole-batch deadline",
         "exit_code_when_any_input_fails": 1,
@@ -3739,6 +3756,7 @@ fn run_event_properties(name: &str, error_codes: &[&str]) -> Option<Map<String, 
             "warnings": { "type": "array", "items": string },
             "evidence": { "type": "array" },
             "batch": batch,
+            "reused": { "type": "boolean" },
         }),
         "run_error" => json!({
             "code": { "enum": error_codes },
@@ -3804,6 +3822,7 @@ fn run_event_properties(name: &str, error_codes: &[&str]) -> Option<Map<String, 
                 "skipped": count,
                 "status": { "enum": statuses },
                 "code": { "enum": codes },
+                "reused": count,
             })
         }
         _ => return None,
@@ -3978,6 +3997,8 @@ struct BorrowedComplete<'a> {
     /// Present only on a batch input's `run_complete`.
     #[serde(skip_serializing_if = "Option::is_none")]
     batch: Option<&'a BatchItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reused: Option<bool>,
 }
 
 impl<'a> BorrowedComplete<'a> {
@@ -3999,6 +4020,7 @@ impl<'a> BorrowedComplete<'a> {
             evidence: &report.evidence,
             acceleration_context: acceleration_context_ref_from_evidence(&report.evidence),
             batch: None,
+            reused: None,
         }
     }
 }
