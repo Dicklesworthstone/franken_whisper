@@ -2182,6 +2182,46 @@ fn backend_diagnostics_returns_three_entries() {
 }
 
 #[test]
+fn strict_health_requires_a_backend_permitted_by_the_rollout() {
+    let dir = tempdir().expect("isolated health paths");
+    let binary = env!("CARGO_BIN_EXE_fw");
+    // These probes check executable discovery only. Reuse a known executable
+    // as the discovered bridge and ffmpeg so the test is host-independent.
+    for (stage, ready) in [("sole", false), ("primary", true)] {
+        let output = ProcessCommand::new(binary)
+            .args(["robot", "health", "--strict", "--db"])
+            .arg(dir.path().join("runs.sqlite3"))
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "1")
+            .env("FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE", stage)
+            .env(
+                "FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL",
+                dir.path().join("absent.bin"),
+            )
+            .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", binary)
+            .env("FRANKEN_WHISPER_FFMPEG_BIN", binary)
+            .output()
+            .expect("probe isolated rollout");
+        let events = ndjson_lines(&output);
+        let report = events
+            .iter()
+            .find(|event| event["event"] == "health.report")
+            .expect("health report");
+        assert!(
+            report["backends"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "whisper.cpp" && entry["available"] == true)
+        );
+        assert_eq!(output.status.success(), ready, "{stage}: {report}");
+        assert_eq!(
+            report["overall_status"],
+            if ready { "ok" } else { "degraded" }
+        );
+    }
+}
+
+#[test]
 fn backend_diagnostics_is_valid_json() {
     let diags = backend::diagnostics();
     let payload = json!({
@@ -7037,7 +7077,6 @@ fn run_fw_with_stub_env(
     child.wait_with_output().expect("wait franken_whisper")
 }
 
-#[cfg(unix)]
 fn ndjson_lines(output: &std::process::Output) -> Vec<serde_json::Value> {
     String::from_utf8(output.stdout.clone())
         .expect("UTF-8 stdout")

@@ -2215,8 +2215,15 @@ pub fn build_health_report(db_path: &Path) -> HealthReport {
     let database = check_database(db_path);
     let resources = snapshot_resources(db_path);
 
-    // Determine overall status.
-    let any_backend_available = backends.iter().any(|b| b.available);
+    // Inventory includes all six implementations, including bridges disabled
+    // by a native-only rollout. Strict health needs a permitted batch route.
+    let any_backend_available = [
+        BackendKind::WhisperCpp,
+        BackendKind::InsanelyFast,
+        BackendKind::WhisperDiarization,
+    ]
+    .into_iter()
+    .any(crate::backend::is_available);
     let overall_status = if any_backend_available && ffmpeg.available && database.available {
         CheckStatus::Ok
     } else if any_backend_available || ffmpeg.available {
