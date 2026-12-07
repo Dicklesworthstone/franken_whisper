@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -6,6 +7,100 @@ use serde::Serialize;
 
 use crate::error::{FwError, FwResult};
 use crate::model::{OutputFormat, TranscriptionResult, TranscriptionSegment};
+
+fn artifact_path(prefix: &Path, format: OutputFormat) -> PathBuf {
+    let extension = match format {
+        OutputFormat::Txt => ".txt",
+        OutputFormat::Vtt => ".vtt",
+        OutputFormat::Srt => ".srt",
+        OutputFormat::Csv => ".csv",
+        OutputFormat::Json => ".json",
+        OutputFormat::JsonFull => ".json_full",
+        OutputFormat::Lrc => ".lrc",
+    };
+    let mut name = prefix.as_os_str().to_owned();
+    name.push(extension);
+    PathBuf::from(name)
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum FileIdentity {
+    #[cfg(any(unix, windows))]
+    Existing(u64, u64),
+    Named(PathBuf),
+}
+
+fn file_identity(path: &Path) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(metadata) = fs::metadata(path) {
+            return FileIdentity::Existing(metadata.dev(), metadata.ino());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Query the file ID without requesting read access to its contents.
+        if let Ok(file) = fs::OpenOptions::new().access_mode(0).open(path)
+            && let Ok(info) = winapi_util::file::information(&file)
+            && info.file_index() != 0
+        {
+            return FileIdentity::Existing(info.volume_serial_number(), info.file_index());
+        }
+    }
+
+    // A not-yet-created history database or later batch input still reserves
+    // its name. Resolve the directory so relative and absolute paths agree.
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let resolved = fs::canonicalize(path).ok().or_else(|| {
+        let directory = fs::canonicalize(parent.unwrap_or(Path::new("."))).ok()?;
+        Some(directory.join(path.file_name()?))
+    });
+    FileIdentity::Named(resolved.unwrap_or_else(|| path.to_owned()))
+}
+
+#[derive(Default)]
+pub(crate) struct ProtectedInputPaths {
+    paths: HashMap<FileIdentity, PathBuf>,
+}
+
+impl ProtectedInputPaths {
+    pub(crate) fn protect(&mut self, path: &Path) {
+        self.paths
+            .entry(file_identity(path))
+            .or_insert_with(|| path.to_owned());
+    }
+
+    pub(crate) fn for_request(request: &crate::model::TranscribeRequest) -> Self {
+        let mut protected = Self::default();
+        if let crate::model::InputSource::File { path } = &request.input {
+            protected.protect(path);
+        }
+        if request.persist {
+            protected.protect(&request.db_path);
+        }
+        protected
+    }
+
+    pub(crate) fn check_destination(&self, destination: &Path) -> FwResult<()> {
+        if let Some(input) = self.paths.get(&file_identity(destination)) {
+            return Err(FwError::InvalidRequest(format!(
+                "transcript output `{}` would overwrite protected file `{}`; choose a different output location or format",
+                destination.display(),
+                input.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_formats(&self, prefix: &Path, formats: &[OutputFormat]) -> FwResult<()> {
+        for &format in formats {
+            self.check_destination(&artifact_path(prefix, format))?;
+        }
+        Ok(())
+    }
+}
 
 /// Render and sync every requested format before replacing any destination.
 /// Each replacement is atomic; a later publication error reports how many
@@ -34,21 +129,7 @@ pub(crate) fn write_artifacts_with_inventory(
         if artifacts.iter().any(|(previous, _)| previous == fmt) {
             continue;
         }
-        let ext = match fmt {
-            OutputFormat::Txt => "txt",
-            OutputFormat::Vtt => "vtt",
-            OutputFormat::Srt => "srt",
-            OutputFormat::Csv => "csv",
-            OutputFormat::Json => "json",
-            OutputFormat::JsonFull => "json_full",
-            OutputFormat::Lrc => "lrc",
-        };
-        let mut candidate = output_prefix.as_os_str().to_os_string();
-        candidate.push(".");
-        candidate.push(ext);
-        let candidate = PathBuf::from(candidate);
-
-        artifacts.push((*fmt, candidate));
+        artifacts.push((*fmt, artifact_path(output_prefix, *fmt)));
     }
 
     let export_result = formats.contains(&OutputFormat::JsonFull).then(|| {
@@ -484,6 +565,32 @@ mod tests {
         assert_eq!(fs::read_to_string(txt).expect("read TXT"), "previous TXT");
         assert_eq!(fs::read_to_string(vtt).expect("read VTT"), "previous VTT");
         assert_eq!(fs::read_dir(dir.path()).expect("read directory").count(), 2);
+    }
+
+    #[test]
+    fn protects_all_requested_formats_and_reserves_missing_destinations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("meeting.part1");
+        let mut protected = super::ProtectedInputPaths::default();
+        for (format, ext) in [
+            (OutputFormat::Txt, "txt"),
+            (OutputFormat::Vtt, "vtt"),
+            (OutputFormat::Srt, "srt"),
+            (OutputFormat::Csv, "csv"),
+            (OutputFormat::Json, "json"),
+            (OutputFormat::JsonFull, "json_full"),
+            (OutputFormat::Lrc, "lrc"),
+        ] {
+            let path = dir.path().join(format!("meeting.part1.{ext}"));
+            protected
+                .check_formats(&prefix, &[format])
+                .expect("free destination");
+            protected.protect(&path);
+            let error = protected
+                .check_formats(&prefix, &[format])
+                .expect_err("reserved destination");
+            assert!(error.to_string().contains(&format!("meeting.part1.{ext}")));
+        }
     }
 
     #[test]

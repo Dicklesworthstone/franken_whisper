@@ -36,6 +36,15 @@ pub fn run(
         ));
     }
     let output_path = output_path_for(request, work_dir);
+    if request
+        .backend_params
+        .insanely_fast_transcript_path
+        .is_some()
+    {
+        let mut protected = crate::export::ProtectedInputPaths::for_request(request);
+        protected.protect(normalized_wav);
+        protected.check_destination(&output_path)?;
+    }
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -694,6 +703,33 @@ mod tests {
             Some(PathBuf::from("custom/out.json"));
         let resolved = output_path_for(&request, Path::new("/tmp/work"));
         assert_eq!(resolved, PathBuf::from("custom/out.json"));
+    }
+
+    #[test]
+    fn bridge_rejects_hardlinked_audio_destination_before_starting_the_decoder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("audio.wav");
+        let alias = dir.path().join("existing.json");
+        std::fs::write(&input, b"original recording").unwrap();
+        std::fs::hard_link(&input, &alias).unwrap();
+        let mut request = minimal_request();
+        request.input = InputSource::File {
+            path: input.clone(),
+        };
+        request.backend_params.insanely_fast_transcript_path = Some(alias);
+        let error = super::run(
+            &request,
+            &dir.path().join("normalized.wav"),
+            dir.path(),
+            std::time::Duration::from_secs(1),
+            None,
+        )
+        .expect_err("the bridge must not truncate the original recording via a hard link");
+        assert!(
+            error.to_string().contains("would overwrite protected file"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(input).unwrap(), b"original recording");
     }
 
     #[test]

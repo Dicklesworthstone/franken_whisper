@@ -2406,7 +2406,8 @@ fn read_input_list(list: &Path) -> FwResult<Vec<PathBuf>> {
 /// (`orchestrator::artifact_output_prefix`), so two different batch inputs
 /// with one stem (`day1/part1.wav`, `day2/part1.mp3`) would overwrite each
 /// other's files and leave the earlier record's `artifact_paths` naming the
-/// later input's transcript. Such a batch is rejected before any work.
+/// later input's transcript. Check every destination against the original
+/// recordings, the input list, and the active history database before starting.
 ///
 /// Stems are compared case-insensitively (bd-batch-output-case-collision-8y2r):
 /// on a case-insensitive file system (the macOS and Windows defaults)
@@ -2414,7 +2415,11 @@ fn read_input_list(list: &Path) -> FwResult<Vec<PathBuf>> {
 /// batch valid or invalid the same way everywhere. One file named twice
 /// (`a.wav`, `./a.wav`) rewrites identical files and is allowed: inputs are
 /// identified by their canonical path when it resolves.
-fn reject_shared_artifact_prefixes(inputs: &[PathBuf]) -> FwResult<()> {
+fn reject_batch_artifact_collisions(
+    inputs: &[PathBuf],
+    list: Option<&Path>,
+    template: &TranscribeRequest,
+) -> FwResult<()> {
     use std::collections::hash_map::{Entry, HashMap};
     use std::ffi::OsString;
 
@@ -2425,6 +2430,16 @@ fn reject_shared_artifact_prefixes(inputs: &[PathBuf]) -> FwResult<()> {
     }
     // A missing input keeps its spelling; it fails on its own when it runs.
     let file_of = |input: &Path| std::fs::canonicalize(input).unwrap_or_else(|_| input.to_owned());
+    let mut protected = crate::export::ProtectedInputPaths::default();
+    for input in inputs {
+        protected.protect(input);
+    }
+    if let Some(list) = list.filter(|path| path.as_os_str() != "-") {
+        protected.protect(list);
+    }
+    if template.persist {
+        protected.protect(&template.db_path);
+    }
     let mut owners: HashMap<OsString, Owner<'_>> = HashMap::new();
     for input in inputs {
         let prefix = crate::orchestrator::artifact_output_prefix(
@@ -2433,6 +2448,7 @@ fn reject_shared_artifact_prefixes(inputs: &[PathBuf]) -> FwResult<()> {
             },
             Path::new(""),
         );
+        protected.check_formats(&prefix, &template.backend_params.output_formats)?;
         // Non-UTF-8 stems stay byte-exact; a lowercased UTF-8 key can never
         // equal one of them.
         let key = prefix.to_str().map_or_else(
@@ -2598,14 +2614,15 @@ impl TranscribeArgs {
             ));
         }
         let mut inputs = std::mem::take(&mut self.input);
-        if let Some(list) = self.inputs_from.take() {
-            inputs.extend(read_input_list(&list)?);
+        let list = self.inputs_from.take();
+        if let Some(path) = &list {
+            inputs.extend(read_input_list(path)?);
         }
         let template = self.into_request_for(InputSource::File {
             path: PathBuf::new(),
         })?;
         if !template.backend_params.output_formats.is_empty() {
-            reject_shared_artifact_prefixes(&inputs)?;
+            reject_batch_artifact_collisions(&inputs, list.as_deref(), &template)?;
         }
         Ok(TranscribeBatch { inputs, template })
     }

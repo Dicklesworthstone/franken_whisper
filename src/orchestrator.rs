@@ -2021,6 +2021,11 @@ async fn run_pipeline(
     pipeline_config: &PipelineConfig,
     run_cancel: Option<RunCancel>,
 ) -> FwResult<RunReport> {
+    if !request.backend_params.output_formats.is_empty() {
+        let prefix = artifact_output_prefix(&request.input, Path::new(""));
+        crate::export::ProtectedInputPaths::for_request(&request)
+            .check_formats(&prefix, &request.backend_params.output_formats)?;
+    }
     fs::create_dir_all(state_root.join("tmp"))?;
 
     // `--threads` beyond the CPUs this process may use runs, on every

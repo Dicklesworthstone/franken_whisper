@@ -8254,6 +8254,86 @@ fn live_confirm_lane_events_validate_against_the_event_schema() {
 
 #[cfg(unix)]
 #[test]
+fn transcript_exports_preserve_input_lists_and_recordings_before_asr() {
+    let dir = tempdir().expect("tempdir");
+    let recordings = dir.path().join("recordings");
+    std::fs::create_dir(&recordings).expect("recordings directory");
+    for name in ["earlier.wav", "interview.wav"] {
+        generate_voiced_wav_without_ffmpeg(&recordings.join(name), 250);
+    }
+    let list = dir.path().join("interview.txt");
+    let contents = "recordings/earlier.wav\nrecordings/interview.wav\n";
+    std::fs::write(&list, contents).expect("input list");
+    let stub = write_whisper_cpp_stub_binary(dir.path());
+    let run = |args: &[&str]| {
+        ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+            .current_dir(dir.path())
+            .args([
+                "transcribe",
+                "--no-diarize",
+                "--no-persist",
+                "--backend",
+                "whisper-cpp",
+                "--json",
+            ])
+            .args(args)
+            .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub)
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+            .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .output()
+            .expect("run franken_whisper")
+    };
+    let assert_collision = |output: std::process::Output| {
+        assert_eq!(output.status.code(), Some(1));
+        let events = ndjson_lines(&output);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "run_error");
+        assert_eq!(events[0]["code"], "FW-INVALID-REQUEST");
+        assert!(
+            events[0]
+                .to_string()
+                .contains("would overwrite protected file"),
+            "{events:?}"
+        );
+    };
+
+    assert_collision(run(&["--inputs-from", "interview.txt", "--output-txt"]));
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), contents);
+    assert!(
+        !dir.path().join("earlier.txt").exists(),
+        "validate the entire batch before starting"
+    );
+
+    // A WAV container can use a transcript extension. Both names refer to the
+    // same recording even when the selected input is a symbolic link.
+    let recording = dir.path().join("session.srt");
+    generate_voiced_wav_without_ffmpeg(&recording, 250);
+    let audio = std::fs::read(&recording).unwrap();
+    std::os::unix::fs::symlink(&recording, recordings.join("session.wav")).unwrap();
+    assert_collision(run(&["--input", "recordings/session.wav", "--output-srt"]));
+    assert_eq!(std::fs::read(&recording).unwrap(), audio);
+
+    // Identical basenames in different directories are legitimate, and an
+    // existing unrelated transcript at the destination can still be replaced.
+    std::fs::rename(&list, recordings.join("interview.txt")).unwrap();
+    std::fs::write(&list, "old transcript").unwrap();
+    let output = run(&["--inputs-from", "recordings/interview.txt", "--output-txt"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(ndjson_lines(&output).len(), 2);
+    assert_ne!(std::fs::read_to_string(&list).unwrap(), "old transcript");
+    assert_eq!(
+        std::fs::read_to_string(recordings.join("interview.txt")).unwrap(),
+        contents
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn batch_empty_and_stdin_lists() {
     let dir = tempdir().expect("tempdir");
     let state_root = dir.path().join("state");
