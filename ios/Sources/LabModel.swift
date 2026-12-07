@@ -370,6 +370,7 @@ final class LabModel {
     private var liveDetector = LiveUtteranceDetector()
     private var liveCaptureTask: Task<Void, Never>?
     private var liveDecodeTask: Task<Void, Never>?
+    private var liveFastCancellation: LiveDecodeCancellation?
     private var liveStartTask: Task<Void, Never>?
     private var liveQueue = LiveEndpointQueue()
     private var liveCaptureFailure: String?
@@ -390,7 +391,23 @@ final class LabModel {
     var keyboardHandoffVisible = false
     private var keyboardStartPending = false
     private var lastHandledDictationCommandID = ""
+    typealias FinishExpiration = @MainActor @Sendable () -> Void
+    private let acquireFinishTime: @MainActor (@escaping FinishExpiration) -> UIBackgroundTaskIdentifier
+    private let releaseFinishTime: @MainActor (UIBackgroundTaskIdentifier) -> Void
     private var liveFinishBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var liveFinishGeneration: UInt64 = 0
+
+    init(
+        acquireFinishTime: @escaping @MainActor (@escaping FinishExpiration) -> UIBackgroundTaskIdentifier = {
+            UIApplication.shared.beginBackgroundTask(withName: "Finish local dictation", expirationHandler: $0)
+        },
+        releaseFinishTime: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void = {
+            UIApplication.shared.endBackgroundTask($0)
+        }
+    ) {
+        self.acquireFinishTime = acquireFinishTime
+        self.releaseFinishTime = releaseFinishTime
+    }
 
     /// One explicit activation buys a useful native-feeling work session.
     /// It still expires automatically so the microphone is never left alive
@@ -1285,6 +1302,10 @@ final class LabModel {
         case .idle, .listening, .finishing, .failed:
             return
         }
+        // A running microphone now covers the new transaction. A delayed
+        // expiration from the previous Finish must not interrupt its work.
+        endLiveFinishBackgroundTask(force: true)
+        liveFastCancellation = LiveDecodeCancellation()
         qualityPausedForPressure = false
         liveDetector.reset()
         recorder.discardLiveStandby()
@@ -1504,7 +1525,7 @@ final class LabModel {
     }
 
     private func scheduleLivePreviewIfNeeded() {
-        guard liveDecodeTask == nil, liveQueue.isEmpty,
+        guard liveDecodeTask == nil, liveQueue.isEmpty, let cancellation = liveFastCancellation,
               let utteranceID = activeLiveUtteranceID,
               let fullPCM = liveDetector.activeUtterance
         else { return }
@@ -1527,8 +1548,8 @@ final class LabModel {
 
         liveDecodeTask = Task { [inferenceEngine] in
             do {
-                inferenceEngine.resetCancel()
-                let decision = try await inferenceEngine.liveDecode(pcm: pcm, options: options)
+                let decision = try await inferenceEngine.liveDecode(
+                    pcm: pcm, options: options, cancellation: cancellation)
                 if self.activeLiveUtteranceID == utteranceID,
                    self.activeLiveCommittedSamples == start
                 {
@@ -1556,7 +1577,8 @@ final class LabModel {
     }
 
     private func processNextLiveUtterance() {
-        guard liveDecodeTask == nil, let entry = liveQueue.popFirst() else { return }
+        guard liveDecodeTask == nil, let cancellation = liveFastCancellation,
+              let entry = liveQueue.popFirst() else { return }
         let pcm = entry.pcm
         let sessionID = liveSessionID
         liveQueuedUtterances = liveQueue.count + 1
@@ -1576,8 +1598,8 @@ final class LabModel {
                 self.finishLiveDictationIfReady()
             }
             do {
-                inferenceEngine.resetCancel()
-                let decision = try await inferenceEngine.liveDecode(pcm: pcm, options: options)
+                let decision = try await inferenceEngine.liveDecode(
+                    pcm: pcm, options: options, cancellation: cancellation)
                 guard self.acceptsLiveEndpoint(for: sessionID) else { return }
                 // Earlier queued phrases have now published, so the offset
                 // is authoritative even when this phrase had no live preview.
@@ -1797,25 +1819,36 @@ final class LabModel {
         if engineState == .notLoaded && !enginePausedForMemoryPressure { assembleEngine() }
     }
 
-    private func beginLiveFinishBackgroundTask() {
+    func beginLiveFinishBackgroundTask() {
         guard liveFinishBackgroundTask == .invalid else { return }
-        liveFinishBackgroundTask = UIApplication.shared.beginBackgroundTask(
-            withName: "Finish local dictation"
-        ) { [weak self] in
-            Task { @MainActor in
-                self?.interruptQualityReviews(reason: "Background processing time expired.")
-                self?.endLiveFinishBackgroundTask(force: true)
+        liveFinishGeneration &+= 1
+        let grant = liveFinishGeneration
+        liveFinishBackgroundTask = acquireFinishTime { [self] in
+            guard liveFinishGeneration == grant, liveFinishBackgroundTask != .invalid else { return }
+            let expiring = liveFinishBackgroundTask
+            liveFinishBackgroundTask = .invalid
+            defer { releaseFinishTime(expiring) }
+
+            // UIKit invokes this on the main actor immediately before suspension.
+            // Publish the recoverable prefix before returning to the system.
+            if liveDictationState == .finishing {
+                liveFastCancellation?.cancel()
+                liveTranscriptIncomplete = true
+                finalizeFailedLiveDictation(
+                    "Background time expired before dictation finished. Review the saved text and repeat any missing words.")
             }
+            interruptQualityReviews(reason: "Background processing time expired.")
         }
     }
 
-    private func endLiveFinishBackgroundTask(force: Bool = false) {
+    func endLiveFinishBackgroundTask(force: Bool = false) {
         // Fast completion can publish immediately while its existing background
         // grant covers the last review. The OS expiration callback cancels it.
         guard liveFinishBackgroundTask != .invalid,
               force || !qualityReviewer.hasPendingWork else { return }
-        UIApplication.shared.endBackgroundTask(liveFinishBackgroundTask)
+        let ended = liveFinishBackgroundTask
         liveFinishBackgroundTask = .invalid
+        releaseFinishTime(ended)
     }
 
     private func publishLiveSnapshot(state: DictationSnapshot.State, message: String?) {
