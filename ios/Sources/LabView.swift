@@ -317,6 +317,12 @@ struct LabView: View {
                 return
             }
             if url.scheme?.lowercased() == "frankenwhisper",
+               url.host?.lowercased() == "dictation-recovery"
+            {
+                destination = .live
+                return
+            }
+            if url.scheme?.lowercased() == "frankenwhisper",
                url.host?.lowercased() == "dictate"
             {
                 destination = .live

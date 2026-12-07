@@ -215,6 +215,38 @@ struct DictationCommand: Codable, Equatable {
     }
 }
 
+/// Tracks only a keyboard request and elapsed time. The containing app remains
+/// authoritative for capture; a timeout simply offers a user-initiated link.
+struct DictationCommandWait {
+    enum Prompt: Equatable {
+        case waiting(DictationCommand.Action)
+        case openApp(startRequested: Bool)
+    }
+
+    private var pending: (action: DictationCommand.Action, session: String,
+                          state: DictationSnapshot.State, sentAt: TimeInterval)?
+
+    mutating func sent(_ action: DictationCommand.Action, for snapshot: DictationSnapshot, at uptime: TimeInterval) {
+        pending = (action, snapshot.sessionID, snapshot.state, uptime)
+    }
+
+    mutating func prompt(for snapshot: DictationSnapshot, at uptime: TimeInterval) -> Prompt? {
+        if pending?.session != snapshot.sessionID || pending?.state != snapshot.state {
+            pending = nil
+        }
+        // The extension can appear after Finish. A host killed during that
+        // last decode cannot publish another transition.
+        if pending == nil, snapshot.state == .finishing, !snapshot.sessionID.isEmpty {
+            sent(.stop, for: snapshot, at: uptime)
+        }
+        guard let pending else { return nil }
+        if uptime - pending.sentAt >= 4 {
+            return .openApp(startRequested: pending.action == .start)
+        }
+        return .waiting(pending.action)
+    }
+}
+
 enum DictationBridge {
     static let appGroup = "group.com.frankenwhisper.dictation"
     private static let snapshotKey = "dictation.snapshot.v1"

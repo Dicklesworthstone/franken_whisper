@@ -4,10 +4,11 @@ import UniformTypeIdentifiers
 
 private struct DictationStartLink: View {
     let title: String
+    var reviewOnly = false
     let onTap: () -> Void
 
     var body: some View {
-        Link(destination: URL(string: "frankenwhisper://dictate")!) {
+        Link(destination: URL(string: reviewOnly ? "frankenwhisper://dictation-recovery" : "frankenwhisper://dictate")!) {
             Text(title)
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(.black)
@@ -317,6 +318,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var snapshotReader = DictationBridge.SnapshotReader()
+    private var commandWait = DictationCommandWait()
 
     private func poll() {
         let snapshot = snapshotReader.read()
@@ -362,7 +364,28 @@ final class KeyboardViewController: UIInputViewController {
             // snapshot. Do not present that stale App Group value as a live
             // microphone service forever.
             statusLabel.text = "SESSION EXPIRED"
-            showStartLink(title: "🎙  Start")
+            let interrupted = snapshot.state != .armed
+            showStartLink(title: interrupted ? "Open app" : "🎙  Start", reviewOnly: interrupted)
+            spectrumView.update(bands: [], level: 0, active: false)
+            return
+        }
+
+        if let prompt = commandWait.prompt(for: snapshot, at: ProcessInfo.processInfo.systemUptime) {
+            switch prompt {
+            case .waiting(let action):
+                let title: String
+                switch action {
+                case .start: title = "Starting…"
+                case .stop: title = "Finishing…"
+                case .endSession: title = "Ending session…"
+                }
+                statusLabel.text = title.uppercased()
+                showActionButton(title: title, enabled: false)
+            case .openApp(let startRequested):
+                statusLabel.text = "OPEN APP TO CONTINUE"
+                showStartLink(title: startRequested ? "Open app to start" : "Open app", reviewOnly: !startRequested)
+            }
+            statusLabel.accessibilityHint = "Open FrankenWhisper if the microphone session needs attention."
             spectrumView.update(bands: [], level: 0, active: false)
             return
         }
@@ -525,11 +548,11 @@ final class KeyboardViewController: UIInputViewController {
         var actions: [UIAction] = []
         if canEnd {
             let session = snapshot.sessionID
-            actions.append(UIAction(title: "End microphone session", image: UIImage(systemName: "mic.slash")) { _ in
+            actions.append(UIAction(title: "End microphone session", image: UIImage(systemName: "mic.slash")) { [weak self] _ in
                 let current = DictationBridge.read()
                 guard current.sessionID == session, current.canEndSession(at: Date().timeIntervalSince1970)
                 else { return }
-                DictationBridge.writeCommand(.endSession, for: session)
+                self?.sendCommand(.endSession, for: current)
             })
         }
         if deliveryStorageAvailable, receipt?.hasUndeliveredText(in: snapshot) ?? !snapshot.text.isEmpty {
@@ -712,12 +735,12 @@ final class KeyboardViewController: UIInputViewController {
                                      after: textDocumentProxy.documentContextAfterInput)
     }
 
-    private func showStartLink(title: String) {
+    private func showStartLink(title: String, reviewOnly: Bool = false) {
         guard hasFullAccess else {
             showActionButton(title: title, enabled: true)
             return
         }
-        micLinkHost?.rootView = DictationStartLink(title: title, onTap: { [weak self] in
+        micLinkHost?.rootView = DictationStartLink(title: title, reviewOnly: reviewOnly, onTap: { [weak self] in
             self?.dictationLinkTapped()
         })
         micLinkHost?.view.isHidden = false
@@ -735,16 +758,27 @@ final class KeyboardViewController: UIInputViewController {
         statusLabel.text = "OPENING APP…"
     }
 
+    private func sendCommand(_ action: DictationCommand.Action, for snapshot: DictationSnapshot) {
+        guard hasFullAccess else {
+            statusLabel.text = "FULL ACCESS NEEDED"
+            return
+        }
+        commandWait.sent(action, for: snapshot, at: ProcessInfo.processInfo.systemUptime)
+        DictationBridge.writeCommand(action, for: snapshot.sessionID)
+        poll()
+    }
+
     @objc private func toggleDictation() {
-        switch latest.state {
+        let current = DictationBridge.read()
+        guard current.sessionID == latest.sessionID, current.state == latest.state else {
+            poll()
+            return
+        }
+        switch current.state {
         case .armed:
-            DictationBridge.writeCommand(.start, for: latest.sessionID)
-            statusLabel.text = "STARTING…"
-            micButton.isEnabled = false
+            sendCommand(.start, for: current)
         case .listening:
-            DictationBridge.writeCommand(.stop, for: latest.sessionID)
-            statusLabel.text = "PROCESSING…"
-            micButton.isEnabled = false
+            sendCommand(.stop, for: current)
         case .finishing:
             break
         case .idle, .failed:

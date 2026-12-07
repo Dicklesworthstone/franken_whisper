@@ -65,6 +65,32 @@ final class DictationMeterTests: XCTestCase {
         }
     }
 
+    func testCommandTimeoutOffersForegroundWithoutReplayingCommands() {
+        var wait = DictationCommandWait()
+        var snapshot = DictationSnapshot(
+            sessionID: "first", state: .armed, text: "saved", revision: 4,
+            message: nil, level: 0, spectrum: nil, expiresAt: 300, updatedAt: 100)
+        wait.sent(.start, for: snapshot, at: 10)
+        XCTAssertEqual(wait.prompt(for: snapshot, at: 13.9), .waiting(.start))
+        XCTAssertEqual(wait.prompt(for: snapshot, at: 14), .openApp(startRequested: true))
+
+        // An ordinary acknowledgement rolls over the insertion transaction.
+        snapshot.sessionID = "second"
+        snapshot.state = .listening
+        XCTAssertNil(wait.prompt(for: snapshot, at: 15))
+        wait.sent(.stop, for: snapshot, at: 16)
+        XCTAssertEqual(wait.prompt(for: snapshot, at: 20), .openApp(startRequested: false))
+        snapshot.state = .finishing
+        XCTAssertEqual(wait.prompt(for: snapshot, at: 21), .waiting(.stop))
+        XCTAssertEqual(wait.prompt(for: snapshot, at: 25), .openApp(startRequested: false))
+        snapshot.state = .armed
+        XCTAssertNil(wait.prompt(for: snapshot, at: 26))
+        wait.sent(.endSession, for: snapshot, at: 27)
+        XCTAssertEqual(wait.prompt(for: snapshot, at: 31), .openApp(startRequested: false))
+        snapshot.state = .idle
+        XCTAssertNil(wait.prompt(for: snapshot, at: 32))
+    }
+
     func testMeterUpdatesDoNotRewriteTextOrCrossTransactionBoundaries() throws {
         let suite = "DictationMeterTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
