@@ -2,6 +2,69 @@ import Foundation
 import XCTest
 
 final class DictationMeterTests: XCTestCase {
+    func testRelaunchRecoversCommittedSuffixAndSettlesOrphanedReview() throws {
+        let suite = "DictationRelaunchTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let document = UUID()
+        let old = try XCTUnwrap(PreviousDictation(sessionID: "old", text: "Earlier dictation"))
+        DictationBridge.writePrevious(old, in: defaults)
+        var snapshot = DictationSnapshot(
+            sessionID: "current", state: .listening, text: "日本語", revision: 4,
+            message: nil, level: 0.7, spectrum: [0.5], expiresAt: 300, updatedAt: 100,
+            previousSessionID: old.sessionID)
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: true), "日本語")
+        receipt.confirm(try XCTUnwrap(receipt.attempt).id)
+        snapshot.text += " café"
+        snapshot.revision += 1
+        DictationBridge.write(snapshot, in: defaults)
+        DictationQualityStore.begin(sessionID: snapshot.sessionID, previousSessionID: nil, in: defaults)
+        let pending = DictationQualityReview.pending(
+            sessionID: snapshot.sessionID, utteranceID: 2, startCharacter: 3, original: " café")
+        XCTAssertTrue(DictationQualityStore.record(pending, in: defaults))
+
+        DictationBridge.recoverAfterRelaunch(in: defaults, now: 120)
+        let recovered = DictationBridge.read(in: defaults)
+        XCTAssertEqual(recovered.sessionID, snapshot.sessionID)
+        XCTAssertEqual(recovered.revision, snapshot.revision)
+        XCTAssertEqual(recovered.text, snapshot.text)
+        XCTAssertEqual(recovered.state, .failed)
+        XCTAssertEqual(recovered.incompleteTranscript, true)
+        XCTAssertNil(recovered.expiresAt)
+        XCTAssertFalse(recovered.canEndSession(at: 121))
+        XCTAssertNil(recovered.spectrum)
+        XCTAssertEqual(receipt.reserve(recovered, document: document, explicit: true), " café")
+        XCTAssertEqual(DictationBridge.readPrevious(sessionID: try XCTUnwrap(recovered.previousSessionID),
+                                                   in: defaults), old)
+        let review = try XCTUnwrap(DictationQualityStore.read(sessionID: snapshot.sessionID,
+                                                              in: defaults)?.reviews.first)
+        XCTAssertEqual(review.outcome, .unreviewed)
+        XCTAssertEqual(review.original, " café")
+        DictationBridge.recoverAfterRelaunch(in: defaults, now: 121)
+        XCTAssertEqual(DictationBridge.read(in: defaults), recovered)
+    }
+
+    func testRelaunchDisarmsCompletedDictationAndMarksUnfinishedCapture() throws {
+        let suite = "DictationTerminalTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        DictationBridge.recoverAfterRelaunch(in: defaults)
+        XCTAssertEqual(DictationBridge.read(in: defaults), .empty)
+        for state in [DictationSnapshot.State.armed, .finishing] {
+            let snapshot = DictationSnapshot(
+                sessionID: "s", state: state, text: "committed", revision: 1,
+                message: nil, level: 0, spectrum: nil, expiresAt: 300, updatedAt: 100)
+            DictationBridge.write(snapshot, in: defaults)
+            DictationBridge.recoverAfterRelaunch(in: defaults, now: 120)
+            let restored = DictationBridge.read(in: defaults)
+            XCTAssertEqual(restored.state, state == .armed ? .idle : .failed)
+            XCTAssertEqual(restored.incompleteTranscript == true, state == .finishing)
+            XCTAssertNil(restored.expiresAt)
+            XCTAssertEqual(restored.text, "committed")
+        }
+    }
+
     func testMeterUpdatesDoNotRewriteTextOrCrossTransactionBoundaries() throws {
         let suite = "DictationMeterTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

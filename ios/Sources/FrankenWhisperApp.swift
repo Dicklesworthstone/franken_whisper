@@ -3,7 +3,12 @@ import UIKit
 
 @main
 struct FrankenWhisperApp: App {
+    // Scene creation, including another Catalyst window, must never interrupt
+    // a dictation that belongs to this running process.
+    private static let recoverPreviousDictation: Void = DictationBridge.recoverAfterRelaunch()
+
     init() {
+        _ = Self.recoverPreviousDictation
         // Engine levers are process-wide OnceLock reads on the Rust side, so they
         // must be set before the FIRST engine call (fw-ios/include/fw_ios.h).
         //

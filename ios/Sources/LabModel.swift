@@ -388,6 +388,7 @@ final class LabModel {
     private var activeLiveCommittedSamples = 0
     private var activeLiveLastScheduledSamples = 0
     private var liveSessionID = ""
+    private var loadedDictationRecovery = false
     private var liveServiceID = ""
     private var liveRevision = 0
     private var liveStopRequested = false
@@ -415,6 +416,24 @@ final class LabModel {
     ) {
         self.acquireFinishTime = acquireFinishTime
         self.releaseFinishTime = releaseFinishTime
+    }
+
+    /// Hydrate only published terminal text. Mutable previews and lost PCM
+    /// cannot be recovered, and a different scene may still own a live mic.
+    private func restoreDictationIfNeeded() {
+        guard !loadedDictationRecovery else { return }
+        loadedDictationRecovery = true
+        let saved = DictationBridge.read()
+        guard saved.state == .idle || saved.state == .failed else { return }
+        previousLiveDictation = saved.previousSessionID.flatMap { DictationBridge.readPrevious(sessionID: $0) }
+        liveSessionID = saved.sessionID
+        liveRevision = saved.revision
+        liveDictationText = saved.text
+        liveTranscriptIncomplete = saved.incompleteTranscript == true
+        refreshQualityHistories()
+        if saved.state == .failed, let reason = saved.message {
+            liveDictationState = .failed(reason)
+        }
     }
 
     /// One explicit activation buys a useful native-feeling work session.
@@ -780,6 +799,7 @@ final class LabModel {
     /// start immediately. This makes a cold keyboard launch pay ~78 MB of
     /// model load instead of the full 874 MB + auxiliary models.
     func prepareEngines() {
+        restoreDictationIfNeeded()
         if Self.usesFastLiveModel && liveEngineState != .ready {
             assembleLiveEngine()
         } else {
@@ -1018,6 +1038,7 @@ final class LabModel {
     /// the user swipes back and capture continues under the audio background
     /// mode while all inference stays on device.
     func handleKeyboardURL(_ url: URL) {
+        restoreDictationIfNeeded()
         guard url.scheme?.lowercased() == "frankenwhisper",
               url.host?.lowercased() == "dictate"
         else { return }
@@ -1158,6 +1179,7 @@ final class LabModel {
     /// after Finish, allowing subsequent keyboard starts to remain in
     /// the caller's app. While armed, captured samples are discarded locally.
     func startLiveDictation() {
+        restoreDictationIfNeeded()
         guard runTask == nil, !isImporting, !micRequestInFlight,
               !recorder.isRecording || hasArmedDictationSession
         else {

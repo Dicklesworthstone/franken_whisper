@@ -644,8 +644,10 @@ struct LabView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if !model.liveDictationText.isEmpty {
                             Text(
-                                "COMMITTED DICTATION · \(model.liveCommittedDeltaCount) "
-                                    + (model.liveCommittedDeltaCount == 1 ? "DELTA" : "DELTAS")
+                                model.liveCommittedDeltaCount > 0
+                                    ? "COMMITTED DICTATION · \(model.liveCommittedDeltaCount) "
+                                        + (model.liveCommittedDeltaCount == 1 ? "DELTA" : "DELTAS")
+                                    : "COMMITTED DICTATION"
                             )
                             .font(.system(size: Lab.typeSize(9), weight: .bold, design: .monospaced))
                             .tracking(0.8)

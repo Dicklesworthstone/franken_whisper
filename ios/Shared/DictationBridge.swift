@@ -47,7 +47,7 @@ struct DictationSnapshot: Codable, Equatable {
     }
 }
 
-/// One superseded transaction from this containing-app launch. It can be
+/// One superseded transaction retained by the containing app. It can be
 /// copied manually, but it never enters the extension's delivery receipt.
 struct PreviousDictation: Codable, Equatable {
     let sessionID: String
@@ -304,6 +304,33 @@ enum DictationBridge {
               let snapshot = try? JSONDecoder().decode(DictationSnapshot.self, from: data)
         else { return .empty }
         return snapshot
+    }
+
+    /// Called once by a new containing-app process, before any scene can start
+    /// capture. Delivery receipts refer to the original session and byte
+    /// offsets, so closing a dead microphone must not create a new revision.
+    static func recoverAfterRelaunch(
+        in defaults: UserDefaults? = UserDefaults(suiteName: appGroup),
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        var snapshot = read(in: defaults)
+        DictationQualityStore.interruptPending(reason: "The app closed before review finished.", in: defaults)
+        switch snapshot.state {
+        case .listening, .finishing:
+            snapshot.state = .failed
+            snapshot.incompleteTranscript = true
+            snapshot.message = "Dictation was interrupted when the app closed. Check the recovered text before continuing."
+        case .armed:
+            snapshot.state = .idle
+            snapshot.message = nil
+        case .idle, .failed:
+            guard snapshot.expiresAt != nil else { return }
+        }
+        snapshot.expiresAt = nil
+        snapshot.level = 0
+        snapshot.spectrum = nil
+        snapshot.updatedAt = now
+        write(snapshot, in: defaults)
     }
 
     static func write(_ snapshot: DictationSnapshot, in defaults: UserDefaults? = UserDefaults(suiteName: appGroup)) {
