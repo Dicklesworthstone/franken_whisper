@@ -1,7 +1,7 @@
 //! Bounded DTLN framing and overlap-add on the original sample timeline.
 
 use super::{BLOCK_LEN, BLOCK_SHIFT};
-use crate::error::FwResult;
+use crate::error::{FwError, FwResult};
 
 const READ_SAMPLES: usize = 8_192;
 
@@ -24,10 +24,17 @@ pub(super) fn stream_dtln_frames(
     let mut output_energy = 0.0;
     let mut output_samples = 0;
     let mut publish = |chunk: &[f32]| -> FwResult<()> {
-        emit(chunk)?;
         for &sample in chunk {
             output_energy += f64::from(sample).powi(2);
         }
+        // Squared finite f32 samples fit in f64 even for a usize-sized stream.
+        // Reject an invalid hop before the WAV writer can sanitize it to silence.
+        if !output_energy.is_finite() {
+            return Err(FwError::InvalidRequest(
+                "dtln: separation produced non-finite PCM".to_owned(),
+            ));
+        }
+        emit(chunk)?;
         output_samples += chunk.len();
         Ok(())
     };
@@ -42,6 +49,11 @@ pub(super) fn stream_dtln_frames(
         read(offset, chunk)?;
         for &sample in chunk.iter() {
             input_energy += f64::from(sample).powi(2);
+        }
+        if !input_energy.is_finite() {
+            return Err(FwError::InvalidRequest(
+                "dtln: input contains non-finite PCM".to_owned(),
+            ));
         }
         let available = carry + count;
         let mut start = 0;
@@ -77,7 +89,6 @@ pub(super) fn stream_dtln_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::FwError;
 
     fn stateful_frame(frame: &[f32], state: &mut f32) -> [f32; BLOCK_LEN] {
         *state = *state * 0.75 + frame[BLOCK_LEN - 1] * 0.25;
@@ -145,6 +156,42 @@ mod tests {
             assert_eq!(stats.input_rms.to_bits(), rms(&input).to_bits());
             assert_eq!(stats.output_rms.to_bits(), rms(&expected).to_bits());
         }
+    }
+
+    #[test]
+    fn non_finite_input_in_the_unframed_tail_cannot_skew_energy() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = stream_dtln_frames(
+                BLOCK_LEN + 1,
+                |_, chunk| {
+                    chunk[BLOCK_LEN] = value;
+                    Ok(())
+                },
+                |_| panic!("invalid input should be rejected before decoding"),
+                |_| panic!("invalid input should never be emitted"),
+                &|| Ok(()),
+            )
+            .unwrap_err();
+            assert!(matches!(error, FwError::InvalidRequest(_)));
+        }
+    }
+
+    #[test]
+    fn overlapping_finite_frames_cannot_publish_an_overflowed_hop() {
+        let mut emitted = Vec::new();
+        let error = stream_dtln_frames(
+            BLOCK_LEN + BLOCK_SHIFT,
+            |_, _| Ok(()),
+            |_| Ok([f32::MAX; BLOCK_LEN]),
+            |chunk| {
+                emitted.extend_from_slice(chunk);
+                Ok(())
+            },
+            &|| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(error, FwError::InvalidRequest(_)));
+        assert_eq!(emitted, [f32::MAX; BLOCK_SHIFT]);
     }
 
     #[test]
