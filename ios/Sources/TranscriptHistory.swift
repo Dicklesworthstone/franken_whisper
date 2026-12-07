@@ -92,6 +92,12 @@ final class TranscriptHistoryStore {
     static let maximumAge: TimeInterval = 14 * 24 * 60 * 60
     static let maximumStoredBytes = 8 * 1_024 * 1_024
 
+    private static let automaticSavingKey = "fw.history.save-automatically"
+    private let preferences: UserDefaults
+    var automaticallySavesTranscripts: Bool {
+        didSet { preferences.set(automaticallySavesTranscripts, forKey: Self.automaticSavingKey) }
+    }
+
     private static let manifestSchema = "frankenwhisper.transcript-history.v1"
     private static let manifestName = "history.json"
     private(set) var entries: [TranscriptHistoryEntry] = []
@@ -102,12 +108,19 @@ final class TranscriptHistoryStore {
     private let decoder = JSONDecoder()
 
     init(directory requestedDirectory: URL? = nil, now: Date = .now,
-         fileManager: FileManager = .default) {
+         fileManager: FileManager = .default, preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        automaticallySavesTranscripts = preferences.object(forKey: Self.automaticSavingKey) as? Bool ?? true
         self.fileManager = fileManager
         directory = requestedDirectory ?? Self.defaultDirectory(fileManager: fileManager)
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         prepareDirectory()
         reload(now: now)
+    }
+
+    func recordAutomatically(_ result: @autoclosure () -> TranscriptHistoryResult) throws {
+        guard automaticallySavesTranscripts else { return }
+        try record(result())
     }
 
     @discardableResult

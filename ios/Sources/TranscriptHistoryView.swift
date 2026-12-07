@@ -44,12 +44,17 @@ struct TranscriptHistoryLibrary: View {
                             .buttonStyle(GhostButtonStyle(tint: Lab.danger))
                     }
                 }
+                Toggle("Save new transcripts to history", isOn: $history.automaticallySavesTranscripts)
+                    .tint(Lab.emerald)
+                    .accessibilityHint("Turning this off keeps future results out of the library. Existing entries are kept.")
                 privacyNote
                 if history.entries.isEmpty {
                     ContentUnavailableView(
                         "No recent transcripts",
                         systemImage: "quote.bubble",
-                        description: Text("Batch transcripts, including recovered partial results, appear here automatically.")
+                        description: Text(history.automaticallySavesTranscripts
+                            ? "Completed and recovered partial transcripts appear here after a run."
+                            : "Automatic saving is off. You can still read and export the current result.")
                     )
                     .foregroundStyle(Lab.textSecondary)
                     .frame(maxWidth: .infinity)

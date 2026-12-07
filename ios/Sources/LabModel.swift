@@ -2219,7 +2219,7 @@ final class LabModel {
         guard !result.segments.isEmpty else { return }
         let context = exportContext
         do {
-            try history.record(
+            try history.recordAutomatically(
                 TranscriptHistoryResult(
                     markdown: TranscriptExport.markdown(from: result, context: context),
                     sourceName: result.isPartial ? "\(context.sourceName) (partial)" : context.sourceName,

@@ -30,6 +30,33 @@ final class TranscriptHistoryTests: XCTestCase {
         XCTAssertEqual(restored.text(for: entry), transcript)
     }
 
+    func testOptOutPersistsAcrossLaunchesAndSkipsAutomaticSerialization() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = "fw-history-tests-" + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let store = TranscriptHistoryStore(directory: directory, preferences: preferences)
+        try store.recordAutomatically(result(markdown: "keep", audioSeconds: 1))
+        store.automaticallySavesTranscripts = false
+        let reopened = TranscriptHistoryStore(directory: directory, preferences: preferences)
+        XCTAssertFalse(reopened.automaticallySavesTranscripts)
+        var rendered = false
+        func privateResult() -> TranscriptHistoryResult {
+            rendered = true
+            return result(markdown: "private", audioSeconds: 1)
+        }
+        try reopened.recordAutomatically(privateResult())
+        XCTAssertFalse(rendered)
+        XCTAssertEqual(reopened.entries.count, 1)
+        let entry = try XCTUnwrap(reopened.entries.first)
+        XCTAssertEqual(reopened.text(for: entry), "keep")
+        reopened.automaticallySavesTranscripts = true
+        try reopened.recordAutomatically(privateResult())
+        XCTAssertTrue(rendered)
+        XCTAssertEqual(reopened.entries.count, 2)
+    }
+
     func testHistoryRejectsEmptyOrNonFiniteResults() throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
