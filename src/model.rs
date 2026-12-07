@@ -28,6 +28,7 @@ pub enum OutputFormat {
     Json,
     JsonFull,
     Lrc,
+    Rttm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -4376,6 +4377,7 @@ mod tests {
             OutputFormat::Json,
             OutputFormat::JsonFull,
             OutputFormat::Lrc,
+            OutputFormat::Rttm,
         ] {
             let serialized = serde_json::to_string(&fmt).unwrap();
             let deserialized: OutputFormat = serde_json::from_str(&serialized).unwrap();
@@ -5690,6 +5692,7 @@ mod tests {
             (OutputFormat::Json, "json"),
             (OutputFormat::JsonFull, "json_full"),
             (OutputFormat::Lrc, "lrc"),
+            (OutputFormat::Rttm, "rttm"),
         ];
         for (fmt, expected) in variants {
             let serialized = serde_json::to_string(&fmt).unwrap();

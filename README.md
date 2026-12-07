@@ -1450,6 +1450,7 @@ franken_whisper transcribe [OPTIONS]
 | `--output-csv` | CSV |
 | `--output-json-full` | Extended JSON with metadata |
 | `--output-lrc` | LRC karaoke format |
+| `--output-rttm` | Labeled speaker turns from the finalized diarization report, including overlapping voices |
 
 **Storage:**
 
@@ -5514,6 +5515,10 @@ start,end,speaker,text
 ```
 
 **`--output-json-full`** is extended JSON with full segment + acceleration + replay metadata (a superset of `--json`'s default summary form).
+
+**`--output-rttm`** writes standard ten-field RTTM SPEAKER rows on channel 1, using each labeled turn's start and duration with millisecond precision. Overlapping voices produce separate rows. Unknown activity remains available in JSON. The recording ID is the output prefix's basename. Recording and speaker IDs percent-encode bytes outside ASCII letters, digits, `.`, `_`, and `-`, keeping names with spaces distinct from literal percent sequences.
+
+The same format is available on saved batch runs through `fw runs --id RUN_ID --export rttm --output-prefix PREFIX`. A saved run without a finalized diarization report cannot supply an RTTM artifact.
 
 **`--output-lrc`** is LRC karaoke format keyed to milliseconds:
 

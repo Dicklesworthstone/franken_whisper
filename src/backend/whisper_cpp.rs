@@ -78,8 +78,13 @@ pub fn run(
 
     // Collect all generated artifact paths.
     let mut artifact_paths = vec![json_path.display().to_string()];
-    for fmt in &request.backend_params.output_formats {
-        let ext = output_format_extension(*fmt);
+    for (_, ext) in request
+        .backend_params
+        .output_formats
+        .iter()
+        .copied()
+        .filter_map(bridge_output_format)
+    {
         let candidate = prefixed_artifact_path(&output_prefix, ext);
         if candidate.exists() {
             artifact_paths.push(candidate.display().to_string());
@@ -160,8 +165,13 @@ pub(crate) fn build_args(
     }
 
     // Additional output formats beyond JSON.
-    for fmt in &bp.output_formats {
-        args.push(output_format_flag(*fmt).to_owned());
+    for (flag, _) in bp
+        .output_formats
+        .iter()
+        .copied()
+        .filter_map(bridge_output_format)
+    {
+        args.push(flag.to_owned());
     }
 
     // Decoding parameters.
@@ -369,27 +379,17 @@ fn binary() -> String {
         .unwrap_or_else(|| DEFAULT_WHISPER_CPP_BIN.to_owned())
 }
 
-fn output_format_flag(fmt: OutputFormat) -> &'static str {
+fn bridge_output_format(fmt: OutputFormat) -> Option<(&'static str, &'static str)> {
     match fmt {
-        OutputFormat::Txt => "-otxt",
-        OutputFormat::Vtt => "-ovtt",
-        OutputFormat::Srt => "-osrt",
-        OutputFormat::Csv => "-ocsv",
-        OutputFormat::Json => "-oj",
-        OutputFormat::JsonFull => "-ojf",
-        OutputFormat::Lrc => "-olrc",
-    }
-}
-
-fn output_format_extension(fmt: OutputFormat) -> &'static str {
-    match fmt {
-        OutputFormat::Txt => "txt",
-        OutputFormat::Vtt => "vtt",
-        OutputFormat::Srt => "srt",
-        OutputFormat::Csv => "csv",
-        OutputFormat::Json => "json",
-        OutputFormat::JsonFull => "json",
-        OutputFormat::Lrc => "lrc",
+        OutputFormat::Txt => Some(("-otxt", "txt")),
+        OutputFormat::Vtt => Some(("-ovtt", "vtt")),
+        OutputFormat::Srt => Some(("-osrt", "srt")),
+        OutputFormat::Csv => Some(("-ocsv", "csv")),
+        OutputFormat::Json => Some(("-oj", "json")),
+        OutputFormat::JsonFull => Some(("-ojf", "json")),
+        OutputFormat::Lrc => Some(("-olrc", "lrc")),
+        // RTTM requires the final diarization timeline, produced after ASR.
+        OutputFormat::Rttm => None,
     }
 }
 
@@ -766,7 +766,15 @@ mod tests {
     // output_format_extension and output_format_flag tests
     // -----------------------------------------------------------------------
 
-    use super::{output_format_extension, output_format_flag};
+    use super::bridge_output_format;
+
+    fn output_format_flag(format: OutputFormat) -> &'static str {
+        bridge_output_format(format).expect("whisper.cpp format").0
+    }
+
+    fn output_format_extension(format: OutputFormat) -> &'static str {
+        bridge_output_format(format).expect("whisper.cpp format").1
+    }
 
     #[test]
     fn output_format_flag_all_variants() {
@@ -777,6 +785,7 @@ mod tests {
         assert_eq!(output_format_flag(OutputFormat::Json), "-oj");
         assert_eq!(output_format_flag(OutputFormat::JsonFull), "-ojf");
         assert_eq!(output_format_flag(OutputFormat::Lrc), "-olrc");
+        assert_eq!(bridge_output_format(OutputFormat::Rttm), None);
     }
 
     #[test]
@@ -1659,14 +1668,12 @@ mod tests {
     #[test]
     fn output_format_json_and_json_full_share_extension() {
         // Json and JsonFull both use "json" extension — documents potential collision.
-        use super::output_format_extension;
         assert_eq!(
             output_format_extension(OutputFormat::Json),
             output_format_extension(OutputFormat::JsonFull),
             "Json and JsonFull share the same file extension"
         );
         // But they use different flags.
-        use super::output_format_flag;
         assert_ne!(
             output_format_flag(OutputFormat::Json),
             output_format_flag(OutputFormat::JsonFull),

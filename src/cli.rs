@@ -1914,6 +1914,10 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub output_lrc: bool,
 
+    /// Export labeled diarization turns, including simultaneous speakers, as RTTM.
+    #[arg(long, conflicts_with = "no_diarize")]
+    pub output_rttm: bool,
+
     // -- Phase 3: whisper.cpp inference controls --
     /// Suppress timestamps in output (whisper.cpp).
     #[arg(long)]
@@ -2699,7 +2703,8 @@ impl TranscribeArgs {
     fn into_request_for(mut self, input: InputSource) -> FwResult<TranscribeRequest> {
         let effective_diarize = self.diarize || !self.no_diarize;
         if !effective_diarize
-            && (self.speaker_hints.is_some()
+            && (self.output_rttm
+                || self.speaker_hints.is_some()
                 || self.persist_speaker_profiles
                 || self.diarization_engine != DiarizationEngine::Auto
                 || self.diarization_fallback != DiarizationFallbackPolicy::Acoustic
@@ -2731,6 +2736,9 @@ impl TranscribeArgs {
         }
         if self.output_lrc {
             output_formats.push(OutputFormat::Lrc);
+        }
+        if self.output_rttm {
+            output_formats.push(OutputFormat::Rttm);
         }
 
         // Decoding params — only build if any field is set.
@@ -3276,6 +3284,7 @@ mod tests {
             output_csv: false,
             output_json_full: false,
             output_lrc: false,
+            output_rttm: false,
             no_timestamps: false,
             detect_language_only: false,
             split_on_word: false,
@@ -4488,15 +4497,17 @@ mod tests {
         args.output_csv = true;
         args.output_json_full = true;
         args.output_lrc = true;
+        args.output_rttm = true;
         let request = args.to_request().expect("should succeed");
         let formats = &request.backend_params.output_formats;
-        assert_eq!(formats.len(), 6);
+        assert_eq!(formats.len(), 7);
         assert_eq!(formats[0], OutputFormat::Txt);
         assert_eq!(formats[1], OutputFormat::Vtt);
         assert_eq!(formats[2], OutputFormat::Srt);
         assert_eq!(formats[3], OutputFormat::Csv);
         assert_eq!(formats[4], OutputFormat::JsonFull);
         assert_eq!(formats[5], OutputFormat::Lrc);
+        assert_eq!(formats[6], OutputFormat::Rttm);
     }
 
     #[test]

@@ -17,6 +17,7 @@ fn artifact_path(prefix: &Path, format: OutputFormat) -> PathBuf {
         OutputFormat::Json => ".json",
         OutputFormat::JsonFull => ".json_full",
         OutputFormat::Lrc => ".lrc",
+        OutputFormat::Rttm => ".rttm",
     };
     let mut name = prefix.as_os_str().to_owned();
     name.push(extension);
@@ -151,6 +152,32 @@ pub(crate) fn write_artifacts_with_inventory(
         OutputFormat::Json => write_json(path, result),
         OutputFormat::JsonFull => write_json_full(path, result),
         OutputFormat::Lrc => write_lrc(path, &result.segments),
+        OutputFormat::Rttm => {
+            let report = result
+                .diarization
+                .as_ref()
+                .filter(|report| {
+                    report.speaker_evidence_mode
+                        != crate::model::DiarizationSpeakerEvidenceMode::None
+                })
+                .ok_or_else(|| {
+                    FwError::InvalidRequest(
+                        "RTTM export requires a diarization report with speaker activity evidence"
+                            .to_owned(),
+                    )
+                })?;
+            report.validate().map_err(|error| {
+                FwError::InvalidRequest(format!("invalid diarization report for RTTM export: {error}"))
+            })?;
+            let recording = output_prefix.file_name().ok_or_else(|| {
+                FwError::InvalidRequest(
+                    "RTTM export requires an output prefix with a recording name".to_owned(),
+                )
+            })?;
+            write_atomic(path, |writer| {
+                write_rttm_turns(writer, recording.as_encoded_bytes(), &report.turns)
+            })
+        }
     })
 }
 
@@ -232,6 +259,9 @@ fn write_recovery_format(
         OutputFormat::Srt => write_srt(path, segments),
         OutputFormat::Csv => write_csv(path, segments),
         OutputFormat::Lrc => write_lrc(path, segments),
+        OutputFormat::Rttm => Err(FwError::InvalidRequest(
+            "recovered transcript has no finalized diarization turn report for RTTM".to_owned(),
+        )),
         OutputFormat::Json => {
             #[derive(Serialize)]
             struct PartialJson<'a> {
@@ -370,6 +400,50 @@ fn write_atomic(
         .map_err(|error| crate::error::FwError::Io(error.error))?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// RTTM uses whitespace-delimited identifiers. Encode arbitrary bytes reversibly,
+/// including literal percent signs, so names cannot introduce extra fields or rows.
+fn rttm_identifier(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut token = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            token.push(char::from(byte));
+        } else {
+            token.push('%');
+            token.push(char::from(HEX[usize::from(byte >> 4)]));
+            token.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    token
+}
+
+fn write_rttm_turns(
+    writer: &mut impl Write,
+    recording: &[u8],
+    turns: &[crate::model::DiarizationTurn],
+) -> FwResult<()> {
+    let recording = rttm_identifier(recording);
+    for turn in turns {
+        // RTTM SPEAKER rows assert an identity. Unknown activity stays in
+        // JSON; grouping it under one speaker would invent an identity.
+        let Some(speaker) = &turn.speaker_ref else {
+            continue;
+        };
+        let start = turn.start_ms;
+        let duration = turn.end_ms - start; // validated diarization report
+        writeln!(
+            writer,
+            "SPEAKER {recording} 1 {}.{:03} {}.{:03} <NA> <NA> {} <NA> <NA>",
+            start / 1_000,
+            start % 1_000,
+            duration / 1_000,
+            duration % 1_000,
+            rttm_identifier(speaker.as_bytes())
+        )?;
+    }
     Ok(())
 }
 
@@ -686,6 +760,35 @@ fn write_lrc(path: &Path, segments: &[TranscriptionSegment]) -> FwResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rttm_retains_overlapping_lanes_exact_milliseconds_and_distinct_opaque_ids() {
+        let turn = |start_ms, end_ms, name: Option<&str>| crate::model::DiarizationTurn {
+            start_ms,
+            end_ms,
+            speaker_ref: name.map(str::to_owned),
+            speaker_confidence: None,
+            change_confidence: None,
+            overlap_suspected: false,
+            hard_hint_attributed: false,
+        };
+        let turns = [
+            turn(7, 1_308, Some("a b")),
+            turn(500, 1_501, Some("a%20b")),
+            turn(900, 1_004, None),
+            turn(3_004, 3_005, Some("甲\n乙")),
+        ];
+        let mut output = Vec::new();
+        write_rttm_turns(&mut output, b"session one", &turns).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            concat!(
+                "SPEAKER session%20one 1 0.007 1.301 <NA> <NA> a%20b <NA> <NA>\n",
+                "SPEAKER session%20one 1 0.500 1.001 <NA> <NA> a%2520b <NA> <NA>\n",
+                "SPEAKER session%20one 1 3.004 0.001 <NA> <NA> %E7%94%B2%0A%E4%B9%99 <NA> <NA>\n",
+            )
+        );
+    }
 
     #[test]
     fn partial_exports_preserve_existing_destinations_and_skip_unavailable_timings() {

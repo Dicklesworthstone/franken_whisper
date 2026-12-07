@@ -411,6 +411,36 @@ fn sortformer_report(id: &str, db_path: &Path) -> RunReport {
     report
 }
 
+#[test]
+fn saved_diarization_exports_exact_turns_and_unavailable_evidence_preserves_files() {
+    use franken_whisper::model::OutputFormat;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("runs.sqlite3");
+    let prefix = dir.path().join("clip.01");
+    let path = dir.path().join("clip.01.rttm");
+    let store = RunStore::open(&db).unwrap();
+    for report in [
+        sortformer_report("diarized", &db),
+        fixture_report("plain", &db),
+    ] {
+        store.persist_report(&report).unwrap();
+    }
+
+    let files = store
+        .export_run_artifacts("diarized", &[OutputFormat::Rttm], &prefix)
+        .unwrap()
+        .unwrap();
+    assert_eq!(files.as_slice(), std::slice::from_ref(&path));
+    let expected = "SPEAKER clip.01 1 0.000 6.000 <NA> <NA> SPEAKER_00 <NA> <NA>\n";
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    let error = store
+        .export_run_artifacts("plain", &[OutputFormat::Rttm], &prefix)
+        .unwrap_err();
+    assert!(error.to_string().contains("diarization report"));
+    assert_eq!(fs::read_to_string(path).unwrap(), expected);
+}
+
 fn acoustic_report(id: &str, db_path: &Path) -> RunReport {
     use sha2::{Digest, Sha256};
 
