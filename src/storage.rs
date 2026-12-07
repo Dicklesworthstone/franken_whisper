@@ -1,3 +1,5 @@
+mod live_rttm;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -855,10 +857,24 @@ impl RunStore {
                 }
             }
             protected.check_formats(output_prefix, formats)?;
-            self.load_export_result(run_id)
+            let Some(result) = self.load_export_result(run_id)? else {
+                return Ok(None);
+            };
+            let live_rttm = if result.backend == BackendKind::NativeListen
+                && formats.contains(&crate::model::OutputFormat::Rttm)
+            {
+                Some(self.spool_live_rttm(run_id, output_prefix)?)
+            } else {
+                None
+            };
+            Ok(Some((result, live_rttm)))
         })?;
         saved
-            .map(|result| crate::export::write_artifacts(formats, &result, output_prefix))
+            .map(|(result, live_rttm)| {
+                crate::export::write_artifacts_from_snapshot(
+                    formats, &result, output_prefix, &[], live_rttm,
+                )
+            })
             .transpose()
     }
 

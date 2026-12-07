@@ -1874,7 +1874,7 @@ fn listen_required_fields(event: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn parse_listen_diarization_update(
+pub(crate) fn parse_listen_diarization_update(
     value: &Value,
 ) -> Result<crate::listen_diarization::ListenDiarizationCoverage, String> {
     use crate::listen_diarization::{ListenDiarizationCoverage, ListenDiarizationTurn};

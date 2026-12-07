@@ -1896,7 +1896,7 @@ franken_whisper runs --id <RUN_ID> \
 | `--until <RFC3339>` | — | Exclusive start-time upper bound, with a timezone |
 | `--format` | `plain` | List/details output or export receipt: `plain`, `json` (pretty), `ndjson` (compact) |
 | `--id <UUID>` | — | Fetch a specific run by ID |
-| `--export <FORMATS>` | — | Comma-separated `txt,vtt,srt,csv,json,json-full,lrc`; requires `--id` and `--output-prefix` |
+| `--export <FORMATS>` | — | Comma-separated `txt,vtt,srt,csv,json,json-full,lrc,rttm`; requires `--id` and `--output-prefix` |
 | `--output-prefix <PATH>` | — | Artifact destination prefix; parent directories are created |
 
 Filters combine with AND and cannot be combined with `--id`. Search examines
@@ -5521,7 +5521,7 @@ start,end,speaker,text
 
 **`--output-rttm`** writes standard ten-field RTTM SPEAKER rows on channel 1, using each labeled turn's start and duration with millisecond precision. Overlapping voices produce separate rows. Unknown activity remains available in JSON. The recording ID is the output prefix's basename. Recording and speaker IDs percent-encode bytes outside ASCII letters, digits, `.`, `_`, and `-`, keeping names with spaces distinct from literal percent sequences.
 
-The same format is available on saved batch runs through `fw runs --id RUN_ID --export rttm --output-prefix PREFIX`. A saved run without a finalized diarization report cannot supply an RTTM artifact.
+Use `fw runs --id RUN_ID --export rttm --output-prefix PREFIX` for saved batch runs or persisted live sessions recorded with speaker diarization. A live export contains the contiguous, finalized speaker coverage saved when export starts. A running or interrupted session can therefore yield a prefix of the recording. Times preserve the 16 kHz sample clock, including submillisecond turns. Separate rows preserve overlapping speakers and turns clipped at update boundaries. Finalized silence produces an empty file. A run without finalized speaker evidence returns an error.
 
 **`--output-lrc`** is LRC karaoke format keyed to milliseconds:
 

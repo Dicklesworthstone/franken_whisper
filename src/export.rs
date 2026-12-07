@@ -124,6 +124,18 @@ pub(crate) fn write_artifacts_with_inventory(
     output_prefix: &Path,
     already_published: &[String],
 ) -> FwResult<Vec<PathBuf>> {
+    write_artifacts_from_snapshot(formats, result, output_prefix, already_published, None)
+}
+
+/// A live RTTM file is rendered from finalized events in the same read snapshot
+/// as the transcript. Publish it with its siblings only after every format renders.
+pub(crate) fn write_artifacts_from_snapshot(
+    formats: &[OutputFormat],
+    result: &TranscriptionResult,
+    output_prefix: &Path,
+    already_published: &[String],
+    mut live_rttm: Option<File>,
+) -> FwResult<Vec<PathBuf>> {
     let mut artifacts: Vec<(OutputFormat, PathBuf)> = Vec::new();
 
     for fmt in formats {
@@ -153,6 +165,12 @@ pub(crate) fn write_artifacts_with_inventory(
         OutputFormat::JsonFull => write_json_full(path, result),
         OutputFormat::Lrc => write_lrc(path, &result.segments),
         OutputFormat::Rttm => {
+            if let Some(mut source) = live_rttm.take() {
+                return write_atomic(path, |writer| {
+                    std::io::copy(&mut source, writer)?;
+                    Ok(())
+                });
+            }
             let report = result
                 .diarization
                 .as_ref()
@@ -169,14 +187,8 @@ pub(crate) fn write_artifacts_with_inventory(
             report.validate().map_err(|error| {
                 FwError::InvalidRequest(format!("invalid diarization report for RTTM export: {error}"))
             })?;
-            let recording = output_prefix.file_name().ok_or_else(|| {
-                FwError::InvalidRequest(
-                    "RTTM export requires an output prefix with a recording name".to_owned(),
-                )
-            })?;
-            write_atomic(path, |writer| {
-                write_rttm_turns(writer, recording.as_encoded_bytes(), &report.turns)
-            })
+            let recording = rttm_recording_id(output_prefix)?;
+            write_atomic(path, |writer| write_rttm_turns(writer, &recording, &report.turns))
         }
     })
 }
@@ -420,12 +432,17 @@ fn rttm_identifier(bytes: &[u8]) -> String {
     token
 }
 
+pub(crate) fn rttm_recording_id(prefix: &Path) -> FwResult<String> {
+    prefix.file_name().map(|name| rttm_identifier(name.as_encoded_bytes())).ok_or_else(|| {
+        FwError::InvalidRequest("RTTM export requires an output prefix with a recording name".into())
+    })
+}
+
 fn write_rttm_turns(
     writer: &mut impl Write,
-    recording: &[u8],
+    recording: &str,
     turns: &[crate::model::DiarizationTurn],
 ) -> FwResult<()> {
-    let recording = rttm_identifier(recording);
     for turn in turns {
         // RTTM SPEAKER rows assert an identity. Unknown activity stays in
         // JSON; grouping it under one speaker would invent an identity.
@@ -779,7 +796,7 @@ mod tests {
             turn(3_004, 3_005, Some("甲\n乙")),
         ];
         let mut output = Vec::new();
-        write_rttm_turns(&mut output, b"session one", &turns).unwrap();
+        write_rttm_turns(&mut output, &rttm_identifier(b"session one"), &turns).unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
             concat!(
