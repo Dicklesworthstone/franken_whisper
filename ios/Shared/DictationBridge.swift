@@ -200,8 +200,57 @@ enum DictationBridge {
         return previous
     }
 
-    static func read() -> DictationSnapshot {
-        guard let defaults = UserDefaults(suiteName: appGroup) else { return .empty }
+    private static let meterKey = "dictation.meter.v1"
+    private static let meterReaderKey = "dictation.meter-reader-session.v1"
+
+    /// Meter frames cannot carry text or change the insertion transaction.
+    /// A late frame is ignored after a commit, stop or session rollover.
+    private struct Meter: Codable {
+        let sessionID: String
+        let revision: Int
+        let level: Float
+        let spectrum: [Float]
+        let updatedAt: TimeInterval
+    }
+
+    /// The extension retains the last decoded transcript while polling.
+    /// Negotiation is per session so an older installed keyboard continues
+    /// receiving complete v1 snapshots at its original meter cadence.
+    struct SnapshotReader {
+        private var baseData: Data?
+        private var base = DictationSnapshot.empty
+
+        mutating func read(
+            in defaults: UserDefaults? = UserDefaults(suiteName: DictationBridge.appGroup)
+        ) -> DictationSnapshot {
+            guard let defaults else { return .empty }
+            defaults.synchronize()
+            let data = defaults.data(forKey: snapshotKey)
+            if data != baseData {
+                baseData = data
+                base = data.flatMap { try? JSONDecoder().decode(DictationSnapshot.self, from: $0) } ?? .empty
+            }
+            guard base.state == .listening, !base.sessionID.isEmpty else { return base }
+            if defaults.string(forKey: meterReaderKey) != base.sessionID {
+                defaults.set(base.sessionID, forKey: meterReaderKey)
+                defaults.synchronize()
+            }
+            guard let data = defaults.data(forKey: meterKey),
+                  let frame = try? JSONDecoder().decode(Meter.self, from: data),
+                  frame.sessionID == base.sessionID, frame.revision == base.revision,
+                  frame.updatedAt >= base.updatedAt else { return base }
+            var snapshot = base
+            snapshot.level = frame.level
+            snapshot.spectrum = frame.spectrum
+            snapshot.updatedAt = frame.updatedAt
+            return snapshot
+        }
+    }
+
+    /// One-shot reads for delivery and recovery actions use the authoritative
+    /// snapshot alone. No insertion decision depends on the current meter.
+    static func read(in defaults: UserDefaults? = UserDefaults(suiteName: appGroup)) -> DictationSnapshot {
+        guard let defaults else { return .empty }
         defaults.synchronize()
         guard let data = defaults.data(forKey: snapshotKey),
               let snapshot = try? JSONDecoder().decode(DictationSnapshot.self, from: data)
@@ -209,12 +258,24 @@ enum DictationBridge {
         return snapshot
     }
 
-    static func write(_ snapshot: DictationSnapshot) {
-        guard let defaults = UserDefaults(suiteName: appGroup),
-              let data = try? JSONEncoder().encode(snapshot)
-        else { return }
+    static func write(_ snapshot: DictationSnapshot, in defaults: UserDefaults? = UserDefaults(suiteName: appGroup)) {
+        guard let defaults, let data = try? JSONEncoder().encode(snapshot) else { return }
         defaults.set(data, forKey: snapshotKey)
         defaults.synchronize()
+    }
+
+    static func writeMeter(
+        sessionID: String, revision: Int, level: Float, spectrum: [Float], updatedAt: TimeInterval,
+        in defaults: UserDefaults? = UserDefaults(suiteName: appGroup)
+    ) -> Bool {
+        guard let defaults, !sessionID.isEmpty,
+              defaults.string(forKey: meterReaderKey) == sessionID else { return false }
+        let frame = Meter(sessionID: sessionID, revision: revision, level: level,
+                          spectrum: spectrum, updatedAt: updatedAt)
+        guard let data = try? JSONEncoder().encode(frame) else { return false }
+        defaults.set(data, forKey: meterKey)
+        defaults.synchronize()
+        return true
     }
 
     static func readCommand() -> DictationCommand? {

@@ -361,7 +361,14 @@ final class LabModel {
     var liveCommittedDeltaCount = 0
     var livePolicyHoldingBack = false
     var liveIsPreviewDecoding = false
-    var liveQueuedUtterances = 0
+    var liveQueuedUtterances = 0 {
+        didSet {
+            if liveQueuedUtterances != oldValue,
+               liveDictationState == .listening || liveDictationState == .finishing {
+                publishLiveActivityState()
+            }
+        }
+    }
     private let qualityReviewer = LiveQualityReviewer()
     private(set) var liveQualityHistory: DictationQualityHistory?
     private(set) var previousQualityHistory: DictationQualityHistory?
@@ -1789,7 +1796,10 @@ final class LabModel {
         let now = Date().timeIntervalSince1970
         guard now - lastLiveMeterPublishedAt >= 0.22 else { return }
         lastLiveMeterPublishedAt = now
-        publishLiveSnapshot(state: .listening, message: nil)
+        if !DictationBridge.writeMeter(sessionID: liveSessionID, revision: liveRevision,
+                                       level: liveMeterLevel, spectrum: liveSpectrum, updatedAt: now) {
+            publishLiveSnapshot(state: .listening, message: nil)
+        }
     }
 
     private func finishLiveService() {
@@ -1852,7 +1862,6 @@ final class LabModel {
     }
 
     private func publishLiveSnapshot(state: DictationSnapshot.State, message: String?) {
-        publishLiveActivityState()
         DictationBridge.write(
             DictationSnapshot(
                 sessionID: liveSessionID,

@@ -316,8 +316,10 @@ final class KeyboardViewController: UIInputViewController {
         button.layer.cornerRadius = 7
     }
 
+    private var snapshotReader = DictationBridge.SnapshotReader()
+
     private func poll() {
-        let snapshot = DictationBridge.read()
+        let snapshot = snapshotReader.read()
         let previous = latest
         latest = snapshot
         let document = textDocumentProxy.documentIdentifier
