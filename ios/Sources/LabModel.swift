@@ -1086,16 +1086,17 @@ final class LabModel {
         publishLiveSnapshot(state: .failed, message: message)
     }
 
-    private func failLiveDictation(
+    private func failLiveDictation(_ message: String) {
+        interruptQualityReviews(reason: "Dictation ended before review finished.")
+        finalizeFailedLiveDictation(message)
+    }
+
+    /// Capture can stop before the quality model finishes reviewing audio
+    /// already delivered to it. Keep those jobs and their background grant
+    /// alive when publishing the terminal microphone state.
+    private func finalizeFailedLiveDictation(
         _ message: String, reviewClosedPhrases: [LiveEndpointQueue.Entry] = []
     ) {
-        if reviewClosedPhrases.isEmpty {
-            interruptQualityReviews(reason: "Dictation ended before review finished.")
-        } else {
-            // Give already-admitted, closed audio time to finish after the mic stops.
-            beginLiveFinishBackgroundTask()
-            liveTranscriptIncomplete = true
-        }
         keyboardStartPending = false
         liveCaptureTask?.cancel()
         liveCaptureTask = nil
@@ -1356,7 +1357,7 @@ final class LabModel {
             publishLiveSnapshot(state: .finishing, message: message)
             finishLiveDictationIfReady()
         case .armed:
-            failLiveDictation(message)
+            finalizeFailedLiveDictation(message)
         case .idle, .starting, .failed:
             break
         }
@@ -1485,6 +1486,7 @@ final class LabModel {
             // Keep already accepted audio and its transaction alive until the
             // decoder drains it. Stop the microphone before discarding any more
             // speech and make the missing suffix explicit to the user.
+            liveTranscriptIncomplete = true
             liveCaptureFailure = "Dictation stopped because speech arrived faster than it could be transcribed. Review the saved text, then restart and repeat any words after it."
             liveStopRequested = true
             liveDictationState = .finishing
@@ -1588,11 +1590,13 @@ final class LabModel {
                 self.livePolicyHoldingBack = false
             } catch {
                 guard self.acceptsLiveEndpoint(for: sessionID) else { return }
+                self.liveTranscriptIncomplete = true
                 if (error as? EngineError)?.isCancellation == true || error is CancellationError {
                     self.failLiveDictation("Local dictation was cancelled. Review the saved text.")
                 } else {
                     let closed = self.liveQueue.drainAfterFailure(of: entry)
-                    self.failLiveDictation(
+                    self.beginLiveFinishBackgroundTask()
+                    self.finalizeFailedLiveDictation(
                         "Fast dictation stopped. Check Phrase review for completed phrases and repeat any missing words from the end of the recording.",
                         reviewClosedPhrases: closed)
                 }
@@ -1729,7 +1733,7 @@ final class LabModel {
             return
         }
         if let message = liveCaptureFailure {
-            failLiveDictation(message)
+            finalizeFailedLiveDictation(message)
             return
         }
         if liveEndSessionRequested || !recorder.isRecording {
