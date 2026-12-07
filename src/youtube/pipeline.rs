@@ -98,6 +98,7 @@ pub enum VideoState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestEntry {
     pub id: String,
+    #[serde(default)]
     pub title: String,
     pub url: String,
     /// Versioned identity of the transcription, rendering, and audio-retention
@@ -149,6 +150,33 @@ impl Manifest {
                 .map_err(FwError::Io)?;
         }
         Ok(())
+    }
+
+    fn offline_videos(&self, token: &CancellationToken) -> FwResult<Vec<VideoRef>> {
+        if self.entries.is_empty() {
+            return Err(FwError::InvalidRequest(
+                "no videos in the output manifest to resume offline".to_owned(),
+            ));
+        }
+        let mut videos = Vec::with_capacity(self.entries.len());
+        let mut seen = std::collections::HashSet::new();
+        // Older manifests may omit order; append their remaining entries in
+        // deterministic id order after all explicitly ordered videos.
+        for id in self.order.iter().chain(self.entries.keys()) {
+            token.checkpoint()?;
+            let entry = self.entries.get(id).filter(|e| &e.id == id).ok_or_else(|| {
+                FwError::InvalidRequest("inconsistent video identity in output manifest".to_owned())
+            })?;
+            if seen.insert(id) {
+                videos.push(VideoRef {
+                    id: ytdlp::validate_video_id(id.clone())?,
+                    title: entry.title.clone(),
+                    url: format!("https://www.youtube.com/watch?v={id}"),
+                    duration_sec: None,
+                });
+            }
+        }
+        Ok(videos)
     }
 
     fn upsert_discovered(&mut self, video: &VideoRef) {
@@ -393,6 +421,9 @@ impl YoutubeEventEmitter {
 /// Options controlling a YouTube ingestion run.
 #[derive(Debug, Clone)]
 pub struct YoutubeRunOptions {
+    /// Resume all videos previously discovered in the output directory
+    /// without contacting YouTube or requiring yt-dlp.
+    pub offline: bool,
     /// Explicit video / playlist URLs.
     pub urls: Vec<String>,
     /// Optional batch file (one URL per line; `#`/`;`/`]` comments, blanks ok).
@@ -579,12 +610,19 @@ fn resolve_videos(
 /// A unit of work handed from the download pool to the transcription consumer.
 struct DownloadResult {
     video: VideoRef,
-    /// `Ok((audio_path, meta))` on success, `Err(message)` on download failure.
+    /// The retained recording and source metadata, or a download diagnostic.
     ///
     /// The worker fetches metadata exactly once (the single authoritative
     /// `yt-dlp -j` per video) and carries the resulting [`VideoMeta`] forward so
     /// the renderer never re-fetches it.
-    outcome: Result<(PathBuf, VideoMeta), String>,
+    outcome: Result<DownloadedVideo, String>,
+}
+
+struct DownloadedVideo {
+    audio_path: PathBuf,
+    meta: VideoMeta,
+    /// Only stable manifest identity was available for this legacy recording.
+    manifest_metadata: bool,
 }
 
 /// Stop subprocesses and retry sleeps before the thread scope joins on early
@@ -604,8 +642,8 @@ impl Drop for DownloadWaveGuard {
 }
 
 /// Download-stage work selected from manifest state plus on-disk evidence.
-/// A reusable audio artifact still needs one metadata fetch for rendering, but
-/// it must not invoke yt-dlp's download path again.
+/// Retained recordings reuse their original metadata. Older downloads acquire
+/// that metadata on their first online resume.
 #[derive(Debug, Clone)]
 enum DownloadWork {
     Fetch(VideoRef),
@@ -655,6 +693,9 @@ fn select_download_work(
 /// to [`run_with_info`], which is hermetic given a [`YtdlpInfo`] and therefore
 /// unit-testable against the stub fixture without network access.
 pub fn run(opts: &YoutubeRunOptions) -> FwResult<YoutubeRunSummary> {
+    if opts.offline {
+        return run_with_source(opts, None);
+    }
     let info = ytdlp::probe()?;
     if info.stale {
         tracing::warn!(
@@ -673,6 +714,13 @@ pub(crate) fn run_with_info(
     opts: &YoutubeRunOptions,
     info: &YtdlpInfo,
 ) -> FwResult<YoutubeRunSummary> {
+    run_with_source(opts, Some(info))
+}
+
+fn run_with_source(
+    opts: &YoutubeRunOptions,
+    info: Option<&YtdlpInfo>,
+) -> FwResult<YoutubeRunSummary> {
     let token = CancellationToken::unbounded();
     let events = std::sync::Arc::new(YoutubeEventEmitter::new(opts.robot_events.clone()));
     // First event of every robot run: echoes the fully resolved request so an
@@ -681,6 +729,7 @@ pub(crate) fn run_with_info(
         "run_start",
         serde_json::json!({
             "output_dir": opts.output_dir.display().to_string(),
+            "offline": info.is_none(),
             "n_urls": opts.urls.len(),
             "batch_file": opts.batch_file.as_ref().map(|p| p.display().to_string()),
             "concurrency": opts.concurrency.max(1),
@@ -762,7 +811,7 @@ fn lock_output_directory(output_dir: &Path) -> FwResult<std::fs::File> {
 
 fn run_with_info_body(
     opts: &YoutubeRunOptions,
-    info: &YtdlpInfo,
+    info: Option<&YtdlpInfo>,
     token: &CancellationToken,
     events: &std::sync::Arc<YoutubeEventEmitter>,
 ) -> FwResult<YoutubeRunSummary> {
@@ -773,7 +822,17 @@ fn run_with_info_body(
     let manifest_path = opts.output_dir.join(MANIFEST_NAME);
 
     let mut manifest = Manifest::load(&manifest_path)?;
-    let videos = resolve_videos(info, opts, token)?;
+    let videos = match info {
+        Some(info) => resolve_videos(info, opts, token)?,
+        None => {
+            if !opts.urls.is_empty() || opts.batch_file.is_some() {
+                return Err(FwError::InvalidRequest(
+                    "--offline reads the output manifest; omit URL and batch inputs".to_owned(),
+                ));
+            }
+            manifest.offline_videos(token)?
+        }
+    };
     let request_fingerprint = opts.request_fingerprint();
     for v in &videos {
         manifest.upsert_discovered(v);
@@ -866,7 +925,6 @@ fn run_with_info_body(
         let (tx, rx) = sync_channel::<DownloadResult>(concurrency);
         let work = std::sync::Arc::new(std::sync::Mutex::new(batch.into_iter()));
         let audio_dir_arc = std::sync::Arc::new(audio_dir.clone());
-        let info_arc = std::sync::Arc::new(info.clone());
 
         std::thread::scope(|scope| -> FwResult<()> {
             let mut wave = DownloadWaveGuard {
@@ -877,7 +935,6 @@ fn run_with_info_body(
                 let tx = tx.clone();
                 let work = std::sync::Arc::clone(&work);
                 let audio_dir = std::sync::Arc::clone(&audio_dir_arc);
-                let info = std::sync::Arc::clone(&info_arc);
                 let events = std::sync::Arc::clone(events);
                 scope.spawn(move || {
                     let dl_token = download_cancel.token();
@@ -892,22 +949,27 @@ fn run_with_info_body(
                         // closure returns ()); a broken stdout pipe surfaces on
                         // the consumer side instead. Capture-mode serialization
                         // of plain values cannot fail in practice.
-                        if !work_item.reuses_audio() {
+                        if info.is_some() && !work_item.reuses_audio() {
                             let _ =
                                 events.emit("downloading", serde_json::json!({ "id": video.id }));
                         }
                         let reused = work_item.reuses_audio();
-                        let outcome =
-                            execute_download_work(&info, &work_item, &audio_dir, &dl_token);
-                        if let Ok((audio_path, _meta)) = &outcome {
-                            let bytes = std::fs::metadata(audio_path).ok().map(|m| m.len());
+                        let outcome = match info {
+                            Some(info) => execute_download_work(info, &work_item, &audio_dir, &dl_token)
+                                .map(|(audio_path, meta)| DownloadedVideo { audio_path, meta, manifest_metadata: false }),
+                            None => load_offline_work(&work_item, &audio_dir, &dl_token)
+                                .map_err(|error| error.to_string()),
+                        };
+                        if let Ok(download) = &outcome {
+                            let bytes = std::fs::metadata(&download.audio_path).ok().map(|m| m.len());
                             let _ = events.emit(
                                 "downloaded",
                                 serde_json::json!({
                                     "id": video.id,
-                                    "audio_path": audio_path.display().to_string(),
+                                    "audio_path": download.audio_path.display().to_string(),
                                     "bytes": bytes,
                                     "reused": reused,
+                                    "metadata_source": if download.manifest_metadata { "manifest_only" } else { "yt_dlp" },
                                 }),
                             );
                         }
@@ -925,29 +987,26 @@ fn run_with_info_body(
                 if token.checkpoint().is_err() {
                     // Cancelled while this download sat in the channel: persist its
                     // state so a resume reuses the audio rather than orphaning it.
-                    if let Ok((audio_path, _meta)) = &outcome {
+                    if let Ok(download) = &outcome {
                         persist_cancelled_download(
                             &mut manifest,
                             &manifest_path,
                             &video.id,
-                            audio_path,
+                            &download.audio_path,
                         )?;
                     }
                     summary.cancelled = true;
                     break;
                 }
-                let (audio_path, meta) = match outcome {
-                    Ok(pair) => pair,
+                let DownloadedVideo { audio_path, meta, manifest_metadata } = match outcome {
+                    Ok(download) => download,
                     Err(error) => {
-                        record_and_emit_failure(
-                            &mut manifest,
-                            &manifest_path,
-                            &video,
-                            &video.title,
-                            &error,
-                            events.as_ref(),
-                            &mut summary,
-                        )?;
+                        // Missing offline inputs do not consume the retry budget
+                        // for a later run that can actually download them.
+                        if info.is_some() {
+                            record_failure(&mut manifest, &manifest_path, &video, &error)?;
+                        }
+                        emit_failure(&manifest, &video, &video.title, &error, events, &mut summary)?;
                         if opts.abort_on_error {
                             abort_remaining = true;
                             break;
@@ -967,7 +1026,7 @@ fn run_with_info_body(
                 // honored. This keeps one terminal manifest rewrite per video
                 // without sacrificing artifact reuse.
                 events.emit("transcribing", serde_json::json!({ "id": video.id }))?;
-                let result = transcribe_and_render(&engine, opts, &video, &meta, &audio_path);
+                let result = transcribe_and_render(&engine, opts, manifest_metadata, &meta, &audio_path);
                 if let Err(error) = &result
                     && let Some(recovery) = error.recovery()
                 {
@@ -1186,6 +1245,45 @@ fn partition_batches<T: Clone>(items: Vec<T>, size: usize) -> Vec<Vec<T>> {
     items.chunks(size).map(<[T]>::to_vec).collect()
 }
 
+fn load_offline_work(
+    work: &DownloadWork,
+    audio_dir: &Path,
+    token: &CancellationToken,
+) -> FwResult<DownloadedVideo> {
+    token.checkpoint()?;
+    let DownloadWork::Reuse { video, audio_path } = work else {
+        return Err(FwError::InvalidRequest(format!(
+            "no retained audio for video {}; resume online to download it", work.video().id
+        )));
+    };
+    match cached_metadata(audio_dir, video)? {
+        MetadataRecord::Ready(meta) => Ok(DownloadedVideo { audio_path: audio_path.clone(), meta: *meta, manifest_metadata: false }),
+        MetadataRecord::Invalid => Err(FwError::InvalidRequest(format!(
+            "no valid retained metadata for video {}; resume online to repair it", video.id
+        ))),
+        MetadataRecord::Missing => {
+            tracing::warn!(id = %video.id, "using local manifest identity for offline transcription; original source metadata unavailable");
+            let meta = VideoMeta {
+                id: video.id.clone(),
+                title: if video.title.trim().is_empty() {
+                    video.id.clone()
+                } else {
+                    video.title.clone()
+                },
+                webpage_url: format!("https://www.youtube.com/watch?v={}", video.id),
+                channel: None,
+                uploader: None,
+                upload_date: None,
+                duration_sec: None,
+                description: None,
+                availability: None,
+                live_status: None,
+            };
+            Ok(DownloadedVideo { audio_path: audio_path.clone(), meta, manifest_metadata: true })
+        }
+    }
+}
+
 fn execute_download_work(
     info: &YtdlpInfo,
     work: &DownloadWork,
@@ -1210,8 +1308,15 @@ where
             download_one_attempt(info, video, audio_dir, token)
         }),
         DownloadWork::Reuse { video, audio_path } => retry_download_stage(&video.id, token, || {
-            let meta = fetch_metadata(info, &video.url, token)?;
-            validate_metadata_identity(video, &meta)?;
+            token.checkpoint()?;
+            let meta = match cached_metadata(audio_dir, video)? {
+                MetadataRecord::Ready(meta) => *meta,
+                MetadataRecord::Invalid | MetadataRecord::Missing => {
+                    let meta = fetch_metadata(info, &video.url, token)?;
+                    save_metadata(audio_dir, video, &meta)?;
+                    meta
+                }
+            };
             Ok((audio_path.clone(), meta))
         }),
     }
@@ -1259,11 +1364,53 @@ fn download_one_attempt(
     let t_meta = std::time::Instant::now();
     let meta = ytdlp::fetch_metadata(info, &video.url, token)?;
     crate::native_engine::perf_span("yt.dl_metadata", t_meta.elapsed().as_secs_f64() * 1e3, "");
-    validate_metadata_identity(video, &meta)?;
+    // Checkpoint the source metadata before downloading. Even a process exit
+    // immediately after yt-dlp publishes the recording leaves a usable pair.
+    save_metadata(audio_dir, video, &meta)?;
     let t_dl = std::time::Instant::now();
     let path = ytdlp::download_audio(info, &meta, audio_dir, token)?;
     crate::native_engine::perf_span("yt.download", t_dl.elapsed().as_secs_f64() * 1e3, "");
     Ok((path, meta))
+}
+
+fn metadata_path(audio_dir: &Path, id: &str) -> FwResult<PathBuf> {
+    let id = ytdlp::validate_video_id(id.to_owned())?;
+    Ok(audio_dir.join(format!(".{id}.fw-metadata-v1.json")))
+}
+
+fn save_metadata(audio_dir: &Path, video: &VideoRef, meta: &VideoMeta) -> FwResult<()> {
+    validate_metadata_identity(video, meta)?;
+    render::write_atomic(metadata_path(audio_dir, &video.id)?, &serde_json::to_string(meta)?)
+}
+
+enum MetadataRecord {
+    Missing,
+    Invalid,
+    Ready(Box<VideoMeta>),
+}
+
+/// Only read the small projected record produced by save_metadata. A legacy
+/// download or an unusable record can be repaired by the next online attempt.
+fn cached_metadata(audio_dir: &Path, video: &VideoRef) -> FwResult<MetadataRecord> {
+    use std::io::Read as _;
+
+    let path = metadata_path(audio_dir, &video.id)?;
+    let limit = crate::process::MAX_CAPTURED_OUTPUT_BYTES as u64 + 4096;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= limit => {}
+        Ok(_) => return Ok(MetadataRecord::Invalid),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(MetadataRecord::Missing),
+        Err(error) => return Err(error.into()),
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Ok(MetadataRecord::Invalid);
+    }
+    Ok(match serde_json::from_slice::<VideoMeta>(&bytes) {
+        Ok(meta) if meta.id == video.id && !matches!(meta.live_status.as_deref(), Some("is_live" | "is_upcoming")) => MetadataRecord::Ready(Box::new(meta)),
+        _ => MetadataRecord::Invalid,
+    })
 }
 
 /// The URL-derived id is the durable deduplication and manifest authority,
@@ -1327,6 +1474,17 @@ fn record_and_emit_failure(
     summary: &mut YoutubeRunSummary,
 ) -> FwResult<()> {
     record_failure(manifest, manifest_path, video, error)?;
+    emit_failure(manifest, video, title, error, events, summary)
+}
+
+fn emit_failure(
+    manifest: &Manifest,
+    video: &VideoRef,
+    title: &str,
+    error: &str,
+    events: &YoutubeEventEmitter,
+    summary: &mut YoutubeRunSummary,
+) -> FwResult<()> {
     let failure = FailedVideo {
         id: video.id.clone(),
         title: title.to_owned(),
@@ -1672,7 +1830,7 @@ fn write_partial_transcript(
 fn transcribe_and_render(
     engine: &FrankenWhisperEngine,
     opts: &YoutubeRunOptions,
-    _video: &VideoRef,
+    manifest_metadata: bool,
     meta: &VideoMeta,
     audio_path: &Path,
 ) -> FwResult<(OutputPaths, u64, Option<f64>)> {
@@ -1746,8 +1904,13 @@ fn transcribe_and_render(
     };
 
     let t_render = std::time::Instant::now();
-    render::write_atomic(&paths.md, &render::render_markdown(&input))?;
-    let json = render::render_json(&input);
+    let mut markdown = render::render_markdown(&input);
+    let mut json = render::render_json(&input);
+    if manifest_metadata {
+        markdown.push_str("\nSource metadata was recovered from the local ingestion manifest. Channel, date, and duration were unavailable offline.\n");
+        json["video"]["metadata_source"] = serde_json::json!("manifest_only");
+    }
+    render::write_atomic(&paths.md, &markdown)?;
     let mut json_document = serde_json::to_string_pretty(&json).map_err(FwError::Json)?;
     json_document.push('\n');
     render::write_atomic(&paths.json, &json_document)?;
@@ -1872,6 +2035,7 @@ mod tests {
 
     fn opts_with_urls(urls: Vec<String>) -> YoutubeRunOptions {
         YoutubeRunOptions {
+            offline: false,
             urls,
             batch_file: None,
             output_dir: PathBuf::from("/tmp/unused"),
@@ -1918,6 +2082,7 @@ mod tests {
         operational.output_dir = PathBuf::from("another-output-dir");
         operational.batch_size = 32;
         operational.concurrency = 8;
+        operational.offline = true;
         operational.retry_failed = true;
         operational.abort_on_error = true;
         operational.robot_events = YoutubeRobotEvents::Stdout;

@@ -1007,6 +1007,11 @@ pub fn run_youtube_enrich(args: &YoutubeEnrichArgs) -> FwResult<()> {
 /// Arguments for the `youtube` subcommand.
 #[derive(Debug, Args)]
 pub struct YoutubeArgs {
+    /// Resume videos in the output manifest using retained audio and metadata,
+    /// without invoking yt-dlp or expanding remote playlists.
+    #[arg(long, conflicts_with_all = ["urls", "positional_urls", "batch_file"])]
+    pub offline: bool,
+
     /// Video or playlist URLs (also accepted as positional args).
     #[arg(long = "url")]
     pub urls: Vec<String>,
@@ -1107,9 +1112,9 @@ impl YoutubeArgs {
     pub fn to_options(&self) -> FwResult<crate::youtube::pipeline::YoutubeRunOptions> {
         let mut urls = self.urls.clone();
         urls.extend(self.positional_urls.iter().cloned());
-        if urls.is_empty() && self.batch_file.is_none() {
+        if !self.offline && urls.is_empty() && self.batch_file.is_none() {
             return Err(FwError::InvalidRequest(
-                "no inputs: pass one or more URLs, --url, or --batch-file".to_owned(),
+                "no inputs: pass one or more URLs, --url, --batch-file, or --offline".to_owned(),
             ));
         }
         if self.concurrency == 0 {
@@ -1118,6 +1123,7 @@ impl YoutubeArgs {
             ));
         }
         Ok(crate::youtube::pipeline::YoutubeRunOptions {
+            offline: self.offline,
             urls,
             batch_file: self.batch_file.clone(),
             output_dir: self.output_dir.clone(),

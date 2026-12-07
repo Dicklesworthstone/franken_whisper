@@ -285,6 +285,74 @@ fn youtube_resume_reprocesses_changed_and_legacy_requests_without_redownloading(
 }
 
 #[test]
+fn youtube_offline_reprocesses_retained_audio_and_metadata_without_ytdlp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let output = out.to_str().unwrap();
+    let run = |source: &[&str], model: &str| {
+        let mut args = source.to_vec();
+        args.extend(["--output-dir", output, "--model", model, "--no-diarize", "--backend", "whisper-cpp", "--robot"]);
+        run_mock_youtube(&args, dir.path(), None)
+    };
+    successful_robot_events(run(&["https://youtu.be/OFFLINE0001"], "model-a"));
+    let log = dir.path().join("ytdlp-calls.log");
+    let original_calls = std::fs::read(&log).unwrap();
+    let events = successful_robot_events(run(&["--offline"], "model-b"));
+    assert!(events.iter().any(|e| e["event"] == "youtube.downloaded" && e["reused"] == true));
+    assert!(events.iter().any(|e| e["event"] == "youtube.done" && e["id"] == "OFFLINE0001"));
+
+    // Neither a damaged local record nor a missing recording can dispatch
+    // a remote request or exhaust the budget for a subsequent online repair.
+    let cached = out.join("audio/.OFFLINE0001.fw-metadata-v1.json");
+    let mut wrong_id: serde_json::Value = serde_json::from_slice(&std::fs::read(&cached).unwrap()).unwrap();
+    wrong_id["id"] = serde_json::json!("OTHER000001");
+    std::fs::write(&cached, serde_json::to_vec(&wrong_id).unwrap()).unwrap();
+    for _ in 0..4 {
+        let attempt = run(&["--offline"], "model-c");
+        assert!(!attempt.status.success());
+        assert!(attempt.stdout.contains("no valid retained metadata"));
+        assert!(!attempt.stdout.contains("youtube.transcribing"));
+    }
+    assert_eq!(std::fs::read(&log).unwrap(), original_calls);
+
+    let repaired = successful_robot_events(run(&["https://youtu.be/OFFLINE0001"], "model-c"));
+    assert!(repaired.iter().any(|e| e["event"] == "youtube.done"));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().filter(|line| line.contains("bestaudio/best")).count(), 1);
+    // Legacy entries had neither a source checkpoint nor, in older manifests,
+    // a request fingerprint. Keep the saved title and mark other fields unknown.
+    std::fs::remove_file(&cached).unwrap();
+    let manifest_path = out.join(".fw_youtube_manifest.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("order");
+    let entry = &mut manifest["entries"]["OFFLINE0001"];
+    entry.as_object_mut().unwrap().remove("request_fingerprint");
+    entry["title"] = serde_json::json!("Local saved title");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let legacy = successful_robot_events(run(&["--offline"], "model-c"));
+    assert!(legacy.iter().any(|e| e["event"] == "youtube.downloaded" && e["metadata_source"] == "manifest_only"));
+    let done = legacy.iter().find(|e| e["event"] == "youtube.done").unwrap();
+    let sidecar: serde_json::Value = serde_json::from_slice(&std::fs::read(done["json_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(sidecar["video"]["id"], "OFFLINE0001");
+    assert_eq!(sidecar["video"]["title"], "Local saved title");
+    assert_eq!(sidecar["video"]["metadata_source"], "manifest_only");
+    assert!(sidecar["video"]["channel"].is_null());
+
+    manifest["entries"]["OFFLINE0001"].as_object_mut().unwrap().remove("title");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let untitled = successful_robot_events(run(&["--offline"], "model-c"));
+    let done = untitled.iter().find(|e| e["event"] == "youtube.done").unwrap();
+    let sidecar: serde_json::Value = serde_json::from_slice(&std::fs::read(done["json_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(sidecar["video"]["title"], "OFFLINE0001");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), calls);
+    std::fs::remove_file(out.join("audio/OFFLINE0001.wav")).unwrap();
+    let missing = run(&["--offline"], "model-d");
+    assert!(!missing.status.success());
+    assert!(missing.stdout.contains("no retained audio"));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), calls);
+}
+
+#[test]
 fn youtube_resume_tracks_default_model_only_when_request_uses_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("out");

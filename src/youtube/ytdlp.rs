@@ -307,7 +307,7 @@ pub fn dedup_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
 }
 
 /// Full per-video metadata fetched via `yt-dlp -j`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VideoMeta {
     /// Stable YouTube video id, validated as bounded ASCII `[A-Za-z0-9_-]`.
     pub id: String,
@@ -868,7 +868,7 @@ fn non_empty_json_string(value: serde_json::Value) -> Option<String> {
 /// artifact naming. The renderer appends this value to a path component, so
 /// accepting separators, controls, whitespace, or an unbounded string here
 /// would violate the path-ownership contract downstream.
-fn validate_video_id(id: String) -> FwResult<String> {
+pub(super) fn validate_video_id(id: String) -> FwResult<String> {
     if !id.is_empty()
         && id.len() <= MAX_VIDEO_ID_BYTES
         && id
