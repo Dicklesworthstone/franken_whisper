@@ -106,6 +106,7 @@ final class TranscriptHistoryStore {
     private let fileManager: FileManager
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private var pendingRemoval: [RetiredFile] = []
 
     init(directory requestedDirectory: URL? = nil, now: Date = .now,
          fileManager: FileManager = .default, preferences: UserDefaults = .standard) {
@@ -126,7 +127,38 @@ final class TranscriptHistoryStore {
     @discardableResult
     func record(_ result: TranscriptHistoryResult,
                 createdAt: Date = .now) throws -> TranscriptHistoryEntry {
+        try save(result, createdAt: createdAt, replacing: nil)
+    }
+
+    /// Rewrite only the chosen library copy. The replacement keeps the run's
+    /// date and facts, and gets a new private file so publication is atomic.
+    func redact(_ phrase: String, in entry: TranscriptHistoryEntry) throws {
+        guard !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TranscriptHistoryError.noMatch
+        }
+        guard let index = entries.firstIndex(of: entry), let original = text(for: entry) else {
+            throw TranscriptHistoryError.unavailable
+        }
+        let markdown = original.replacingOccurrences(of: phrase, with: "[redacted]", options: .literal)
+        let source = entry.sourceName.replacingOccurrences(of: phrase, with: "[redacted]", options: .literal)
+        guard markdown != original || source != entry.sourceName else { throw TranscriptHistoryError.noMatch }
+        let replacement = TranscriptHistoryResult(
+            markdown: markdown, sourceName: source, language: entry.language,
+            audioSeconds: entry.audioSeconds, processingSeconds: entry.processingSeconds,
+            translatedToEnglish: entry.translatedToEnglish
+        )
+        _ = try save(replacement, createdAt: entry.createdAt, replacing: index)
+        if pendingRemoval.contains(where: { $0.id == entry.id }) {
+            throw TranscriptHistoryError.cleanupPending
+        }
+    }
+
+    private func save(_ result: TranscriptHistoryResult, createdAt: Date,
+                      replacing index: Int?) throws -> TranscriptHistoryEntry {
         let data = Data(result.markdown.utf8)
+        if let index, data.count > Self.maximumStoredBytes - (storageBytes - entries[index].byteCount) {
+            throw TranscriptHistoryError.redactionTooLarge
+        }
         guard let stableCreatedAt = TranscriptHistoryEntry.normalized(createdAt),
               !result.markdown.isEmpty, data.count <= Self.maximumStoredBytes,
               result.audioSeconds.isFinite, result.audioSeconds >= 0,
@@ -149,10 +181,20 @@ final class TranscriptHistoryStore {
             byteCount: data.count, fileName: fileName
         )
         let previousEntries = entries
-        entries.insert(entry, at: 0)
-        let removed = prune(now: stableCreatedAt, deleteRemoved: false)
+        let retired: TranscriptHistoryEntry?
+        let removed: [TranscriptHistoryEntry]
+        if let index {
+            retired = entries[index]
+            entries[index] = entry
+            recalculateStorage()
+            removed = []
+        } else {
+            retired = nil
+            entries.insert(entry, at: 0)
+            removed = prune(now: stableCreatedAt, deleteRemoved: false)
+        }
         do {
-            try persistManifest()
+            try persistManifest(retiring: retired)
             for removedEntry in removed { removeDocument(for: removedEntry) }
         } catch {
             entries = previousEntries
@@ -224,6 +266,7 @@ final class TranscriptHistoryStore {
             storageBytes = 0
             return
         }
+        pendingRemoval = manifest.pendingRemoval ?? []
         var seenIDs = Set<UUID>()
         entries = manifest.entries.filter { entry in
             guard seenIDs.insert(entry.id).inserted, Self.isValidMetadata(entry),
@@ -278,10 +321,31 @@ final class TranscriptHistoryStore {
         storageBytes = entries.reduce(0) { $0 + $1.byteCount }
     }
 
-    private func persistManifest() throws {
-        let data = try encoder.encode(Manifest(schema: Self.manifestSchema, entries: entries))
+    private func persistManifest(retiring entry: TranscriptHistoryEntry? = nil) throws {
+        var retired = pendingRemoval
+        if let entry { retired.append(RetiredFile(id: entry.id, fileName: entry.fileName)) }
+        let manifest = Manifest(schema: Self.manifestSchema, entries: entries,
+                                pendingRemoval: retired.isEmpty ? nil : retired)
+        let data = try encoder.encode(manifest)
         try data.write(to: directory.appendingPathComponent(Self.manifestName),
                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+
+        // The manifest records exactly which old file this operation superseded.
+        // A crash between publication and unlink resumes cleanup on next load.
+        // Never sweep unclaimed files or unlink anything in the active manifest.
+        let activeIDs = Set(entries.map(\.id))
+        pendingRemoval = retired.filter { file in
+            guard Self.isOwnedFileName(file.fileName, id: file.id),
+                  !activeIDs.contains(file.id) else { return false }
+            do {
+                try fileManager.removeItem(at: directory.appendingPathComponent(file.fileName))
+                return false
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                return false
+            } catch {
+                return true
+            }
+        }
     }
 
     private static func boundedLabel(_ value: String, fallback: String) -> String {
@@ -313,13 +377,28 @@ final class TranscriptHistoryStore {
             .appendingPathComponent("Transcript History", isDirectory: true)
     }
 
+    private struct RetiredFile: Codable {
+        let id: UUID
+        let fileName: String
+    }
+
     private struct Manifest: Codable {
         let schema: String
         let entries: [TranscriptHistoryEntry]
+        let pendingRemoval: [RetiredFile]?
     }
 }
 
 enum TranscriptHistoryError: LocalizedError {
-    case invalidResult
-    var errorDescription: String? { "The transcript is not valid for local history." }
+    case invalidResult, noMatch, unavailable, cleanupPending, redactionTooLarge
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResult: "The transcript is not valid for local history."
+        case .noMatch: "Enter exact text from the saved transcript or its source name."
+        case .unavailable: "This saved transcript is no longer available."
+        case .cleanupPending: "The redacted copy is saved. Removal of the original file will retry when history next opens."
+        case .redactionTooLarge: "The replacements would exceed the history storage limit. Try a longer phrase."
+        }
+    }
 }

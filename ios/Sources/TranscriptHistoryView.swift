@@ -32,6 +32,7 @@ struct TranscriptHistoryLibrary: View {
     @Bindable var history: TranscriptHistoryStore
     @State private var confirmClear = false
     @State private var copiedID: UUID?
+    @State private var entryToRedact: TranscriptHistoryEntry?
 
     var body: some View {
         LabPanel {
@@ -74,6 +75,9 @@ struct TranscriptHistoryLibrary: View {
                 "This permanently removes every locally saved transcript. "
                     + "Your models and source recordings stay intact."
             )
+        }
+        .sheet(item: $entryToRedact) { entry in
+            HistoryRedactionSheet(entry: entry, history: history)
         }
         .accessibilityIdentifier("transcript-history-library")
     }
@@ -157,6 +161,12 @@ struct TranscriptHistoryLibrary: View {
     @ViewBuilder private func historyActions(_ entry: TranscriptHistoryEntry, text: String?) -> some View {
         if let text {
             TranscriptReaderButton(title: entry.sourceName) { text }
+            Button {
+                entryToRedact = entry
+            } label: {
+                Label("Redact text…", systemImage: "eraser")
+            }
+            .buttonStyle(GhostButtonStyle())
         }
         HStack(spacing: 8) {
             if let url = history.fileURL(for: entry) {
@@ -187,6 +197,51 @@ struct TranscriptHistoryLibrary: View {
          String(format: "%.1fs audio", entry.audioSeconds),
          String(format: "%.1fs processing", entry.processingSeconds)]
             .joined(separator: " · ")
+    }
+}
+
+private struct HistoryRedactionSheet: View {
+    let entry: TranscriptHistoryEntry
+    let history: TranscriptHistoryStore
+    @State private var phrase = ""
+    @State private var errorMessage: String?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(entry.sourceName)
+                    TextField("Exact text to redact", text: $phrase, axis: .vertical)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("history-redaction-phrase")
+                } footer: {
+                    Text("Replace every case-sensitive match in this saved transcript and its source name with [redacted]. This change to the library copy is permanent.")
+                }
+                if let errorMessage {
+                    Text(errorMessage).foregroundStyle(.red)
+                }
+            }
+            .navigationTitle("Redact saved text")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Redact", role: .destructive) {
+                        do {
+                            try history.redact(phrase, in: entry)
+                            dismiss()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                    .disabled(phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }
 

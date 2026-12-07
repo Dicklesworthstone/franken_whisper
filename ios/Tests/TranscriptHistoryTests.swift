@@ -57,6 +57,66 @@ final class TranscriptHistoryTests: XCTestCase {
         XCTAssertEqual(reopened.entries.count, 2)
     }
 
+    func testRedactionReplacesEveryMatchingWordAndRemovesTheOriginalFile() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TranscriptHistoryStore(directory: directory)
+        let original = try store.record(
+            TranscriptHistoryResult(markdown: "# Morgan.wav\nMorgan met Morgan. MORGAN stayed.",
+                                    sourceName: "Morgan.wav", language: "en", audioSeconds: 9,
+                                    processingSeconds: 2, translatedToEnglish: false))
+        let originalURL = try XCTUnwrap(store.fileURL(for: original))
+        try store.redact("Morgan", in: original)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: originalURL.path))
+        XCTAssertNil(store.fileURL(for: original))
+        let restored = TranscriptHistoryStore(directory: directory)
+        XCTAssertEqual(restored.entries.count, 1)
+        let entry = try XCTUnwrap(restored.entries.first)
+        let expected = "# [redacted].wav\n[redacted] met [redacted]. MORGAN stayed."
+        XCTAssertEqual(restored.text(for: entry), expected)
+        XCTAssertEqual(entry.sourceName, "[redacted].wav")
+        XCTAssertEqual(entry.createdAt, original.createdAt)
+        XCTAssertEqual(entry.audioSeconds, 9)
+        XCTAssertEqual(entry.characterCount, expected.count)
+        XCTAssertEqual(restored.storageBytes, expected.utf8.count)
+        let manifest = try String(contentsOf: directory.appendingPathComponent("history.json"),
+                                  encoding: .utf8)
+        XCTAssertFalse(manifest.contains("Morgan"))
+    }
+
+    func testRedactionFailurePreservesExistingContentAndUnrelatedEntries() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TranscriptHistoryStore(directory: directory)
+        let first = try store.record(result(markdown: "one", audioSeconds: 1))
+        let second = try store.record(result(markdown: "two", audioSeconds: 2))
+        XCTAssertThrowsError(try store.redact("", in: first))
+        XCTAssertThrowsError(try store.redact("two", in: first))
+        XCTAssertEqual(store.text(for: first), "one")
+        try store.redact("one", in: first)
+        XCTAssertThrowsError(try store.redact("one", in: first))
+        XCTAssertEqual(store.text(for: second), "two")
+        XCTAssertEqual(store.entries.count, 2)
+    }
+
+    func testReopeningCompletesInterruptedRedactionCleanupOnlyForRetiredDocument() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TranscriptHistoryStore(directory: directory)
+        let original = try store.record(result(markdown: "private note", audioSeconds: 1))
+        let oldURL = try XCTUnwrap(store.fileURL(for: original))
+        try store.redact("private", in: original)
+        // Reconstruct the exact post-manifest/pre-unlink crash window.
+        try Data("private note".utf8).write(to: oldURL)
+        let unrelated = directory.appendingPathComponent("unclaimed.md")
+        try Data("owner data".utf8).write(to: unrelated)
+        let restored = TranscriptHistoryStore(directory: directory)
+        XCTAssertEqual(restored.text(for: try XCTUnwrap(restored.entries.first)), "[redacted] note")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
     func testHistoryRejectsEmptyOrNonFiniteResults() throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
