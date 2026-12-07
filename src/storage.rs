@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -159,6 +159,95 @@ impl BlockingConnection {
 
 pub struct RunStore {
     connection: BlockingConnection,
+    db_path: PathBuf,
+}
+
+/// Filters for saved run history. Text matches are literal substrings, not SQL
+/// patterns. Transcript search folds ASCII case; source paths are case-sensitive.
+/// Dates use RFC3339 instants, with an inclusive start and an exclusive end.
+#[derive(Debug, Clone)]
+pub struct RunHistoryQuery {
+    pub search: Option<String>,
+    pub input: Option<String>,
+    pub backend: Option<BackendKind>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    /// Maximum results after filtering and offset; zero returns all matches.
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for RunHistoryQuery {
+    fn default() -> Self {
+        Self {
+            search: None,
+            input: None,
+            backend: None,
+            since: None,
+            until: None,
+            limit: 20,
+            offset: 0,
+        }
+    }
+}
+
+impl RunHistoryQuery {
+    /// Validate even when the selected history database does not yet exist.
+    pub fn validate(&self) -> FwResult<()> {
+        for (name, value) in [("search", &self.search), ("input", &self.input)] {
+            if value.as_deref().is_some_and(str::is_empty) {
+                return Err(FwError::InvalidRequest(format!(
+                    "history --{name} must not be empty"
+                )));
+            }
+        }
+        let since = parse_history_bound("since", self.since.as_deref())?;
+        let until = parse_history_bound("until", self.until.as_deref())?;
+        if matches!((since, until), (Some(start), Some(end)) if start >= end) {
+            return Err(FwError::InvalidRequest(
+                "history --since must be earlier than --until".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn selection_sql(&self) -> (String, Vec<SqliteValue>) {
+        let mut sql = "SELECT id, started_at FROM runs WHERE 1 = 1".to_owned();
+        let mut params = Vec::new();
+        if let Some(search) = &self.search {
+            params.push(SqliteValue::Text(search.clone().into()));
+            sql.push_str(&format!(
+                " AND instr(lower(transcript), lower(?{})) > 0",
+                params.len()
+            ));
+        }
+        if let Some(input) = &self.input {
+            params.push(SqliteValue::Text(input.clone().into()));
+            sql.push_str(&format!(" AND instr(input_path, ?{}) > 0", params.len()));
+        }
+        if let Some(backend) = self.backend {
+            params.push(SqliteValue::Text(backend.as_str().to_owned().into()));
+            sql.push_str(&format!(" AND backend = ?{}", params.len()));
+        }
+        (sql, params)
+    }
+}
+
+fn parse_history_bound(
+    name: &str,
+    value: Option<&str>,
+) -> FwResult<Option<chrono::DateTime<chrono::Utc>>> {
+    value
+        .map(|value| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map(|instant| instant.with_timezone(&chrono::Utc))
+                .map_err(|_| {
+                    FwError::InvalidRequest(format!(
+                        "history --{name} must be an RFC3339 timestamp with a timezone"
+                    ))
+                })
+        })
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,7 +486,10 @@ impl RunStore {
             let connection_result = BlockingConnection::open(db_path.display().to_string());
             match connection_result {
                 Ok(connection) => {
-                    let store = Self { connection };
+                    let store = Self {
+                        connection,
+                        db_path: fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_owned()),
+                    };
                     match store.initialize_schema() {
                         Ok(()) => return Ok(store),
                         Err(error)
@@ -524,6 +616,47 @@ impl RunStore {
         self.list_recent_runs_cancellable(limit, None)
     }
 
+    /// Search the complete durable transcript and source path, then page the
+    /// matching summaries in chronological order. Selection and projection use
+    /// one read snapshot, so a concurrent writer cannot mix two versions.
+    pub fn query_runs(&self, query: &RunHistoryQuery) -> FwResult<Vec<RunSummary>> {
+        query.validate()?;
+        let since = parse_history_bound("since", query.since.as_deref())?;
+        let until = parse_history_bound("until", query.until.as_deref())?;
+        self.with_read_snapshot(|| {
+            let (sql, params) = query.selection_sql();
+            let rows = self
+                .connection
+                .query_with_params(&sql, &params)
+                .map_err(|error| FwError::Storage(error.to_string()))?;
+            let mut keyed: Vec<(StartedAtOrderKey, String)> = rows
+                .into_iter()
+                .filter_map(|row| {
+                    let key = started_at_order_key(value_to_string(row.get(1)));
+                    if (since.is_some() || until.is_some())
+                        && !key.0.is_some_and(|instant| {
+                            since.is_none_or(|start| instant >= start)
+                                && until.is_none_or(|end| instant < end)
+                        })
+                    {
+                        return None;
+                    }
+                    Some((key, value_to_string(row.get(0))))
+                })
+                .collect();
+            keyed.sort_unstable_by(|left, right| right.cmp(left));
+            let mut selected: Vec<String> = keyed
+                .into_iter()
+                .skip(query.offset)
+                .map(|(_, run_id)| run_id)
+                .collect();
+            if query.limit > 0 {
+                selected.truncate(query.limit);
+            }
+            self.load_run_summaries_in_snapshot(&selected, None)
+        })
+    }
+
     pub(crate) fn list_recent_runs_cancellable(
         &self,
         limit: usize,
@@ -550,6 +683,14 @@ impl RunStore {
             selected.truncate(limit);
         }
 
+        self.load_run_summaries_in_snapshot(&selected, token)
+    }
+
+    fn load_run_summaries_in_snapshot(
+        &self,
+        selected: &[String],
+        token: Option<&crate::orchestrator::CancellationToken>,
+    ) -> FwResult<Vec<RunSummary>> {
         // Project only the 140-char preview in SQL (fsqlite's `ColumnSubstrPrefix`
         // fast path) so a large transcript is never materialized or transferred
         // just to be truncated. `substr(transcript, 1, 140)` returns the first 140
@@ -682,6 +823,43 @@ impl RunStore {
 
     pub fn load_run_details(&self, run_id: &str) -> FwResult<Option<StoredRunDetails>> {
         self.load_run_details_cancellable(run_id, None)
+    }
+
+    /// Regenerate artifacts while protecting this open database and the saved
+    /// input/normalized recording. Check the entire set before publishing any
+    /// artifact, including aliases and hard links to a protected file.
+    pub fn export_run_artifacts(
+        &self,
+        run_id: &str,
+        formats: &[crate::model::OutputFormat],
+        output_prefix: &Path,
+    ) -> FwResult<Option<Vec<PathBuf>>> {
+        let saved = self.with_read_snapshot(|| {
+            let rows = self
+                .connection
+                .query_with_params(
+                    "SELECT input_path, normalized_wav_path FROM runs WHERE id = ?1",
+                    &[SqliteValue::Text(run_id.to_owned().into())],
+                )
+                .map_err(|error| FwError::Storage(error.to_string()))?;
+            let Some(row) = rows.first() else {
+                return Ok(None);
+            };
+            let mut protected = crate::export::ProtectedInputPaths::default();
+            protected.protect(&self.db_path);
+            for index in [0, 1] {
+                if let Some(path) = row.get(index).and_then(SqliteValue::as_text)
+                    && !path.is_empty()
+                {
+                    protected.protect(Path::new(path));
+                }
+            }
+            protected.check_formats(output_prefix, formats)?;
+            self.load_export_result(run_id)
+        })?;
+        saved
+            .map(|result| crate::export::write_artifacts(formats, &result, output_prefix))
+            .transpose()
     }
 
     /// Load the canonical result for artifact regeneration without loading the
@@ -4151,6 +4329,7 @@ fn sql_ident(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -5652,6 +5831,205 @@ mod tests {
 
         let limited = store.list_recent_runs(3).expect("query");
         assert_eq!(limited.len(), 3);
+    }
+
+    #[test]
+    fn history_search_combines_literal_text_source_and_backend_filters() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("search.sqlite3");
+        let store = RunStore::open(&db).expect("store");
+        let needle = "Budget 50%_ ' OR 1=1 -- 東京";
+        for (id, input, backend, text) in [
+            ("match", "calls/team-a.wav", BackendKind::WhisperCpp, needle),
+            (
+                "source",
+                "calls/team-b.wav",
+                BackendKind::WhisperCpp,
+                needle,
+            ),
+            (
+                "backend",
+                "calls/team-a.wav",
+                BackendKind::InsanelyFast,
+                needle,
+            ),
+            (
+                "text",
+                "calls/team-a.wav",
+                BackendKind::WhisperCpp,
+                "Budget 50xx 東京",
+            ),
+        ] {
+            let mut report = minimal_report(id, &db);
+            report.input_path = input.to_owned();
+            report.result.backend = backend;
+            report.result.transcript = format!("{} {text}", "prefix ".repeat(30));
+            store.persist_report(&report).expect("persist");
+        }
+        let rows = store
+            .query_runs(&super::RunHistoryQuery {
+                search: Some(needle.to_ascii_lowercase()),
+                input: Some("team-a".to_owned()),
+                backend: Some(BackendKind::WhisperCpp),
+                ..Default::default()
+            })
+            .expect("query");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].run_id, "match");
+        assert!(!rows[0].transcript_preview.contains("Budget"));
+        let absent = store
+            .query_runs(&super::RunHistoryQuery {
+                search: Some("' OR 1=1; DROP TABLE runs; --".to_owned()),
+                ..Default::default()
+            })
+            .expect("bound SQL text");
+        assert!(absent.is_empty());
+        assert_eq!(store.list_recent_runs(0).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn history_dates_and_pagination_use_instants_and_stable_id_ties() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("pages.sqlite3");
+        let store = RunStore::open(&db).expect("store");
+        for (id, started) in [
+            ("older", "2026-01-01T04:00:00+03:00"),
+            ("tie-a", "2026-01-01T02:00:00Z"),
+            ("tie-b", "2025-12-31T21:00:00-05:00"),
+            ("newer", "2026-01-01T03:00:00Z"),
+            ("invalid", "not-a-date"),
+        ] {
+            let mut report = minimal_report(id, &db);
+            report.started_at_rfc3339 = started.to_owned();
+            store.persist_report(&report).expect("persist");
+        }
+        let mut query = super::RunHistoryQuery {
+            since: Some("2026-01-01T02:00:00Z".to_owned()),
+            until: Some("2026-01-01T03:00:00Z".to_owned()),
+            limit: 1,
+            ..Default::default()
+        };
+        assert_eq!(store.query_runs(&query).unwrap()[0].run_id, "tie-b");
+        query.offset = 1;
+        assert_eq!(store.query_runs(&query).unwrap()[0].run_id, "tie-a");
+        query.offset = usize::MAX;
+        assert!(store.query_runs(&query).unwrap().is_empty());
+        query.since = None;
+        query.until = None;
+        query.offset = 1;
+        query.limit = 0;
+        let rows = store.query_runs(&query).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.run_id.as_str())
+                .collect::<Vec<_>>(),
+            ["tie-b", "tie-a", "older", "invalid"]
+        );
+    }
+
+    #[test]
+    fn history_query_rejects_invalid_or_reversed_time_bounds() {
+        for query in [
+            super::RunHistoryQuery {
+                since: Some("2026-01-01".to_owned()),
+                ..Default::default()
+            },
+            super::RunHistoryQuery {
+                until: Some("yesterday".to_owned()),
+                ..Default::default()
+            },
+            super::RunHistoryQuery {
+                since: Some("2026-01-01T02:00:00Z".to_owned()),
+                until: Some("2026-01-01T04:00:00+03:00".to_owned()),
+                ..Default::default()
+            },
+            super::RunHistoryQuery {
+                search: Some(String::new()),
+                ..Default::default()
+            },
+            super::RunHistoryQuery {
+                input: Some(String::new()),
+                ..Default::default()
+            },
+        ] {
+            assert!(query.validate().is_err(), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn history_export_protects_database_and_recordings_before_any_write() {
+        use crate::model::OutputFormat;
+
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("history.json_full");
+        let store = RunStore::open(&db).expect("store");
+        let source = dir.path().join("recording.txt");
+        let normalized = dir.path().join("normalized.srt");
+        fs::write(&source, b"source recording bytes").unwrap();
+        fs::write(&normalized, b"normalized recording bytes").unwrap();
+        let mut report = minimal_report("protected-export", &db);
+        report.input_path = source.display().to_string();
+        report.normalized_wav_path = normalized.display().to_string();
+        store.persist_report(&report).expect("persist");
+        let database_before = fs::read(&db).unwrap();
+
+        for (prefix, formats) in [
+            ("history", vec![OutputFormat::Txt, OutputFormat::JsonFull]),
+            ("recording", vec![OutputFormat::Vtt, OutputFormat::Txt]),
+            ("normalized", vec![OutputFormat::Vtt, OutputFormat::Srt]),
+        ] {
+            let error = store
+                .export_run_artifacts("protected-export", &formats, &dir.path().join(prefix))
+                .expect_err("protected path must fail before publishing siblings");
+            assert!(error.to_string().contains("protected file"), "{error}");
+        }
+        assert_eq!(fs::read(&db).unwrap(), database_before);
+        assert_eq!(fs::read(&source).unwrap(), b"source recording bytes");
+        assert_eq!(
+            fs::read(&normalized).unwrap(),
+            b"normalized recording bytes"
+        );
+        assert!(!dir.path().join("history.txt").exists());
+        assert!(!dir.path().join("recording.vtt").exists());
+        assert!(!dir.path().join("normalized.vtt").exists());
+        let paths = store
+            .export_run_artifacts(
+                "protected-export",
+                &[OutputFormat::Txt],
+                &dir.path().join("safe"),
+            )
+            .expect("safe export")
+            .expect("saved run");
+        assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "test\n");
+        assert!(
+            store
+                .load_run_details("protected-export")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_export_rejects_hard_link_aliases_of_the_database() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("history.sqlite3");
+        let store = RunStore::open(&db).expect("store");
+        store
+            .persist_report(&minimal_report("linked", &db))
+            .unwrap();
+        let alias = dir.path().join("alias.txt");
+        fs::hard_link(&db, &alias).unwrap();
+        let before = fs::read(&db).unwrap();
+        let error = store
+            .export_run_artifacts(
+                "linked",
+                &[crate::model::OutputFormat::Txt],
+                &dir.path().join("alias"),
+            )
+            .expect_err("hard link must not be replaced");
+        assert!(error.to_string().contains("protected file"));
+        assert_eq!(fs::read(&alias).unwrap(), before);
     }
 
     #[test]

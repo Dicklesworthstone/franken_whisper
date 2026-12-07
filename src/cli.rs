@@ -2171,6 +2171,30 @@ pub struct RunsArgs {
     #[arg(long)]
     pub id: Option<String>,
 
+    /// Find a literal substring in the full saved transcript (ASCII case-insensitive).
+    #[arg(long, conflicts_with = "id")]
+    pub search: Option<String>,
+
+    /// Find a literal, case-sensitive substring in the recorded input path.
+    #[arg(long, conflicts_with = "id")]
+    pub input: Option<String>,
+
+    /// Filter by the backend that produced the stored result.
+    #[arg(long, value_enum, conflicts_with = "id")]
+    pub backend: Option<BackendKind>,
+
+    /// Include runs started at or after this RFC3339 timestamp with timezone.
+    #[arg(long, conflicts_with = "id")]
+    pub since: Option<String>,
+
+    /// Include runs started before this RFC3339 timestamp with timezone.
+    #[arg(long, conflicts_with = "id")]
+    pub until: Option<String>,
+
+    /// Skip this many matching runs, newest first, before applying --limit.
+    #[arg(long, default_value_t = 0, conflicts_with = "id")]
+    pub offset: usize,
+
     /// Export this run's recording-bound speaker review as editable JSON.
     ///
     /// Fill answers and pass the document to transcribe --speaker-hints with
@@ -2193,7 +2217,7 @@ pub struct RunsArgs {
     #[arg(long, requires = "export")]
     pub output_prefix: Option<PathBuf>,
 
-    /// Maximum number of recent runs to list.
+    /// Maximum matching runs to list; zero lists all matches after --offset.
     #[arg(long, default_value_t = 20)]
     pub limit: usize,
 
@@ -3815,6 +3839,54 @@ mod tests {
         .expect("standalone review");
         assert_eq!(direct.known_intervals, diarization.known_intervals);
         assert_eq!(direct.speaker_review, Some(review));
+    }
+
+    #[test]
+    fn history_search_filters_parse_together_and_conflict_with_run_id() {
+        let cli = Cli::try_parse_from([
+            "fw",
+            "runs",
+            "--search",
+            "budget 50%",
+            "--input",
+            "team-a",
+            "--backend",
+            "native-listen",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--until",
+            "2026-02-01T00:00:00+02:00",
+            "--offset",
+            "20",
+            "--limit",
+            "10",
+            "--format",
+            "ndjson",
+        ])
+        .expect("combined history filters");
+        let Command::Runs(args) = cli.command else {
+            panic!("expected runs command");
+        };
+        assert_eq!(args.search.as_deref(), Some("budget 50%"));
+        assert_eq!(args.input.as_deref(), Some("team-a"));
+        assert_eq!(args.backend, Some(BackendKind::NativeListen));
+        assert_eq!(args.since.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(args.until.as_deref(), Some("2026-02-01T00:00:00+02:00"));
+        assert_eq!(args.offset, 20);
+        assert_eq!(args.limit, 10);
+        assert_eq!(args.format, RunsOutputFormat::Ndjson);
+
+        for (flag, value) in [
+            ("--search", "budget"),
+            ("--input", "team-a"),
+            ("--backend", "whisper-cpp"),
+            ("--since", "2026-01-01T00:00:00Z"),
+            ("--until", "2026-02-01T00:00:00Z"),
+            ("--offset", "1"),
+        ] {
+            assert!(Cli::try_parse_from(["fw", "runs", "--id", "saved", flag, value]).is_err());
+        }
+        assert!(Cli::try_parse_from(["fw", "runs", "--offset", "-1"]).is_err());
     }
 
     #[test]

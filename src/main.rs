@@ -954,6 +954,16 @@ fn run(cli: Cli) -> FwResult<()> {
             }
         },
         Command::Runs(args) => {
+            let query = franken_whisper::storage::RunHistoryQuery {
+                search: args.search.clone(),
+                input: args.input.clone(),
+                backend: args.backend,
+                since: args.since.clone(),
+                until: args.until.clone(),
+                limit: args.limit,
+                offset: args.offset,
+            };
+            query.validate()?;
             // Querying history must not create a database: a mistyped or
             // never-used `--db` path is reported, not silently initialized.
             let Some(store) = open_existing_history(&args.db)? else {
@@ -976,14 +986,14 @@ fn run(cli: Cli) -> FwResult<()> {
 
             if let Some(run_id) = &args.id {
                 if !args.export.is_empty() {
-                    let result = store.load_export_result(run_id)?.ok_or_else(|| {
-                        FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
-                    })?;
                     let prefix = args.output_prefix.as_deref().ok_or_else(|| {
                         FwError::InvalidRequest("--export requires --output-prefix".to_owned())
                     })?;
-                    let paths =
-                        franken_whisper::export::write_artifacts(&args.export, &result, prefix)?;
+                    let paths = store
+                        .export_run_artifacts(run_id, &args.export, prefix)?
+                        .ok_or_else(|| {
+                            FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
+                        })?;
                     match args.format {
                         RunsOutputFormat::Plain => {
                             for path in &paths {
@@ -1033,7 +1043,7 @@ fn run(cli: Cli) -> FwResult<()> {
                     }
                 }
             } else {
-                let runs = store.list_recent_runs(args.limit)?;
+                let runs = store.query_runs(&query)?;
                 match args.format {
                     RunsOutputFormat::Plain => {
                         for run in runs {
@@ -1875,6 +1885,12 @@ mod tests {
             command: super::Command::Runs(franken_whisper::cli::RunsArgs {
                 db: db_path.clone(),
                 id: Some(report.run_id.clone()),
+                search: None,
+                input: None,
+                backend: None,
+                since: None,
+                until: None,
+                offset: 0,
                 speaker_review: false,
                 export: vec![OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
                 output_prefix: Some(prefix.clone()),
@@ -1925,6 +1941,12 @@ mod tests {
             command: super::Command::Runs(franken_whisper::cli::RunsArgs {
                 db: db_path,
                 id: Some("failed-export".to_owned()),
+                search: None,
+                input: None,
+                backend: None,
+                since: None,
+                until: None,
+                offset: 0,
                 speaker_review: false,
                 export: vec![franken_whisper::model::OutputFormat::Txt],
                 output_prefix: Some(prefix.clone()),

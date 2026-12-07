@@ -1838,6 +1838,11 @@ Query persisted run history.
 ```bash
 franken_whisper runs [--limit 20] [--format plain|json|ndjson] [--id <RUN_ID>]
 
+# Search complete saved transcripts and page matching calls:
+franken_whisper runs --search 'budget' --input 'team-call' \
+  --since 2026-01-01T00:00:00Z --until 2026-02-01T00:00:00Z \
+  --offset 20 --limit 20 --format json
+
 # Regenerate subtitles and transcripts from a saved run, without inference:
 franken_whisper runs --id <RUN_ID> \
   --export txt,srt,vtt,json-full --output-prefix ./exports/meeting --format json
@@ -1845,12 +1850,25 @@ franken_whisper runs --id <RUN_ID> \
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--limit <N>` | 20 | Max recent runs |
+| `--limit <N>` | 20 | Max matching runs after filtering and offset; `0` returns all remaining matches |
+| `--offset <N>` | 0 | Skip this many matching runs, newest first |
+| `--search <TEXT>` | — | Literal substring of the complete durable transcript, ASCII case-insensitive |
+| `--input <TEXT>` | — | Literal, case-sensitive substring of the recorded input path |
+| `--backend <BACKEND>` | — | Filter by the stored result backend, including `native-listen` |
+| `--since <RFC3339>` | — | Inclusive start time, with a timezone (`Z` or an explicit offset) |
+| `--until <RFC3339>` | — | Exclusive start-time upper bound, with a timezone |
 | `--format` | `plain` | List/details output or export receipt: `plain`, `json` (pretty), `ndjson` (compact) |
 | `--id <UUID>` | — | Fetch a specific run by ID |
 | `--export <FORMATS>` | — | Comma-separated `txt,vtt,srt,csv,json,json-full,lrc`; requires `--id` and `--output-prefix` |
 | `--output-prefix <PATH>` | — | Artifact destination prefix; parent directories are created |
 
+Filters combine with AND and cannot be combined with `--id`. Search examines
+the complete durable transcript, including text beyond the displayed preview;
+`%`, `_`, and quotes are literal text. Non-ASCII text matches exactly. Listing
+orders by the timestamp's actual instant, then by run ID descending for ties.
+Malformed imported timestamps remain visible without a date filter and are
+excluded by date filters. Each query uses one read snapshot; separate offset
+pages can shift if another process adds or changes runs between requests.
 
 Stored-result export does not need the original audio, models, or backend. It
 preserves the saved language, segment timing, materialized speaker labels, and
@@ -1868,6 +1886,10 @@ the new export paths, while the saved run remains unchanged. Export cannot be
 combined with `--speaker-review`. All formats are staged before publication as
 described in [Output Format Reference](#output-format-reference); an export
 failure returns an error instead of a successful receipt.
+Before staging any format, saved-run export rejects destinations that would
+replace the active history database, the recorded source, or the normalized
+recording, including hard-link aliases. Choose another output prefix if one
+of these files would collide.
 
 When transcription completes but a requested artifact cannot be exported, the
 pipeline saves its result before returning an error. That error identifies the
