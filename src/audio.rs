@@ -301,8 +301,8 @@ pub fn read_normalized_wav_16k_mono_with_checkpoint(
 }
 
 /// Read the normalized waveform without applying any optional model stage.
-/// Source separation uses this so the explicit pipeline stage, rather than a
-/// process-global denoiser setting, owns the exact transform it reports.
+/// This resident reader enforces the denoiser input ceiling. File-based DTLN
+/// processing reads directly from the normalized PCM source.
 pub(crate) fn read_normalized_wav_16k_mono_raw_with_checkpoint(
     path: &Path,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
@@ -378,6 +378,51 @@ impl NativeTranscriptionInput {
             Self::Samples(samples) => samples.len(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Source(source) => source.n_samples(),
+        }
+    }
+
+    /// Open a whole raw waveform for a model transform. Native file processing
+    /// always streams the validated descriptor, including for short clips.
+    pub(crate) fn open_for_transform(
+        path: &Path,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (source, _) = NativePcmSource::open(path, None, checkpoint)?.ok_or_else(|| {
+                FwError::InvalidRequest("normalized WAV has no full-recording view".to_owned())
+            })?;
+            Ok(Self::Source(source))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            read_native_transcription_wav_with_checkpoint(path, checkpoint).map(Self::Samples)
+        }
+    }
+
+    pub(crate) fn read_samples_with_checkpoint(
+        &mut self,
+        start: usize,
+        chunk: &mut [f32],
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<()> {
+        match self {
+            Self::Samples(samples) => {
+                checkpoint()?;
+                let selected = start
+                    .checked_add(chunk.len())
+                    .and_then(|end| samples.get(start..end))
+                    .ok_or_else(|| {
+                        FwError::InvalidRequest("PCM read is outside the selected audio".to_owned())
+                    })?;
+                chunk.copy_from_slice(selected);
+                checkpoint()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source(source) => {
+                use crate::native_engine::mel::PcmSource as _;
+                source.read_samples(start, chunk, checkpoint)
+            }
         }
     }
 }
@@ -1675,8 +1720,21 @@ fn normalize_stream_to_wav_with_checkpoint(
         &mut dyn FnMut(&[f32]) -> FwResult<()>,
     ) -> FwResult<()>,
 ) -> FwResult<()> {
+    write_normalized_pcm_stream(output, checkpoint, |emit| {
+        let mut normalizer = StreamingMonoNormalizer::new(source_rate)?;
+        produce(&mut normalizer, emit)?;
+        normalizer.finish(checkpoint, emit)
+    })
+}
+
+/// Publish the complete PCM transform after finalization and the cancellation
+/// fence. A failed producer leaves an existing destination untouched.
+pub(crate) fn write_normalized_pcm_stream<T>(
+    output: &Path,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    produce: impl FnOnce(&mut dyn FnMut(&[f32]) -> FwResult<()>) -> FwResult<T>,
+) -> FwResult<T> {
     checkpoint()?;
-    let mut normalizer = StreamingMonoNormalizer::new(source_rate)?;
     let directory = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1684,7 +1742,7 @@ fn normalize_stream_to_wav_with_checkpoint(
     let mut staging = Builder::new()
         .prefix(".franken_whisper_normalize_")
         .tempfile_in(directory)?;
-    {
+    let result = {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 16_000,
@@ -1694,22 +1752,22 @@ fn normalize_stream_to_wav_with_checkpoint(
         let mut writer =
             hound::WavWriter::new(std::io::BufWriter::new(staging.as_file_mut()), spec)
                 .map_err(hound_error_to_fw)?;
-        {
+        let result = {
             let mut emit =
                 |samples: &[f32]| write_pcm16_normalization_batch(&mut writer, samples, checkpoint);
-            produce(&mut normalizer, &mut emit)?;
-            normalizer.finish(checkpoint, &mut emit)?;
-        }
+            produce(&mut emit)?
+        };
         checkpoint()?;
         writer.finalize().map_err(hound_error_to_fw)?;
-    }
+        result
+    };
     checkpoint()?;
     staging
         .persist(output)
         .map_err(|error| FwError::Io(error.error))?;
     // Publication is the commit point. A later cancellation belongs to the
-    // next pipeline stage, not a failed normalization after replacing output.
-    Ok(())
+    // next pipeline stage after the completed replacement.
+    Ok(result)
 }
 
 /// Quantize one bounded normalization batch with the existing writer's exact
@@ -1991,8 +2049,8 @@ fn resample_taps(input: &[f32], start: usize, ratio: f64) -> (F32x8, F32x8, F32x
     (left, right, frac)
 }
 
-/// Persist an in-process 16 kHz mono transform with bounded cancellation
-/// checkpoints. This is the canonical writer for model-produced pipeline WAVs.
+/// Write a complete fixture with the canonical PCM16 quantization.
+#[cfg(test)]
 pub(crate) fn write_normalized_wav_16k_mono_with_checkpoint(
     path: &Path,
     samples: &[f32],
@@ -2006,6 +2064,7 @@ fn write_mono_wav_i16(path: &Path, samples: &[f32], sample_rate: u32) -> FwResul
     write_mono_wav_i16_with_checkpoint(path, samples, sample_rate, &|| Ok(()))
 }
 
+#[cfg(test)]
 #[allow(
     clippy::manual_clamp,
     reason = "max/min avoids a documented aarch64 nightly clamp miscompile"
@@ -5920,6 +5979,24 @@ mod tests {
             .unwrap();
         file.set_len(44 + pcm_bytes).expect("extend sparse WAV");
         drop(file);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut transform =
+                super::NativeTranscriptionInput::open_for_transform(&path, &|| Ok(()))
+                    .expect("DTLN should admit the same complete, long normalized WAV");
+            assert!(matches!(
+                &transform,
+                super::NativeTranscriptionInput::Source(_)
+            ));
+            let frames = (pcm_bytes / 2) as usize;
+            assert_eq!(transform.n_samples(), frames);
+            let mut tail = [1.0; 3];
+            transform
+                .read_samples_with_checkpoint(frames - tail.len(), &mut tail, &|| Ok(()))
+                .unwrap();
+            assert_eq!(tail, [0.0; 3]);
+        }
         let checkpoints = AtomicUsize::new(0);
         let error = super::read_native_transcription_wav_with_checkpoint(&path, &|| {
             // Valid long-recording admission reaches layout parsing without

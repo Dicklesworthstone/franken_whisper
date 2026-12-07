@@ -250,6 +250,16 @@ does not preempt that model. A failed bridge cannot recover through native ASR
 while discarding unconsumed VAD controls; a safetensors selection is always
 treated as a local-model request.
 
+## Native DTLN source separation
+
+With DTLN weights configured, native source separation reads normalized PCM in
+8,192-sample batches. The recurrent model carries its state across batches and
+writes each completed hop to a temporary WAV. The stage publishes the file
+after the final overlap, PCM quantization, and cancellation check. Input RMS
+includes the unframed tail. Output duration follows the last complete 512-sample
+frame with a 128-sample hop. The Sortformer duration limit applies to its own
+model admission.
+
 ## 2. Conformance Invariants
 
 All invariants from `docs/engine_compatibility_spec.md` apply. Key enforcement points:

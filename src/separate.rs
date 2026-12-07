@@ -28,6 +28,10 @@
 //! the pipeline caller, and model-gated: without the operator-provided
 //! artifact everything here stays unused and the pipeline's separate stage
 //! must report an explicit passthrough instead of claiming isolation.
+mod stream;
+
+pub(crate) use stream::SeparationStats;
+
 const NUM_UNITS: usize = 128;
 
 use std::io::Read as _;
@@ -212,53 +216,61 @@ impl DtlnSeparator {
         samples: &[f32],
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Vec<f32>> {
-        checkpoint()?;
+        let mut output = Vec::new();
+        self.separate_stream(
+            samples.len(),
+            |start, chunk| {
+                chunk.copy_from_slice(&samples[start..start + chunk.len()]);
+                Ok(())
+            },
+            |chunk| {
+                output.extend_from_slice(chunk);
+                Ok(())
+            },
+            checkpoint,
+        )?;
+        Ok(output)
+    }
+
+    /// Retain recurrent state across source reads until the recording ends.
+    pub(crate) fn separate_stream(
+        &mut self,
+        samples: usize,
+        read: impl FnMut(usize, &mut [f32]) -> FwResult<()>,
+        emit: impl FnMut(&[f32]) -> FwResult<()>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<SeparationStats> {
         let mut state1 = MaskState::default();
         let mut state2 = MaskState::default();
-        let frames_total = if samples.len() >= BLOCK_LEN {
-            1 + (samples.len() - BLOCK_LEN) / BLOCK_SHIFT
-        } else {
-            0
-        };
-        // Overlap-add spans exactly (frames-1)*shift + block_len samples;
-        // tail samples that never fill a frame are dropped, matching
-        // tf.signal.frame's convention on the stage-2 input side.
-        let output_len = if frames_total > 0 {
-            (frames_total - 1) * BLOCK_SHIFT + BLOCK_LEN
-        } else {
-            0
-        };
-        let mut output = vec![0.0f32; output_len];
         let mut mag = vec![0.0f32; BINS];
         let mut phase = vec![0.0f32; BINS];
-        for frame_index in 0..frames_total {
-            checkpoint()?;
-            let start = frame_index * BLOCK_SHIFT;
-            let frame = &samples[start..start + BLOCK_LEN];
-            rfft_mag_phase(frame, &mut mag, &mut phase);
+        stream::stream_dtln_frames(
+            samples,
+            read,
+            |frame| {
+                rfft_mag_phase(frame, &mut mag, &mut phase);
 
-            // Stage 1: mask in the STFT-magnitude domain.
-            let log_mag: Vec<f32> = mag.iter().map(|&m| (m + STFT_NORM_EPS).ln()).collect();
-            let mask1 = self.s1.forward(&log_mag, &mut state1)?;
-            let masked_mag: Vec<f32> = mag.iter().zip(&mask1).map(|(&m, &k)| m * k).collect();
-            let mut denoised = vec![0.0f32; BLOCK_LEN];
-            irfft_mag_phase(&masked_mag, &phase, &mut denoised);
-            checkpoint()?;
+                // Stage 1: mask in the STFT-magnitude domain.
+                let log_mag: Vec<f32> = mag.iter().map(|&m| (m + STFT_NORM_EPS).ln()).collect();
+                let mask1 = self.s1.forward(&log_mag, &mut state1)?;
+                let masked_mag: Vec<f32> = mag.iter().zip(&mask1).map(|(&m, &k)| m * k).collect();
+                let mut denoised = vec![0.0f32; BLOCK_LEN];
+                irfft_mag_phase(&masked_mag, &phase, &mut denoised);
+                checkpoint()?;
 
-            // Stage 2 consumes the PRE-OLA frame directly — upstream trains
-            // Conv1D on the ifftLayer output and overlap-adds only AFTER the
-            // decoder (build_DTLN_model, lines ~346-355). Feeding it the
-            // accumulated buffer instead double-counts overlapping frames.
-            let encoded = matvec(&denoised, &self.s2_encoder, ENCODER_FEATURES);
-            let mask2 = self.s2.forward(&encoded, &mut state2)?;
-            let masked_enc: Vec<f32> = encoded.iter().zip(&mask2).map(|(&e, &k)| e * k).collect();
-            let decoded = matvec(&masked_enc, &self.s2_decoder, BLOCK_LEN);
-            for (j, slot) in decoded.iter().enumerate() {
-                output[start + j] += slot;
-            }
-        }
-        checkpoint()?;
-        Ok(output)
+                // Stage 2 consumes the PRE-OLA frame directly — upstream trains
+                // Conv1D on the ifftLayer output and overlap-adds only AFTER the
+                // decoder (build_DTLN_model, lines ~346-355). Feeding it the
+                // accumulated buffer instead double-counts overlapping frames.
+                let encoded = matvec::<ENCODER_FEATURES>(&denoised, &self.s2_encoder);
+                let mask2 = self.s2.forward(&encoded, &mut state2)?;
+                let masked_enc: Vec<f32> =
+                    encoded.iter().zip(&mask2).map(|(&e, &k)| e * k).collect();
+                Ok(matvec::<BLOCK_LEN>(&masked_enc, &self.s2_decoder))
+            },
+            emit,
+            checkpoint,
+        )
     }
 }
 
@@ -382,11 +394,11 @@ fn metadata_is_indirection(metadata: &std::fs::Metadata) -> bool {
 }
 
 /// row-major [len, cols] times vector: out[j] = sum_i v[i] * w[i*cols + j].
-fn matvec(v: &[f32], w_row_major: &[f32], cols: usize) -> Vec<f32> {
-    debug_assert_eq!(w_row_major.len(), v.len() * cols);
-    let mut out = vec![0.0f32; cols];
+fn matvec<const COLS: usize>(v: &[f32], w_row_major: &[f32]) -> [f32; COLS] {
+    debug_assert_eq!(w_row_major.len(), v.len() * COLS);
+    let mut out = [0.0f32; COLS];
     for (i, &vi) in v.iter().enumerate() {
-        let row = &w_row_major[i * cols..(i + 1) * cols];
+        let row = &w_row_major[i * COLS..(i + 1) * COLS];
         for (j, &wj) in row.iter().enumerate() {
             out[j] += vi * wj;
         }

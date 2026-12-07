@@ -5499,20 +5499,6 @@ fn source_separate_with_analysis(
     })
 }
 
-fn waveform_rms(samples: &[f32]) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let square_sum = samples
-        .iter()
-        .map(|&sample| {
-            let sample = f64::from(sample);
-            sample * sample
-        })
-        .sum::<f64>();
-    (square_sum / samples.len() as f64).sqrt()
-}
-
 fn source_separate_stage(
     normalized_wav: &Path,
     cached_analysis: Option<&backend::native_audio::NativeAudioAnalysis>,
@@ -5532,15 +5518,16 @@ fn source_separate_stage(
     };
 
     let checkpoint = || token.checkpoint();
-    let samples =
-        audio::read_normalized_wav_16k_mono_raw_with_checkpoint(normalized_wav, &checkpoint)?;
-    if samples.len() < crate::separate::BLOCK_LEN {
+    let mut input =
+        audio::NativeTranscriptionInput::open_for_transform(normalized_wav, &checkpoint)?;
+    let sample_count = input.n_samples();
+    if sample_count < crate::separate::BLOCK_LEN {
         report.vocal_isolated = false;
         report.mode = SeparationMode::UnavailablePassthrough;
         report.notes.push(format!(
             "DTLN requires at least {} samples; {}-sample input passed through without an isolation claim",
             crate::separate::BLOCK_LEN,
-            samples.len()
+            sample_count
         ));
         return Ok(report);
     }
@@ -5551,22 +5538,31 @@ fn source_separate_stage(
         &checkpoint,
     )?;
     checkpoint()?;
-    let separated = separator.separate_with_checkpoint(&samples, &checkpoint)?;
-    let input_rms = waveform_rms(&samples);
-    let output_rms = waveform_rms(&separated);
-    audio::write_normalized_wav_16k_mono_with_checkpoint(output_wav, &separated, &checkpoint)?;
+    let stats = audio::write_normalized_pcm_stream(output_wav, &checkpoint, |emit| {
+        let stats = separator.separate_stream(
+            sample_count,
+            |start, chunk| input.read_samples_with_checkpoint(start, chunk, &checkpoint),
+            emit,
+            &checkpoint,
+        )?;
+        // Recheck the input descriptor after inference on its final chunk.
+        input.read_samples_with_checkpoint(sample_count, &mut [], &checkpoint)?;
+        Ok(stats)
+    })?;
+    let input_rms = stats.input_rms;
+    let output_rms = stats.output_rms;
     let output_sha256 = sha256_file_with_checkpoint(output_wav, &checkpoint)?;
 
     report.vocal_isolated = true;
     report.mode = SeparationMode::Dtln;
     report.avg_rms = input_rms;
     report.output_rms = Some(output_rms);
-    report.output_samples = Some(separated.len());
+    report.output_samples = Some(stats.output_samples);
     report.output_wav = Some(output_wav.to_path_buf());
     report.output_sha256 = Some(output_sha256);
     report.notes.push(format!(
         "DTLN transform applied: input_rms={input_rms:.6}, output_rms={output_rms:.6}, output_samples={}",
-        separated.len()
+        stats.output_samples
     ));
     Ok(report)
 }
