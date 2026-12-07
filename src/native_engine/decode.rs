@@ -1071,21 +1071,19 @@ fn process_logits_with_vocabulary(
     }
 }
 
-/// Preserve the public final-row probability used by existing quality gates.
-/// Vocabulary admission uses Whisper's SOT row, which can precede language,
-/// task, and no-timestamps tokens. If SOT is last its projection is shared.
+/// Whisper predicts no-speech at SOT, before language, task, or no-timestamps
+/// prompt tokens. Both silence decisions and vocabulary admission must use
+/// that unfiltered distribution. `None` means SOT is the final prompt token,
+/// so its projection is shared with the next-token logits.
 fn window_speech_probabilities(
     next_logits: &[f32],
     sot_logits: Option<&[f32]>,
     no_speech_token: i32,
 ) -> (f64, Option<f64>) {
-    let (public, last_evidence) =
-        prefill_no_speech_probability(&compute_logprobs(next_logits), no_speech_token);
-    let evidence = match sot_logits {
-        Some(sot) => prefill_no_speech_probability(&compute_logprobs(sot), no_speech_token).1,
-        None => last_evidence,
-    };
-    (public, evidence)
+    prefill_no_speech_probability(
+        &compute_logprobs(sot_logits.unwrap_or(next_logits)),
+        no_speech_token,
+    )
 }
 
 /// The model's unmodified prefill no-speech probability must indicate speech.
@@ -2979,13 +2977,8 @@ fn decode_independent_no_timestamp_window(
     // disabled, so the prompt is exactly the per-window SOT sequence.
     let prompt = tk.sot_sequence(Some(language), params.translate, false);
     let t_prefill = crate::native_engine::plat::Instant::now();
-    let (prefill_logits, sot_logits) = decoder::forward_prefill(
-        &m.decoder,
-        &mut st,
-        &prompt,
-        vocabulary.map(|_| 0),
-        checkpoint,
-    )?;
+    let (prefill_logits, sot_logits) =
+        decoder::forward_prefill(&m.decoder, &mut st, &prompt, 0, checkpoint)?;
     work.decoder_prefill_calls = 1;
     work.decoder_prefill_tokens = prompt.len();
     super::perf_span(
@@ -4073,13 +4066,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
 
             // Collect the unfiltered prefill probabilities before token selection.
             let t_prefill = crate::native_engine::plat::Instant::now();
-            let (prefill_logits, sot_logits) = decoder::forward_prefill(
-                &m.decoder,
-                &mut st,
-                &prompt,
-                vocabulary.as_ref().map(|_| sot_position),
-                checkpoint,
-            )?;
+            let (prefill_logits, sot_logits) =
+                decoder::forward_prefill(&m.decoder, &mut st, &prompt, sot_position, checkpoint)?;
             work.decoder_prefill_calls += 1;
             work.decoder_prefill_tokens += prompt.len();
             super::perf_span(
@@ -6773,11 +6761,24 @@ mod tests {
         let vocabulary = decode_test_vocabulary(&tk, "hello world", 2.0);
         let next = [-10.0, 0.0];
         let sot = [0.0, -10.0];
-        let (original, last_evidence) = window_speech_probabilities(&next, None, 0);
+        let (last_row, last_evidence) = window_speech_probabilities(&next, None, 0);
         let (reported, evidence) = window_speech_probabilities(&next, Some(&sot), 0);
-        assert_eq!(reported.to_bits(), original.to_bits());
+        assert!(last_row < 0.001);
+        assert!(reported > 0.999);
+        assert_eq!(evidence, Some(reported));
+        let gates = QualityGates::for_params(&DecodeParams::default());
+        assert!(!gates.is_no_speech(last_row, -2.0));
+        assert!(gates.is_no_speech(reported, -2.0));
+        assert!(!gates.is_no_speech(reported, -0.1));
         assert!(vocabulary_for_window(Some(&vocabulary), last_evidence, 0.6).is_some());
         assert!(vocabulary_for_window(Some(&vocabulary), evidence, 0.6).is_none());
+
+        // A later prompt row predicting silence must not hide speech at SOT.
+        let (reported, evidence) = window_speech_probabilities(&sot, Some(&next), 0);
+        assert!(reported < 0.001);
+        assert_eq!(evidence, Some(reported));
+        assert!(!gates.is_no_speech(reported, -2.0));
+        assert!(vocabulary_for_window(Some(&vocabulary), evidence, 0.6).is_some());
     }
 
     #[test]

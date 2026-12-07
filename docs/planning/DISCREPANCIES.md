@@ -565,3 +565,33 @@
   reconstruction. Apple tests cover queued boundaries and byte-offset receipts.
   Segment grain remains the default; this is not a latency or model-quality
   qualification.
+
+## DISC-022: Native silence decisions use the start-of-transcript posterior
+
+- **Previous behavior:** Native silence gates and reported `no_speech_prob`
+  used the final prompt row, after any language, task, or no-timestamps tokens.
+  Custom vocabulary separately requested the SOT row for admission, so the
+  two decisions could disagree about the same window.
+- **Corrected behavior:** Both sequential and independent-window decoding
+  always request the unfiltered SOT posterior and use it for silence decisions,
+  reported no-speech probability, and vocabulary admission. The internal
+  prefill API requires the SOT position, including after carried prompt text.
+  Only the SOT and final rows are projected; the final row still supplies
+  next-token logits. Their shared transformer pass and KV continuation are
+  unchanged, and logits profiling includes both projected rows.
+- **Oracle:** OpenAI Whisper captures `logits[:, self.sot_index]` before
+  selecting the final row for generation:
+  [pinned decoding.py](https://github.com/openai/whisper/blob/86098128c0b4f24f0e2aa2994de830614b474227/whisper/decoding.py#L680-L706).
+- **Intentional transcript change:** A high SOT no-speech probability can now
+  suppress a low-confidence window whose final prompt row predicts text.
+  Conversely, a later prompt row predicting silence cannot hide speech at
+  SOT. Confident speech still overrides the no-speech gate, and the request
+  thresholds are unchanged. Prompts whose SOT is already the final token,
+  including English-only timestamp prompts, retain their previous posterior.
+- **Evidence scope:** Model-free regressions exercise conflicting SOT/final
+  predictions, confidence overrides, vocabulary admission, carried prompts,
+  f32 and f16/int8-output projections, unchanged generation logits and KV
+  continuation, and invalid SOT positions without state mutation. They do not
+  establish corpus WER, a measured hallucination reduction, or a performance
+  improvement; real-model qualification remains separate.
+- **Review date:** 2026-12-06

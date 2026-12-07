@@ -2090,18 +2090,16 @@ pub fn forward_step(
     Ok(logits)
 }
 
-/// Project the last prompt row for generation and, when requested, a separate
-/// SOT row for vocabulary admission. Both rows share one transformer prefill.
+/// Project the last prompt row for generation and, when it differs, the SOT
+/// row for no-speech evidence. Both rows share one transformer prefill.
 pub(super) fn forward_prefill(
     w: &DecoderWeights,
     st: &mut DecoderState,
     tokens: &[i32],
-    sot_position: Option<usize>,
+    sot_position: usize,
     checkpoint: &dyn Fn() -> FwResult<()>,
 ) -> FwResult<(Vec<f32>, Option<Vec<f32>>)> {
-    let Some(sot) = sot_position else {
-        return Ok((forward_step(w, st, tokens, checkpoint)?, None));
-    };
+    let sot = sot_position;
     if sot >= tokens.len() {
         return Err(FwError::InvalidRequest(
             "prefill SOT position is outside the prompt".into(),
@@ -2114,7 +2112,15 @@ pub(super) fn forward_prefill(
     let mut selected = Vec::with_capacity(2 * w.n_state);
     selected.extend_from_slice(rows.row(sot));
     selected.extend_from_slice(rows.row(rows.rows - 1));
-    let mut sot_logits = logits_all(w, &Mat::from_vec(2, w.n_state, selected))?;
+    let selected = Mat::from_vec(2, w.n_state, selected);
+    let mut sot_logits = if super::perf_spans_enabled() {
+        let t = crate::native_engine::plat::Instant::now();
+        let r = logits_all(w, &selected)?;
+        sub_add(Sub::Logits, t.elapsed().as_nanos());
+        r
+    } else {
+        logits_all(w, &selected)?
+    };
     let next_logits = sot_logits.split_off(w.n_vocab);
     Ok((next_logits, Some(sot_logits)))
 }
@@ -2724,30 +2730,73 @@ pub(super) mod tests {
 
     #[test]
     fn vocabulary_prefill_uses_sot_after_carried_text_and_preserves_next_logits() {
+        let mut quantized = synthetic_quantized_weights(21);
+        // Compare full-prompt SOT rows with independent prefix forwards using
+        // the same transformer arithmetic. Single-token int8 linear overrides
+        // intentionally differ from multi-token f16 forwards; keep the f16
+        // transformer and int8 tied-output projection for this fixture.
+        for layer in &mut quantized.layers {
+            for linear in [
+                &mut layer.attn_out,
+                &mut layer.cross_attn_q,
+                &mut layer.cross_attn_out,
+                &mut layer.mlp_0,
+                &mut layer.mlp_2,
+            ] {
+                linear.w_i8 = None;
+                linear.w_i8_block = None;
+            }
+            if let Some(qkv) = &mut layer.attn_qkv {
+                qkv.w_i8 = None;
+            }
+        }
+        let enc = Lcg::new(12).mat(6, N_STATE);
+        for w in [synthetic_weights(21), quantized] {
+            for (prompt, sot) in [
+                (vec![1], 0),
+                (vec![1, 2], 0),
+                (vec![1, 2, 3], 0),
+                (vec![5, 6, 1, 2, 3], 2),
+            ] {
+                let state = || DecoderState::new(&w, &enc).unwrap();
+                let mut baseline = state();
+                let next_ref = forward_step(&w, &mut baseline, &prompt, &noop_checkpoint).unwrap();
+                let sot_ref =
+                    forward_step(&w, &mut state(), &prompt[..=sot], &noop_checkpoint).unwrap();
+                let mut st = state();
+                let (next, separate) =
+                    forward_prefill(&w, &mut st, &prompt, sot, &noop_checkpoint).unwrap();
+                assert_eq!(st.len(), prompt.len());
+                assert_eq!(next, next_ref);
+                assert_eq!(separate.is_some(), sot + 1 < prompt.len());
+                let observed = separate.as_deref().unwrap_or(&next);
+                assert_eq!(observed.len(), sot_ref.len());
+                for (actual, expected) in observed.iter().zip(sot_ref) {
+                    assert!((actual - expected).abs() < 1e-4);
+                }
+                if separate.is_some() {
+                    assert_ne!(observed, next.as_slice());
+                }
+
+                // Projecting SOT must not alter the KV continuation.
+                let expected = forward_step(&w, &mut baseline, &[4], &noop_checkpoint).unwrap();
+                let actual = forward_step(&w, &mut st, &[4], &noop_checkpoint).unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn vocabulary_prefill_uses_sot_and_rejects_invalid_positions_without_advancing_state() {
         let w = synthetic_weights(21);
         let enc = Lcg::new(12).mat(6, N_STATE);
-        let prompt = [5, 6, 1, 2, 3];
-        let sot = 2;
-        let state = || DecoderState::new(&w, &enc).unwrap();
-
-        let next_ref = forward_step(&w, &mut state(), &prompt, &noop_checkpoint).unwrap();
-        let sot_ref = forward_step(&w, &mut state(), &prompt[..=sot], &noop_checkpoint).unwrap();
-        let mut st = state();
-        let (next, separate) =
-            forward_prefill(&w, &mut st, &prompt, Some(sot), &noop_checkpoint).unwrap();
-        assert_eq!(st.len(), prompt.len());
-        assert_eq!(next, next_ref);
-        let observed = separate.expect("SOT precedes the final prompt token");
-        assert_ne!(observed, next);
-        assert_eq!(observed.len(), sot_ref.len());
-        for (actual, expected) in observed.iter().zip(sot_ref) {
-            assert!((actual - expected).abs() < 1e-4);
-        }
-        for position in [None, Some(prompt.len() - 1)] {
-            let (next, separate) =
-                forward_prefill(&w, &mut state(), &prompt, position, &noop_checkpoint).unwrap();
-            assert_eq!(next, next_ref);
-            assert!(separate.is_none());
+        for (prompt, sot) in [(vec![], 0), (vec![1, 2], 2), (vec![1, 2], usize::MAX)] {
+            let mut st = DecoderState::new(&w, &enc).unwrap();
+            assert!(matches!(
+                forward_prefill(&w, &mut st, &prompt, sot, &noop_checkpoint),
+                Err(FwError::InvalidRequest(_))
+            ));
+            assert!(st.is_empty());
         }
     }
 
