@@ -1739,6 +1739,15 @@ impl DecodedListenWindow {
         self.end_sec - self.start_sec
     }
 
+    /// Publish the same sample boundary that the next decode will use. Model
+    /// timestamps are slice-relative and may round past the last input frame.
+    fn commit_end_sec(&self, through: Option<f64>) -> f64 {
+        let end = (self.start_sec + through.unwrap_or_default())
+            .max(self.start_sec)
+            .min(self.end_sec);
+        samples_to_seconds(seconds_to_samples(end) as u64)
+    }
+
     /// Native language detection runs before window acceptance. A noise-only
     /// or dropped first decode may name a language even without any recognized
     /// speech. Keep auto-detection active until the source audio supports it.
@@ -4497,7 +4506,8 @@ fn run_prepared_listen_session(
         let mut utterance_t0: f64 = 0.0;
         let mut committed_text = String::new();
         let mut continuation_separator = None;
-        let mut utterance_committed_through: f64 = 0.0;
+        // Absolute end of audio already covered by a delta in this utterance.
+        let mut committed_end_sec = 0.0;
         let mut delta_count: u64 = 0;
         let mut partial_generation: u64 = 0;
         let mut gap_warnings = DecodeGapWarnings::default();
@@ -4681,7 +4691,7 @@ fn run_prepared_listen_session(
         // language/finalization policy. The caller always emits utterance_end.
         macro_rules! finalize_tail {
         ($through:expr, $phase:expr, $session:lifetime) => {{
-            let from = utterance_t0 + utterance_committed_through;
+            let from = committed_end_sec;
             let phase = $phase;
             // Unpaced replay is an accuracy/evaluation path: host speed must
             // not decide which words make it into a clean replay transcript.
@@ -4995,7 +5005,7 @@ fn run_prepared_listen_session(
                 gap_warnings = DecodeGapWarnings::default();
                 in_speech = false;
                 utterance_t0 = samples_to_seconds(end_sample);
-                utterance_committed_through = 0.0;
+                committed_end_sec = utterance_t0;
                 committed_text.clear();
                 continuation_separator = None;
                 delta_count = 0;
@@ -5072,7 +5082,7 @@ fn run_prepared_listen_session(
                                 utterance_t0 = t_sec;
                                 committed_text.clear();
                                 continuation_separator = None;
-                                utterance_committed_through = 0.0;
+                                committed_end_sec = utterance_t0;
                                 delta_count = 0;
                                 partial_generation = 0;
                                 policy.reset();
@@ -5087,9 +5097,11 @@ fn run_prepared_listen_session(
                         }
                         VadEdge::Endpoint { t_sec } => {
                             if in_speech {
-                                // The VAD backdates an endpoint to its last voiced
-                                // frame. A recent length split can already own that frame.
-                                let t_sec = t_sec.max(utterance_t0);
+                                // VAD reports the last voiced frame after a silence
+                                // hangover. A live delta can already own audio in
+                                // that hangover. Keep its full interval in the close,
+                                // the quality job, and the next onset's pre-pad floor.
+                                let t_sec = t_sec.max(committed_end_sec);
                                 let flush_started = std::time::Instant::now();
                                 let (delta_start, decision) =
                                     finalize_tail!(t_sec, ListenDecodePhase::Endpoint, 'session);
@@ -5208,7 +5220,7 @@ fn run_prepared_listen_session(
                 utterance_t0 = t1;
                 committed_text.clear();
                 continuation_separator = None;
-                utterance_committed_through = 0.0;
+                committed_end_sec = utterance_t0;
                 delta_count = 0;
                 partial_generation = 0;
                 policy.reset();
@@ -5223,11 +5235,12 @@ fn run_prepared_listen_session(
 
             // -- buffer cap ----------------------------------------------------
             if let Some(forced) = buffer.enforce_cap() {
-                // The decode origin just moved without a commit: history a policy
-                // kept across steps (LocalAgreement's previous hypothesis)
-                // describes audio that is no longer decoded, so agreeing against
-                // it could commit text for the wrong window.
-                policy.reset();
+                // Trimming old silence or already-committed audio leaves the
+                // next decode's origin intact. Only eviction into its window
+                // makes the previous LocalAgreement hypothesis incomparable.
+                if buffer.trimmed > seconds_to_samples(committed_end_sec) as u64 {
+                    policy.reset();
+                }
                 emit_seq!(robot::listen_warning_value(
                     &run_id,
                     seq,
@@ -5243,7 +5256,7 @@ fn run_prepared_listen_session(
                 if let Some(controller) = step_ctrl.as_mut() {
                     controller.begin_step();
                 }
-                let slice_from = utterance_t0 + utterance_committed_through;
+                let slice_from = committed_end_sec;
                 let decoded = match decode_utterance(
                     &buffer,
                     slice_from,
@@ -5272,10 +5285,8 @@ fn run_prepared_listen_session(
                 // rides the prompt (append_committed_delta below).
                 if !decision.commit_text.is_empty() {
                     let delta_t0 = decoded.start_sec;
-                    if let Some(through) = decision.commit_through_sec {
-                        utterance_committed_through = (decoded.start_sec - utterance_t0) + through;
-                    }
-                    let delta_t1 = utterance_t0 + utterance_committed_through;
+                    let delta_t1 = decoded.commit_end_sec(decision.commit_through_sec);
+                    committed_end_sec = delta_t1;
                     let delta_text = append_live_commit(
                         &mut committed_text,
                         &mut continuation_separator,
@@ -5324,11 +5335,7 @@ fn run_prepared_listen_session(
                 {
                     partial_generation += 1;
                     let segment = crate::model::TranscriptionSegment {
-                        start_sec: Some(
-                            decoded
-                                .start_sec
-                                .max(utterance_t0 + utterance_committed_through),
-                        ),
+                        start_sec: Some(decoded.start_sec.max(committed_end_sec)),
                         end_sec: Some(decoded.end_sec),
                         text: tail,
                         speaker: None,
@@ -5982,6 +5989,144 @@ mod tests {
             fast_lane_threads: 1,
             session_started: Instant::now(),
         }
+    }
+
+    #[test]
+    fn rolling_out_idle_audio_preserves_local_agreement_during_speech() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig {
+            policy: ListenPolicy::LocalAgreement,
+            step_ms: 20,
+            vad_enabled: true,
+            vad: StreamingVadConfig {
+                min_speech_ms: 20,
+                pre_pad_ms: 0,
+                ..StreamingVadConfig::default()
+            },
+            buffer: SessionBufferConfig {
+                max_buffer_sec: 0.2,
+                ..SessionBufferConfig::default()
+            },
+            ..capture_gap_config()
+        };
+        // Each speech block evicts 40 ms of old silence. Both step decodes
+        // still begin at the exact same speech onset, 400 ms into the session.
+        let prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.0; 6400]),
+                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::End,
+            ],
+        );
+        let mut events = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, params, _| {
+                assert!(pcm.iter().all(|&sample| sample == 0.1));
+                let text = if params.initial_prompt.is_some() {
+                    "tail"
+                } else {
+                    "stable"
+                };
+                Ok(live_decode_output(&[(0.0, 0.02, text)], &[]))
+            },
+        )
+        .unwrap();
+        let deltas: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "transcript.delta")
+            .collect();
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0]["text"], "stable");
+        assert_eq!(deltas[1]["text"], " tail");
+        assert_eq!(deltas[0]["t1_sec"], deltas[1]["t0_sec"]);
+    }
+
+    #[test]
+    fn backdated_vad_endpoint_preserves_committed_audio_and_next_onset() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig {
+            policy: ListenPolicy::LocalAgreement,
+            step_ms: 20,
+            vad_enabled: true,
+            vad: StreamingVadConfig {
+                min_speech_ms: 40,
+                endpoint_ms: 80,
+                pre_pad_ms: 200,
+                ..StreamingVadConfig::default()
+            },
+            ..capture_gap_config()
+        };
+        let mut prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::Deliver(vec![0.0; 640]), // agreement at 80 ms
+                MockStep::Deliver(vec![0.0; 640]), // endpoint backdated to 40 ms
+                MockStep::Deliver(vec![0.2; 640]),
+                MockStep::End,
+            ],
+        );
+        let (sent, observed) = std::sync::mpsc::channel();
+        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+            sent.send((job.utterance_id, job.pcm.len())).unwrap();
+            DecodeOutcome::Segments(vec![segment(&job.committed_text)], "quality".to_owned())
+        });
+        prepared.confirm_label = Some("quality".to_owned());
+        prepared.confirm_lane = Some(ConfirmLane::spawn(2, ConfirmBackpressure::Block, decoder));
+        let mut events = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, _, _| {
+                let text = if pcm.contains(&0.1) {
+                    "first"
+                } else {
+                    "second"
+                };
+                Ok(live_decode_output(
+                    &[(0.0, samples_to_seconds(pcm.len() as u64), text)],
+                    &[],
+                ))
+            },
+        )
+        .unwrap();
+
+        let delta = events
+            .iter()
+            .find(|event| event["event"] == "transcript.delta")
+            .unwrap();
+        let end = events
+            .iter()
+            .find(|event| event["event"] == "utterance_end")
+            .unwrap();
+        let next = events
+            .iter()
+            .find(|event| event["event"] == "speech_started" && event["utterance_id"] == 2)
+            .unwrap();
+        assert_eq!(delta["t1_sec"], 0.08);
+        assert_eq!(end["t1_sec"], delta["t1_sec"]);
+        assert_eq!(end["text"], "first");
+        assert_eq!(next["t_session_sec"], end["t1_sec"]);
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [(1, 1280), (2, 1280)]
+        );
     }
 
     fn assert_capture_gap_driver_timestamps(persist: bool) {
@@ -8719,7 +8864,9 @@ mod tests {
         decoded.output.windows[0].token_attn[0].attn_frame = 80;
         let decision = policy.step(&decoded.output, decoded.duration_sec());
         assert_eq!(decision.commit_text, "retained");
-        let committed_through = decoded.start_sec + decision.commit_through_sec.unwrap();
+        assert_eq!(decoded.commit_end_sec(Some(2.01)), decoded.end_sec);
+        assert_eq!(decoded.commit_end_sec(Some(-0.01)), decoded.start_sec);
+        let committed_through = decoded.commit_end_sec(decision.commit_through_sec);
         assert_eq!(committed_through, 4.5);
         let next = decode_listen_window(&buffer, committed_through, 5.0, |pcm| {
             assert_eq!(pcm.len(), SAMPLE_RATE / 2);
