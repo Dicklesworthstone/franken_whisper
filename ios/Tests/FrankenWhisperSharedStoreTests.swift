@@ -137,6 +137,30 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
         XCTAssertTrue(DictationDelivery.insertionIsVisible(before: "A", after: "es", inserted: " yes"))
     }
 
+    func testWrongCursorWithTheSameLastWordKeepsTheDictationAvailableForRetry() throws {
+        let document = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "same-field"
+        snapshot.text = " tomorrow"
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+        let suffix = try XCTUnwrap(receipt.reserve(snapshot, document: document, explicit: false))
+        let attemptID = try XCTUnwrap(receipt.attempt?.id)
+        if DictationDelivery.insertionIsVisible(before: "We leave", after: "They arrive tomorrow", inserted: suffix) {
+            receipt.confirm(attemptID)
+        }
+        XCTAssertEqual(receipt.confirmedCharacters, 0)
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: true), suffix)
+    }
+
+    func testHostCanExpandOrTruncateAConsistentCursorWindow() {
+        XCTAssertTrue(DictationDelivery.insertionIsVisible(
+            before: "leave", after: "We leave tomorrow", inserted: " tomorrow"))
+        XCTAssertTrue(DictationDelivery.insertionIsVisible(
+            before: "We leave", after: "ave tomorrow", inserted: " tomorrow"))
+        XCTAssertFalse(DictationDelivery.insertionIsVisible(
+            before: "", after: "Something else tomorrow", inserted: " tomorrow"))
+    }
+
     func testLiveDictationSurfacesRemainReadableInBothAppearances() throws {
         let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
         let lightTraits = UITraitCollection(userInterfaceStyle: .light)

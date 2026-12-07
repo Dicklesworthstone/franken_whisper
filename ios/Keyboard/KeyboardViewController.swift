@@ -339,7 +339,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         let mayDrain = observedSession?.id == snapshot.sessionID
             && (snapshot.state == .armed || snapshot.state == .idle)
-        reconcileInsertion(in: document)
+        reconcileInsertion()
         // Meter-only updates carry the same transcript revision. Keep them
         // off the file coordinator and document proxy insertion path.
         if reviewHost == nil, !snapshot.sessionID.isEmpty,
@@ -466,19 +466,20 @@ final class KeyboardViewController: UIInputViewController {
         let before = textDocumentProxy.documentContextBeforeInput
         observation = (attempt.id, document, before, suffix)
         textDocumentProxy.insertText(suffix)
-        reconcileInsertion(in: document)
+        reconcileInsertion()
     }
 
-    private func reconcileInsertion(in document: UUID) {
+    private func reconcileInsertion() {
         guard let pending = observation else { return }
-        guard pending.document == document, latest.sessionID == delivery?.sessionID,
+        guard pending.document == textDocumentProxy.documentIdentifier, latest.sessionID == delivery?.sessionID,
               pending.id == delivery?.attempt?.id else {
             observation = nil
             return
         }
-        guard DictationDelivery.insertionIsVisible(
-            before: pending.before, after: textDocumentProxy.documentContextBeforeInput,
-            inserted: pending.suffix) else { return }
+        guard textDocumentProxy.selectedText?.isEmpty != false,
+              DictationDelivery.insertionIsVisible(
+                  before: pending.before, after: textDocumentProxy.documentContextBeforeInput,
+                  inserted: pending.suffix) else { return }
         if changeDelivery({ $0?.confirm(pending.id) }) {
             observation = nil
             // A newer transcript revision may have arrived while this proxy

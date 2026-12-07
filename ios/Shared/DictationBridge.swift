@@ -132,11 +132,14 @@ struct DictationDelivery: Codable, Equatable {
         guard let after, !after.isEmpty, before != after, !inserted.isEmpty
         else { return false }
         // At the start of an empty field some hosts expose no prior context.
-        guard let before else { return after == inserted }
+        guard let before, !before.isEmpty else { return after == inserted }
         // A host can shorten the visible context without editing the document.
         guard !before.hasSuffix(after) else { return false }
         let expected = before + inserted
-        return after.hasSuffix(inserted) || expected.hasSuffix(after)
+        // The proxy may reveal a shorter or longer window around the cursor.
+        // Every overlapping character must agree, including the old text when
+        // it is visible. An unrelated cursor location may end in the same word.
+        return expected.hasSuffix(after) || after.hasSuffix(expected)
     }
 }
 
