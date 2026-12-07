@@ -1,6 +1,6 @@
 //! Packet-at-a-time replay of compressed recordings through the live driver.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -16,9 +16,9 @@ use super::{CaptureRead, CaptureSource, StreamingResampler, WavCaptureSource};
 use crate::error::{FwError, FwResult};
 
 /// Open local audio for bounded paced or deterministic unpaced live replay.
-/// WAV uses the existing PCM reader. Other supported containers are decoded
-/// one packet at a time at their native rate and channel layout, then the
-/// listen driver's existing streaming resampler performs normalization.
+/// PCM and float WAV use the existing strict reader. Encoded WAV and other
+/// supported containers are decoded one packet at a time at their native rate
+/// and channel layout, then the listen driver's resampler normalizes them.
 pub fn open_file_capture(
     path: &Path,
     realtime_pace: bool,
@@ -31,20 +31,128 @@ pub fn open_file_capture(
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
         Err(error) => return Err(error.into()),
     };
+    let is_wave = has_header && &header[..4] == b"RIFF" && &header[8..] == b"WAVE";
+    let use_pcm_reader = is_wave && wav_uses_pcm_reader(&mut file)?;
     file.rewind()?;
-    if has_header && &header[..4] == b"RIFF" && &header[8..] == b"WAVE" {
+    if use_pcm_reader {
         return Ok(Box::new(WavCaptureSource::from_reader(
             std::io::BufReader::new(file),
             realtime_pace,
             chunk_duration,
         )?));
     }
+    let extension = if is_wave {
+        "wav"
+    } else {
+        path.extension().and_then(|ext| ext.to_str()).unwrap_or("")
+    };
     Ok(Box::new(FileCaptureSource::from_media(
         Box::new(file),
-        path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
+        extension,
         realtime_pace,
         chunk_duration,
+        is_wave,
     )?))
+}
+
+/// Inspect WAV headers without reopening the path or buffering audio.
+/// Hound validates PCM byte rates and sample widths before checking that tag;
+/// valid compressed WAV can therefore fail with a format error, not merely
+/// `Unsupported`. Select the decoder before applying PCM-specific validation.
+fn wav_uses_pcm_reader(file: &mut std::fs::File) -> FwResult<bool> {
+    let file_len = file.metadata()?.len();
+    let mut offset = 12_u64;
+    let mut use_pcm_reader = None;
+    let mut encoded_block_align = None;
+    while offset.checked_add(8).is_some_and(|end| end <= file_len) {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut header = [0_u8; 8];
+        file.read_exact(&mut header)?;
+        let size = u64::from(u32::from_le_bytes(header[4..].try_into().unwrap()));
+        if &header[..4] == b"data" {
+            let use_pcm_reader =
+                use_pcm_reader.ok_or_else(|| invalid("WAV audio data precedes its format"))?;
+            if encoded_block_align.is_some_and(|align| !size.is_multiple_of(u64::from(align))) {
+                return Err(invalid("encoded WAV ends with an incomplete audio block"));
+            }
+            // Leave audio-length validation to the reader so a damaged tail
+            // can still deliver its complete prefix before reporting failure.
+            return Ok(use_pcm_reader);
+        }
+        let end = offset
+            .checked_add(8)
+            .and_then(|start| start.checked_add(size))
+            .ok_or_else(|| invalid("WAV chunk length overflow"))?;
+        if end > file_len {
+            return Err(invalid("truncated WAV chunk before audio format"));
+        }
+        if &header[..4] == b"fmt " {
+            if use_pcm_reader.is_some() {
+                return Err(invalid("WAV contains multiple format chunks before audio"));
+            }
+            if size < 16 {
+                return Err(invalid("incomplete WAV format chunk"));
+            }
+            let mut format = [0_u8; 16];
+            file.read_exact(&mut format)?;
+            let tag = u16::from_le_bytes([format[0], format[1]]);
+            let channels = u16::from_le_bytes([format[2], format[3]]);
+            let block_align = u16::from_le_bytes([format[12], format[13]]);
+            let bits = u16::from_le_bytes([format[14], format[15]]);
+            if matches!(tag, 2 | 6 | 7 | 0x11) {
+                let sample_rate = u32::from_le_bytes(format[4..8].try_into().unwrap());
+                // Symphonia builds its time base before decoder construction;
+                // reject a zero/unsupported rate before that can panic.
+                StreamingResampler::validate_config(sample_rate, channels, 16_000)
+                    .map_err(invalid)?;
+                if size < 18 {
+                    return Err(invalid(
+                        "encoded WAV is missing its format extension length",
+                    ));
+                }
+                let mut extra = [0_u8; 2];
+                file.read_exact(&mut extra)?;
+                let extra_size = u16::from_le_bytes(extra);
+                // The packet reader consumes the extension length, not an
+                // arbitrary fmt tail. Both parsers must see the same boundary.
+                if size != 18 + u64::from(extra_size)
+                    || (tag == 0x11 && extra_size != 2)
+                    || (tag == 2 && extra_size < 32)
+                    || (matches!(tag, 6 | 7) && extra_size != 0)
+                {
+                    return Err(invalid("inconsistent encoded WAV format extension"));
+                }
+            }
+            if matches!(tag, 2 | 0x11) {
+                if !matches!(channels, 1 | 2) || bits != 4 {
+                    return Err(invalid("ADPCM WAV requires mono/stereo 4-bit blocks"));
+                }
+                let header_per_channel = if tag == 2 { 7_u16 } else { 4 };
+                let preamble = header_per_channel * channels;
+                let payload = block_align.checked_sub(preamble);
+                // The pinned decoder calculates block dimensions in u16 and
+                // interleaves stereo IMA data in complete eight-byte groups.
+                if payload.and_then(|bytes| bytes.checked_mul(8)).is_none()
+                    || (tag == 0x11 && channels == 2 && !payload.unwrap().is_multiple_of(8))
+                {
+                    return Err(invalid("unsupported ADPCM WAV block layout"));
+                }
+                encoded_block_align = Some(block_align);
+            } else if matches!(tag, 6 | 7) {
+                if channels == 0 || block_align != channels || bits != 8 {
+                    return Err(invalid("G.711 WAV requires one encoded byte per channel"));
+                }
+                encoded_block_align = Some(block_align);
+            }
+            // Keep the existing PCM, IEEE float, and extensible PCM/float
+            // validation. Other format tags require the packet decoder.
+            use_pcm_reader = Some(matches!(tag, 1 | 3 | 0xfffe));
+        }
+        offset = end
+            .checked_add(size & 1)
+            .ok_or_else(|| invalid("WAV chunk padding overflow"))?;
+    }
+    Err(invalid("WAV has no complete format and data headers"))
 }
 
 // FLAC's maximum block is 65,535 frames, and the supported lossy audio codecs
@@ -76,6 +184,7 @@ impl FileCaptureSource {
         extension: &str,
         paced: bool,
         chunk_duration: Duration,
+        exact_duration: bool,
     ) -> FwResult<Self> {
         let mut hint = Hint::new();
         if !extension.is_empty() {
@@ -129,12 +238,13 @@ impl FileCaptureSource {
         let channels = u16::try_from(channels).map_err(invalid)?;
         StreamingResampler::validate_config(sample_rate, channels, 16_000)?;
         let track_id = track.id;
-        // FLAC's STREAMINFO count is exact. Other demuxers may estimate their
-        // duration, so those counts cannot establish that input was truncated.
+        // WAV data lengths and FLAC's STREAMINFO count are exact. Other
+        // demuxers may estimate duration, so their counts cannot establish
+        // truncation. The WAV flag comes from validated content, not a suffix.
         let expected_frames = track
             .codec_params
             .n_frames
-            .filter(|_| track.codec_params.codec == CODEC_TYPE_FLAC)
+            .filter(|_| exact_duration || track.codec_params.codec == CODEC_TYPE_FLAC)
             .map(|frames| {
                 // Container duration uses its time base, which can differ from
                 // the decoded sample rate (for example in MP4 recordings).
@@ -279,11 +389,10 @@ impl CaptureSource for FileCaptureSource {
                 .samples
                 .as_ref()
                 .is_none_or(|buffer| self.consumed == buffer.len())
+            && let Err(error) = self.next_audio_packet(max_wait.saturating_sub(started.elapsed()))
         {
-            if let Err(error) = self.next_audio_packet(max_wait.saturating_sub(started.elapsed())) {
-                self.stop()?;
-                return Err(error);
-            }
+            self.stop()?;
+            return Err(error);
         }
         let samples = self.samples.as_ref().map_or(&[][..], SampleBuffer::samples);
         let frames = allowed.min((samples.len() - self.consumed) / channels);
@@ -405,6 +514,7 @@ mod tests {
             extension,
             paced,
             Duration::from_millis(11),
+            false,
         )
         .unwrap_or_else(|error| panic!("{extension} fixture failed to open: {error}"))
     }
@@ -492,6 +602,242 @@ mod tests {
         );
     }
 
+    /// Two independently decodable mono IMA blocks with constant predictors.
+    /// A zero nibble at step index zero leaves each predictor unchanged.
+    fn ima_wav_fixture() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&20_u32.to_le_bytes());
+        bytes.extend_from_slice(&0x11_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_000_u32.to_le_bytes());
+        bytes.extend_from_slice(&(16_000_u32 * 1024 / 2041).to_le_bytes());
+        bytes.extend_from_slice(&1024_u16.to_le_bytes());
+        bytes.extend_from_slice(&4_u16.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&2041_u16.to_le_bytes());
+        bytes.extend_from_slice(b"fact");
+        bytes.extend_from_slice(&4_u32.to_le_bytes());
+        bytes.extend_from_slice(&4082_u32.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&2048_u32.to_le_bytes());
+        for predictor in [1000_i16, -2000] {
+            bytes.extend_from_slice(&predictor.to_le_bytes());
+            bytes.resize(bytes.len() + 1022, 0);
+        }
+        let riff_size = u32::try_from(bytes.len() - 8).unwrap();
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn open_file_capture_replays_encoded_wav_with_bounded_reads() {
+        for extension in [".wav", ".mp3"] {
+            let file = tempfile::Builder::new()
+                .suffix(extension)
+                .tempfile()
+                .unwrap();
+            let mut bytes = ima_wav_fixture();
+            // Unknown odd-sized chunks must be skipped with their RIFF padding.
+            drop(bytes.splice(12..12, *b"JUNK\x01\x00\x00\x00\x7f\x00"));
+            let riff_size = u32::try_from(bytes.len() - 8).unwrap();
+            bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+            std::fs::write(file.path(), bytes).unwrap();
+            let mut source =
+                open_file_capture(file.path(), false, Duration::from_millis(11)).unwrap();
+            assert_eq!(source.sample_rate(), 16_000);
+            assert_eq!(source.channels(), 1);
+            let mut buffer = [f32::NAN; 8192];
+            let read = source.read(&mut buffer, Duration::ZERO).unwrap();
+            assert_eq!(read.frames, 176);
+            assert!(!read.ended);
+            assert!(buffer[read.frames..].iter().all(|sample| sample.is_nan()));
+            let mut samples = buffer[..read.frames].to_vec();
+            samples.extend(collect(&mut *source));
+            assert_eq!(samples.len(), 4082);
+            assert!(
+                samples[..2041]
+                    .iter()
+                    .all(|sample| *sample == 1000.0 / 32768.0)
+            );
+            assert!(
+                samples[2041..]
+                    .iter()
+                    .all(|sample| *sample == -2000.0 / 32768.0)
+            );
+        }
+    }
+
+    #[test]
+    fn open_file_capture_surfaces_a_damaged_later_encoded_wav_block() {
+        for damage in ["step_index", "partial_block", "missing_block"] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut bytes = ima_wav_fixture();
+            match damage {
+                "partial_block" => bytes.truncate(bytes.len() - 511),
+                "missing_block" => bytes.truncate(bytes.len() - 1024),
+                _ => {
+                    // The second block's step index must be in 0..=88.
+                    bytes[60 + 1024 + 2] = 89;
+                }
+            }
+            std::fs::write(file.path(), bytes).unwrap();
+            let mut source =
+                open_file_capture(file.path(), false, Duration::from_millis(11)).unwrap();
+            let mut delivered = Vec::new();
+            let mut buffer = [0.0; 256];
+            let mut failure = None;
+            for _ in 0..100 {
+                match source.read(&mut buffer, Duration::ZERO) {
+                    Ok(read) => {
+                        assert!(!read.ended, "damaged WAV must not end successfully");
+                        delivered.extend_from_slice(&buffer[..read.frames]);
+                        assert!(delivered.len() <= 2041, "damaged block must not be emitted");
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            let error = failure.expect("damaged block must report an error");
+            assert!(
+                error
+                    .to_string()
+                    .contains("file-replay audio decode failed")
+            );
+            assert_eq!(delivered, vec![1000.0 / 32768.0; 2041]);
+            assert!(source.read(&mut buffer, Duration::ZERO).unwrap().ended);
+        }
+    }
+
+    #[test]
+    fn open_file_capture_rejects_unsupported_adpcm_block_layouts() {
+        // Reject layouts that the pinned decoder cannot size or deinterleave
+        // safely, before constructing that decoder.
+        for (channels, block_align, bits) in [
+            (0_u16, 1024_u16, 4_u16),
+            (3, 1024, 4),
+            (1, 0, 4),
+            (1, u16::MAX, 4),
+            (2, 10, 4),
+            (1, 1024, 0),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut bytes = ima_wav_fixture();
+            bytes[22..24].copy_from_slice(&channels.to_le_bytes());
+            bytes[32..34].copy_from_slice(&block_align.to_le_bytes());
+            bytes[34..36].copy_from_slice(&bits.to_le_bytes());
+            std::fs::write(file.path(), bytes).unwrap();
+            assert!(open_file_capture(file.path(), false, Duration::ZERO).is_err());
+        }
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = ima_wav_fixture();
+        bytes[24..28].copy_from_slice(&0_u32.to_le_bytes());
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(open_file_capture(file.path(), false, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn open_file_capture_rejects_redefined_or_incomplete_adpcm_layouts() {
+        for (channels, block_align) in [(1_u16, 2_u16), (3, 1024), (1, 1024)] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut bytes = ima_wav_fixture();
+            let mut duplicate_format = bytes[12..40].to_vec();
+            duplicate_format[10..12].copy_from_slice(&channels.to_le_bytes());
+            duplicate_format[20..22].copy_from_slice(&block_align.to_le_bytes());
+            drop(bytes.splice(40..40, duplicate_format));
+            let riff_size = u32::try_from(bytes.len() - 8).unwrap();
+            bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+            std::fs::write(file.path(), bytes).unwrap();
+            assert!(open_file_capture(file.path(), false, Duration::ZERO).is_err());
+        }
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = ima_wav_fixture();
+        bytes.pop();
+        bytes[56..60].copy_from_slice(&2047_u32.to_le_bytes());
+        let riff_size = u32::try_from(bytes.len() - 8).unwrap();
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(
+            open_file_capture(file.path(), false, Duration::ZERO).is_err(),
+            "a partial final block must not be silently rounded down to EOF"
+        );
+    }
+
+    #[test]
+    fn open_file_capture_rejects_encoded_wav_extension_framing() {
+        for tag in [0x11_u16, 6, 7] {
+            let original = ima_wav_fixture();
+            let mut hidden_format = original[12..40].to_vec();
+            hidden_format[20..22].copy_from_slice(&2_u16.to_le_bytes());
+            let mut bytes = if tag == 0x11 {
+                let mut bytes = original[..40].to_vec();
+                // The extra declared fmt bytes hide another fmt from a
+                // structural scanner, but the decoder only consumes cbSize.
+                bytes[16..20].copy_from_slice(&48_u32.to_le_bytes());
+                bytes
+            } else {
+                let mut bytes = original[..38].to_vec();
+                bytes[16..20].copy_from_slice(&18_u32.to_le_bytes());
+                bytes[20..22].copy_from_slice(&tag.to_le_bytes());
+                bytes[32..34].copy_from_slice(&1_u16.to_le_bytes());
+                bytes[34..36].copy_from_slice(&8_u16.to_le_bytes());
+                // A forged G.711 extension skips the JUNK header and exposes
+                // its hidden fmt payload to the decoder's chunk parser.
+                bytes[36..38].copy_from_slice(&8_u16.to_le_bytes());
+                bytes.extend_from_slice(b"JUNK");
+                bytes.extend_from_slice(&28_u32.to_le_bytes());
+                bytes
+            };
+            bytes.extend_from_slice(&hidden_format);
+            bytes.extend_from_slice(&original[40..]);
+            let riff_size = u32::try_from(bytes.len() - 8).unwrap();
+            bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), bytes).unwrap();
+            assert!(
+                open_file_capture(file.path(), false, Duration::ZERO).is_err(),
+                "format probe and decoder must agree on chunk boundaries"
+            );
+        }
+    }
+
+    #[test]
+    fn open_file_capture_keeps_strict_pcm_header_and_tail_validation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(file.path(), spec).unwrap();
+        for sample in [1000_i16, -2000, 3000] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let bytes = std::fs::read(file.path()).unwrap();
+        let mut bad_header = bytes.clone();
+        bad_header[28..32].copy_from_slice(&0_u32.to_le_bytes());
+        std::fs::write(file.path(), bad_header).unwrap();
+        assert!(open_file_capture(file.path(), false, Duration::ZERO).is_err());
+
+        std::fs::write(file.path(), &bytes[..bytes.len() - 1]).unwrap();
+        let mut source = open_file_capture(file.path(), false, Duration::from_millis(11)).unwrap();
+        let mut buffer = [0.0; 16];
+        let read = source.read(&mut buffer, Duration::ZERO).unwrap();
+        assert_eq!(read.frames, 2);
+        assert!(!read.ended);
+        assert_eq!(&buffer[..2], &[1000.0 / 32768.0, -2000.0 / 32768.0]);
+        assert!(source.read(&mut buffer, Duration::ZERO).is_err());
+        assert!(source.read(&mut buffer, Duration::ZERO).unwrap().ended);
+    }
+
     #[test]
     fn unpaced_replay_caps_chunks_and_rejects_incomplete_frame_buffers() {
         let mut source = source(flac_fixture(), "flac", false);
@@ -527,6 +873,7 @@ mod tests {
                 "mp3",
                 false,
                 Duration::ZERO,
+                false,
             )
             .is_err()
         );
