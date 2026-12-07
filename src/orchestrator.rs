@@ -3143,15 +3143,26 @@ async fn execute_backend(
     let backend_budget_ms = stage_budgets.backend_ms;
     let cancel_token = pcx.named_stage_token("backend", backend_budget_ms); // ubs:ignore — token is not a secret
     let stream_segments = log.event_tx.is_some();
+    // A private observer preserves accepted source-timed windows on interruption.
+    // Untimed batch jobs keep their independent-window parallel decode path.
+    let observe_windows = stream_segments || !backend_request.backend_params.no_timestamps;
+    let mut native_prefix = NativeWindowPrefix::default();
     let mut stream_attempt = 0;
     let execution_result = run_stage_with_token_budget_streaming(
         "backend",
         backend_budget_ms,
         cancel_token,
-        &mut |event| log.push_backend_progress(event, &mut stream_attempt),
+        &mut |event: backend::BackendStreamEvent| {
+            if stream_segments {
+                log.push_backend_progress(event.clone(), &mut stream_attempt);
+            }
+            native_prefix.observe(event);
+        },
         move |publish| {
-            let observer: Option<&(dyn Fn(backend::BackendStreamEvent) + Sync)> =
-                stream_segments.then_some(publish.as_ref());
+            let observer = observe_windows.then_some(backend::BackendObserver {
+                publish: publish.as_ref(),
+                live: stream_segments,
+            });
             if let Some(regions) = native_vad_regions.as_deref() {
                 backend::execute_native_speech_regions(backend::NativeSpeechRegions {
                     request: &backend_request,
@@ -3190,7 +3201,10 @@ async fn execute_backend(
     }
 
     let execution = match execution_result {
-        Ok(result) => result,
+        Ok(result) => {
+            drop(native_prefix);
+            result
+        }
         Err(error) => {
             let code = stage_failure_code("backend", &error);
             log.push(
@@ -3199,7 +3213,7 @@ async fn execute_backend(
                 stage_failure_message(&error, "backend execution failed"),
                 json!({"error": error.to_string(), "budget_ms": stage_budgets.backend_ms}),
             );
-            return Err(error);
+            return Err(native_prefix.on_interruption(error, &log.run_id));
         }
     };
 
@@ -3673,10 +3687,11 @@ async fn execute_backend_speculative(
                     "resolved_backend": resolved_backend.as_str(),
                 }),
             );
-            return Err(with_reviewed_speculative_prefix(
+            return Err(with_backend_window_prefix(
                 error,
                 &log.run_id,
                 resolved_backend,
+                "speculative_quality_windows",
                 merged,
             ));
         }
@@ -3776,10 +3791,11 @@ async fn execute_backend_speculative(
                     "windows_processed_before_failure": stats.windows_processed,
                 }),
             );
-            Err(with_reviewed_speculative_prefix(
+            Err(with_backend_window_prefix(
                 error,
                 &log.run_id,
                 resolved_backend,
+                "speculative_quality_windows",
                 merged,
             ))
         }
@@ -3809,10 +3825,69 @@ fn process_reviewed_speculative_windows(
         .map(drop)
 }
 
-fn with_reviewed_speculative_prefix(
+/// Only accepted segments belonging to one native attempt can be recovered.
+#[derive(Default)]
+struct NativeWindowPrefix {
+    backend: Option<crate::model::BackendKind>,
+    segments: Vec<crate::model::TranscriptionSegment>,
+}
+
+impl NativeWindowPrefix {
+    fn observe(&mut self, event: backend::BackendStreamEvent) {
+        use backend::{BackendImplementation, BackendStreamEvent};
+        match event {
+            BackendStreamEvent::Segment {
+                backend,
+                implementation: BackendImplementation::Native,
+                segment_index,
+                segment,
+            } => {
+                if segment_index == 0 {
+                    self.segments.clear();
+                    self.backend = Some(backend);
+                }
+                if self.backend == Some(backend) && segment_index == self.segments.len() {
+                    self.segments.push(segment);
+                } else {
+                    // Never fill a gap with later words from this or another runner.
+                    *self = Self::default();
+                }
+            }
+            BackendStreamEvent::Reset {
+                implementation: BackendImplementation::Native,
+                reason: "FW-CANCELLED" | "FW-STAGE-TIMEOUT",
+                backend,
+                discarded_segments,
+            } if self.backend == Some(backend) && self.segments.len() == discarded_segments => {
+                // The live stream still retracts its previews. These causes stop
+                // routing, so the accepted prefix is available as a separate snapshot.
+            }
+            _ => *self = Self::default(),
+        }
+    }
+
+    fn on_interruption(self, error: FwError, run_id: &str) -> FwError {
+        if let Some(backend) = self.backend
+            && matches!(&error, FwError::Cancelled(_) | FwError::StageTimeout { .. })
+        {
+            with_backend_window_prefix(
+                error,
+                run_id,
+                backend,
+                "native_decode_windows",
+                self.segments,
+            )
+        } else {
+            error
+        }
+    }
+}
+
+fn with_backend_window_prefix(
     error: FwError,
     run_id: &str,
     backend: crate::model::BackendKind,
+    completed_stage: &str,
     segments: Vec<crate::model::TranscriptionSegment>,
 ) -> FwError {
     if !segments
@@ -3832,9 +3907,9 @@ fn with_reviewed_speculative_prefix(
         status: crate::model::RecoveryStatus::Incomplete,
         run_id: run_id.to_owned(),
         failed_stage: "backend".to_owned(),
-        completed_stage: "speculative_quality_windows".to_owned(),
+        completed_stage: completed_stage.to_owned(),
         backend: backend.as_str().to_owned(),
-        // Aggregate language telemetry can include an unfinished window.
+        // A partial attempt does not establish the final detected language.
         language: None,
         transcript,
         segments,
@@ -9282,10 +9357,11 @@ mod tests {
                     )
                 },
             );
-            let error = super::with_reviewed_speculative_prefix(
+            let error = super::with_backend_window_prefix(
                 outcome.unwrap_err(),
                 "prefix",
                 BackendKind::WhisperCpp,
+                "speculative_quality_windows",
                 reviewed,
             );
             let expected = if panic_in_quality {
@@ -12246,6 +12322,104 @@ mod tests {
             message: String::new(),
             payload: json!({}),
         }
+    }
+
+    #[test]
+    fn native_window_recovery_preserves_only_the_interrupted_attempt() {
+        use crate::backend::{BackendImplementation, BackendStreamEvent};
+        use crate::model::{BackendKind, TranscriptionSegment};
+
+        fn segment(text: &str, start: f64, index: usize) -> BackendStreamEvent {
+            BackendStreamEvent::Segment {
+                backend: BackendKind::WhisperCpp,
+                implementation: BackendImplementation::Native,
+                segment_index: index,
+                segment: TranscriptionSegment {
+                    text: text.to_owned(),
+                    start_sec: Some(start),
+                    end_sec: Some(start + 1.0),
+                    speaker: None,
+                    confidence: None,
+                },
+            }
+        }
+        fn reset(reason: &'static str, count: usize) -> BackendStreamEvent {
+            BackendStreamEvent::Reset {
+                backend: BackendKind::WhisperCpp,
+                implementation: BackendImplementation::Native,
+                discarded_segments: count,
+                reason,
+            }
+        }
+
+        for timeout in [false, true] {
+            let mut prefix = super::NativeWindowPrefix::default();
+            let result = super::run_stage_with_timeout_streaming::<(), _, _, _>(
+                "backend",
+                std::time::Duration::from_secs(30),
+                || unreachable!("fixture is not time based"),
+                &mut |event| prefix.observe(event),
+                move |publish| {
+                    publish(segment("withdrawn", 0.0, 0));
+                    publish(reset("FW-BACKEND-UNAVAILABLE", 1));
+                    publish(segment("first", 62.0, 0));
+                    publish(segment("second", 71.0, 1));
+                    let cause = if timeout {
+                        FwError::StageTimeout {
+                            stage: "backend".to_owned(),
+                            budget_ms: 500,
+                        }
+                    } else {
+                        FwError::Cancelled("stopped after two windows".to_owned())
+                    };
+                    publish(reset(cause.error_code(), 2));
+                    Err(cause)
+                },
+            );
+            let cause = result.unwrap_err();
+            let code = cause.error_code();
+            let error = prefix.on_interruption(cause, "run-17");
+            assert_eq!(error.error_code(), code);
+            let recovery = error.recovery().expect("accepted native windows survive");
+            assert_eq!(recovery.completed_stage, "native_decode_windows");
+            assert_eq!(recovery.failed_stage, "backend");
+            assert_eq!(recovery.run_id, "run-17");
+            assert_eq!(recovery.backend, BackendKind::WhisperCpp.as_str());
+            assert_eq!(recovery.transcript, "first second");
+            assert_eq!(recovery.segments[1].start_sec, Some(71.0));
+        }
+
+        // A supervisor can time out after receiving the last segment, before
+        // any reset is issued. Invalid timelines, gaps and failed attempts
+        // must still produce no recovery; valid prefix times stay untouched.
+        for next in [
+            segment("overlaps", 42.0, 1),
+            segment("gap", 99.0, 2),
+            reset("FW-CONTRACT-VIOLATION", 1),
+            reset("FW-CANCELLED", 3),
+            BackendStreamEvent::Segment {
+                backend: BackendKind::WhisperCpp,
+                implementation: BackendImplementation::Bridge,
+                segment_index: 0,
+                segment: TranscriptionSegment {
+                    text: "replayed bridge output".to_owned(),
+                    start_sec: None,
+                    end_sec: None,
+                    speaker: None,
+                    confidence: None,
+                },
+            },
+        ] {
+            let mut prefix = super::NativeWindowPrefix::default();
+            prefix.observe(segment("accepted", 42.0, 0));
+            prefix.observe(next);
+            let error = prefix.on_interruption(FwError::Cancelled("stop".to_owned()), "r");
+            assert!(error.recovery().is_none());
+        }
+        let mut prefix = super::NativeWindowPrefix::default();
+        prefix.observe(segment("accepted", 42.0, 0));
+        let failure = FwError::ContractViolation("invalid producer".to_owned());
+        assert!(prefix.on_interruption(failure, "r").recovery().is_none());
     }
 
     #[test]

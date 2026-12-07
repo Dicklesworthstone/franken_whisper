@@ -27,7 +27,7 @@ pub(crate) struct NativeSpeechRegions<'a> {
     pub(crate) command_timeout: Duration,
     pub(crate) recommended_order: Option<&'a [BackendKind]>,
     pub(crate) token: Option<&'a CancellationToken>,
-    pub(crate) on_event: Option<BackendStreamSink<'a>>,
+    pub(crate) on_event: Option<super::BackendObserver<'a>>,
     pub(crate) regions: &'a [(f64, f64)],
     pub(crate) normalized_duration: Option<f64>,
     pub(crate) expected_input_sha256: Option<&'a str>,
@@ -64,7 +64,7 @@ pub(crate) fn execute_native_speech_regions(
         kind,
         input.command_timeout,
         &token,
-        input.on_event,
+        input.on_event.map(|observer| observer.publish),
         |token, emit| {
             // One policy invocation records one routing outcome for the whole
             // request, not one artificially short outcome per speech interval.
@@ -96,7 +96,14 @@ pub(crate) fn execute_native_speech_regions(
                             input.common_diarization_planned,
                             |region_request, preview| {
                                 super::run_native_with_progress(
-                                    kind, region_request, wav, dir, timeout, token, preview,
+                                    kind,
+                                    region_request,
+                                    wav,
+                                    dir,
+                                    timeout,
+                                    token,
+                                    preview,
+                                    input.on_event.is_some_and(|observer| observer.live),
                                 )
                             },
                         )

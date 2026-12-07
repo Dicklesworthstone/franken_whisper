@@ -1371,6 +1371,13 @@ pub(crate) enum BackendStreamEvent {
 
 type BackendStreamSink<'a> = &'a (dyn Fn(BackendStreamEvent) + Sync);
 
+/// Private observers keep accepted native windows for interrupted runs.
+#[derive(Clone, Copy)]
+pub(crate) struct BackendObserver<'a> {
+    pub(crate) publish: BackendStreamSink<'a>,
+    pub(crate) live: bool,
+}
+
 pub(crate) fn execute(
     request: &TranscribeRequest,
     normalized_wav: &Path,
@@ -1417,7 +1424,7 @@ pub(crate) fn execute_with_progress(
     command_timeout: Duration,
     recommended_order: Option<&[BackendKind]>,
     token: Option<&CancellationToken>,
-    on_event: Option<BackendStreamSink<'_>>,
+    on_event: Option<BackendObserver<'_>>,
 ) -> FwResult<BackendExecution> {
     if let Some(token) = token {
         token.checkpoint()?;
@@ -2268,11 +2275,15 @@ fn run_backend(
     work_dir: &Path,
     command_timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
-    on_event: Option<BackendStreamSink<'_>>,
+    on_event: Option<BackendObserver<'_>>,
 ) -> FwResult<BackendExecution> {
     let rollout_stage = native_rollout_stage();
     let execution_mode = native_execution_mode(rollout_stage);
     let bridge_native_recovery = bridge_native_recovery_enabled();
+    let native_observer = on_event.map(|observer| observer.publish);
+    let live_observer = on_event
+        .filter(|observer| observer.live)
+        .map(|observer| observer.publish);
     let bridge_is_available = bridge_available(kind);
     let native_is_available = native_available_for_request(kind, request);
 
@@ -2314,16 +2325,30 @@ fn run_backend(
         bridge_is_available,
         native_is_available,
         |request, wav, dir, timeout, token| {
-            observe_backend_attempt(kind, BackendImplementation::Bridge, on_event, |emit| {
+            observe_backend_attempt(kind, BackendImplementation::Bridge, live_observer, |emit| {
                 let result = bridge_runner(request, wav, dir, timeout, token)?;
                 replay_completed_segments(&result, emit, token)?;
                 Ok(result)
             })
         },
         |request, wav, dir, timeout, token| {
-            observe_backend_attempt(kind, BackendImplementation::Native, on_event, |emit| {
-                run_native_with_progress(kind, request, wav, dir, timeout, token, emit)
-            })
+            observe_backend_attempt(
+                kind,
+                BackendImplementation::Native,
+                native_observer,
+                |emit| {
+                    run_native_with_progress(
+                        kind,
+                        request,
+                        wav,
+                        dir,
+                        timeout,
+                        token,
+                        emit,
+                        live_observer.is_some(),
+                    )
+                },
+            )
         },
     )
 }
@@ -2331,6 +2356,7 @@ fn run_backend(
 type SegmentSink<'a> = &'a (dyn Fn(TranscriptionSegment) + Sync);
 
 /// Run the same native pipeline for whole files and bounded source intervals.
+#[allow(clippy::too_many_arguments)]
 fn run_native_with_progress(
     kind: BackendKind,
     request: &TranscribeRequest,
@@ -2339,8 +2365,9 @@ fn run_native_with_progress(
     timeout: Duration,
     token: Option<&CancellationToken>,
     emit: Option<SegmentSink<'_>>,
+    live: bool,
 ) -> FwResult<TranscriptionResult> {
-    match (kind, emit) {
+    let mut result = match (kind, emit) {
         (BackendKind::WhisperCpp, Some(emit)) => {
             whisper_cpp_native::run_streaming(request, wav, dir, timeout, token, emit)
         }
@@ -2364,7 +2391,18 @@ fn run_native_with_progress(
         (BackendKind::Auto | BackendKind::NativeListen, _) => Err(FwError::InvalidRequest(
             "expected a concrete native transcription backend".to_owned(),
         )),
+    }?;
+    // Private recovery must leave successful batch reports and replay hashes
+    // unchanged, including per-region raw results in native VAD runs.
+    if emit.is_some()
+        && !live
+        && let Some(raw) = result.raw_output.as_object_mut()
+    {
+        raw.remove("streaming_emitted_segments");
+        raw.remove("streaming_preview_segments");
+        raw.remove("streaming_preview_kind");
     }
+    Ok(result)
 }
 
 /// An attempt owns every segment it publishes. Withdraw the whole prefix on
@@ -5141,6 +5179,18 @@ mod tests {
                     Box::new(|_| panic!("silence must not publish a segment")),
                 )
                 .expect("silence streaming completes within its deadline");
+            let private = super::run_native_with_progress(
+                batch.backend,
+                &request,
+                &wav,
+                directory.path(),
+                Duration::from_secs(60),
+                None,
+                Some(&|_| panic!("silence has no recoverable windows")),
+                false,
+            )
+            .expect("private observer completes in the same native runner");
+            assert_eq!(private.raw_output, batch.raw_output);
             assert!(batch.transcript.is_empty());
             assert!(stream.transcript.is_empty());
             assert!(batch.segments.is_empty());
