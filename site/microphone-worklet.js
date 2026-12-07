@@ -1,14 +1,18 @@
-// PCM16 stays on the audio thread until Stop, with a fixed allocation cap.
+// Transfer PCM16 to the page in small packets so it survives a failed audio graph.
 // The output remains silent while the connected graph pulls microphone input.
 class MicrophoneCapture extends AudioWorkletProcessor {
   constructor(options) {
     super();
-    const { maxFrames } = options.processorOptions;
+    const { maxFrames, packetFrames } = options.processorOptions;
     if (!Number.isSafeInteger(maxFrames) || maxFrames < 1 || maxFrames > 16_777_216) {
       throw new Error("invalid microphone buffer size");
     }
-    this.buffer = new ArrayBuffer(maxFrames * 2);
-    this.pcm = new DataView(this.buffer);
+    if (!Number.isSafeInteger(packetFrames) || packetFrames < 1) {
+      throw new Error("invalid microphone packet size");
+    }
+    this.packetBytes = Math.min(maxFrames, packetFrames) * 2;
+    this.pcm = null;
+    this.usedBytes = 0;
     this.maxFrames = maxFrames;
     this.frames = 0;
     this.meterFrames = 0;
@@ -19,14 +23,22 @@ class MicrophoneCapture extends AudioWorkletProcessor {
     };
   }
 
+  sendPacket() {
+    if (!this.pcm) return;
+    const buffer = this.pcm.buffer;
+    const samples = this.usedBytes === buffer.byteLength ? buffer : buffer.slice(0, this.usedBytes);
+    this.port.postMessage({
+      type: "pcm", startFrame: this.frames - this.usedBytes / 2, samples,
+    }, [samples]);
+    this.pcm = null;
+    this.usedBytes = 0;
+  }
+
   finish(reason) {
     if (this.stopped) return;
     this.stopped = true;
-    this.port.postMessage({
-      type: "complete", samples: this.buffer, frames: this.frames, reason,
-    }, [this.buffer]);
-    this.buffer = null;
-    this.pcm = null;
+    this.sendPacket();
+    this.port.postMessage({ type: "complete", frames: this.frames, reason });
   }
 
   process(inputs) {
@@ -38,8 +50,11 @@ class MicrophoneCapture extends AudioWorkletProcessor {
       let sample = 0;
       for (const channel of channels) sample += Number.isFinite(channel[i]) ? channel[i] : 0;
       sample = Math.max(-1, Math.min(1, sample / channels.length));
-      this.pcm.setInt16(this.frames * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+      if (!this.pcm) this.pcm = new DataView(new ArrayBuffer(this.packetBytes));
+      this.pcm.setInt16(this.usedBytes, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+      this.usedBytes += 2;
       this.frames++;
+      if (this.usedBytes === this.packetBytes) this.sendPacket();
       this.meterEnergy += sample * sample;
       this.meterFrames++;
     }

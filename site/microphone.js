@@ -3,6 +3,7 @@
 // build cannot decode. AudioWorklet avoids that format dependency.
 const MAX_SECONDS = 5 * 60;
 const MAX_BYTES = 32 * 1024 * 1024;
+const PACKET_FRAMES = 2048;
 
 export class MicrophoneRecorder {
   static supported() {
@@ -16,6 +17,8 @@ export class MicrophoneRecorder {
     this.onProgress = onProgress;
     this.onComplete = onComplete;
     this.onError = onError;
+    this.packets = [];
+    this.frames = 0;
     this.closed = false;
     this.running = false;
     this.stopping = false;
@@ -61,7 +64,7 @@ export class MicrophoneRecorder {
       this.durationLimit = maxFrames / rate;
       this.node = new AudioWorkletNode(this.context, "fw-microphone-capture", {
         numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
-        processorOptions: { maxFrames },
+        processorOptions: { maxFrames, packetFrames: PACKET_FRAMES },
       });
       this.node.port.onmessage = ({ data }) => this.receive(data);
       this.node.port.onmessageerror = () => this.fail(new Error("The microphone returned unreadable audio data."));
@@ -93,7 +96,12 @@ export class MicrophoneRecorder {
     this.stopping = true;
     this.stopReason = reason;
     this.stream.getTracks().forEach((track) => track.stop());
-    this.node.port.postMessage({ type: "stop" });
+    try {
+      this.node.port.postMessage({ type: "stop" });
+    } catch (error) {
+      this.fail(error);
+      return;
+    }
     // A suspended audio graph must resume to deliver its final worklet message.
     this.context.resume().catch(() => this.fail(new Error("Recording was interrupted before the audio could be saved.")));
     this.stopTimer = setTimeout(() => this.fail(new Error("The microphone could not finish saving the recording. Try again.")), 5000);
@@ -105,25 +113,41 @@ export class MicrophoneRecorder {
       this.onProgress({ seconds: message.frames / this.sampleRate, level: message.level, limit: this.durationLimit });
       return;
     }
+    if (message.type === "pcm") {
+      const samples = message.samples;
+      // Only the final packet may be short. A gap or overlap ends the usable prefix.
+      if (!(samples instanceof ArrayBuffer) || message.startFrame !== this.frames ||
+          this.frames % PACKET_FRAMES !== 0 || samples.byteLength === 0 || samples.byteLength % 2 !== 0 ||
+          samples.byteLength > PACKET_FRAMES * 2 || this.frames + samples.byteLength / 2 > this.maxFrames) {
+        this.fail(new Error("The microphone returned an invalid audio packet."));
+        return;
+      }
+      this.packets.push(samples);
+      this.frames += samples.byteLength / 2;
+      return;
+    }
     if (message.type !== "complete") return;
-    if (!(message.samples instanceof ArrayBuffer) || !Number.isSafeInteger(message.frames) ||
-        message.frames < 0 || message.frames > this.maxFrames || message.samples.byteLength < message.frames * 2) {
-      this.fail(new Error("The microphone returned an invalid audio buffer."));
+    if (message.frames !== this.frames) {
+      this.fail(new Error("The microphone recording ended with missing audio."));
       return;
     }
-    const seconds = message.frames / this.sampleRate;
-    const reason = this.stopReason ?? message.reason;
+    if (!this.frames) {
+      this.fail(new Error("No microphone audio was captured. Try recording again."));
+      return;
+    }
+    this.finish(this.stopReason ?? message.reason);
+  }
+
+  finish(reason) {
+    const seconds = this.frames / this.sampleRate;
+    const bytes = this.frames * 2;
+    const packets = this.packets;
     this.cancel();
-    if (message.frames === 0) {
-      this.onError(new Error("No microphone audio was captured. Try recording again."));
-      return;
-    }
     const header = new ArrayBuffer(44);
     const view = new DataView(header);
     for (const [offset, text] of [[0, "RIFF"], [8, "WAVE"], [12, "fmt "], [36, "data"]]) {
       for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
     }
-    const bytes = message.frames * 2;
     view.setUint32(4, 36 + bytes, true);
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
@@ -134,18 +158,24 @@ export class MicrophoneRecorder {
     view.setUint16(34, 16, true);
     view.setUint32(40, bytes, true);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const file = new File([header, new Uint8Array(message.samples, 0, bytes)], `microphone-${stamp}.wav`, { type: "audio/wav" });
+    const file = new File([header, ...packets], `microphone-${stamp}.wav`, { type: "audio/wav" });
     this.onComplete({ file, seconds, reason });
   }
 
   fail(error) {
     if (this.closed) return;
+    if (this.frames) {
+      this.finish("interrupted");
+      return;
+    }
     this.cancel();
     this.onError(error);
   }
 
   cancel() {
     this.closed = true;
+    this.packets = [];
+    this.frames = 0;
     this.running = false;
     clearTimeout(this.stopTimer);
     clearTimeout(this.limitTimer);
@@ -158,6 +188,7 @@ export class MicrophoneRecorder {
     this.source?.disconnect();
     this.source = null;
     if (this.node) {
+      this.node.onprocessorerror = null;
       this.node.port.onmessage = null;
       this.node.port.onmessageerror = null;
       this.node.port.close();
