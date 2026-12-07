@@ -1778,10 +1778,12 @@ franken_whisper robot routing-history [--run-id <ID>] [--limit 20]
 
 `ingest.start`, `ingest.ok`, `normalize.start`, `normalize.ok`, `vad.start`, `vad.ok`, `separate.start`, `separate.ok`, `backend.start`, `backend.ok`, `backend.routing.decision_contract`, `backend.dropped_windows`, `acceleration.start`, `acceleration.ok`, `align.start`, `align.ok`, `punctuate.start`, `punctuate.ok`, `diarize.rollout`, `diarize.start`, `diarize.ok`, `persist.start`, `persist.ok`, `orchestration.budgets`, `orchestration.threads_clamped`, `orchestration.latency_profile`
 
-`backend.dropped_windows` fires when the native engine discards a long-form
-decode window without emitting a transcript; the same drop is recorded in
-`result.raw_output.dropped_windows` and in the run's `warnings`, so a content
-gap is never stderr-only.
+`backend.dropped_windows` fires when a native decode window advances without
+transcript text and was not classified as silence. First windows, short clips,
+and accepted control-only output are covered. The same omission is recorded in
+`result.raw_output.dropped_windows` and in the run's `warnings`. A live quality
+pass with an omission preserves the fast transcript and emits
+`confirm_decode_incomplete` instead of an authoritative correction.
 
 **File transcript previews.** Ordinary `robot run` emits native ASR segments as
 decode windows finish. Parallel insanely-fast workers

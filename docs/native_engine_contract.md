@@ -687,7 +687,7 @@ are on the silence path.
 | `encoder_execution` | array | What this run's encoder forwards ran (see §9.2a): one entry per distinct route and arithmetic. Empty when the request ran no encoder forward (a transcription-cache hit, or a follower of an identical batch job). |
 | `encoder_route` | string *(optional)* | The route every encoder forward of **this run** took: `"gpu_fused_stem"` / `"gpu_fused"` (macOS Metal) or `"cpu:<reason the GPU route was declined>"`. Absent when no forward ran or the forwards took different routes (`encoder_execution` then lists each). |
 | `windows` | array | Per-decode-window stats (see §9.3). |
-| `dropped_windows` | array | Long-form windows discarded with no transcript output (see §9.4, bd-nqzf). Empty on healthy runs. |
+| `dropped_windows` | array | Windows not classified as silence that advanced without transcript output, including the first window (see §9.4, bd-nqzf). Empty when no such omission occurred. |
 | `decode_work` | object | Recovery counters: `prompt_reset_retries`, `temperature_fallback_retries`. |
 | `word_timestamps` | string | `"dtw"` (real cross-attention DTW alignment, bd-rjsx), `"interpolated"` (segment-proportional), or `"none"`. |
 | `audio_window` | object *(optional)* | Present only on `--offset-ms`/`--duration-ms` runs: `offset_ms`, `duration_ms`, `timebase: "source"` (bd-vgod). Timestamps stay in the source-file timebase. All three native backends honor the window. |
@@ -760,20 +760,32 @@ distinguished from `"f32"`.
 
 ### 9.4 `dropped_windows[]` element (bd-nqzf)
 
-A long-form decode window that closed no timestamp, was not classified as
-silence, and still advanced a full chunk — i.e. real audio absent from the
-transcript. Each entry is mirrored into `RunReport.warnings`, the evidence
-ledger (`native_decode_dropped_windows`), and a `backend.dropped_windows`
-stage event by the orchestrator.
+A decode window that was not classified as silence but advanced through audio
+without emitting transcript text. This includes first and later windows, short
+clips, and independent no-timestamp windows. Accepted control tokens alone do
+not establish successful transcription. The entry reports an omission; it does
+not prove that the omitted audio contained speech. Each entry is mirrored into
+`RunReport.warnings`, the evidence ledger (`native_decode_dropped_windows`),
+and a `backend.dropped_windows` stage event by the orchestrator.
 
 | Field | Type | Meaning |
 |-------|------|---------|
 | `start_sec` | number | Window start, source timebase. |
-| `end_sec` | number | Estimated window end (start + chunk, clamped to clip end). |
-| `reason` | string | `"window_closed_no_timestamp"`. |
+| `end_sec` | number | End of the skipped decoder advance, clamped to the decoder's audio end. |
+| `reason` | string | `"window_closed_no_timestamp"` when no tokens were accepted; `"window_emitted_no_text"` when accepted tokens produced no transcript text. |
 | `no_speech_prob` | number | No-speech probability of the discarded window. |
 | `avg_logprob` | number | Mean token log-probability of the discarded window. |
 | `retried` | bool | Whether the default-on prompt-reset retry (`FW_RETRY_FAILED_WINDOW`) already re-attempted the window. |
+
+Silence classified by the existing no-speech gate is excluded. Windows that
+successfully recover text are excluded too. Recording these omissions does not
+change token selection, seek advancement, or retry policy.
+
+The live fast lane keeps a decode with omissions provisional while audio can
+still be retried. A quality pass with any omitted window emits
+`confirm_decode_incomplete` instead of confirming or correcting the complete
+utterance, preserving the fast transcript. This boundary applies even when the
+omission starts at time zero or the quality pass returned no segments.
 
 ### 9.5 Silence short-circuit
 

@@ -584,15 +584,16 @@ pub struct DecodeWorkStats {
     pub encoder_executions: encoder::EncoderExecutionTally,
 }
 
-/// A long-form window the decoder discarded without emitting any transcript
-/// (bd-nqzf / bd-r0qd): the window closed no timestamp, was not classified as
-/// silence, and the seek still advanced a full chunk — so the audio in
-/// `[start_sec, end_sec)` is absent from the output with no textual trace.
+/// An interval the decoder advanced past without emitting any transcript
+/// (bd-nqzf / bd-r0qd), although its quality gate did not classify silence.
+/// This includes the first window and accepted control-only token sequences:
+/// neither an accepted token count nor a successful decode proves coverage.
+/// It is incomplete evidence, not proof that the missing interval was speech.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DroppedWindow {
     /// Window start in seconds (slice timebase).
     pub start_sec: f64,
-    /// Estimated window end in seconds (start + chunk, clamped to clip end).
+    /// End of the actual seek advance in seconds, clamped to the audio end.
     pub end_sec: f64,
     /// Stable machine-readable reason tag.
     pub reason: &'static str,
@@ -606,6 +607,35 @@ pub struct DroppedWindow {
     pub retried: bool,
 }
 
+/// Classify the window after segment construction. A rescued EOT-only or
+/// timestamp-only sequence can have accepted tokens while producing no text;
+/// treating it as complete would let a quality pass erase the fast transcript.
+/// The caller supplies the actual next seek, already clamped to the audio end,
+/// so a reduced window never reports a gap over audio that will be retried.
+fn dropped_window_if_unemitted(
+    stats: &WindowStats,
+    emitted: &[TranscriptionSegment],
+    is_no_speech: bool,
+    end_sec: f64,
+    retried: bool,
+) -> Option<DroppedWindow> {
+    if is_no_speech || !emitted.is_empty() || end_sec <= stats.window_offset_sec {
+        return None;
+    }
+    Some(DroppedWindow {
+        start_sec: stats.window_offset_sec,
+        end_sec,
+        reason: if stats.tokens == 0 {
+            "window_closed_no_timestamp"
+        } else {
+            "window_emitted_no_text"
+        },
+        no_speech_prob: stats.no_speech_prob,
+        avg_logprob: stats.avg_logprob,
+        retried,
+    })
+}
+
 /// Result of [`transcribe_samples`]: timed segments, detected/used language,
 /// and per-window QC statistics.
 #[derive(Debug, Clone)]
@@ -613,8 +643,9 @@ pub struct DecodeOutput {
     pub segments: Vec<TranscriptionSegment>,
     pub language: Option<String>,
     pub windows: Vec<WindowStats>,
-    /// Long-form windows discarded without any transcript output. Empty on
-    /// healthy runs; every entry is a real content gap the caller must see.
+    /// Intervals advanced without transcript output or a silence verdict.
+    /// Callers must preserve these gaps when deciding whether the result can
+    /// confirm or replace a complete transcript.
     pub dropped_windows: Vec<DroppedWindow>,
     /// Timestamp-only TinyDiarize speaker-turn hints, in this input slice's
     /// millisecond timebase. Strictly increasing and interior to the audio;
@@ -2899,6 +2930,7 @@ struct IndependentWindowResult {
     seek_cs: i64,
     segments: Vec<TranscriptionSegment>,
     stats: WindowStats,
+    dropped_window: Option<DroppedWindow>,
     work: DecodeWorkStats,
 }
 
@@ -3050,18 +3082,29 @@ fn decode_independent_no_timestamp_window(
         Vec::new()
     };
 
+    let stats = WindowStats {
+        avg_logprob,
+        no_speech_prob,
+        tokens: result_len,
+        window_offset_sec: seek_cs as f64 / 100.0,
+        // Parallel no-context windows are a no-timestamps batch path;
+        // the attention tap is greedy/timestamps streaming machinery.
+        token_attn: Vec::new(),
+    };
+    // Independent windows advance by a fixed chunk, irrespective of their
+    // token sequence; keep missing coverage in the same source clock.
+    let dropped_window = dropped_window_if_unemitted(
+        &stats,
+        &segments,
+        is_no_speech,
+        (seek_cs + CHUNK_CS).min(seek_end_cs) as f64 / 100.0,
+        false,
+    );
     Ok(IndependentWindowResult {
         seek_cs,
         segments,
-        stats: WindowStats {
-            avg_logprob,
-            no_speech_prob,
-            tokens: result_len,
-            window_offset_sec: seek_cs as f64 / 100.0,
-            // Parallel no-context windows are a no-timestamps batch path;
-            // the attention tap is greedy/timestamps streaming machinery.
-            token_attn: Vec::new(),
-        },
+        stats,
+        dropped_window,
         work,
     })
 }
@@ -3245,28 +3288,37 @@ fn decode_independent_no_timestamp_windows(
         return Err(error);
     }
 
-    let mut results = results
+    let results = results
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok(merge_independent_window_results(results, language))
+}
+
+fn merge_independent_window_results(
+    mut results: Vec<IndependentWindowResult>,
+    language: &str,
+) -> DecodeOutput {
     results.sort_by_key(|result| result.seek_cs);
     let mut segments = Vec::new();
     let mut windows = Vec::with_capacity(results.len());
+    let mut dropped_windows = Vec::new();
     let mut work = DecodeWorkStats::default();
     for result in results {
         segments.extend(result.segments);
         windows.push(result.stats);
+        dropped_windows.extend(result.dropped_window);
         add_decode_work(&mut work, &result.work);
     }
 
-    Ok(DecodeOutput {
+    DecodeOutput {
         segments,
         language: Some(language.to_owned()),
         windows,
-        dropped_windows: Vec::new(),
+        dropped_windows,
         speaker_turns_ms: Vec::new(),
         work,
         word_timings: None,
-    })
+    }
 }
 
 /// Reduce one token's recorded cross-attention to its alignment-head mean
@@ -4382,35 +4434,6 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             let was_prompt_reset_retry = force_empty_prompt;
             force_empty_prompt = false;
 
-            // Surface the otherwise-SILENT content drop (bd-r0qd / bd-nqzf): a
-            // non-first window that closed no timestamp and isn't silence emits
-            // nothing yet advances a full chunk, so ~30 s of speech vanishes.
-            // Recorded structurally in `dropped_windows` so it reaches
-            // `RunReport.warnings` / robot output, not only stderr.
-            // Transcript-unchanged ⇒ byte-exact.
-            if result_len == 0 && !is_no_speech && seek_cs > 0 {
-                let dropped_end_cs = (seek_cs + cfg.window_cs).min(seek_end_cs);
-                dropped_windows.push(DroppedWindow {
-                    start_sec: seek_cs as f64 / 100.0,
-                    end_sec: dropped_end_cs as f64 / 100.0,
-                    reason: "window_closed_no_timestamp",
-                    no_speech_prob,
-                    avg_logprob,
-                    retried: was_prompt_reset_retry,
-                });
-                tracing::warn!(
-                    target: "franken_whisper::native_engine::decode",
-                    seek_sec = seek_cs as f64 / 100.0,
-                    no_speech_prob,
-                    avg_logprob,
-                    prompt_reset_retried = was_prompt_reset_retry,
-                    dropped_seconds = (dropped_end_cs - seek_cs) as f64 / 100.0,
-                    "long-form window closed no timestamp — audio dropped \
-                     (prompt-reset retry is default-on via FW_RETRY_FAILED_WINDOW; \
-                      set FW_TEMP_FALLBACK=1 for sampling-ladder recovery; see bd-r0qd)"
-                );
-            }
-
             // single-timestamp-ending: skip the rest of the chunk (whisper.cpp
             // 7753-7760). Ordering fix #5: upstream emits segments (7624-7730) and
             // records DTW word timings with the ORIGINAL `seek_delta`, then applies
@@ -4439,15 +4462,16 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 seek_delta_cs
             };
 
-            windows.push(WindowStats {
+            let stats = WindowStats {
                 avg_logprob,
                 no_speech_prob,
                 tokens: result_len,
                 window_offset_sec: seek_cs as f64 / 100.0,
                 token_attn: window_token_attn,
-            });
+            };
             work.accepted_windows += 1;
             work.accepted_result_tokens += result_len;
+            let first_segment = segments.len();
 
             if !is_no_speech && !decoded.is_empty() {
                 // Use only the result_len tokens for emission (drop a trailing eot).
@@ -4558,7 +4582,28 @@ fn transcribe_with_frontend<M: mel::MelSource>(
 
             // Advance the window (whisper.cpp 7763) with the (possibly chunk-skip
             // adjusted) advance, NOT the emission delta (fix #5).
-            seek_cs += seek_advance_cs.max(DELTA_MIN);
+            let next_seek_cs = seek_cs + seek_advance_cs.max(DELTA_MIN);
+            if let Some(gap) = dropped_window_if_unemitted(
+                &stats,
+                &segments[first_segment..],
+                is_no_speech,
+                next_seek_cs.min(seek_end_cs) as f64 / 100.0,
+                was_prompt_reset_retry,
+            ) {
+                tracing::warn!(
+                    target: "franken_whisper::native_engine::decode",
+                    seek_sec = gap.start_sec,
+                    no_speech_prob,
+                    avg_logprob,
+                    prompt_reset_retried = was_prompt_reset_retry,
+                    dropped_seconds = gap.end_sec - gap.start_sec,
+                    reason = gap.reason,
+                    "decoder advanced without transcript or a silence verdict — incomplete coverage"
+                );
+                dropped_windows.push(gap);
+            }
+            windows.push(stats);
+            seek_cs = next_seek_cs;
         }
 
         // Close the encoder-thread channel so the scoped worker exits; `scope`
@@ -5988,6 +6033,193 @@ mod tests {
         v[4] = b"(".to_vec(); // non-speech symbol
         v[5] = b" -".to_vec(); // non-speech special hyphen
         Tokenizer::from_vocab(&hp(n_vocab), v)
+    }
+
+    #[test]
+    fn first_unclosed_window_reports_gap_but_rescued_text_does_not() {
+        let tk = synth_tokenizer();
+        let tokens = [tk.timestamp_begin, 2, 3, tk.eot];
+        // The first 30 seconds of a longer recording cannot use the final-tail
+        // rescue. Its unaccepted text is genuinely absent from the transcript.
+        assert!(unclosed_result_span(&tokens, 0, &tk, 0, 4_500, CHUNK_CS, false).is_none());
+        let emitted = build_segments(&tk, &[], &[], 0, CHUNK_CS, 4_500, true, None);
+        let mut stats = WindowStats {
+            avg_logprob: -0.25,
+            no_speech_prob: 0.1,
+            tokens: 0,
+            window_offset_sec: 0.0,
+            token_attn: Vec::new(),
+        };
+        let gap = dropped_window_if_unemitted(&stats, &emitted, false, 30.0, true)
+            .expect("the first skipped speech-eligible interval must be visible");
+        assert_eq!(gap.start_sec, 0.0);
+        assert_eq!(gap.end_sec, 30.0);
+        assert_eq!(gap.reason, "window_closed_no_timestamp");
+        assert_eq!(gap.no_speech_prob, 0.1);
+        assert_eq!(gap.avg_logprob, -0.25);
+        assert!(gap.retried);
+
+        // The same token shape on a short final window really emits words.
+        // Preserve that existing rescue rather than misclassifying its output.
+        let span = unclosed_result_span(&tokens, 0, &tk, 0, 200, CHUNK_CS, false)
+            .expect("short final window keeps its unclosed text");
+        let emitted = build_segments(&tk, &tokens, &[-0.25; 4], 0, span, 200, true, None);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].text, "hello world");
+        assert_eq!(emitted[0].end_sec, Some(2.0));
+        stats.tokens = tokens.len();
+        assert!(dropped_window_if_unemitted(&stats, &emitted, false, 2.0, false).is_none());
+    }
+
+    #[test]
+    fn accepted_control_only_windows_report_actual_unemitted_intervals() {
+        let tk = synth_tokenizer();
+        let cases = [
+            vec![tk.eot],
+            vec![tk.timestamp_begin, tk.eot],
+            vec![tk.timestamp_begin + 1, tk.eot],
+            vec![tk.timestamp_begin, 1, tk.eot],
+        ];
+        for tokens in cases {
+            for timestamps in [false, true] {
+                for (seek_cs, advance_cs, audio_end_cs, expected_end) in [
+                    (0_i64, CHUNK_CS, 75_i64, 0.75),
+                    (3_000, 128, 3_109, 31.09),
+                    (17_342, 64, 20_000, 174.06),
+                ] {
+                    let emitted = build_segments(
+                        &tk,
+                        &tokens,
+                        &vec![-0.25; tokens.len()],
+                        seek_cs,
+                        advance_cs,
+                        audio_end_cs,
+                        timestamps,
+                        None,
+                    );
+                    assert!(emitted.is_empty(), "control-only tokens emitted text");
+                    let stats = WindowStats {
+                        avg_logprob: -0.25,
+                        no_speech_prob: 0.1,
+                        tokens: tokens.len(),
+                        window_offset_sec: seek_cs as f64 / 100.0,
+                        token_attn: Vec::new(),
+                    };
+                    let end_sec =
+                        (seek_cs + advance_cs.max(DELTA_MIN)).min(audio_end_cs) as f64 / 100.0;
+                    let gap = dropped_window_if_unemitted(&stats, &emitted, false, end_sec, false)
+                        .expect("accepted control tokens do not prove transcript coverage");
+                    assert_eq!(gap.start_sec, seek_cs as f64 / 100.0);
+                    assert_eq!(gap.end_sec, expected_end);
+                    assert_eq!(gap.reason, "window_emitted_no_text");
+                    assert!(!gap.retried);
+                    assert!(gap.end_sec > gap.start_sec);
+                    assert!(gap.end_sec <= audio_end_cs as f64 / 100.0);
+                    // An actual silence verdict remains authoritative.
+                    let silent = WindowStats {
+                        avg_logprob: -2.0,
+                        no_speech_prob: 0.95,
+                        ..stats
+                    };
+                    let gates = QualityGates::for_params(&DecodeParams::default());
+                    assert!(
+                        dropped_window_if_unemitted(
+                            &silent,
+                            &emitted,
+                            gates.is_no_speech(silent.no_speech_prob, silent.avg_logprob),
+                            end_sec,
+                            false,
+                        )
+                        .is_none()
+                    );
+                    // A window cannot report an empty or backwards interval.
+                    for end in [silent.window_offset_sec, silent.window_offset_sec - 0.01] {
+                        assert!(
+                            dropped_window_if_unemitted(&silent, &emitted, false, end, false)
+                                .is_none()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn independent_windows_preserve_first_and_tail_gaps_in_source_order() {
+        let tk = synth_tokenizer();
+        let window = |seek_cs: i64, audio_end_cs: i64, tokens: &[i32]| {
+            let segments = build_segments(
+                &tk,
+                tokens,
+                &vec![-0.25; tokens.len()],
+                seek_cs,
+                CHUNK_CS,
+                audio_end_cs,
+                false,
+                None,
+            );
+            let stats = WindowStats {
+                avg_logprob: -0.25,
+                no_speech_prob: 0.1,
+                tokens: tokens.len(),
+                window_offset_sec: seek_cs as f64 / 100.0,
+                token_attn: Vec::new(),
+            };
+            let dropped_window = dropped_window_if_unemitted(
+                &stats,
+                &segments,
+                false,
+                (seek_cs + CHUNK_CS).min(audio_end_cs) as f64 / 100.0,
+                false,
+            );
+            IndependentWindowResult {
+                seek_cs,
+                segments,
+                stats,
+                dropped_window,
+                work: DecodeWorkStats {
+                    encoder_calls: 1,
+                    accepted_windows: 1,
+                    accepted_result_tokens: tokens.len(),
+                    ..DecodeWorkStats::default()
+                },
+            }
+        };
+        // Simulate out-of-order workers, including an empty first window and
+        // a short final gap. A healthy middle window does not conceal either.
+        let output = merge_independent_window_results(
+            vec![
+                window(6_000, 6_025, &[]),
+                window(3_000, 6_025, &[2, 3, tk.eot]),
+                window(0, 6_025, &[tk.eot]),
+            ],
+            "en",
+        );
+        assert_eq!(output.segments.len(), 1);
+        assert_eq!(output.segments[0].text, "hello world");
+        assert_eq!(output.segments[0].start_sec, Some(30.0));
+        assert_eq!(output.segments[0].end_sec, Some(60.0));
+        assert_eq!(
+            output
+                .windows
+                .iter()
+                .map(|window| window.window_offset_sec)
+                .collect::<Vec<_>>(),
+            [0.0, 30.0, 60.0]
+        );
+        assert_eq!(output.dropped_windows.len(), 2);
+        assert_eq!(output.dropped_windows[0].start_sec, 0.0);
+        assert_eq!(output.dropped_windows[0].end_sec, 30.0);
+        assert_eq!(output.dropped_windows[0].reason, "window_emitted_no_text");
+        assert_eq!(output.dropped_windows[1].start_sec, 60.0);
+        assert_eq!(output.dropped_windows[1].end_sec, 60.25);
+        assert_eq!(
+            output.dropped_windows[1].reason,
+            "window_closed_no_timestamp"
+        );
+        assert_eq!(output.work.encoder_calls, 3);
+        assert_eq!(output.work.accepted_windows, 3);
+        assert_eq!(output.work.accepted_result_tokens, 4);
     }
 
     #[test]

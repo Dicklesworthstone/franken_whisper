@@ -9164,6 +9164,72 @@ mod tests {
     }
 
     #[test]
+    fn empty_first_window_quality_gap_never_retracts_fast_words() {
+        for reason in ["window_closed_no_timestamp", "window_emitted_no_text"] {
+            let decoder: QualityDecoder = Box::new(move |job, previous, _abort| {
+                let mut output = live_decode_output(&[], &[]);
+                if job.utterance_id == 1 {
+                    output
+                        .dropped_windows
+                        .push(crate::native_engine::decode::DroppedWindow {
+                            start_sec: 0.0,
+                            end_sec: 0.75,
+                            reason,
+                            no_speech_prob: 0.1,
+                            avg_logprob: -0.25,
+                            retried: false,
+                        });
+                } else {
+                    assert!(
+                        previous.is_empty(),
+                        "missing quality text must not seed context"
+                    );
+                    output.segments = vec![segment(&job.committed_text)];
+                }
+                DecodeOutcome::from_native_output(output, "fake-qm".to_owned())
+            });
+            let lane = ConfirmLane::spawn(2, ConfirmBackpressure::Block, decoder);
+            let mut first = fake_job(1, "fast words must survive an empty quality result");
+            first.start_sec = 42.125;
+            first.pcm = vec![0.0; SAMPLE_RATE * 3 / 4];
+            assert!(lane.submit(first, &|| false));
+            assert!(lane.submit(fake_job(2, "later words"), &|| false));
+            let (events, abandoned) = lane.drain_until_idle(&|| false);
+            assert_eq!(abandoned, 0);
+            let verdicts: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ConfirmLaneEvent::Verdict(verdict) => Some(verdict),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                verdicts.len(),
+                1,
+                "the incomplete first pass must emit no replacement"
+            );
+            assert_eq!(verdicts[0].utterance_id, 2);
+            assert!(verdicts[0].confirmed);
+            let warnings: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ConfirmLaneEvent::Warning { reason, detail } => Some((reason, detail)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].0, "confirm_decode_incomplete");
+            assert_eq!(warnings[0].1["utterance_id"], 1);
+            assert_eq!(warnings[0].1["action"], "kept_fast_transcript");
+            let gap = &warnings[0].1["dropped_windows"][0];
+            assert_eq!(gap["start_sec"], 42.125);
+            assert_eq!(gap["end_sec"], 42.875);
+            assert_eq!(gap["reason"], reason);
+            assert!(!warnings[0].1.to_string().contains("fast words"));
+        }
+    }
+
+    #[test]
     fn confirm_lane_corrects_beyond_wer_tolerance() {
         let decoder: QualityDecoder = Box::new(move |_job, _prev, _abort| {
             let mut quality = segment(
