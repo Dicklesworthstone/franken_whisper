@@ -38,6 +38,8 @@
         </div>
         <p class="micro">MP3, M4A/AAC, WAV, FLAC, and Ogg/Vorbis are supported. WebM and Opus depend on this browser’s audio support.</p>
         <label><input id="live-captions" type="checkbox" checked> Show a live draft while recording</label>
+        <label><input id="keep-transcript" type="checkbox"> Save transcript text on this device</label>
+        <p class="micro">Keep decoded words if this tab closes, including live microphone drafts. The recording itself stays in this tab.</p>
         <div class="row">
           <button id="record-audio" class="btn" disabled>Record audio</button>
           <span id="record-duration" class="kv" aria-label="Recording duration"></span>
@@ -49,6 +51,14 @@
           <p class="label" id="draft-label">Live draft</p>
           <div id="draft-segments" class="output transcript" role="log" aria-live="polite" aria-labelledby="draft-label"></div>
         </section>
+        <button type="button" id="saved-browse" class="btn">Browse saved transcripts</button>
+        <div id="saved-panel" hidden>
+          <label for="saved-list">Saved on this device</label>
+          <select id="saved-list" class="btn"></select>
+          <button type="button" id="saved-open" class="btn">Open</button>
+          <button type="button" id="saved-remove" class="btn">Remove saved copy</button>
+        </div>
+        <p id="saved-status" class="micro" role="status"></p>
         <p class="label" id="completed-label" hidden></p>
         <div class="output transcript" id="demo-output" aria-label="Transcript"></div>
         <div class="row">

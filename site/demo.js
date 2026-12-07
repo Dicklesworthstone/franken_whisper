@@ -4,8 +4,10 @@ import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { MODELS } from "./model-manifest.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
+import { savedTranscriptControls } from "./saved-transcripts.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
+let saved;
 
 const state = {
   worker: null,
@@ -132,6 +134,7 @@ function download(name, text, mime) {
 // ---- wiring --------------------------------------------------------------
 
 function refreshInputs() {
+  $("keep-transcript").disabled = $("saved-open").disabled = !!state.activeFile || !!state.recorder;
   $("demo-model").disabled = !!state.activeFile || !!state.recorder || (!!state.worker && !state.ready);
   $("live-captions").disabled = !!state.activeFile || !!state.recorder;
   $("demo-file").disabled = !state.ready || !!state.activeFile || !!state.recorder;
@@ -150,7 +153,7 @@ function closeDraft() {
   state.pendingDraft = null;
 }
 
-function startDraft(recorder, rows) {
+function startDraft(recorder, capture) {
   $("draft-segments").textContent = "";
   $("draft-label").textContent = "Live draft";
   $("draft-wrap").hidden = !$("live-captions").checked;
@@ -166,16 +169,22 @@ function startDraft(recorder, rows) {
       reject(error);
     }
   }), (segments) => {
-    rows.push(...segments);
+    if (!segments.length) return;
+    capture.microphoneDraft.push(...segments);
+    capture.writer?.append(savedMeta(capture, "Only the live microphone draft is included."), segments);
     appendSegments($("draft-segments"), segments);
   }, () => {
     $("draft-label").textContent = "Live draft interrupted. Recording continues.";
   });
 }
 
-function showResult(fileName, result, wallMs) {
+function savedMeta(run, reason = "", wallMs = 0) {
+  return { context: { fileName: run.name, modelId: run.modelId, complete: !reason, reason }, wallMs };
+}
+
+function showResult(fileName, result, wallMs, modelId = state.modelId) {
   state.fileName = fileName;
-  state.result = { ...result, modelId: state.modelId };
+  state.result = { ...result, modelId };
   state.wallMs = wallMs;
   $("draft-wrap").hidden = true;
   $("completed-label").textContent = `${result.incomplete ? "Incomplete" : "Completed"} transcript · ${fileName}`;
@@ -188,6 +197,11 @@ function receiveWindow(run, incoming) {
   if (!Array.isArray(incoming)) return;
   const segments = incoming.filter(s => typeof s?.text === "string" && s.text.trim());
   if (!segments.length) return;
+  if (run.writer) {
+    const meta = savedMeta(run, "Only received decoder windows are included.");
+    if (!run.segments.length && run.microphoneDraft.length) run.writer.replacePrefix(meta, segments);
+    else run.writer.append(meta, segments);
+  }
   if (!run.segments.length) {
     $("draft-segments").textContent = "";
     $("draft-label").textContent = `Transcribing · ${run.name}`;
@@ -202,7 +216,9 @@ function recover(run, reason) {
   const segments = run.segments.length ? run.segments : run.microphoneDraft;
   if (!segments.length) return false;
   const origin = run.segments.length ? "Only received decoder windows are included." : "Only the live microphone draft is included.";
-  showResult(run.name, { segments, incomplete: `${reason} ${origin}` }, 0);
+  const incomplete = `${reason} ${origin}`;
+  showResult(run.name, { segments, incomplete }, 0, run.modelId);
+  run.writer?.finish(savedMeta(run, incomplete), state.result);
   return true;
 }
 
@@ -275,7 +291,8 @@ function bootWorker(localModel = null) {
       setStatus(`${source} Record audio or choose a recording.`, "ok");
     } else if (m.type === "result" && run && m.id === run.id) {
       state.activeFile = null;
-      showResult(run.name, m.result, m.wall_ms);
+      showResult(run.name, m.result, m.wall_ms, run.modelId);
+      run.writer?.finish(savedMeta(run, "", m.wall_ms), state.result);
       const language = modelId === "tiny" && m.result.language ? ` Detected language: ${m.result.language}.` : "";
       setStatus(`Transcribed ${run.name} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s.${language}`, "ok");
       refreshInputs();
@@ -311,7 +328,8 @@ async function handleRecording() {
     return;
   }
   if (!state.ready || !!state.activeFile) return;
-  const microphoneDraft = [];
+  const capture = { name: "Microphone-" + new Date().toISOString().replace(/[:.]/g, "-"),
+    modelId: state.modelId, microphoneDraft: [], writer: saved.begin() };
   const recorder = new MicrophoneRecorder({
     onProgress({ seconds, level }) {
       if (state.recorder !== recorder) return;
@@ -328,20 +346,23 @@ async function handleRecording() {
         reason === "limit" ? "Recording limit reached. " : "";
       status.textContent = notice + "WAV recording available to save.";
       refreshInputs();
-      if (state.ready) void transcribeFile(file, microphoneDraft);
-      else recover({ name: file.name, segments: [], microphoneDraft }, "The transcription engine stopped.");
+      if (state.ready) void transcribeFile(file, capture);
+      else recover({ ...capture, name: file.name, segments: [] }, "The transcription engine stopped.");
     },
     onError(error) {
       if (state.recorder !== recorder) return;
       state.recorder = null;
       closeDraft();
+      if (capture.microphoneDraft.length) {
+        recover({ ...capture, segments: [] }, "Microphone capture failed before the recording could be finalized.");
+      }
       if (!$("draft-segments").childElementCount) $("draft-wrap").hidden = true;
       status.textContent = error.message ?? String(error);
       refreshInputs();
     },
   });
   state.recorder = recorder;
-  startDraft(recorder, microphoneDraft);
+  startDraft(recorder, capture);
   $("record-duration").textContent = "";
   status.textContent = "Waiting for microphone access…";
   refreshInputs();
@@ -355,10 +376,11 @@ async function handleRecording() {
   }
 }
 
-async function transcribeFile(file, microphoneDraft = []) {
+async function transcribeFile(file, capture = null) {
   if (!file || !state.ready || !!state.activeFile || state.recorder) return;
   const worker = state.worker;
-  const run = { id: state.nextRequestId++, name: file.name, segments: [], microphoneDraft };
+  const run = { ...(capture ?? { modelId: state.modelId, microphoneDraft: [], writer: saved.begin() }),
+    id: state.nextRequestId++, name: file.name, segments: [] };
   state.activeFile = run;
   refreshInputs();
   $("demo-stop").hidden = false;
@@ -392,6 +414,10 @@ function selectModel() {
 }
 
 function init() {
+  saved = savedTranscriptControls("lightweight", () => !state.activeFile && !state.recorder, row => {
+    const result = row.result ?? { segments: row.segments, incomplete: row.context.reason };
+    showResult(row.context.fileName, result, row.wallMs, row.context.modelId);
+  });
   selectModel();
   $("demo-model").addEventListener("change", selectModel);
   $("demo-start").addEventListener("click", () => bootWorker());

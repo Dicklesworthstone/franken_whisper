@@ -36,9 +36,9 @@ function allWindows(id) {
 export function transcriptWriter(kind, notify) {
   let id, started, nextWindow = 0, exists = false, failedWindow = false;
   let queue = Promise.resolve();
-  function save(meta, data, final) {
+  function save(meta, data, final, replacePrefix = false) {
     queue = queue.then(async () => {
-      if (!final && failedWindow) return;
+      if (!final && !replacePrefix && failedWindow) return;
       id ??= crypto.randomUUID();
       started ??= Date.now();
       const db = await database();
@@ -47,21 +47,21 @@ export function transcriptWriter(kind, notify) {
       let written = false;
       const put = () => {
         runs.put({ id, kind, started, ...meta });
-        if (final) windows.delete(allWindows(id));
+        if (final || replacePrefix) windows.delete(allWindows(id));
         windows.put(data, [id, final ? -1 : nextWindow]);
         written = true;
       };
       const committed = done(tx);
       if (!exists) {
         try { put(); } catch { tx.abort(); }
-      }
-      else {
+      } else {
         // Removing a run from another tab also stops subsequent checkpoints.
         const lookup = runs.getKey(id);
         lookup.onsuccess = () => { if (lookup.result !== undefined) put(); };
       }
       await committed;
       if (written) {
+        if (replacePrefix) failedWindow = false;
         if (!exists || final) notify(meta.context.fileName, final ? "saved" : "checkpoint");
         exists = true;
         nextWindow++;
@@ -76,6 +76,7 @@ export function transcriptWriter(kind, notify) {
   }
   return {
     append(meta, segments) { return save(meta, segments, false); },
+    replacePrefix(meta, segments) { return save(meta, segments, false, true); },
     finish(meta, result) { return save(meta, result, true); },
   };
 }

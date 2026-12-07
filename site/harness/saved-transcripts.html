@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Checking saved transcripts</title>
+<input type="checkbox" id="keep-transcript">
+<button id="saved-browse">Browse</button>
+<div id="saved-panel" hidden>
+  <select id="saved-list"></select>
+  <button id="saved-open">Open</button>
+  <button id="saved-remove">Remove</button>
+</div>
+<p id="saved-status"></p>
+<pre id="result"></pre>
+<script type="module">
+import { savedTranscriptControls } from "../saved-transcripts.js";
+
+const el = id => document.getElementById(id);
+const assert = (condition, message) => { if (!condition) throw Error(message); };
+const kind = "test-" + crypto.randomUUID();
+const meta = { context: { fileName: "same.wav", modelId: "tiny", complete: false } };
+async function until(predicate) {
+  const deadline = performance.now() + 5000;
+  while (!predicate()) {
+    if (performance.now() > deadline) throw Error("Timed out: " + predicate);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+try {
+  let restored;
+  const controls = savedTranscriptControls(kind, () => true, row => { restored = row; });
+  function open() { restored = null; el("saved-open").click(); return until(() => restored); }
+  assert(controls.begin() === null, "Storage must be opt-in");
+  el("keep-transcript").checked = true;
+  const writer = controls.begin();
+  await writer.append(meta, [{ start_sec: 33.5, text: "Live microphone draft" }]);
+  el("saved-browse").click();
+  await until(() => !el("saved-panel").hidden);
+  await open();
+  assert(!restored.context.complete && restored.segments[0].start_sec === 33.5, "Lost draft or source time");
+  await writer.replacePrefix(meta, [{ start_sec: 2, text: "File window 1" }]);
+  await writer.append(meta, [{ start_sec: 32, text: "File window 2" }]);
+  await open();
+  assert(restored.segments.map(r => r.text).join() === "File window 1,File window 2", "Mixed microphone and file passes");
+  const result = { language: "es", segments: [{ text: "Texto final" }] };
+  await writer.finish({ context: { ...meta.context, complete: true } }, result);
+  await open();
+  assert(restored.context.complete && restored.result.language === "es" &&
+    restored.result.segments[0].text === "Texto final", "Lost the authoritative result");
+  el("saved-remove").click();
+  await until(() => el("saved-panel").hidden);
+  await writer.finish(meta, result);
+  el("saved-status").textContent = "";
+  el("saved-browse").click();
+  await until(() => el("saved-status").textContent.startsWith("No saved transcripts"));
+  assert(el("saved-list").length === 0, "Deleted run was resurrected");
+  el("result").textContent = "IndexedDB recovery, replacement, export metadata and deletion passed.";
+  document.title = "HARNESS-OK";
+} catch (error) {
+  el("result").textContent = String(error.stack ?? error);
+  document.title = "HARNESS-FAIL";
+}
+</script>
