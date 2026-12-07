@@ -452,15 +452,41 @@ fn write_speaker_prefix(
     }
 }
 
-/// WebVTT voice-span annotation text: `&`, `<`, and `>` are escaped so the
-/// label cannot terminate the `<v ...>` tag early or inject markup.
-fn write_vtt_voice_annotation(writer: &mut impl Write, speaker: &str) -> std::io::Result<()> {
-    for ch in speaker.chars() {
-        match ch {
-            '&' => writer.write_all(b"&amp;")?,
-            '<' => writer.write_all(b"&lt;")?,
-            '>' => writer.write_all(b"&gt;")?,
-            _ => write!(writer, "{ch}")?,
+/// Literal WebVTT text, including voice annotations. Escaping `&`, `<`, and
+/// `>` keeps transcript text out of the cue markup/entity parser and also
+/// prevents a spoken `-->` from becoming a cue-timing delimiter.
+fn write_vtt_text(writer: &mut impl Write, text: &str) -> std::io::Result<()> {
+    let mut copied = 0;
+    for (index, symbol) in text.match_indices(['&', '<', '>']) {
+        writer.write_all(&text.as_bytes()[copied..index])?;
+        writer.write_all(match symbol {
+            "&" => b"&amp;",
+            "<" => b"&lt;",
+            _ => b"&gt;",
+        })?;
+        copied = index + 1;
+    }
+    writer.write_all(&text.as_bytes()[copied..])
+}
+
+/// Write the body of one subtitle cue without letting transcript line breaks
+/// terminate it. Ordinary nonempty lines keep their text and line boundaries;
+/// CRLF and lone CR become LF, while leading/trailing and interior blank lines
+/// are omitted. Blank lines delimit both SRT and WebVTT cues, so retaining one
+/// inside the body would leave every subsequent line outside its timestamp.
+fn write_subtitle_text(writer: &mut impl Write, text: &str, webvtt: bool) -> std::io::Result<()> {
+    for (index, line) in text
+        .split(['\r', '\n'])
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+    {
+        if index > 0 {
+            writer.write_all(b"\n")?;
+        }
+        if webvtt {
+            write_vtt_text(writer, line)?;
+        } else {
+            writer.write_all(line.as_bytes())?;
         }
     }
     Ok(())
@@ -542,10 +568,15 @@ fn write_vtt(path: &Path, segments: &[TranscriptionSegment]) -> FwResult<()> {
                 match speaker_label(seg) {
                     Some(speaker) => {
                         file.write_all(b"<v ")?;
-                        write_vtt_voice_annotation(&mut file, &speaker)?;
-                        writeln!(file, ">{}</v>\n", seg.text)?;
+                        write_vtt_text(&mut file, &speaker)?;
+                        file.write_all(b">")?;
+                        write_subtitle_text(&mut file, &seg.text, true)?;
+                        file.write_all(b"</v>\n\n")?;
                     }
-                    None => writeln!(file, "{}\n", seg.text)?,
+                    None => {
+                        write_subtitle_text(&mut file, &seg.text, true)?;
+                        file.write_all(b"\n\n")?;
+                    }
                 }
             }
         }
@@ -567,7 +598,8 @@ fn write_srt(path: &Path, segments: &[TranscriptionSegment]) -> FwResult<()> {
                     format_timestamp_srt(end)
                 )?;
                 write_speaker_prefix(&mut file, seg)?;
-                writeln!(file, "{}\n", seg.text)?;
+                write_subtitle_text(&mut file, &seg.text, false)?;
+                file.write_all(b"\n\n")?;
             }
         }
         Ok(())
@@ -1749,6 +1781,107 @@ mod tests {
             "[00:00.00] [SPEAKER_00] hello there\n[00:01.50] unlabelled\n\
              [00:03.00] blank label\n[00:04.00] [Ann <&> Bo b] all clear\n"
         );
+    }
+
+    #[test]
+    fn vtt_keeps_transcript_markup_entities_and_timing_text_literal() {
+        let text = "Use <name> &copy; &amp; <00:00:00.500> --> 日本語 🎧";
+        let result = TranscriptionResult {
+            backend: crate::model::BackendKind::WhisperCpp,
+            transcript: text.to_owned(),
+            language: Some("en".to_owned()),
+            segments: vec![
+                TranscriptionSegment {
+                    start_sec: Some(0.0),
+                    end_sec: Some(1.0),
+                    text: text.to_owned(),
+                    speaker: None,
+                    confidence: None,
+                },
+                TranscriptionSegment {
+                    start_sec: Some(1.0),
+                    end_sec: Some(2.0),
+                    text: "</v><b>Say &lt; literally.</b>".to_owned(),
+                    speaker: Some("A < B & C > D".to_owned()),
+                    confidence: None,
+                },
+            ],
+            acceleration: None,
+            diarization: None,
+            raw_output: serde_json::json!({}),
+            artifact_paths: Vec::new(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("literal.vtt");
+
+        write_vtt(&path, &result).expect("write VTT");
+
+        // WebVTT decodes character references once. In particular, spoken
+        // entity syntax must retain its ampersand after that decoding, and a
+        // transcript's timestamp-shaped tag must never become a karaoke cue.
+        assert_eq!(
+            fs::read_to_string(path).expect("read VTT"),
+            "WEBVTT\n\n\
+             00:00:00.000 --> 00:00:01.000\n\
+             Use &lt;name&gt; &amp;copy; &amp;amp; &lt;00:00:00.500&gt; --&gt; 日本語 🎧\n\n\
+             00:00:01.000 --> 00:00:02.000\n\
+             <v A &lt; B &amp; C &gt; D>&lt;/v&gt;&lt;b&gt;Say &amp;lt; literally.&lt;/b&gt;</v>\n\n"
+        );
+        assert_eq!(result.segments[0].text, text);
+        assert_eq!(result.segments[1].text, "</v><b>Say &lt; literally.</b>");
+    }
+
+    #[test]
+    fn subtitle_blank_lines_cannot_orphan_the_rest_of_a_segment() {
+        let texts = [
+            "\r\nfirst line\r\nsecond line\r\n\r\n \t\r\n日本語 🎧\r\n",
+            "single\nnewline",
+            "\n\nfinal\rline\n\n",
+        ];
+        let result = TranscriptionResult {
+            backend: crate::model::BackendKind::WhisperCpp,
+            transcript: "first line second line 日本語 🎧 single newline final line".to_owned(),
+            language: Some("en".to_owned()),
+            segments: texts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| TranscriptionSegment {
+                    start_sec: Some(index as f64),
+                    end_sec: Some((index + 1) as f64),
+                    text: (*text).to_owned(),
+                    speaker: (index == 0).then(|| "SPEAKER_00".to_owned()),
+                    confidence: None,
+                })
+                .collect(),
+            acceleration: None,
+            diarization: None,
+            raw_output: serde_json::json!({}),
+            artifact_paths: Vec::new(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("multiline");
+
+        write_artifacts(&[OutputFormat::Srt, OutputFormat::Vtt], &result, &prefix)
+            .expect("export subtitles");
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("multiline.srt")).expect("read SRT"),
+            "1\n00:00:00,000 --> 00:00:01,000\n\
+             [SPEAKER_00] first line\nsecond line\n日本語 🎧\n\n\
+             2\n00:00:01,000 --> 00:00:02,000\nsingle\nnewline\n\n\
+             3\n00:00:02,000 --> 00:00:03,000\nfinal\nline\n\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("multiline.vtt")).expect("read VTT"),
+            "WEBVTT\n\n\
+             00:00:00.000 --> 00:00:01.000\n\
+             <v SPEAKER_00>first line\nsecond line\n日本語 🎧</v>\n\n\
+             00:00:01.000 --> 00:00:02.000\nsingle\nnewline\n\n\
+             00:00:02.000 --> 00:00:03.000\nfinal\nline\n\n"
+        );
+        for (segment, original) in result.segments.iter().zip(texts) {
+            assert_eq!(segment.text, original, "export must not alter stored text");
+        }
     }
 
     #[test]
