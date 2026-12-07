@@ -4448,6 +4448,38 @@ fn run_prepared_listen_session(
             }};
         }
 
+        // A failed decoder cannot produce another delta. Close the open
+        // utterance with exactly the prefix already admitted to consumers.
+        // Recovery flushes the same end record and then the typed run error.
+        macro_rules! fail_open_decode {
+            ($error:expr, $through:expr) => {{
+                let error = $error;
+                let mut value = robot::utterance_end_value(
+                    &run_id,
+                    seq,
+                    &now_ts(),
+                    utterance_id,
+                    UtteranceEndReason::SessionEnd,
+                    utterance_t0,
+                    $through,
+                    &committed_text,
+                    delta_count,
+                );
+                value["decode_error_code"] = serde_json::json!(error.error_code());
+                if let Err(close_error) = record_and_emit_listen_value_with_transcript(
+                    value,
+                    Some(&committed_text),
+                    &mut seq,
+                    emit,
+                    &mut persist_sink,
+                    &mut persist_warnings,
+                ) {
+                    tracing::warn!(%close_error, %error, "could not deliver interrupted utterance");
+                }
+                return Err(error);
+            }};
+        }
+
         macro_rules! persist_flush {
         () => {{
             let flush_result =
@@ -4604,7 +4636,7 @@ fn run_prepared_listen_session(
                     ));
                     (from, PolicyDecision::default())
                 }
-                Err(error) => return Err(error),
+                Err(error) => fail_open_decode!(error, $through),
             }
         }};
     }
@@ -5110,7 +5142,8 @@ fn run_prepared_listen_session(
                         cancelled = true;
                         continue 'session;
                     }
-                    other => other?,
+                    Err(error) => fail_open_decode!(error, buffer.session_duration_sec()),
+                    Ok(decoded) => decoded,
                 };
                 report_decode_gaps!(&decoded, false);
                 if pinned_language.is_none() {
@@ -5938,6 +5971,84 @@ mod tests {
                     .any(|event| event.code == "utterance_end"
                         && event.payload["reason"] == "capture_gap")
             );
+        }
+    }
+
+    #[test]
+    fn fast_decode_error_closes_and_persists_only_the_committed_prefix() {
+        use crate::capture::MockStep;
+
+        // A second block either triggers another step or stays buffered until
+        // the EOF decode. Both failure paths must finalize the same prefix.
+        for step_ms in [1, 60_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = ListenConfig {
+                step_ms,
+                policy: ListenPolicy::AlignAtt,
+                persist: true,
+                db_path: dir.path().join("failed-live.sqlite3"),
+                ..capture_gap_config()
+            };
+            let prepared = prepared_capture_fixture(
+                16_000,
+                vec![
+                    MockStep::Deliver(vec![0.2; SAMPLE_RATE]),
+                    MockStep::Deliver(vec![0.2; SAMPLE_RATE / 4]),
+                    MockStep::End,
+                ],
+            );
+            let mut events = Vec::new();
+            let mut calls = 0;
+            let error = run_prepared_listen_session(
+                &config,
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+                &|| false,
+                prepared,
+                &mut |_, _, _| {
+                    calls += 1;
+                    if calls == 1 {
+                        Ok(live_decode_output(
+                            &[(0.0, 0.3, "kept"), (0.3, 0.9, "tentative")],
+                            &[20],
+                        ))
+                    } else {
+                        Err(FwError::InvalidRequest("injected decode failure".to_owned()))
+                    }
+                },
+            )
+            .unwrap_err();
+
+            assert!(matches!(
+                &error,
+                FwError::InvalidRequest(message) if message == "injected decode failure"
+            ));
+            assert_eq!(calls, 2);
+            let closed = events.last().unwrap();
+            assert_eq!(closed["event"], "utterance_end");
+            assert_eq!(closed["reason"], "session_end");
+            assert_eq!(closed["decode_error_code"], error.error_code());
+            assert_eq!(closed["text"], "kept");
+            assert_eq!(closed["delta_count"], 1);
+            assert_eq!(closed["t1_sec"], 1.25);
+            assert_eq!(
+                events.iter().filter(|v| v["event"] == "utterance_end").count(),
+                1
+            );
+            assert!(events.iter().any(|v| {
+                v["event"] == "transcript.partial" && v["text"] == "tentative"
+            }));
+            let store = crate::storage::RunStore::open(&config.db_path).unwrap();
+            let saved = store
+                .load_run_details(closed["run_id"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.transcript, "kept");
+            let mut tail = saved.events.iter().rev();
+            assert_eq!(tail.next().unwrap().code, "run_error");
+            assert_eq!(tail.next().unwrap().payload, *closed);
         }
     }
 

@@ -171,6 +171,13 @@ resampler, and makes a bounded attempt to finish any open utterance. Its
 `run_error` reports the original capture failure. A failure during that last
 decode emits `endpoint_flush_failed` and preserves earlier committed words.
 
+A fatal fast-model error during a step or endpoint closes the active utterance
+with `reason: "session_end"` and `decode_error_code`. Its deltas and final text
+contain the words already committed. A partial preview can still contain
+additional words that the model never confirmed. The session then returns the
+original decoder error. Persistent sessions save the utterance and the error
+in sequence.
+
 An incomplete native decode is not an authoritative prefix. If the engine
 reports a dropped window, every surviving word from that step stays mutable,
 the audio origin does not advance, and LocalAgreement discards its comparison
