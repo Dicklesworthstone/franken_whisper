@@ -213,6 +213,9 @@ struct LiveUtteranceDetector {
     private var utterance: [Float] = []
     private var consecutiveSpeech = 0
     private var consecutiveSilence = 0
+    // A length cut bounds a decode request; only an acoustic endpoint ends speech.
+    // Count the quiet frames across a cut until speech resumes or the pause qualifies.
+    private var silenceAfterCut: Int?
     private var noiseRMS: Float = 0.004
     private(set) var isInSpeech = false
 
@@ -257,8 +260,11 @@ struct LiveUtteranceDetector {
             pending.removeAll(keepingCapacity: true)
             if isInSpeech {
                 utterance.append(contentsOf: tail)
-            } else {
-                preRoll.append(contentsOf: tail)
+            } else if silenceAfterCut != nil, frameRMS(tail) >= speechGate {
+                // Finish may fall between the cap and the next complete VAD frame.
+                let out = preRoll + tail
+                reset()
+                return out
             }
         }
         // Entering speech already required 260 ms of consecutive voiced
@@ -272,11 +278,31 @@ struct LiveUtteranceDetector {
         return out
     }
 
+    private var speechGate: Float { max(0.009, noiseRMS * 3.2) }
+
+    private func frameRMS(_ frame: [Float]) -> Float {
+        sqrt(frame.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame.count))
+    }
+
     private mutating func consume(_ frame: [Float]) -> [Float]? {
-        let meanSquare = frame.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame.count)
-        let rms = sqrt(meanSquare)
-        let gate = max(0.009, noiseRMS * 3.2)
-        let voiced = rms >= gate
+        let rms = frameRMS(frame)
+        let voiced = rms >= speechGate
+
+        if let quietFrames = silenceAfterCut {
+            preRoll.append(contentsOf: frame)
+            if voiced {
+                utterance = preRoll
+                preRoll.removeAll(keepingCapacity: true)
+                isInSpeech = true
+                silenceAfterCut = nil
+            } else if quietFrames + 1 >= Self.endpointFrames {
+                preRoll.removeAll(keepingCapacity: true)
+                silenceAfterCut = nil
+            } else {
+                silenceAfterCut = quietFrames + 1
+            }
+            return nil
+        }
 
         if !isInSpeech {
             if !voiced {
@@ -304,10 +330,16 @@ struct LiveUtteranceDetector {
         let reachedCap = utterance.count >= Self.maxUtteranceSamples
         guard endpoint || reachedCap else { return nil }
 
-        let keepTail = endpoint ? 8 * Self.frameSamples : 0 // 160 ms of closing silence
-        let trim = max(0, consecutiveSilence * Self.frameSamples - keepTail)
-        let end = max(0, utterance.count - trim)
-        let out = Array(utterance.prefix(end))
+        // A natural endpoint keeps 160 ms of closing silence. At a length
+        // cut, adjacent requests partition the stream without removing PCM.
+        let out: [Float]
+        if endpoint {
+            let trim = (consecutiveSilence - 8) * Self.frameSamples
+            out = Array(utterance.dropLast(trim))
+        } else {
+            out = utterance
+            silenceAfterCut = consecutiveSilence
+        }
         isInSpeech = false
         utterance.removeAll(keepingCapacity: true)
         consecutiveSpeech = 0

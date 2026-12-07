@@ -264,6 +264,45 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertNil(detector.flush())
     }
 
+    func testForcedCutPreservesAShortContinuationAndSubframeFinish() {
+        let block = samples(amplitude: 0.04, frames: 28 * 50)
+        let tail = [Float](repeating: 0.08, count: 137)
+        for suffix in [tail, samples(amplitude: 0.08, frames: 3) + tail] {
+            var detector = LiveUtteranceDetector()
+            // The audio callback straddles the 28-second decoder boundary.
+            XCTAssertTrue(detector.push(Array(block.dropLast(71))).isEmpty)
+            XCTAssertEqual(detector.push(Array(block.suffix(71)) + suffix), [block])
+            XCTAssertEqual(detector.flush(), suffix)
+            XCTAssertNil(detector.flush())
+        }
+    }
+
+    func testForcedCutRetainsAnInternalPauseAndEndpointsTheShortSuffix() {
+        var detector = LiveUtteranceDetector()
+        let block = samples(amplitude: 0.04, frames: 28 * 50 - 5) + samples(amplitude: 0, frames: 5)
+        let continuation = samples(amplitude: 0, frames: 4) + samples(amplitude: 0.08, frames: 2)
+        let completed = detector.push(block + continuation + samples(amplitude: 0, frames: 35))
+        XCTAssertEqual(completed, [block, continuation + samples(amplitude: 0, frames: 8)])
+        XCTAssertNil(detector.flush())
+    }
+
+    func testForcedCutAtFinishDoesNotQueueASilenceOnlyDecode() {
+        var detector = LiveUtteranceDetector()
+        let block = samples(amplitude: 0.04, frames: 28 * 50)
+        XCTAssertEqual(detector.push(block + block + Array(repeating: Float(0), count: 513)), [block, block])
+        XCTAssertNil(detector.flush())
+    }
+
+    func testPauseSpanningTheCutRestoresNormalSpeechOnset() {
+        var detector = LiveUtteranceDetector()
+        let block = samples(amplitude: 0.04, frames: 28 * 50 - 15) + samples(amplitude: 0, frames: 15)
+        XCTAssertEqual(detector.push(block), [block])
+        // Silence on both sides of the split completes one acoustic endpoint.
+        XCTAssertTrue(detector.push(samples(amplitude: 0, frames: 20)).isEmpty)
+        XCTAssertTrue(detector.push(samples(amplitude: 0.08, frames: 12)).isEmpty)
+        XCTAssertNil(detector.flush())
+    }
+
     func testEndpointQueueKeepsOnlyUncommittedAudioAndDrainsInOrderAtCapacity() {
         var queue = LiveEndpointQueue()
         for index in 0..<8 {
