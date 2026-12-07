@@ -1969,8 +1969,7 @@ fn transcribe_and_render(
     };
 
     let t_render = std::time::Instant::now();
-    let mut markdown = render::render_markdown(&input);
-    let mut json = render::render_json(&input);
+    let (mut markdown, mut json) = render::render_transcript(&input, &report.result.transcript);
     if manifest_metadata {
         markdown.push_str("\nSource metadata was recovered from the local ingestion manifest. Channel, date, and duration were unavailable offline.\n");
         json["video"]["metadata_source"] = serde_json::json!("manifest_only");

@@ -1086,7 +1086,7 @@ The **markdown** leads with the title, a metadata line, a source link, and an ho
 _Transcribed by franken_whisper 0.2.0 (native, tiny.en, auto) in 0.48s — RTF 0.025_
 ```
 
-The **JSON** sidecar carries the structured form — `video` metadata, `run` metadata, native `windows` decode evidence, and a flat `utterances` array (one record per segment with `start_sec` / `end_sec` / `text` / `confidence`, plus `speaker` when diarized). External subprocess backends emit an empty `windows` array; an in-process `native-v2` result must provide the complete typed window contract or rendering fails closed:
+The **JSON** sidecar includes the engine's full `transcript`, `video` and `run` metadata, native `windows` decode evidence, and one `utterances` record per segment with its time interval, text, confidence, and speaker when available. If a backend returns text alone, Markdown shows the text as untimed paragraphs and the JSON keeps an empty `utterances` array. External subprocess backends emit an empty `windows` array. An in-process `native-v2` result must supply complete window evidence.
 
 ```json
 {
@@ -1096,6 +1096,7 @@ The **JSON** sidecar carries the structured form — `video` metadata, `run` met
   "run":   { "model": "tiny.en", "engine": "native", "backend": "auto",
              "version_tag": "0.2.0", "started": "2026-06-07T00:00:00Z",
              "wall_ms": 480, "rtf": 0.025 },
+  "transcript": "All right, so here we are in front of the elephants…",
   "windows": [
     { "window_offset_sec": 0.0, "tokens": 23,
       "avg_logprob": -0.31, "no_speech_prob": 0.02 }

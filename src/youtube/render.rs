@@ -567,6 +567,27 @@ fn push_paragraph_text(out: &mut String, p: &Paragraph<'_>) -> bool {
 /// note instead of paragraphs.
 #[must_use]
 pub fn render_markdown(input: &RenderInput<'_>) -> String {
+    render_markdown_body(input, None)
+}
+
+/// Render both artifacts from an engine result. JSON preserves the canonical
+/// transcript verbatim. Markdown uses it when the bridge supplied no segment
+/// text, and leaves those paragraphs untimed.
+#[must_use]
+pub fn render_transcript(input: &RenderInput<'_>, transcript: &str) -> (String, Value) {
+    let untimed_text = (!transcript.trim().is_empty()
+        && input
+            .segments
+            .iter()
+            .all(|segment| segment.text.trim().is_empty()))
+    .then_some(transcript.trim());
+    let markdown = render_markdown_body(input, untimed_text);
+    let mut json = render_json(input);
+    json["transcript"] = json!(transcript);
+    (markdown, json)
+}
+
+fn render_markdown_body(input: &RenderInput<'_>, untimed_text: Option<&str>) -> String {
     let v = &input.video;
     let r = &input.run;
     let mut out = String::new();
@@ -582,9 +603,13 @@ pub fn render_markdown(input: &RenderInput<'_>) -> String {
     push_source_line(&mut out, v, r);
 
     // Honesty note.
-    out.push_str(
-        "> Note: machine transcription; timestamps are approximate and deep-link into the video.\n\n",
-    );
+    if untimed_text.is_some() {
+        out.push_str("> Note: machine transcription. Segment timestamps were unavailable.\n\n");
+    } else {
+        out.push_str(
+            "> Note: machine transcription; timestamps are approximate and deep-link into the video.\n\n",
+        );
+    }
 
     // Optional description intro.
     if let Some(intro) = description_intro(v.description.as_deref()) {
@@ -596,7 +621,12 @@ pub fn render_markdown(input: &RenderInput<'_>) -> String {
     out.push_str("---\n\n");
 
     // Body.
-    if input.segments.is_empty() {
+    if let Some(text) = untimed_text {
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            push_inert_markdown_block(&mut out, line);
+            out.push_str("\n\n");
+        }
+    } else if input.segments.is_empty() {
         out.push_str("_No speech detected in this video._\n");
     } else {
         let paragraphs = group_paragraphs(input.segments);
@@ -2119,6 +2149,15 @@ mod tests {
         };
         let md = render_markdown(&input);
         assert!(md.contains("No speech detected"));
+        let text = "# Notes\nA bridge returned words without timing.";
+        let (markdown, json) = super::render_transcript(&input, text);
+        assert!(markdown.contains("Segment timestamps were unavailable."));
+        assert!(markdown.contains(r"\# Notes"));
+        assert!(markdown.contains("A bridge returned words without timing."));
+        assert!(!markdown.contains("No speech detected"));
+        assert!(!markdown.contains("?t="));
+        assert_eq!(json["transcript"], text);
+        assert_eq!(json["utterances"], serde_json::json!([]));
         assert!(md.contains("# Sample Talk"));
         assert_golden("markdown_empty.md", &md);
     }

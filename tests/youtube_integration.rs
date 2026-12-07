@@ -69,6 +69,15 @@ fn run_youtube(args: &[&str], state_root: &Path) -> CliRun {
 /// Exercise successful transcription/render/resume without downloading model
 /// weights: only the external ASR process is replaced by the tracked fixture.
 fn run_mock_youtube(args: &[&str], state_root: &Path, default_model: Option<&str>) -> CliRun {
+    run_mock_youtube_with_output(args, state_root, default_model, None)
+}
+
+fn run_mock_youtube_with_output(
+    args: &[&str],
+    state_root: &Path,
+    default_model: Option<&str>,
+    asr_json: Option<&Path>,
+) -> CliRun {
     let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
     command
         .args(["youtube", "run"])
@@ -92,6 +101,10 @@ fn run_mock_youtube(args: &[&str], state_root: &Path, default_model: Option<&str
         None => {
             command.env_remove("FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL");
         }
+    }
+    command.env_remove("FW_TEST_WHISPER_CPP_JSON");
+    if let Some(path) = asr_json {
+        command.env("FW_TEST_WHISPER_CPP_JSON", path);
     }
     let output = command.output().expect("spawn mock-backed YouTube run");
     CliRun {
@@ -118,6 +131,34 @@ fn successful_robot_events(run: CliRun) -> Vec<serde_json::Value> {
         "youtube.run_complete"
     );
     events
+}
+
+#[test]
+fn youtube_preserves_bridge_transcript_without_segment_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let fixture = dir.path().join("untimed.json");
+    let transcript = "# Notes\nSpoken words with no segment timestamps.";
+    std::fs::write(&fixture, serde_json::json!({ "text": transcript }).to_string()).unwrap();
+    let run = run_mock_youtube_with_output(
+        &[
+            "https://www.youtube.com/watch?v=UNTIMED0001", "--output-dir", out.to_str().unwrap(),
+            "--backend", "whisper-cpp", "--no-diarize", "--model", "mock-model", "--robot",
+        ],
+        dir.path(), None, Some(&fixture),
+    );
+    let events = successful_robot_events(run);
+    let done = events.iter().find(|event| event["event"] == "youtube.done").unwrap();
+    let markdown = std::fs::read_to_string(done["md_path"].as_str().unwrap()).unwrap();
+    assert!(markdown.contains(r"\# Notes"));
+    assert!(markdown.contains("Spoken words with no segment timestamps."));
+    assert!(!markdown.contains("No speech detected"));
+    assert!(!markdown.contains("?t="));
+    let sidecar: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(done["json_path"].as_str().unwrap()).unwrap(),
+    ).unwrap();
+    assert_eq!(sidecar["transcript"], transcript);
+    assert_eq!(sidecar["utterances"], serde_json::json!([]));
 }
 
 #[test]
