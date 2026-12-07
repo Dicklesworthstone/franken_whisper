@@ -42,6 +42,9 @@ use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split as _};
 
 use crate::error::{FwError, FwResult};
 
+mod file;
+pub use file::open_file_capture;
+
 /// Poll granularity for consumer-side waits. The driver step cadence is
 /// hundreds of milliseconds; a 1 ms poll costs nothing measurable and avoids
 /// signalling machinery inside the audio callback.
@@ -954,39 +957,44 @@ impl WavCaptureSource<std::io::BufReader<std::fs::File>> {
         realtime_pace: bool,
         chunk_duration: Duration,
     ) -> FwResult<Self> {
-        let invalid_open = |error: std::io::Error| {
-            FwError::InvalidRequest(format!(
-                "file-replay could not open `{}`: {error}",
-                path.display()
-            ))
-        };
-        if !std::fs::metadata(path).map_err(invalid_open)?.is_file() {
-            return Err(FwError::InvalidRequest(
-                "file-replay requires a regular WAV file".to_owned(),
-            ));
-        }
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-        let file = {
-            use rustix::fs::{Mode, OFlags, open};
-
-            let descriptor = open(
-                path,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)
-            .map_err(invalid_open)?;
-            std::fs::File::from(descriptor)
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-        let file = std::fs::File::open(path).map_err(invalid_open)?;
-        if !file.metadata().map_err(invalid_open)?.is_file() {
-            return Err(FwError::InvalidRequest(
-                "file-replay input must remain a regular WAV file while opening".to_owned(),
-            ));
-        }
+        let file = open_replay_file(path)?;
         Self::from_reader(std::io::BufReader::new(file), realtime_pace, chunk_duration)
     }
+}
+
+fn open_replay_file(path: &std::path::Path) -> FwResult<std::fs::File> {
+    let invalid_open = |error: std::io::Error| {
+        FwError::InvalidRequest(format!(
+            "file-replay could not open `{}`: {error}",
+            path.display()
+        ))
+    };
+    if !std::fs::metadata(path).map_err(invalid_open)?.is_file() {
+        return Err(FwError::InvalidRequest(
+            "file-replay requires a regular audio file".to_owned(),
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let descriptor = open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)
+        .map_err(invalid_open)?;
+        std::fs::File::from(descriptor)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let file = std::fs::File::open(path).map_err(invalid_open)?;
+    if !file.metadata().map_err(invalid_open)?.is_file() {
+        return Err(FwError::InvalidRequest(
+            "file-replay input must remain a regular audio file while opening".to_owned(),
+        ));
+    }
+    Ok(file)
 }
 
 impl<R: std::io::Read + Send> WavCaptureSource<R> {
@@ -994,10 +1002,7 @@ impl<R: std::io::Read + Send> WavCaptureSource<R> {
     /// must provide bounded reads; use [`WavCaptureSource::open`] for filesystem inputs.
     pub fn from_reader(reader: R, realtime_pace: bool, chunk_duration: Duration) -> FwResult<Self> {
         let reader = hound::WavReader::new(reader).map_err(|error| {
-            FwError::InvalidRequest(format!(
-                "file-replay could not read WAV header: {error}; for other formats pipe PCM: \
-                 ffmpeg -i INPUT -f s16le -ar 16000 -ac 1 - | fw robot listen --source stdin-pcm"
-            ))
+            FwError::InvalidRequest(format!("file-replay could not read WAV header: {error}"))
         })?;
         let spec = reader.spec();
         StreamingResampler::validate_config(spec.sample_rate, spec.channels, 16_000).map_err(

@@ -1192,7 +1192,7 @@ pub enum ListenSourceArg {
     Mic,
     /// Raw PCM piped on stdin (`ffmpeg -i X -f s16le - | fw robot listen --source stdin-pcm`).
     StdinPcm,
-    /// Replay an audio file (WAV in v1), optionally paced to real time.
+    /// Replay WAV, MP3, M4A/AAC, FLAC, or Ogg audio, optionally paced to real time.
     FileReplay,
 }
 

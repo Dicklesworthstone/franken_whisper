@@ -369,7 +369,7 @@ for the rest of the session. Already published coverage remains valid. A
 submitted sample watermarks, and a stable cause. It never skips hidden context
 and resumes under the same speaker identities.
 
-Unlimited unpaced WAV replay instead waits for space in the same bounded
+Unlimited unpaced file replay waits for space in the same bounded
 queues. While submitting audio it publishes ready speaker results, allowing
 both queues to make progress even when inference or event output is slower
 than file reading. At normal EOF it drains all accepted audio and frontend
@@ -448,7 +448,7 @@ with `fw pull tiny` / `fw pull tiny-en`.
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--source` | `mic` | `mic` \| `stdin-pcm` \| `file-replay` |
-| `--input` | — | WAV input for `file-replay` (any rate/channels; resampled) |
+| `--input` | — | WAV, MP3, M4A/AAC, FLAC, or Ogg input for `file-replay`, with streaming downmix and resampling |
 | `--realtime-pace` | off | pace replay at real time (default: as fast as possible) |
 | `--capture-backend` | `auto` | `auto` \| `cpal` \| `ffmpeg` |
 | `--mic-device` | system default | input device name |
@@ -479,7 +479,7 @@ with `fw pull tiny` / `fw pull tiny-en`.
 | `--confirm-queue-bound` | 4 | max unconfirmed utterances before oldest-drop |
 | `--diarize` | off | enable the authenticated session Sortformer speaker timeline |
 | `--diarization-receipt` / `--diarization-package` | verified cache | paired explicit authenticated model files; require `--diarize` |
-| `--diarization-drain-sec` | 10 | finite session-end speaker drain budget in `[0, 3600]`; unlimited unpaced WAV replay drains to idle at normal EOF |
+| `--diarization-drain-sec` | 10 | finite session-end speaker drain budget in `[0, 3600]`; unlimited unpaced file replay drains to idle at normal EOF |
 | `--db` | `.franken_whisper/storage.sqlite3` | run-history store |
 | `--no-persist` | off | disable SQLite persistence |
 
@@ -555,7 +555,7 @@ never stderr prose. Taxonomy:
 | `confirm_decode_incomplete` | quality inference omitted one or more audio windows | keep the fast text; inspect `detail.dropped_windows` for session-time loss intervals |
 | `fast_decode_incomplete` | fast inference omitted one or more audio windows | step text stays mutable for retry; `phase: final` marks unresolved loss alongside surviving final text |
 | `confirm_lag` | queue exceeded bound; oldest unconfirmed utterance dropped | raise `--confirm-queue-bound`; faster host; smaller `--max-utterance-sec` |
-| `diarization_input_overrun` / `diarization_result_overrun` | bounded speaker queue filled during live, paced, or explicitly time-limited capture | retain the finalized prefix; the remaining speaker timeline is unavailable for this session; check compute/output pressure; unlimited unpaced WAV replay waits for queue space |
+| `diarization_input_overrun` / `diarization_result_overrun` | bounded speaker queue filled during live, paced, or explicitly time-limited capture | retain the finalized prefix; the remaining speaker timeline is unavailable for this session; check compute/output pressure; unlimited unpaced file replay waits for queue space |
 | `diarization_capture_overrun` / `diarization_audio_gap` | source continuity cannot be established | speaker lane stays disabled; inspect sample watermarks instead of reusing identities across missing audio |
 | `diarization_audio_invalid` / `diarization_resource_limit` | invalid PCM/clock or allocation failure | retain the transcript and finalized speaker prefix; inspect the stable cause |
 | `diarization_decode_failed` / `diarization_worker_failed` | speaker inference returned an error or the worker panicked | lane stays disabled; the warning contains an error code or stable cause, without model paths or raw inference text |
@@ -647,8 +647,11 @@ default requires harness evidence per ledger discipline.
   remain outside this route.
 - Fast lane decodes greedy-only; AlignAtt requires the attention tap, which
   fails requests with beam > 1 (`FW-UNSUPPORTED`).
-- `file-replay` accepts WAV (v1); other containers go through batch
-  transcription or stdin-pcm piping.
+- `file-replay` accepts WAV, MP3, M4A/AAC, FLAC, and Ogg/Vorbis recordings.
+  Compressed input is decoded one bounded packet at a time, then downmixed and
+  resampled by the live pipeline. `--realtime-pace` follows the decoded sample
+  clock. Codec failures and changing sample rates or channel counts end replay
+  with an error so later words retain accurate source timing.
 - Four-speaker Sortformer capacity limits and diarization certification
   caveats (README) also apply to this opt-in live route. The incremental
   frontend needs its own measured acoustic and performance qualification.

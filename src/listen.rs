@@ -793,7 +793,7 @@ pub enum ListenSource {
         sample_rate: u32,
         channels: u16,
     },
-    /// Replay an audio file (WAV via hound in v1), paced or as-fast-as-possible.
+    /// Replay WAV, MP3, M4A/AAC, FLAC, or Ogg audio, paced or as-fast-as-possible.
     FileReplay {
         path: std::path::PathBuf,
         realtime_pace: bool,
@@ -2467,12 +2467,12 @@ fn open_capture_source(config: &ListenConfig) -> FwResult<OpenedCapture> {
             path,
             realtime_pace,
         } => {
-            let source = crate::capture::WavCaptureSource::open(
+            let source = crate::capture::open_file_capture(
                 path,
                 *realtime_pace,
                 std::time::Duration::from_millis(config.step_ms),
             )?;
-            Ok((Box::new(source), "none", path.display().to_string(), None))
+            Ok((source, "none", path.display().to_string(), None))
         }
         ListenSource::StdinPcm {
             format,
