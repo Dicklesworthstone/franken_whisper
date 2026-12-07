@@ -113,7 +113,9 @@ int32_t fw_engine_has_denoiser(const FwEngine *engine);
 /* ── Staging (stage once, then run) ─────────────────────────────────────────
  *
  * Both stagers return {"audio_sec": …, "skipped_leading_sec": …,
- * "denoised": bool} so the app can size its progress model (whisper decodes
+ * "denoised": bool, "waveform_peaks": [0..1, ...]}. The array holds absolute
+ * peaks in up to 96 equal-duration bins across the trimmed, conditioned PCM.
+ * The app also uses the duration to size its progress model (whisper decodes
  * 30-second windows sequentially: ceil(audio_sec / 30) windows) before the
  * long stage starts. Denoise runs only when requested AND a denoiser is
  * loaded. Leading silence is trimmed before the model hears anything; every

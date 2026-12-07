@@ -925,6 +925,8 @@ pub unsafe extern "C" fn fw_engine_has_denoiser(engine: *const FwEngine) -> i32 
     i32::from(unsafe { &*engine }.denoiser.is_some())
 }
 
+mod waveform;
+
 // ── Staging ────────────────────────────────────────────────────────────────
 
 /// Denoise (optional) + leading-silence trim + stage. The staged tuple is
@@ -958,12 +960,14 @@ fn stage_samples(engine: &mut FwEngine, mut samples: Vec<f32>, denoise: bool) ->
         samples.drain(..skip);
     }
     let audio_sec = samples.len() as f64 / 16_000.0;
+    let waveform_peaks = waveform::waveform_peaks(&samples);
     checkpoint()?;
     engine.staged = Some((samples, offset_sec));
     Ok(serde_json::json!({
         "audio_sec": audio_sec,
         "skipped_leading_sec": offset_sec,
         "denoised": denoised,
+        "waveform_peaks": waveform_peaks,
     })
     .to_string())
 }

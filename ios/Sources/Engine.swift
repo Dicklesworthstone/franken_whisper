@@ -85,6 +85,7 @@ struct StageInfo: Decodable {
     var audioSec: Double
     var skippedLeadingSec: Double
     var denoised: Bool
+    var waveformPeaks: [Double]?
 }
 
 enum LiveCommitGrain: String, Encodable {
