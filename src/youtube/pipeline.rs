@@ -420,7 +420,7 @@ pub struct YoutubeRunOptions {
     /// Retry videos previously marked failed.
     pub retry_failed: bool,
     /// Stop scheduling later waves after the first observed per-video failure.
-    /// Downloads already in flight in the current wave may still finish.
+    /// Signal in-flight download workers and reap their children before returning.
     pub abort_on_error: bool,
     /// Filename style for emitted artifacts (bd-tchp default: slug).
     pub naming_style: naming::NamingStyle,
@@ -474,6 +474,17 @@ pub struct YoutubeRunSummary {
     pub skipped: Vec<String>,
     pub failed: Vec<FailedVideo>,
     pub cancelled: bool,
+    /// Publication results for videos whose ASR succeeded before a later failure.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub partial_transcripts: BTreeMap<String, PartialTranscriptOutput>,
+}
+
+/// A partial is separate from the authoritative final Markdown/JSON pair.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PartialTranscriptOutput {
+    Saved { path: String },
+    WriteFailed { error: String },
 }
 
 /// A video that failed, with its last error message.
@@ -956,7 +967,29 @@ fn run_with_info_body(
                 // honored. This keeps one terminal manifest rewrite per video
                 // without sacrificing artifact reuse.
                 events.emit("transcribing", serde_json::json!({ "id": video.id }))?;
-                match transcribe_and_render(&engine, opts, &video, &meta, &audio_path) {
+                let result = transcribe_and_render(&engine, opts, &video, &meta, &audio_path);
+                if let Err(error) = &result
+                    && let Some(recovery) = error.recovery()
+                {
+                    let publication = match write_partial_transcript(
+                        opts,
+                        &meta,
+                        events.run_id(),
+                        &request_fingerprint,
+                        recovery,
+                    ) {
+                        Ok(path) => PartialTranscriptOutput::Saved {
+                            path: path.display().to_string(),
+                        },
+                        Err(error) => PartialTranscriptOutput::WriteFailed {
+                            error: error.to_string(),
+                        },
+                    };
+                    summary
+                        .partial_transcripts
+                        .insert(video.id.clone(), publication);
+                }
+                match result {
                     Ok((paths, wall_ms, rtf)) => {
                         let disposition = settle_rendered_video(
                             &mut manifest,
@@ -1054,15 +1087,7 @@ fn finalize_run(
 /// last; `cancelled` distinguishes actual shutdown/cancellation from a fully
 /// completed or fail-fast run.
 fn emit_run_complete(events: &YoutubeEventEmitter, summary: &YoutubeRunSummary) -> FwResult<()> {
-    events.emit(
-        "run_complete",
-        serde_json::json!({
-            "done": &summary.done,
-            "skipped": &summary.skipped,
-            "failed": &summary.failed,
-            "cancelled": summary.cancelled,
-        }),
-    )
+    events.emit("run_complete", serde_json::to_value(summary)?)
 }
 
 /// In-run retry budget for a single video's download (bd-lun9): attempts
@@ -1596,6 +1621,46 @@ where
         }),
     )?;
     Ok(RenderedVideoDisposition::Done)
+}
+
+/// Publish the engine's last completed stage even when the following stage
+/// was cancelled. Each ingestion run owns a separate recovery file; a retry
+/// can render the final pair without destroying an earlier partial.
+fn write_partial_transcript(
+    opts: &YoutubeRunOptions,
+    meta: &VideoMeta,
+    ingestion_run_id: &str,
+    request_fingerprint: &str,
+    recovery: &crate::error::RecoverableTranscript,
+) -> FwResult<PathBuf> {
+    #[derive(Serialize)]
+    struct Partial<'a> {
+        #[serde(flatten)]
+        recovery: &'a crate::error::RecoverableTranscript,
+        video_id: &'a str,
+        title: &'a str,
+        webpage_url: &'a str,
+        request_fingerprint: &'a str,
+    }
+    let base = naming::sanitize_base_with(
+        opts.naming_style,
+        &meta.title,
+        meta.upload_date.as_deref(),
+        &meta.id,
+    );
+    let path = opts
+        .output_dir
+        .join(format!("{base}.{ingestion_run_id}.partial.json"));
+    let mut json = serde_json::to_string_pretty(&Partial {
+        recovery,
+        video_id: &meta.id,
+        title: &meta.title,
+        webpage_url: &meta.webpage_url,
+        request_fingerprint,
+    })?;
+    json.push('\n');
+    render::write_atomic(&path, &json)?;
+    Ok(path)
 }
 
 /// Transcribe a downloaded audio file and render markdown + JSON.

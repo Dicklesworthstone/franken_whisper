@@ -625,6 +625,97 @@ fn youtube_robot_abort_on_transcription_failure_exits_nonzero_and_persists_failu
 
 #[cfg(unix)]
 #[test]
+fn youtube_recovers_completed_asr_without_replacing_final_transcripts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let args = [
+        "https://www.youtube.com/watch?v=PARTIAL0001",
+        "--model",
+        "fixture",
+        "--output-dir",
+        out.to_str().expect("output path"),
+        "--backend",
+        "whisper-cpp",
+        "--robot",
+    ];
+    let mut first_args = args.to_vec();
+    first_args.push("--no-diarize");
+    successful_robot_events(run_mock_youtube(&first_args, dir.path(), None));
+
+    let manifest_path = out.join(".fw_youtube_manifest.json");
+    let read_manifest = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&manifest_path).expect("manifest"))
+            .expect("valid manifest")
+    };
+    let original = read_manifest();
+    let done = &original["entries"]["PARTIAL0001"]["state"];
+    let markdown = Path::new(done["markdown_path"].as_str().expect("final Markdown"));
+    let json = Path::new(done["json_path"].as_str().expect("final JSON"));
+    let final_markdown = std::fs::read(markdown).expect("read final Markdown");
+    let final_json = std::fs::read(json).expect("read final JSON");
+
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+        .args(["youtube", "run"])
+        .args(args)
+        .arg("--diarize")
+        .env("FRANKEN_WHISPER_STATE_DIR", dir.path())
+        .env("FRANKEN_WHISPER_YTDLP_BIN", stub_path())
+        .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+        .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+        .env("FRANKEN_WHISPER_WAV_PASSTHROUGH", "0")
+        .env(
+            "FRANKEN_WHISPER_WHISPER_CPP_BIN",
+            stub_path().with_file_name("whisper_missing_postprocess_input.sh"),
+        )
+        .env("FW_DENOISE", "0")
+        .output()
+        .expect("run YouTube CLI with failing postprocessing");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("robot stream");
+    let terminal: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().expect("terminal event")).expect("terminal JSON");
+    assert_eq!(terminal["event"], "youtube.run_complete");
+    assert_eq!(terminal["cancelled"], false);
+    assert_eq!(terminal["failed"][0]["id"], "PARTIAL0001");
+    let artifact = &terminal["partial_transcripts"]["PARTIAL0001"];
+    assert_eq!(artifact["status"], "saved");
+    let path = artifact["path"].as_str().expect("published recovery path");
+    assert!(path.ends_with(".partial.json"));
+    let bytes = std::fs::read(path).expect("published partial");
+    let partial: serde_json::Value = serde_json::from_slice(&bytes).expect("partial JSON");
+    assert_eq!(partial["status"], "incomplete");
+    assert_eq!(partial["video_id"], "PARTIAL0001");
+    assert_eq!(partial["failed_stage"], "diarize");
+    assert!(
+        partial["transcript"]
+            .as_str()
+            .expect("retained text")
+            .contains("Hello world")
+    );
+    assert!(!partial["segments"].as_array().expect("segments").is_empty());
+    let failed = read_manifest();
+    let entry = &failed["entries"]["PARTIAL0001"];
+    assert_eq!(partial["request_fingerprint"], entry["request_fingerprint"]);
+    assert_eq!(entry["state"]["state"], "failed");
+    assert_eq!(entry["state"]["attempts"], 1);
+    assert_eq!(std::fs::read(markdown).unwrap(), final_markdown);
+    assert_eq!(std::fs::read(json).unwrap(), final_json);
+
+    let mut no_retry_args = args.to_vec();
+    no_retry_args.extend(["--diarize", "--no-retry"]);
+    let skipped = successful_robot_events(run_mock_youtube(&no_retry_args, dir.path(), None));
+    assert!(
+        skipped
+            .iter()
+            .any(|event| event["reason"] == "previously_failed_no_retry")
+    );
+    let repaired = successful_robot_events(run_mock_youtube(&first_args, dir.path(), None));
+    assert!(repaired.iter().any(|event| event["event"] == "youtube.done"));
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
 fn youtube_abort_stops_an_inflight_sibling_download_without_spending_its_retry_budget() {
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("out");

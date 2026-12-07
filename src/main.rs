@@ -1623,6 +1623,19 @@ fn run(cli: Cli) -> FwResult<()> {
                         for f in &summary.failed {
                             eprintln!("  failed {}: {} — {}", f.id, f.title, f.error);
                         }
+                        use franken_whisper::youtube::pipeline::PartialTranscriptOutput;
+                        for (id, output) in &summary.partial_transcripts {
+                            match output {
+                                PartialTranscriptOutput::Saved { path } => {
+                                    eprintln!("  incomplete transcript for {id}: {path}");
+                                }
+                                PartialTranscriptOutput::WriteFailed { error } => {
+                                    eprintln!(
+                                        "  could not save incomplete transcript for {id}: {error}"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 // Robot mode (bd-27v1.1): the streamed NDJSON events ending in
