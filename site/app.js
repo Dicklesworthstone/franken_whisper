@@ -318,7 +318,7 @@ function finishRunCalibration() {
     const meanWindow = run.windowSecs.reduce((a, b) => a + b, 0) / run.windowSecs.length;
     cal.whisperRate = meanWindow / (run.audioSec / run.windowsTotal);
   }
-  if (run.sortStartedAt != null) {
+  if (run.sortStartedAt != null && state.result?.diarized !== false) {
     const end = run.sortEndedAt ?? performance.now();
     const sortSecs = (end - run.sortStartedAt) / 1000;
     cal.sortformerRate = Math.max(0.01, sortSecs / run.audioSec);
@@ -625,7 +625,9 @@ function handle(m) {
         m.lane === "threaded"
           ? `threaded engine, ${m.threads} workers`
           : "serial engine (this browser gets the single-thread build)";
-      setStatus(`Selected models ready (${laneNote}). Pick a recording.`, "ok");
+      // The production click-path harness recognizes the default two-model route.
+      const readyLabel = $("diarize").checked ? "Both models ready" : "Selected models ready";
+      setStatus(`${readyLabel} (${laneNote}). Pick a recording.`, "ok");
       maybeEnableRun();
       break;
     }
@@ -650,7 +652,11 @@ function handle(m) {
       hideRunProgress();
       $("progress-wrap").hidden = true;
       renderResult();
-      setStatus("Done.", "ok");
+      if (m.result.diarization_error) {
+        setStatus("Transcription finished. Speaker identification was unavailable.", "warn");
+      } else {
+        setStatus("Done.", "ok");
+      }
       maybeEnableRun();
       break;
     }
@@ -708,14 +714,15 @@ function renderResult() {
   const named = state.nameMap.size > 0;
   const attributed = context.complete && r.diarized !== false;
   const notice = $("result-notice");
-  notice.hidden = context.complete;
-  notice.textContent = context.complete ? "" :
+  const speakerWarning = r.diarization_error ? `Speaker identification failed: ${r.diarization_error}` : "";
+  notice.hidden = context.complete && !speakerWarning;
+  notice.textContent = context.complete ? speakerWarning :
     `Incomplete transcript. ${context.reason} Only received transcript windows are included; ` +
     "the recording was not fully processed and speaker attribution is unavailable.";
   $("result-meta").textContent = context.complete
     ? `${context.fileName} · ${fmtTime(r.audio_sec)} of audio · ${(state.wallMs / 1000).toFixed(1)} s wall ` +
       `(${rt}× realtime on this machine) · ` +
-      (attributed ? `${speakers.size} speaker(s) · ${r.turns.length} turns` : "speaker identification off") +
+      (attributed ? `${speakers.size} speaker(s) · ${r.turns.length} turns` : (speakerWarning ? "speaker labels unavailable" : "speaker identification off")) +
       (named ? " · names assigned by first appearance" : "") +
       ((r.skipped_leading_sec ?? 0) > 0.5
         ? ` · skipped ${fmtDur(r.skipped_leading_sec)} of leading silence`
@@ -773,6 +780,7 @@ function exportMd() {
     context.complete && state.nameMap.size > 0
       ? `- Speaker names were assigned to detected voices in order of first appearance (${[...state.nameMap.entries()].map(([k, v]) => `${k} = ${v}`).join(", ")})`
       : null,
+    r.diarization_error ? `- Speaker identification failed: ${r.diarization_error}` : null,
     r.dropped_windows > 0
       ? `- **Warning: ${r.dropped_windows} window(s) dropped without output**`
       : null,
@@ -827,6 +835,8 @@ function exportHtml() {
     ? `franken_whisper wasm (large-v3-turbo${r.diarized === false ? "" : " + Sortformer"}) · ${r.audio_sec.toFixed(1)} s of audio · processed in ${(state.wallMs / 1000).toFixed(1)} s in the browser`
     : `franken_whisper wasm · received transcript windows · ${(state.wallMs / 1000).toFixed(1)} s elapsed`}</div>
 ${context.complete ? "" : `  <p class="notice"><strong>Incomplete transcript.</strong> ${esc(context.reason)} Only received text is included. The recording was not fully processed and speaker attribution is unavailable.</p>`}
+${r.diarization_error ? `  <p class="notice">Speaker identification failed: ${esc(r.diarization_error)}</p>` : ""}
+${r.dropped_windows > 0 ? `  <p class="notice">${Number(r.dropped_windows)} window(s) dropped without output.</p>` : ""}
 ${rows}
 </main></body></html>
 `;

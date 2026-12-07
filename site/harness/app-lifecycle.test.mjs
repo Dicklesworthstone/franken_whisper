@@ -577,6 +577,36 @@ test("a Whisper-only run skips optional downloads and exports complete source-ti
   assert.match(ui.element("output").textContent, /A complete answer/);
 });
 
+test("a speaker-stage failure preserves the final ASR result and its warning in both exports", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  partial(ui, worker, request, "Earlier provisional text.");
+  ui.reply(worker, request, {
+    type: "result",
+    result: {
+      diarized: false, diarization_error: "capacity < input duration", audio_sec: 130,
+      segments: [{ start_sec: 125, end_sec: 130, text: "The authoritative last window." }],
+      speaker_segments: [], turns: [], dropped_windows: 1,
+    },
+  });
+  assert.equal(worker.terminations, 0);
+  assert.equal(ui.element("run").disabled, false);
+  assert.match(ui.element("status").textContent, /Transcription finished/);
+  assert.match(ui.element("result-notice").textContent, /capacity < input duration/);
+  assert.equal(ui.element("result-notice").hidden, false);
+  assert.doesNotMatch(ui.element("result-meta").textContent, /identification off/);
+  for (const format of ["md", "html"]) {
+    const { text, name } = await ui.exported(format);
+    assert.match(text, /02:05–02:10/);
+    assert.match(text, /authoritative last window/);
+    assert.match(text, /Speaker identification failed/);
+    assert.match(text, /1 window\(s\) dropped/);
+    assert.doesNotMatch(text, /Earlier provisional text|UNKNOWN|SPEAKER_00|\+ Sortformer/);
+    assert.doesNotMatch(name, /incomplete/);
+    if (format === "html") assert.match(text, /capacity &lt; input duration/);
+  }
+});
+
 async function waitUntil(predicate, description) {
   for (let turns = 0; turns < 50 && !predicate(); turns += 1) await nextTurn();
   assert.ok(predicate(), description);
@@ -625,7 +655,8 @@ test("actual worker serializes loading and carries each operation ID through cal
       assert.equal(language, "fr");
       return JSON.stringify({ audio_sec: 14, diarized: false, segments: [], speaker_segments: [], turns: [] });
     },
-    run_prepared(prompt) {
+    run_prepared(prompt, _language, recoverDiarization) {
+      assert.equal(recoverDiarization, true, "the page requests recovery after a completed decode");
       context.__fwStage("whisper:decode");
       context.__fwSegments(JSON.stringify([{ start_sec: 0, end_sec: 1, text: prompt, speaker: null }]));
       context.__fwSpan("encoder_window", 5);

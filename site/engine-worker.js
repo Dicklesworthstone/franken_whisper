@@ -198,8 +198,11 @@ async function route(e) {
         denoised: meta.denoised === true,
       });
       feedClock();
-      const run = diarize ? wasm.run_prepared : wasm.run_prepared_transcript;
-      const result = JSON.parse(run(m.prompt ?? undefined, m.language ?? undefined));
+      const prompt = m.prompt ?? undefined;
+      const language = m.language ?? undefined;
+      const result = JSON.parse(diarize
+        ? wasm.run_prepared(prompt, language, true)
+        : wasm.run_prepared_transcript(prompt, language));
       feedClock();
       post("result", { result, wall_ms: Math.round(performance.now() - t0) });
       break;

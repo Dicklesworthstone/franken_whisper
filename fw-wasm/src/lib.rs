@@ -396,6 +396,9 @@ mod wasm_api {
 
     /// Stage two: run the fused whisper + Sortformer + fusion pipeline over
     /// the PCM staged by [`decode_audio`] (consumed by this call).
+    /// With `recover_diarization`, a returned speaker-stage error yields the
+    /// finished ASR segments and `diarization_error`. Existing two-argument
+    /// JavaScript callers retain strict fused-pipeline semantics.
     ///
     /// # Errors
     ///
@@ -405,8 +408,14 @@ mod wasm_api {
     pub fn run_prepared(
         initial_prompt: Option<String>,
         language: Option<String>,
+        recover_diarization: Option<bool>,
     ) -> Result<String, JsValue> {
-        transcribe_staged(initial_prompt, language, true)
+        let speakers = if recover_diarization.unwrap_or(false) {
+            SpeakerMode::RecoverTranscript
+        } else {
+            SpeakerMode::Required
+        };
+        transcribe_staged(initial_prompt, language, speakers)
     }
 
     /// Transcribe the staged PCM with Whisper alone, retaining the original
@@ -421,18 +430,25 @@ mod wasm_api {
         initial_prompt: Option<String>,
         language: Option<String>,
     ) -> Result<String, JsValue> {
-        transcribe_staged(initial_prompt, language, false)
+        transcribe_staged(initial_prompt, language, SpeakerMode::Off)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SpeakerMode {
+        Off,
+        Required,
+        RecoverTranscript,
     }
 
     fn transcribe_staged(
         initial_prompt: Option<String>,
         language: Option<String>,
-        diarize: bool,
+        speakers: SpeakerMode,
     ) -> Result<String, JsValue> {
         let (samples, offset_sec) = PCM
             .with(|slot| slot.borrow_mut().take())
             .ok_or_else(|| js_err("no audio prepared: call decode_audio first"))?;
-        run_staged(&samples, offset_sec, initial_prompt, language, diarize)
+        run_staged(&samples, offset_sec, initial_prompt, language, speakers)
     }
 
     /// Compatibility wrapper over [`decode_audio`] + [`run_prepared`] (the
@@ -450,7 +466,7 @@ mod wasm_api {
         denoise: Option<bool>,
     ) -> Result<String, JsValue> {
         decode_audio(audio, ext, denoise.unwrap_or(true))?;
-        run_prepared(initial_prompt, language)
+        run_prepared(initial_prompt, language, None)
     }
 
     fn run_staged(
@@ -458,7 +474,7 @@ mod wasm_api {
         offset_sec: f64,
         initial_prompt: Option<String>,
         language: Option<String>,
-        diarize: bool,
+        speakers: SpeakerMode,
     ) -> Result<String, JsValue> {
         let processed_audio_sec = samples.len() as f64 / 16_000.0;
 
@@ -477,7 +493,7 @@ mod wasm_api {
             // instead of silently applying large-v3 alignment heads. The
             // deployed large-v3-turbo route is uniquely identified by its
             // four decoder layers and retains DTW.
-            let word_timestamps = diarize
+            let word_timestamps = speakers != SpeakerMode::Off
                 && !(model.hparams.n_text_layer == 32 && model.hparams.n_text_state == 1_280);
             let params = DecodeParams {
                 timestamps: true,
@@ -491,27 +507,44 @@ mod wasm_api {
             decode::transcribe_samples(model, samples, &params, &|| Ok(())).map_err(js_err)
         })?;
 
-        if !diarize {
-            let mut segments = out.segments;
-            for segment in &mut segments {
-                segment.start_sec = segment.start_sec.map(|time| time + offset_sec);
-                segment.end_sec = segment.end_sec.map(|time| time + offset_sec);
+        let diarization_error = if speakers == SpeakerMode::Off {
+            None
+        } else {
+            match attribute_speakers(&out, samples, offset_sec, processed_audio_sec) {
+                Ok(result) => return Ok(result),
+                Err(error) if speakers == SpeakerMode::RecoverTranscript => {
+                    Some(error.as_string().unwrap_or_else(|| "Speaker attribution failed.".into()))
+                }
+                Err(error) => return Err(error),
             }
-            fw_stage("done");
-            return Ok(serde_json::json!({
-                "language": out.language,
-                "segments": segments,
-                "turns": [],
-                "speaker_segments": [],
-                "diarized": false,
-                "dropped_windows": out.dropped_windows.len(),
-                "audio_sec": processed_audio_sec + offset_sec,
-                "processed_audio_sec": processed_audio_sec,
-                "skipped_leading_sec": offset_sec,
-            })
-            .to_string());
+        };
+        let mut segments = out.segments;
+        for segment in &mut segments {
+            segment.start_sec = segment.start_sec.map(|time| time + offset_sec);
+            segment.end_sec = segment.end_sec.map(|time| time + offset_sec);
         }
+        fw_stage("done");
+        Ok(serde_json::json!({
+            "language": out.language,
+            "segments": segments,
+            "turns": [],
+            "speaker_segments": [],
+            "diarized": false,
+            "diarization_error": diarization_error,
+            "dropped_windows": out.dropped_windows.len(),
+            "audio_sec": processed_audio_sec + offset_sec,
+            "processed_audio_sec": processed_audio_sec,
+            "skipped_leading_sec": offset_sec,
+        })
+        .to_string())
+    }
 
+    fn attribute_speakers(
+        out: &decode::DecodeOutput,
+        samples: &[f32],
+        offset_sec: f64,
+        processed_audio_sec: f64,
+    ) -> Result<String, JsValue> {
         let diarization = DIARIZER.with(|slot| {
             let slot = slot.borrow();
             let session = slot
