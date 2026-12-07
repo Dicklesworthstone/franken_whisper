@@ -12,11 +12,24 @@
 export const MODELS = {
   "tiny-en": {
     label: "Whisper tiny.en (English transcription)",
+    downloadUrl: "https://github.com/Dicklesworthstone/franken_whisper/releases/download/whisper-tiny-en-f16-v1/ggml-tiny.en.bin",
     license: "OpenAI Whisper - MIT",
     weights: {
       name: "ggml-tiny.en.bin",
       bytes: 77704715,
       sha256: "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+      verifyFullOnLoad: true,
+    },
+    sidecars: [],
+  },
+  tiny: {
+    label: "Whisper tiny (multilingual transcription)",
+    downloadUrl: "https://github.com/Dicklesworthstone/franken_whisper/releases/download/whisper-tiny-f16-v1/ggml-tiny.bin",
+    license: "OpenAI Whisper - MIT",
+    weights: {
+      name: "ggml-tiny.bin",
+      bytes: 77691713,
+      sha256: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
       verifyFullOnLoad: true,
     },
     sidecars: [],

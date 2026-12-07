@@ -440,15 +440,18 @@ test("full verification rejects middle-byte cache damage even with matching endp
   assert.equal(warm.requests.length, 0);
 });
 
-test("the English playground pins the same tiny.en file as the native distribution", async () => {
+test("the lightweight playground pins both tiny weights to the native distributions", async () => {
   const { MODELS } = await import("../model-manifest.js");
-  const [native] = JSON.parse(readFileSync(
-    new URL("../../models/whisper-tiny-en-manifest-v1.json", import.meta.url), "utf8",
-  )).files;
-  const { weights, sidecars } = MODELS["tiny-en"];
-  assert.equal(weights.name, native.filename);
-  assert.equal(weights.bytes, native.size);
-  assert.equal(weights.sha256, native.sha256);
-  assert.equal(weights.verifyFullOnLoad, true);
-  assert.deepEqual(sidecars, []);
+  for (const id of ["tiny-en", "tiny"]) {
+    const [native] = JSON.parse(readFileSync(
+      new URL(`../../models/whisper-${id}-manifest-v1.json`, import.meta.url), "utf8",
+    )).files;
+    const { weights, sidecars, downloadUrl } = MODELS[id];
+    assert.equal(weights.name, native.filename);
+    assert.equal(weights.bytes, native.size);
+    assert.equal(weights.sha256, native.sha256);
+    assert.equal(downloadUrl, native.url);
+    assert.equal(weights.verifyFullOnLoad, true);
+    assert.deepEqual(sidecars, []);
+  }
 });

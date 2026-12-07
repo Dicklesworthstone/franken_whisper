@@ -42,3 +42,17 @@ test("exhausted mirrors return a retryable failure and unknown files never fetch
   assert.equal((await request(["tiny-en", "ggml-tiny.en.bin"])).status, 502);
   assert.equal(fetch.mock.callCount(), 2);
 });
+
+test("the multilingual route forwards byte ranges to its pinned multilingual mirrors", async (t) => {
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (upstream) => {
+    assert.equal(upstream.headers.get("range"), "bytes=800-");
+    urls.push(upstream.url);
+    return new Response("data", { status: urls.length === 1 ? 404 : 206 });
+  });
+  assert.equal((await request(["tiny", "ggml-tiny.en.bin"])).status, 404);
+  assert.equal((await request(["tiny", "ggml-tiny.bin"], { Range: "bytes=800-" })).status, 206);
+  assert.equal(urls.length, 2);
+  assert.match(urls[0], /5359861c739e955e79d9a303bcbc70fb988958b1\/ggml-tiny\.bin$/);
+  assert.match(urls[1], /whisper-tiny-f16-v1\/ggml-tiny\.bin$/);
+});

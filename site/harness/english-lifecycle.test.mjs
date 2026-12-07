@@ -137,6 +137,40 @@ function complete(worker, id, text) {
   } });
 }
 
+test("lightweight multilingual selection retains each result's actual model and language", async () => {
+  const ui = await application();
+  const english = ui.boot();
+  const englishRun = await ui.choose("english.wav", english);
+  const choice = ui.element("demo-model");
+  assert.equal(choice.disabled, true);
+  complete(english, englishRun, "An earlier transcript.");
+  assert.equal(choice.disabled, false);
+  choice.value = "tiny";
+  choice.emit("change");
+  assert.ok(english.terminated);
+  assert.equal(ui.element("demo-file").disabled, true);
+  assert.match(ui.element("local-model-download").href, /whisper-tiny-f16-v1\/ggml-tiny\.bin$/);
+  assert.match((await ui.download("md")).text, /Whisper tiny\.en/);
+  const multi = ui.boot();
+  assert.equal(multi.messages[0].modelId, "tiny");
+  const id = await ui.choose("entrevista.wav", multi);
+  multi.emit({ type: "result", id, wall_ms: 10, result: {
+    language: "es", audio_sec: 2, dropped_windows: 0,
+    segments: [{ start_sec: 0, end_sec: 2, text: "Buenos días." }],
+  } });
+  assert.match(ui.element("demo-status").textContent, /Detected language: es/);
+  choice.value = "tiny-en";
+  choice.emit("change");
+  complete(multi, id, "Late result");
+  for (const format of ["md", "html"]) {
+    const { text } = await ui.download(format);
+    assert.match(text, /Whisper tiny \(multilingual transcription\)/);
+    assert.match(text, /Detected language: es/);
+    assert.match(text, /Buenos días/);
+    assert.doesNotMatch(text, /Late result/);
+  }
+});
+
 test("Stop preserves only the active English file's received windows and source-time downloads", async () => {
   const ui = await application();
   const worker = ui.boot();
@@ -297,6 +331,9 @@ async function serialWorker() {
     MODELS: { "tiny-en": { weights: {
       name: "ggml-tiny.en.bin", bytes: pinnedModel.length,
       sha256: createHash("sha256").update(pinnedModel).digest("hex"),
+    } }, tiny: { weights: {
+      name: "ggml-tiny.bin", bytes: pinnedModel.length,
+      sha256: createHash("sha256").update(Buffer.from(pinnedModel).reverse()).digest("hex"),
     } } }, CHUNK_BYTES: 4, ENDPOINT_BYTES: 4,
   });
   // Load the shipped verifier and hash. Only the test's manifest pin and WASM are fixtures.
@@ -364,6 +401,22 @@ test("the download option reports unavailable storage and a local selection can 
   assert.equal(emitted.at(-1).type, "ready");
   assert.deepEqual(loaded, [pinnedModel]);
   assert.deepEqual(offlineAccess, ["OPFS"]);
+});
+
+test("the multilingual worker authenticates the chosen variant and rejects other model families", async () => {
+  const { context, emitted, loaded, offlineAccess } = await serialWorker();
+  const select = async (modelId, bytes) => {
+    context.onmessage({ data: { type: "init-local", id: 0, modelId, file: new File([bytes], "renamed.bin") } });
+    await nextTurn();
+    return emitted.at(-1);
+  };
+  assert.match((await select("tiny", pinnedModel)).message, /unmodified copy of ggml-tiny\.bin/);
+  assert.equal((await select("whisper", pinnedModel)).type, "error");
+  assert.equal(loaded.length, 0);
+  const multilingual = Buffer.from(pinnedModel).reverse();
+  assert.equal((await select("tiny", multilingual)).type, "ready");
+  assert.deepEqual(loaded, [multilingual]);
+  assert.deepEqual(offlineAccess, []);
 });
 
 test("the English worker forwards native window callbacks only for the requesting file decode", async () => {

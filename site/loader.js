@@ -77,10 +77,9 @@ async function digestFileRange(file, start, end) {
   return hasher.hex();
 }
 
-// tiny.en is small enough to pass to load_model as a single byte array.
+// The tiny variants fit in load_model as a single byte array.
 // Verify that very array so a selected file never needs a second read or OPFS.
-export async function readLocalEnglishModel(file) {
-  const spec = MODELS["tiny-en"].weights;
+export async function readLocalTinyModel(file, spec) {
   if (file?.size !== spec.bytes) {
     throw new Error(`Choose ${spec.name} (${spec.bytes.toLocaleString("en-US")} bytes). The selected file has the wrong size.`);
   }
@@ -91,7 +90,7 @@ export async function readLocalEnglishModel(file) {
     throw new Error(`Could not read the selected file. Choose a readable copy of ${spec.name}.`);
   }
   if (bytes.length !== spec.bytes || new Sha256().update(bytes).hex() !== spec.sha256) {
-    throw new Error(`This file does not match the verified English model. Choose an unmodified copy of ${spec.name}.`);
+    throw new Error(`This file does not match the selected model. Choose an unmodified copy of ${spec.name}.`);
   }
   return bytes;
 }

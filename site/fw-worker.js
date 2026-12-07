@@ -11,8 +11,8 @@ self.onmessage = (e) => {
 };
 
 let ensureModel;
-let readLocalEnglishModel;
-let tinyWeights;
+let readLocalTinyModel;
+let models;
 let wasm = null;
 
 // Feed the engine's host-fed clock before every re-entry so perf spans read
@@ -25,9 +25,9 @@ function post(type, data) {
   self.postMessage({ type, ...data });
 }
 
-async function modelBytes() {
-  const dir = await ensureModel("tiny-en", (progress) => post("model-progress", progress));
-  const handle = await dir.getFileHandle(tinyWeights.name);
+async function modelBytes(modelId, spec) {
+  const dir = await ensureModel(modelId, (progress) => post("model-progress", progress));
+  const handle = await dir.getFileHandle(spec.name);
   return new Uint8Array(await (await handle.getFile()).arrayBuffer());
 }
 
@@ -46,7 +46,10 @@ async function route(e) {
   const { type, id } = e.data;
   try {
     if (type === "init" || type === "init-local") {
-      const bytes = type === "init-local" ? await readLocalEnglishModel(e.data.file) : await modelBytes();
+      const modelId = e.data.modelId ?? "tiny-en";
+      if (modelId !== "tiny-en" && modelId !== "tiny") throw new Error("Choose an English or multilingual tiny model.");
+      const spec = models[modelId].weights;
+      const bytes = type === "init-local" ? await readLocalTinyModel(e.data.file, spec) : await modelBytes(modelId, spec);
       feedClock();
       const t0 = performance.now();
       const info = JSON.parse(wasm.load_model(bytes));
@@ -85,8 +88,8 @@ async function route(e) {
       import("./model-manifest.js?v=@SITEV@"),
     ]);
     ensureModel = loader.ensureModel;
-    readLocalEnglishModel = loader.readLocalEnglishModel;
-    tinyWeights = manifest.MODELS["tiny-en"].weights;
+    readLocalTinyModel = loader.readLocalTinyModel;
+    models = manifest.MODELS;
     await mod.default({ module_or_path: new URL("./pkg/fw_wasm_bg.wasm?v=@SITEV@", self.location.href) });
     wasm = mod;
     ready = true;

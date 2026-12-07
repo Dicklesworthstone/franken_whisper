@@ -1,7 +1,7 @@
-// franken_whisper in-browser demo: pick an mp3/m4a/wav, transcribe with the
-// wasm engine (tiny.en, serial build), export .md or styled .html.
+// Lightweight transcription with either pinned tiny model and the serial WASM engine.
 import { MicrophoneDraft } from "./live-draft.js?v=@SITEV@";
 import { readAudioInput } from "./audio-input.js?v=@SITEV@";
+import { MODELS } from "./model-manifest.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
 
@@ -10,6 +10,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   worker: null,
   ready: false,
+  modelId: "tiny-en",
   recorder: null,
   draft: null,
   pendingDraft: null,
@@ -65,7 +66,8 @@ function exportStem() {
 function resultDescription() {
   const { result, wallMs } = state;
   if (result.incomplete) return `Incomplete transcript. ${result.incomplete}`;
-  return `${result.audio_sec.toFixed(1)} s of audio · transcribed in ${(wallMs / 1000).toFixed(1)} s in this browser`;
+  const language = result.modelId === "tiny" && result.language ? ` · Detected language: ${result.language}` : "";
+  return `${result.audio_sec.toFixed(1)} s of audio · transcribed in ${(wallMs / 1000).toFixed(1)} s in this browser${language}`;
 }
 
 function markdownExport() {
@@ -73,7 +75,7 @@ function markdownExport() {
   const lines = [
     `# ${result.incomplete ? "Incomplete transcript" : "Transcript"} — ${fileName}`,
     "",
-    `- Engine: franken_whisper wasm (tiny.en, serial build)`,
+    `- Engine: franken_whisper wasm · ${MODELS[result.modelId].label}`,
     `- ${resultDescription()}`,
     result.dropped_windows > 0
       ? `- **Warning: ${result.dropped_windows} window(s) dropped without output**`
@@ -112,7 +114,7 @@ function htmlExport() {
   .t{color:#10b981;font-family:ui-monospace,monospace;font-size:.8rem;margin-right:.5rem}
 </style></head><body><main>
   <h1>${title}</h1>
-  <div class="meta">franken_whisper wasm (tiny.en) · ${esc(resultDescription())}</div>
+  <div class="meta">franken_whisper wasm · ${esc(MODELS[result.modelId].label)} · ${esc(resultDescription())}</div>
 ${rows}
 </main></body></html>
 `;
@@ -130,6 +132,7 @@ function download(name, text, mime) {
 // ---- wiring --------------------------------------------------------------
 
 function refreshInputs() {
+  $("demo-model").disabled = !!state.activeFile || !!state.recorder || (!!state.worker && !state.ready);
   $("live-captions").disabled = !!state.activeFile || !!state.recorder;
   $("demo-file").disabled = !state.ready || !!state.activeFile || !!state.recorder;
   const recorder = state.recorder;
@@ -172,7 +175,7 @@ function startDraft(recorder, rows) {
 
 function showResult(fileName, result, wallMs) {
   state.fileName = fileName;
-  state.result = result;
+  state.result = { ...result, modelId: state.modelId };
   state.wallMs = wallMs;
   $("draft-wrap").hidden = true;
   $("completed-label").textContent = `${result.incomplete ? "Incomplete" : "Completed"} transcript · ${fileName}`;
@@ -221,6 +224,8 @@ function retireWorker(message, kind) {
 function bootWorker(localModel = null) {
   if (state.worker) return;
   const usingLocalModel = localModel !== null;
+  const modelId = state.modelId;
+  const modelName = modelId === "tiny" ? "multilingual" : "English";
   $("demo-start").disabled = true;
   $("local-model-file").disabled = true;
   $("demo-stop").hidden = false;
@@ -233,6 +238,7 @@ function bootWorker(localModel = null) {
     return;
   }
   state.worker = worker;
+  refreshInputs();
   worker.onmessage = (e) => {
     if (state.worker !== worker) return;
     const m = e.data;
@@ -250,27 +256,28 @@ function bootWorker(localModel = null) {
       return;
     }
     if (m.type === "booted") {
-      setStatus(usingLocalModel ? "Verifying and loading the local English model…" : "Loading the English model…");
+      setStatus(usingLocalModel ? `Verifying and loading the local ${modelName} model…` : `Loading the ${modelName} model…`);
       try {
-        worker.postMessage(usingLocalModel ? { type: "init-local", id: 0, file: localModel } : { type: "init", id: 0 });
+        worker.postMessage(usingLocalModel ? { type: "init-local", id: 0, modelId, file: localModel } : { type: "init", id: 0, modelId });
       } catch (error) {
         retireWorker(`Could not start model loading: ${error.message ?? error}. Choose the model again.`, "err");
       }
       localModel = null;
     } else if (m.type === "model-progress") {
       const pct = Math.floor((m.loaded / m.total) * 100);
-      setStatus(m.phase === "download" ? `Downloading tiny.en: ${pct}% of 78 MB` :
-        `Loading tiny.en: ${m.phase} (${pct}%)`);
+      setStatus(m.phase === "download" ? `Downloading ${modelName} model: ${pct}% of 78 MB` :
+        `Loading ${modelName} model: ${m.phase} (${pct}%)`);
     } else if (m.type === "ready") {
       state.ready = true;
       refreshInputs();
       $("demo-stop").hidden = true;
-      const source = usingLocalModel ? "Local English model verified for this tab." : "Ready.";
-      setStatus(`${source} Record audio or choose an English recording.`, "ok");
+      const source = usingLocalModel ? `Local ${modelName} model verified for this tab.` : "Ready.";
+      setStatus(`${source} Record audio or choose a recording.`, "ok");
     } else if (m.type === "result" && run && m.id === run.id) {
       state.activeFile = null;
       showResult(run.name, m.result, m.wall_ms);
-      setStatus(`Transcribed ${run.name} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s.`, "ok");
+      const language = modelId === "tiny" && m.result.language ? ` Detected language: ${m.result.language}.` : "";
+      setStatus(`Transcribed ${run.name} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s.${language}`, "ok");
       refreshInputs();
       $("demo-stop").hidden = true;
     } else if (m.type === "error") {
@@ -372,7 +379,21 @@ async function transcribeFile(file, microphoneDraft = []) {
   }
 }
 
+function selectModel() {
+  const modelId = $("demo-model").value === "tiny" ? "tiny" : "tiny-en";
+  if (modelId !== state.modelId) {
+    retireWorker("Load the selected model to record or choose audio.", "info");
+    state.modelId = modelId;
+  }
+  const model = MODELS[modelId];
+  $("local-model-name").textContent = model.weights.name;
+  $("local-model-download").href = model.downloadUrl;
+  $("demo-start").textContent = modelId === "tiny" ? "Load multilingual model (78 MB)" : "Load English model (78 MB)";
+}
+
 function init() {
+  selectModel();
+  $("demo-model").addEventListener("change", selectModel);
   $("demo-start").addEventListener("click", () => bootWorker());
   $("local-model-file").addEventListener("change", (event) => {
     const file = event.target.files?.[0];
