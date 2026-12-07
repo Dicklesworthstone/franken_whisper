@@ -1294,10 +1294,16 @@ impl DecoderState {
     /// Reset the self-attention cache (and recorded weights) for reuse within
     /// the same window. The precomputed cross K/V are retained.
     pub fn reset(&mut self) {
+        self.rewind_to_prompt(0);
+    }
+
+    /// Start another candidate at an already-prefilled prefix of this window.
+    pub(super) fn rewind_to_prompt(&mut self, len: usize) {
+        assert!(len <= self.len);
         for c in &mut self.kv {
-            c.reset();
+            c.truncate(len);
         }
-        self.len = 0;
+        self.len = len;
         self.cross_attn_weights.clear();
     }
 
@@ -2868,6 +2874,42 @@ pub(super) mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(max < 1e-4, "incremental vs batch last-logit diff {max}");
+    }
+
+    #[test]
+    fn retry_prefill_retains_exact_logits_across_competing_continuations() {
+        let w = synthetic_weights(2026);
+        let enc = Lcg::new(17).mat(6, N_STATE);
+        let prompt = [1, 5, 2];
+        let mut reused = DecoderState::new(&w, &enc).unwrap();
+        let saved = forward_prefill(&w, &mut reused, &prompt, 1, &noop_checkpoint).unwrap();
+        assert!(saved.1.is_some());
+
+        for choice in [[2, 7], [3, 6], [5, 1]] {
+            let mut fresh = DecoderState::new(&w, &enc).unwrap();
+            let output = forward_prefill(&w, &mut fresh, &prompt, 1, &noop_checkpoint).unwrap();
+            assert_eq!(saved, output);
+            reused.rewind_to_prompt(prompt.len());
+            assert!(reused.cross_attn_weights().is_empty());
+            reused.record_cross_attn = true;
+            fresh.record_cross_attn = true;
+            for token in choice {
+                let actual = forward_step(&w, &mut reused, &[token], &noop_checkpoint).unwrap();
+                let expected = forward_step(&w, &mut fresh, &[token], &noop_checkpoint).unwrap();
+                assert_eq!(actual, expected, "stale candidate K/V for token {token}");
+            }
+            reused.record_cross_attn = false;
+        }
+
+        // A prompt reset (or a hotter rung that omits carried history) must
+        // discard every prior text row but can still reuse the acoustic K/V.
+        let mut fresh = DecoderState::new(&w, &enc).unwrap();
+        reused.reset();
+        let bare_sot = [1];
+        assert_eq!(
+            forward_prefill(&w, &mut reused, &bare_sot, 0, &noop_checkpoint).unwrap(),
+            forward_prefill(&w, &mut fresh, &bare_sot, 0, &noop_checkpoint).unwrap(),
+        );
     }
 
     #[test]

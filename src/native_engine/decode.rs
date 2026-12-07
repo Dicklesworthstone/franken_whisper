@@ -1554,6 +1554,13 @@ fn selection_sequence_score(
     sequence_score(selection_logprobs.unwrap_or(model_logprobs), result_len)
 }
 
+/// Immutable outputs at the prompt prefix of a same-window retry.
+struct RetryPrefill {
+    prompt: Vec<i32>,
+    logits: Vec<f32>,
+    speech: (f64, Option<f64>),
+}
+
 /// One completed decode attempt of a window at a `t > 0` ladder rung — the
 /// state the post-selection code (segment emission, DTW, prompt carry, seek
 /// advance) consumes. The rung's best-scoring candidate is adopted back into
@@ -4013,10 +4020,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         // decoders by sequence score and keeps the winner).
         let mut cand_idx: usize = 0;
         let mut rung_best: Option<WindowCandidate> = None;
-        // Holds `(frame_offset, enc)` from a window's first attempt so a
-        // FW_RETRY_FAILED_WINDOW retry (same seek) reuses the identical encode instead
-        // of paying a full re-encode. Only ever populated when the flag is on.
-        let mut retry_enc_cache = None;
+        // Only a retry at this same seek can take ownership of this state.
+        let mut retry_state: Option<(DecoderState, Option<RetryPrefill>)> = None;
         while seek_cs + DELTA_MIN < seek_end_cs {
             checkpoint()?;
             work.window_attempts += 1;
@@ -4052,83 +4057,50 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     "tail-window encoder-context truncation engaged"
                 );
             }
-            let t_enc = crate::native_engine::plat::Instant::now();
-            // Reuse the encode from THIS seek's failed first attempt on a
-            // FW_RETRY_FAILED_WINDOW retry — same audio/window ⇒ byte-identical enc, so
-            // the retry skips a full re-encode. Only hit when the flag is on and a retry
-            // is in flight; otherwise falls through to prefetch/inline exactly as before.
-            // SAFE vs the pipeline prefetch below: the retry only fires on `result_len == 0`,
-            // which is a TS-mode-only failure (no_ts sets result_len = i+1 at its break), while
-            // `pipeline` is `… && cfg.no_timestamps` (no_ts only). Retry and pipeline are thus
-            // mutually exclusive, so the `if pipeline` dispatch is a no-op on any retry re-entry —
-            // no double-send / res_rx desync. (Verified: retry-on track01 transcript is coherent.)
-            let reuses_cached_encode = retry_enc_cache
-                .as_ref()
-                .is_some_and(|(off, _): &(usize, _)| *off == frame_offset);
-            let (enc, execution) = if reuses_cached_encode {
-                let cached = retry_enc_cache.take().expect("checked is_some_and above").1;
-                (cached, None)
-            } else if pipeline && prefetched == Some(frame_offset) {
-                let (enc, execution) = match super::recv_helping_pool(&res_rx) {
-                    Ok(r) => r?,
-                    Err(_) => encoder::forward_from_mel_source(
+            let (mut st, prior_prefill) = if let Some(retry) = retry_state.take() {
+                retry
+            } else {
+                let t_enc = crate::native_engine::plat::Instant::now();
+                let encode = || {
+                    encoder::forward_from_mel_source(
                         &m.encoder,
                         &full_mel,
                         frame_offset,
                         mel_frames,
                         params.n_threads,
                         checkpoint,
-                    )?,
+                    )
                 };
-                (enc, Some(execution))
-            } else {
-                let (enc, execution) = encoder::forward_from_mel_source(
-                    &m.encoder,
-                    &full_mel,
-                    frame_offset,
-                    mel_frames,
-                    params.n_threads,
-                    checkpoint,
-                )?;
-                (enc, Some(execution))
-            };
-            // A reused encode ran no forward, so it is neither counted nor recorded.
-            if let Some(execution) = execution {
+                let (enc, execution) = if pipeline && prefetched == Some(frame_offset) {
+                    match super::recv_helping_pool(&res_rx) {
+                        Ok(result) => result?,
+                        Err(_) => encode()?,
+                    }
+                } else {
+                    encode()?
+                };
                 work.encoder_calls += 1;
                 work.encoder_mel_frames += mel_frames;
                 work.encoder_executions.record(execution);
-            }
-            // Dispatch the NEXT window's encode NOW so it overlaps this window's decode.
-            // no_timestamps advance is always CHUNK_CS, so the next offset is known and
-            // its mel_frames mirror the inline `tail_enc_ctx` computation exactly.
-            //
-            // A same-seek re-entry (FW_TEMP_FALLBACK / FW_RETRY_FAILED_WINDOW) arrives
-            // here with the next window's encode ALREADY dispatched and unconsumed
-            // (`prefetched == Some(next_off)`); re-sending would queue a duplicate
-            // result and desync every later window's recv by one. Keep the in-flight
-            // one instead. Outside a retry this predicate is impossible (a fresh
-            // window has consumed or never set it), so the default path is untouched.
-            let next_off = frame_offset + CHUNK_CS as usize;
-            if prefetched != Some(next_off) {
+                // Only the first attempt dispatches the following window.
                 prefetched = None;
-                if pipeline {
-                    let next_seek = seek_cs + CHUNK_CS;
-                    if next_seek + DELTA_MIN < seek_end_cs {
-                        let next_real = usize::try_from((seek_end_cs - next_seek).max(0))
-                            .unwrap_or(0)
-                            .min(FRAMES_PER_CHUNK);
-                        let next_ctx =
-                            resolve_window_enc_ctx(params, next_real, false, tail_truncate);
-                        if req_tx.send((next_off, next_ctx * 2)).is_ok() {
-                            prefetched = Some(next_off);
-                        }
+                let next_seek = seek_cs + CHUNK_CS;
+                if pipeline && next_seek + DELTA_MIN < seek_end_cs {
+                    let next_off = frame_offset + CHUNK_CS as usize;
+                    let next_real = usize::try_from((seek_end_cs - next_seek).max(0))
+                        .unwrap_or(0)
+                        .min(FRAMES_PER_CHUNK);
+                    let next_ctx = resolve_window_enc_ctx(params, next_real, false, tail_truncate);
+                    if req_tx.send((next_off, next_ctx * 2)).is_ok() {
+                        prefetched = Some(next_off);
                     }
                 }
-            }
-            super::perf_span("encoder_window", t_enc.elapsed().as_secs_f64() * 1e3, "");
-            let t_xkv = crate::native_engine::plat::Instant::now();
-            let mut st = DecoderState::new(&m.decoder, &enc)?;
-            super::perf_span("cross_kv", t_xkv.elapsed().as_secs_f64() * 1e3, "");
+                super::perf_span("encoder_window", t_enc.elapsed().as_secs_f64() * 1e3, "");
+                let t_xkv = crate::native_engine::plat::Instant::now();
+                let state = DecoderState::new(&m.decoder, &enc)?;
+                super::perf_span("cross_kv", t_xkv.elapsed().as_secs_f64() * 1e3, "");
+                (state, None)
+            };
 
             // First-window language auto-detect (multilingual, no explicit
             // language): reuses this window's encode + this state's cross K/V.
@@ -4180,19 +4152,38 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             let sot_position = prompt.len();
             prompt.extend_from_slice(&sot_seq);
 
-            // Collect the unfiltered prefill probabilities before token selection.
-            let t_prefill = crate::native_engine::plat::Instant::now();
-            let (prefill_logits, sot_logits) =
-                decoder::forward_prefill(&m.decoder, &mut st, &prompt, sot_position, checkpoint)?;
-            work.decoder_prefill_calls += 1;
-            work.decoder_prefill_tokens += prompt.len();
-            super::perf_span(
-                "decoder_prefill",
-                t_prefill.elapsed().as_secs_f64() * 1e3,
-                &format!("\"prompt_tokens\":{}", prompt.len()),
-            );
-            let (no_speech_prob, no_speech_evidence) =
-                window_speech_probabilities(&prefill_logits, sot_logits.as_deref(), tk.no_speech);
+            // Temperature changes affect selection, not the unfiltered model
+            // logits. A hot rung or a prompt-reset retry can change the prefix.
+            let (prefill_logits, (no_speech_prob, no_speech_evidence)) =
+                if let Some(prior) = prior_prefill.filter(|p| p.prompt == prompt) {
+                    st.rewind_to_prompt(prompt.len());
+                    (prior.logits, prior.speech)
+                } else {
+                    if !st.is_empty() {
+                        st.reset();
+                    }
+                    let t_prefill = crate::native_engine::plat::Instant::now();
+                    let (logits, sot_logits) = decoder::forward_prefill(
+                        &m.decoder, &mut st, &prompt, sot_position, checkpoint,
+                    )?;
+                    work.decoder_prefill_calls += 1;
+                    work.decoder_prefill_tokens += prompt.len();
+                    super::perf_span(
+                        "decoder_prefill",
+                        t_prefill.elapsed().as_secs_f64() * 1e3,
+                        &format!("\"prompt_tokens\":{}", prompt.len()),
+                    );
+                    let speech =
+                        window_speech_probabilities(&logits, sot_logits.as_deref(), tk.no_speech);
+                    (logits, speech)
+                };
+            let may_repeat = (window_temp > 0.0 && cand_idx + 1 < best_of)
+                || (fallback_on && temp_attempt < ladder.len());
+            let retry_prefill = may_repeat.then(|| RetryPrefill {
+                prompt: prompt.clone(),
+                logits: prefill_logits.clone(),
+                speech: (no_speech_prob, no_speech_evidence),
+            });
 
             // Only a zero-temperature pass can use beam search. Each positive
             // temperature draws independent candidates with the seeded sampler.
@@ -4405,7 +4396,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     if cand_idx + 1 < best_of {
                         rung_best = Some(best);
                         cand_idx += 1;
-                        retry_enc_cache = Some((frame_offset, enc));
+                        retry_state = Some((st, retry_prefill));
                         continue; // decode this rung's next candidate
                     }
                     // (cand_idx is reset by both downstream paths — the rung
@@ -4479,7 +4470,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     retry_temperature = window_temp,
                     "window failed the quality gate — temperature-fallback retry"
                 );
-                retry_enc_cache = Some((frame_offset, enc));
+                retry_state = Some((st, retry_prefill));
                 continue; // re-decode this window at the raised temperature
             }
             // Window accepted (or the ladder exhausted): restore the first-pass policy.
@@ -4506,11 +4497,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             {
                 force_empty_prompt = true;
                 work.prompt_reset_retries += 1;
-                // Stash this window's encode so the retry (same seek) reuses it instead
-                // of re-encoding. `st` owns its cross-KV copy (no borrow of `enc`), so
-                // this move is sound; `enc` is otherwise unused past DecoderState::new.
-                retry_enc_cache = Some((frame_offset, enc));
-                continue; // re-decode this window with no carried prompt (reusing this encode)
+                retry_state = Some((st, None));
+                continue;
             }
             let was_prompt_reset_retry = force_empty_prompt;
             force_empty_prompt = false;
@@ -9378,6 +9366,36 @@ mod tests {
     }
 
     #[test]
+    fn gated_temperature_ladder_prefills_again_when_carried_prompt_is_dropped() {
+        let Some(model) = load_tiny_en() else {
+            eprintln!("SKIP retry prompt transition: tiny.en missing");
+            return;
+        };
+        let speech = read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk_cut8.bin"))
+            .expect("decode the checked-in speech fixture");
+        let params = DecodeParams {
+            initial_prompt: Some("public service".to_owned()),
+            max_context: Some(64),
+            initial_temperature: SamplingTemperature::default(),
+            temperature_fallback: Some(true),
+            temperature_increment_milli: Some(400),
+            best_of: Some(2),
+            timestamps: false,
+            max_text_ctx: Some(3),
+            no_speech_threshold_milli: Some(1000),
+            logprob_threshold_milli: Some(0),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        let out = transcribe_samples(&model, &speech, &params, &noop).unwrap();
+        assert_eq!(out.work.temperature_fallback_retries, 2);
+        assert_eq!(out.work.window_attempts, 1 + 2 * temp_best_of(&params));
+        assert_eq!(out.work.encoder_calls, 1);
+        // 0.0 and 0.4 use the same carried prompt; 0.8 starts from bare SOT.
+        assert_eq!(out.work.decoder_prefill_calls, 2);
+    }
+
+    #[test]
     fn gated_initial_temperature_replays_best_of_without_fallback_across_windows() {
         let Some(model) = load_tiny_en() else {
             eprintln!("SKIP initial temperature replay: tiny.en model missing");
@@ -9406,6 +9424,7 @@ mod tests {
         );
         assert_eq!(first.work.encoder_calls, 2);
         assert_eq!(first.work.window_attempts, 2 * temp_best_of(&params));
+        assert_eq!(first.work.decoder_prefill_calls, 2, "one prefill per window");
         assert_eq!(first.work.temperature_fallback_retries, 0);
         assert_eq!(first.windows, replay.windows);
         assert!(!first.segments.is_empty());
