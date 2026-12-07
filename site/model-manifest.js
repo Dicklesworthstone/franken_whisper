@@ -10,6 +10,17 @@
 // release assets send no CORS headers, so the browser cannot fetch them
 // cross-origin.
 export const MODELS = {
+  "tiny-en": {
+    label: "Whisper tiny.en (English transcription)",
+    license: "OpenAI Whisper - MIT",
+    weights: {
+      name: "ggml-tiny.en.bin",
+      bytes: 77704715,
+      sha256: "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+      verifyFullOnLoad: true,
+    },
+    sidecars: [],
+  },
   whisper: {
     label: "Whisper large-v3-turbo, q8_0 (speech → text)",
     license: "OpenAI Whisper - MIT",

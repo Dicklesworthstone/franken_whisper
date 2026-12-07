@@ -2,11 +2,36 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="refresh" content="0; url=/#playground">
-  <link rel="canonical" href="https://franken-whisper.com/#playground">
-  <title>franken_whisper — playground moved</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#060b09">
+  <title>English transcription · franken_whisper</title>
+  <link rel="stylesheet" href="./assets/css/site.css?v=@SITEV@">
 </head>
 <body>
-  <p>The demo moved to the <a href="/#playground">playground on the front page</a>.</p>
+  <main>
+    <section class="wrap" aria-labelledby="title">
+      <a href="./#playground">← Multilingual transcription and speaker labels</a>
+      <h1 id="title">English transcription</h1>
+      <p class="lede">Turn a recording into a timestamped transcript on this device.
+        Whisper tiny.en downloads once and uses about 78 MB of browser storage.</p>
+      <div class="panel pg-col">
+        <div class="row">
+          <button id="demo-start" class="btn primary">Load English model (78 MB)</button>
+          <button id="demo-stop" class="btn" hidden>Stop</button>
+        </div>
+        <div class="pg-step">
+          <label for="demo-file">Transcribe an MP3, M4A, or WAV recording</label>
+          <input id="demo-file" type="file" accept=".m4a,.mp3,.wav,audio/mpeg,audio/mp4,audio/wav,audio/x-wav" disabled>
+        </div>
+        <p class="status" id="demo-status" role="status">Load the model to choose a recording. Audio stays in this tab.</p>
+        <div class="output transcript" id="demo-output" aria-label="Transcript"></div>
+        <div class="row">
+          <button id="demo-export-md" class="btn" disabled>Download Markdown</button>
+          <button id="demo-export-html" class="btn" disabled>Download HTML</button>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="./demo.js?v=@SITEV@"></script>
 </body>
 </html>

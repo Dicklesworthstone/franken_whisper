@@ -95,7 +95,7 @@ async function cachedFileValid(dir, spec) {
   // marker only exists after a past FULL verification.
   const head = spec.head ?? marker.head;
   const tail = spec.tail ?? marker.tail;
-  if (!FULL_VERIFY && head && tail && spec.bytes >= 2 * ENDPOINT_BYTES) {
+  if (!FULL_VERIFY && !spec.verifyFullOnLoad && head && tail && spec.bytes >= 2 * ENDPOINT_BYTES) {
     const gotHead = await digestFileRange(file, 0, ENDPOINT_BYTES);
     const gotTail = await digestFileRange(file, spec.bytes - ENDPOINT_BYTES, spec.bytes);
     return gotHead === head && gotTail === tail;
@@ -246,7 +246,7 @@ async function downloadVerified(dir, modelId, spec, onProgress) {
   // Record endpoint digests for cheap warm-start proofs.
   const file = await handle.getFile();
   const marker = { sha256: spec.sha256, bytes: spec.bytes };
-  if (spec.bytes >= 2 * ENDPOINT_BYTES) {
+  if (!spec.verifyFullOnLoad && spec.bytes >= 2 * ENDPOINT_BYTES) {
     marker.head = await digestFileRange(file, 0, ENDPOINT_BYTES);
     marker.tail = await digestFileRange(file, spec.bytes - ENDPOINT_BYTES, spec.bytes);
   }

@@ -19,6 +19,10 @@ const GH_SORTFORMER =
   "https://github.com/Dicklesworthstone/franken_whisper/releases/download/sortformer-v2.1-f32-v1/";
 
 const FILES = {
+  "tiny-en/ggml-tiny.en.bin": [
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin",
+    "https://github.com/Dicklesworthstone/franken_whisper/releases/download/whisper-tiny-en-f16-v1/ggml-tiny.en.bin",
+  ],
   "whisper/ggml-large-v3-turbo.bin": [
     // The canonical upstream our manifest pins (same sha256, verified):
     // whisper.cpp's own model repo on Hugging Face.

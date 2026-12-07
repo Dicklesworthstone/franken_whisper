@@ -30,13 +30,12 @@ VERSION="$(git rev-parse --short HEAD)-$(date +%s)"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-# demo.html/demo.js/fw-worker.js are the superseded first-cut demo (kept in
-# the repo for history, replaced by the playground on the index page).
 rsync -a --exclude build-wasm.sh --exclude deploy.sh --exclude .wrangler --exclude .cloudflare \
-  --exclude demo.js --exclude fw-worker.js . "$STAGE/"
+  . "$STAGE/"
 
 for f in "$STAGE"/index.html "$STAGE"/app.js "$STAGE"/chrome.js \
-         "$STAGE"/engine-worker.js "$STAGE"/loader.js "$STAGE"/demo.html; do
+         "$STAGE"/engine-worker.js "$STAGE"/loader.js "$STAGE"/demo.html \
+         "$STAGE"/demo.js "$STAGE"/fw-worker.js; do
   [ -f "$f" ] && perl -pi -e "s/\@SITEV\@/$VERSION/g" "$f"
 done
 

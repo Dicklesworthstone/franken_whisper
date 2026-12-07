@@ -10,13 +10,8 @@ self.onmessage = (e) => {
   else route(e);
 };
 
-const MODEL = {
-  url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin",
-  file: "ggml-tiny.en.bin",
-  bytes: 77704715,
-  sha256: "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
-};
-
+let ensureModel;
+let tinyWeights;
 let wasm = null;
 
 // Feed the engine's host-fed clock before every re-entry so perf spans read
@@ -29,64 +24,10 @@ function post(type, data) {
   self.postMessage({ type, ...data });
 }
 
-async function sha256Hex(buf) {
-  const digest = await crypto.subtle.digest("SHA-256", buf);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-// tiny.en (78 MB): fetch → OPFS (one writable held open — WebKit copies the
-// whole file per createWritable open) → SHA-256 pin verify → bytes.
-// A cached file re-verifies by size + full digest (~0.3 s for 78 MB; fine at
-// this size — the endpoint-hash fast path only earns its complexity at GBs).
 async function modelBytes() {
-  const root = await navigator.storage.getDirectory();
-  try {
-    const handle = await root.getFileHandle(MODEL.file);
-    const file = await handle.getFile();
-    if (file.size === MODEL.bytes) {
-      const buf = await file.arrayBuffer();
-      if ((await sha256Hex(buf)) === MODEL.sha256) {
-        post("model-progress", { loaded: MODEL.bytes, total: MODEL.bytes, cached: true });
-        return new Uint8Array(buf);
-      }
-    }
-    await root.removeEntry(MODEL.file); // wrong size or digest: refetch
-  } catch {
-    /* not cached yet */
-  }
-
-  const resp = await fetch(MODEL.url);
-  if (!resp.ok) throw new Error(`model fetch failed: HTTP ${resp.status}`);
-  const declared = Number(resp.headers.get("content-length") || MODEL.bytes);
-  if (declared > MODEL.bytes * 1.05) {
-    throw new Error(`model fetch size ${declared} exceeds pinned ${MODEL.bytes}`);
-  }
-  const handle = await root.getFileHandle(MODEL.file, { create: true });
-  const writable = await handle.createWritable(); // held open for the whole download
-  const reader = resp.body.getReader();
-  let loaded = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    await writable.write(value);
-    loaded += value.byteLength;
-    if (loaded > MODEL.bytes) {
-      await writable.abort();
-      throw new Error("model stream exceeded pinned byte length");
-    }
-    post("model-progress", { loaded, total: MODEL.bytes, cached: false });
-  }
-  await writable.close();
-
-  const buf = await (await handle.getFile()).arrayBuffer();
-  const digest = await sha256Hex(buf);
-  if (buf.byteLength !== MODEL.bytes || digest !== MODEL.sha256) {
-    await root.removeEntry(MODEL.file);
-    throw new Error(
-      `model verification failed: got ${digest.slice(0, 12)}…, want ${MODEL.sha256.slice(0, 12)}…`,
-    );
-  }
-  return new Uint8Array(buf);
+  const dir = await ensureModel("tiny-en", (progress) => post("model-progress", progress));
+  const handle = await dir.getFileHandle(tinyWeights.name);
+  return new Uint8Array(await (await handle.getFile()).arrayBuffer());
 }
 
 async function route(e) {
@@ -122,8 +63,14 @@ async function route(e) {
 // Import AFTER the buffering handler is installed.
 (async () => {
   try {
-    const mod = await import("./pkg/fw_wasm.js");
-    await mod.default(); // instantiate
+    const [mod, loader, manifest] = await Promise.all([
+      import("./pkg/fw_wasm.js?v=@SITEV@"),
+      import("./loader.js?v=@SITEV@"),
+      import("./model-manifest.js?v=@SITEV@"),
+    ]);
+    ensureModel = loader.ensureModel;
+    tinyWeights = manifest.MODELS["tiny-en"].weights;
+    await mod.default({ module_or_path: new URL("./pkg/fw_wasm_bg.wasm?v=@SITEV@", self.location.href) });
     wasm = mod;
     ready = true;
     post("booted", { version: wasm.version() });

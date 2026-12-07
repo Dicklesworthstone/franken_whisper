@@ -7,6 +7,7 @@ const state = {
   ready: false,
   busy: false,
   fileName: null,
+  pendingName: null,
   result: null,
   wallMs: 0,
 };
@@ -14,7 +15,7 @@ const state = {
 function setStatus(text, kind = "info") {
   const el = $("demo-status");
   el.textContent = text;
-  el.dataset.kind = kind;
+  el.className = `status ${kind}`;
 }
 
 function fmtTime(sec) {
@@ -26,12 +27,12 @@ function fmtTime(sec) {
 
 function renderSegments(result) {
   const box = $("demo-output");
-  box.innerHTML = "";
+  box.textContent = "";
   for (const seg of result.segments) {
     const row = document.createElement("div");
-    row.className = "demo-seg";
+    row.className = "seg";
     const t = document.createElement("span");
-    t.className = "demo-seg-time";
+    t.className = "t";
     t.textContent = `[${fmtTime(seg.start_sec)} → ${fmtTime(seg.end_sec)}]`;
     const txt = document.createElement("span");
     txt.textContent = seg.text;
@@ -105,67 +106,96 @@ function download(name, text, mime) {
 
 // ---- wiring --------------------------------------------------------------
 
+function retireWorker(message, kind) {
+  const worker = state.worker;
+  state.worker = null;
+  worker?.terminate();
+  state.ready = false;
+  state.busy = false;
+  $("demo-file").disabled = true;
+  $("demo-start").disabled = false;
+  $("demo-stop").hidden = true;
+  setStatus(message, kind);
+}
+
 function bootWorker() {
-  const worker = new Worker("fw-worker.js", { type: "module" });
+  $("demo-start").disabled = true;
+  $("demo-stop").hidden = false;
+  setStatus("Starting the transcription engine…");
+  let worker;
+  try {
+    worker = new Worker("./fw-worker.js?v=@SITEV@", { type: "module" });
+  } catch (error) {
+    retireWorker(String(error.message ?? error), "err");
+    return;
+  }
   state.worker = worker;
   worker.onmessage = (e) => {
+    if (state.worker !== worker) return;
     const m = e.data;
     if (m.type === "booted") {
-      setStatus(`engine booted (fw-wasm ${m.version}) — fetching tiny.en weights…`);
+      setStatus("Loading the English model…");
       worker.postMessage({ type: "init", id: 0 });
     } else if (m.type === "model-progress") {
       const pct = Math.floor((m.loaded / m.total) * 100);
-      setStatus(m.cached ? "verified cached weights" : `downloading tiny.en: ${pct}% of 78 MB`);
+      setStatus(m.phase === "download" ? `Downloading tiny.en: ${pct}% of 78 MB` :
+        `Loading tiny.en: ${m.phase} (${pct}%)`);
     } else if (m.type === "ready") {
       state.ready = true;
-      setStatus(
-        `ready — model loaded in ${(m.load_ms / 1000).toFixed(1)} s. Pick an audio file.`,
-        "ok",
-      );
       $("demo-file").disabled = false;
-    } else if (m.type === "result") {
+      $("demo-stop").hidden = true;
+      setStatus("Ready. Choose an English recording.", "ok");
+    } else if (m.type === "result" && state.busy) {
       state.busy = false;
+      state.fileName = state.pendingName;
       state.result = m.result;
       state.wallMs = m.wall_ms;
-      const rt = m.result.audio_sec > 0 ? (m.wall_ms / 1000 / m.result.audio_sec).toFixed(2) : "?";
-      setStatus(
-        `done: ${m.result.audio_sec.toFixed(1)} s of audio in ${(m.wall_ms / 1000).toFixed(1)} s (${rt}x realtime, measured on this device)`,
-        "ok",
-      );
+      setStatus(`Transcribed ${state.fileName} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s.`, "ok");
       renderSegments(m.result);
       $("demo-export-md").disabled = false;
       $("demo-export-html").disabled = false;
       $("demo-file").disabled = false;
+      $("demo-stop").hidden = true;
     } else if (m.type === "error") {
-      state.busy = false;
-      setStatus(`error: ${m.message}`, "err");
-      $("demo-file").disabled = !state.ready;
+      retireWorker(`Error: ${m.message}. Load the model to retry.`, "err");
     }
   };
-  worker.onerror = (e) => setStatus(`worker error: ${e.message}`, "err");
+  worker.onerror = (event) => {
+    if (state.worker === worker) retireWorker(`Worker error: ${event.message}. Load the model to retry.`, "err");
+  };
+  worker.onmessageerror = () => {
+    if (state.worker === worker) retireWorker("Unreadable engine response. Load the model to retry.", "err");
+  };
 }
 
 function init() {
-  const start = $("demo-start");
-  start.addEventListener("click", () => {
-    start.disabled = true;
-    setStatus("booting wasm engine…");
-    bootWorker();
+  $("demo-start").addEventListener("click", bootWorker);
+  $("demo-stop").addEventListener("click", () => {
+    retireWorker("Stopped. Load the model to start again.", "warn");
   });
 
   $("demo-file").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
-    if (!file || state.busy) return;
+    if (!file || !state.ready || state.busy) return;
+    const worker = state.worker;
     state.busy = true;
-    state.fileName = file.name;
+    state.pendingName = file.name;
+    e.target.value = "";
     $("demo-file").disabled = true;
-    $("demo-export-md").disabled = true;
-    $("demo-export-html").disabled = true;
-    setStatus(`transcribing ${file.name}… (single-threaded wasm; long files take a while)`);
-    $("demo-output").textContent = "";
-    const ext = (file.name.split(".").pop() || "").toLowerCase();
-    const buf = await file.arrayBuffer();
-    state.worker.postMessage({ type: "transcribe", id: 1, audio: buf, ext }, [buf]);
+    $("demo-stop").hidden = false;
+    setStatus(`Transcribing ${file.name}…`);
+    try {
+      const ext = (file.name.split(".").pop() || "").toLowerCase();
+      const buf = await file.arrayBuffer();
+      if (state.worker !== worker) return;
+      worker.postMessage({ type: "transcribe", id: 1, audio: buf, ext }, [buf]);
+    } catch (error) {
+      if (state.worker !== worker) return;
+      state.busy = false;
+      $("demo-file").disabled = false;
+      $("demo-stop").hidden = true;
+      setStatus(`Could not submit the recording: ${error.message ?? error}`, "err");
+    }
   });
 
   $("demo-export-md").addEventListener("click", () => {

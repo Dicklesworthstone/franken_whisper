@@ -133,7 +133,7 @@ function remaining(start, options = {}) {
   });
 }
 
-async function loader(responses, store = storage()) {
+async function loader(responses, store = storage(), spec = SPEC) {
   assert.equal(typeof vm.SourceTextModule, "function", "enable --experimental-vm-modules");
   const requests = [];
   const delays = [];
@@ -158,7 +158,7 @@ async function loader(responses, store = storage()) {
     readFileSync(new URL("../sha256.js", import.meta.url), "utf8"), { context },
   );
   const manifest = new vm.SyntheticModule(["MODELS", "CHUNK_BYTES", "ENDPOINT_BYTES"], function () {
-    this.setExport("MODELS", { whisper: { weights: SPEC, sidecars: [] } });
+    this.setExport("MODELS", { whisper: { weights: spec, sidecars: [] } });
     this.setExport("CHUNK_BYTES", 5);
     this.setExport("ENDPOINT_BYTES", 4);
   }, { context });
@@ -375,4 +375,29 @@ test("a full-sized interrupted corrupt file cannot reuse an old warm-cache certi
   assert.equal(app.store.marker().sha256, null);
   assert.ok(!app.progress.some((event) => event.phase === "verified" || event.phase === "cached"));
   assertReleased(reply);
+});
+
+test("full verification rejects middle-byte cache damage even with matching endpoints", async () => {
+  const store = storage();
+  const cold = await loader([response([MODEL])], store);
+  await cold.ensure();
+  const middle = Math.floor(MODEL.length / 2);
+  store.files.get(NAME)[middle] ^= 1;
+  const warm = await loader([], store, { ...SPEC, verifyFullOnLoad: true });
+  await assert.rejects(warm.ensure(), /does not match pin/);
+  assert.equal(store.files.has(NAME), false);
+  assert.equal(warm.requests.length, 0);
+});
+
+test("the English playground pins the same tiny.en file as the native distribution", async () => {
+  const { MODELS } = await import("../model-manifest.js");
+  const [native] = JSON.parse(readFileSync(
+    new URL("../../models/whisper-tiny-en-manifest-v1.json", import.meta.url), "utf8",
+  )).files;
+  const { weights, sidecars } = MODELS["tiny-en"];
+  assert.equal(weights.name, native.filename);
+  assert.equal(weights.bytes, native.size);
+  assert.equal(weights.sha256, native.sha256);
+  assert.equal(weights.verifyFullOnLoad, true);
+  assert.deepEqual(sidecars, []);
 });
