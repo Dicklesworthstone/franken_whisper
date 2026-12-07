@@ -559,8 +559,23 @@ adjacent Unicode units within each engine segment. Separate engine segments
 use the established single-space separator. Batch and incremental projection
 share the same grouping, including groups carried across decode windows.
 Canonical normalization enforces positive, ordered intervals inside the parent
-segment. Live word-grain commits use the segment fallback when contiguous-script
-units cannot satisfy their whitespace-boundary proof.
+segment. Opt-in live word grain accepts these same complete UTF-8 groups for
+AlignAtt and library LocalAgreement. DTW geometry and exact text matching still
+guard every audio cut; AlignAtt additionally requires contiguous safe attention
+taps. The final group remains mutable. Missing or malformed alignment retains
+the segment fallback. A whitespace boundary in the current transcript still
+requires a complete word in the comparison prefix, including English output
+translated from a source language that ordinarily uses adjacent units.
+
+The live policy returns `continuation_separator` for a committed prefix with a
+held tail. Its string contains the exact intervening source whitespace; an
+empty string proves adjacency. Hosts save it until the next nonempty commit
+from that utterance, including the endpoint flush. Empty held steps leave the
+saved separator intact, and a new utterance starts with the usual segment
+separator. CLI delta bytes, decoder prompts, stored live histories, and Apple
+committed snapshots preserve this boundary. The units can still cover only part
+of a lexical word or grapheme; Apple keyboard delivery therefore tracks UTF-8
+byte offsets rather than assuming every commit increases a grapheme count.
 
 ### 6.5 Cancellation of parallel inference
 

@@ -859,7 +859,7 @@ pub fn group_tokens_into_words_for_language(
     window_end_sec: f64,
     language: Option<&str>,
 ) -> Vec<WordTiming> {
-    if !matches!(language, Some("zh" | "ja" | "th" | "lo" | "my" | "yue")) {
+    if !uses_unicode_word_units(language) {
         return group_tokens_into_words(tokens, starts, window_end_sec);
     }
 
@@ -896,6 +896,12 @@ pub fn group_tokens_into_words_for_language(
         first_token = index + 1;
     }
     finish_word_groups(words, window_end_sec)
+}
+
+/// Languages whose Whisper alignment units can meet without whitespace.
+#[must_use]
+pub fn uses_unicode_word_units(language: Option<&str>) -> bool {
+    matches!(language, Some("zh" | "ja" | "th" | "lo" | "my" | "yue"))
 }
 
 fn finish_word_groups(words: Vec<(Vec<u8>, f64)>, window_end_sec: f64) -> Vec<WordTiming> {

@@ -534,6 +534,34 @@
   cross-window delivery, and source-preserving speaker changes. Real-model
   alignment-quality qualification remains open.
 - The units describe decoder-token alignment and may cover part of a lexical
-  word. Live word-grain commits use the existing segment fallback when their
-  whitespace-boundary proof cannot certify contiguous-script units.
+  word. Live emission of these groups is described in DISC-021.
 - Reviewed on 2026-12-06.
+
+## DISC-021 Live word commits preserve Unicode adjacency across host boundaries
+
+- The previous live word policy required whitespace between every DTW unit.
+  Valid Chinese, Japanese, Thai, Lao, Myanmar, and Cantonese alignments could
+  therefore fall back to whole-segment commits. CLI and Apple append helpers
+  also inserted a space between every committed chunk.
+- Opt-in AlignAtt and library LocalAgreement word grain now accept native
+  Unicode-complete units for those six languages. Every cut retains the exact
+  text/DTW geometry checks, final-unit holdback, confidence and missing-audio
+  gates. AlignAtt also requires safe contiguous BPE attention taps, including
+  every byte fragment of a complete UTF-8 group and its attached punctuation.
+- Decisions carry the verified source separator before the held continuation.
+  Hosts retain it across empty held steps and consume it only on the next
+  nonempty commit in that utterance. An empty separator preserves adjacency;
+  tabs and multiple spaces remain exact. CLI robot deltas and prompt history
+  use identical bytes. Stored uncorrected histories and export tails already
+  concatenate those deltas verbatim.
+- Apple queues preserve each utterance's separator with its endpoint PCM.
+  Keyboard receipts also retain UTF-8 byte offsets so a later combining scalar
+  or joined emoji is delivered even when Swift's grapheme count does not grow.
+  Existing character offsets continue to identify complete utterances for
+  quality review.
+- Model-free tests cover all six languages, unsafe split UTF-8 taps, attached
+  punctuation, mixed Latin/CJK source separators, successive audio-origin cuts,
+  LocalAgreement, empty held decisions, endpoint flushes, prompt and NDJSON
+  reconstruction. Apple tests cover queued boundaries and byte-offset receipts.
+  Segment grain remains the default; this is not a latency or model-quality
+  qualification.

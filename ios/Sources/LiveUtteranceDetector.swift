@@ -151,6 +151,7 @@ struct LiveEndpointQueue {
         let utteranceID: Int
         let firstCommittedCharacter: Int?
         let qualitySkipReason: String?
+        let continuationSeparator: String?
     }
     private var phrases: [Entry] = []
     private(set) var sampleCount = 0
@@ -166,7 +167,8 @@ struct LiveEndpointQueue {
     /// A refusal leaves the entire admitted FIFO intact for draining.
     mutating func admit(
         _ pcm: [Float], committedSamples: Int, utteranceID: Int = 0,
-        firstCommittedCharacter: Int? = nil, qualitySkipReason: String? = nil
+        firstCommittedCharacter: Int? = nil, qualitySkipReason: String? = nil,
+        continuationSeparator: String? = nil
     ) -> Bool {
         let start = min(max(0, committedSamples), pcm.count)
         let remaining = pcm.count - start
@@ -174,7 +176,8 @@ struct LiveEndpointQueue {
         guard count < Self.maxPhrases, remaining <= Self.maxSamples - sampleCount else { return false }
         phrases.append(Entry(
             pcm: start == 0 ? pcm : Array(pcm[start...]), utteranceID: utteranceID,
-            firstCommittedCharacter: firstCommittedCharacter, qualitySkipReason: qualitySkipReason))
+            firstCommittedCharacter: firstCommittedCharacter, qualitySkipReason: qualitySkipReason,
+            continuationSeparator: continuationSeparator))
         sampleCount += remaining
         return true
     }

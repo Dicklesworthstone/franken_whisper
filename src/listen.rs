@@ -360,6 +360,13 @@ impl SessionBuffer {
         }
     }
 
+    /// Carry the same source-preserving bytes that the live delta emitted.
+    fn append_committed_delta(&mut self, delta: &str) {
+        if self.cfg.prompt_carry {
+            self.current_utterance_text.push_str(delta);
+        }
+    }
+
     /// Close the current utterance: its committed tail becomes the seed for
     /// the next utterance's prompt (cross-utterance carry, bd-rt-buffer
     /// polish item 1).
@@ -1584,6 +1591,8 @@ pub struct PolicyDecision {
     /// True when the policy withheld an otherwise-eligible commit this step
     /// (quality gate / holdback zone) — counted into session stats.
     pub holdback: bool,
+    /// Verified separator before the held continuation, including adjacency.
+    pub continuation_separator: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1864,13 +1873,18 @@ impl DecodeGapWarnings {
 /// Append the policy's next text chunk and return exactly the bytes added.
 /// The separator belongs to the delta as well as the final utterance: robot
 /// consumers reconstruct committed text by concatenating delta.text verbatim.
-fn append_live_commit<'a>(committed: &'a mut String, text: &str) -> &'a str {
+fn append_live_commit<'a>(
+    committed: &'a mut String,
+    continuation_separator: &mut Option<String>,
+    decision: &PolicyDecision,
+) -> &'a str {
     let start = committed.len();
-    if !text.is_empty() {
+    if !decision.commit_text.is_empty() {
         if !committed.is_empty() {
-            committed.push(' ');
+            committed.push_str(continuation_separator.as_deref().unwrap_or(" "));
         }
-        committed.push_str(text);
+        committed.push_str(&decision.commit_text);
+        *continuation_separator = decision.continuation_separator.clone();
     }
     &committed[start..]
 }
@@ -2004,6 +2018,7 @@ impl EmissionPolicy for EndpointCommitPolicy {
             commit_text: text,
             partial_tail: None,
             holdback: false,
+            continuation_separator: None,
         }
     }
 
@@ -2061,6 +2076,7 @@ impl From<crate::live_policy::LivePolicyDecision> for PolicyDecision {
             commit_tokens: decision.commit_tokens,
             commit_confidence: decision.commit_confidence,
             holdback: decision.holdback,
+            continuation_separator: decision.continuation_separator,
         }
     }
 }
@@ -4480,6 +4496,7 @@ fn run_prepared_listen_session(
         let mut in_speech = false;
         let mut utterance_t0: f64 = 0.0;
         let mut committed_text = String::new();
+        let mut continuation_separator = None;
         let mut utterance_committed_through: f64 = 0.0;
         let mut delta_count: u64 = 0;
         let mut partial_generation: u64 = 0;
@@ -4787,8 +4804,12 @@ fn run_prepared_listen_session(
                     let (delta_start, decision) =
                         finalize_tail!(t1, ListenDecodePhase::SessionEnd, 'session);
                     if !decision.commit_text.is_empty() {
-                        let delta_text =
-                            append_live_commit(&mut committed_text, &decision.commit_text);
+                        let delta_text = append_live_commit(
+                            &mut committed_text,
+                            &mut continuation_separator,
+                            &decision,
+                        );
+                        buffer.append_committed_delta(delta_text);
                         delta_count += 1;
                         stats.deltas += 1;
                         emit_seq!(robot::transcript_delta_value(
@@ -4924,8 +4945,12 @@ fn run_prepared_listen_session(
                         'session
                     );
                     if !decision.commit_text.is_empty() {
-                        let delta_text =
-                            append_live_commit(&mut committed_text, &decision.commit_text);
+                        let delta_text = append_live_commit(
+                            &mut committed_text,
+                            &mut continuation_separator,
+                            &decision,
+                        );
+                        buffer.append_committed_delta(delta_text);
                         delta_count += 1;
                         stats.deltas += 1;
                         emit_seq!(robot::transcript_delta_value(
@@ -4972,6 +4997,7 @@ fn run_prepared_listen_session(
                 utterance_t0 = samples_to_seconds(end_sample);
                 utterance_committed_through = 0.0;
                 committed_text.clear();
+                continuation_separator = None;
                 delta_count = 0;
                 partial_generation = 0;
                 step_schedule.advance(step_time(&buffer), buffer.end_sample(), config.step_ms);
@@ -5045,6 +5071,7 @@ fn run_prepared_listen_session(
                                 let t_sec = t_sec.max(samples_to_seconds(buffer.committed_through));
                                 utterance_t0 = t_sec;
                                 committed_text.clear();
+                                continuation_separator = None;
                                 utterance_committed_through = 0.0;
                                 delta_count = 0;
                                 partial_generation = 0;
@@ -5069,8 +5096,10 @@ fn run_prepared_listen_session(
                                 if !decision.commit_text.is_empty() {
                                     let delta_text = append_live_commit(
                                         &mut committed_text,
-                                        &decision.commit_text,
+                                        &mut continuation_separator,
+                                        &decision,
                                     );
+                                    buffer.append_committed_delta(delta_text);
                                     delta_count += 1;
                                     stats.deltas += 1;
                                     if stats.ttft_ms.is_none() {
@@ -5113,7 +5142,6 @@ fn run_prepared_listen_session(
                                 persist_flush!();
                                 submit_confirm!(t_sec);
                                 // Trim + prompt carry.
-                                buffer.append_committed_text(&decision.commit_text);
                                 buffer.set_committed_through(t_sec);
                                 buffer.trim_to_committed();
                                 buffer.end_utterance();
@@ -5138,7 +5166,12 @@ fn run_prepared_listen_session(
                 let (delta_start, decision) =
                     finalize_tail!(t1, ListenDecodePhase::Endpoint, 'session);
                 if !decision.commit_text.is_empty() {
-                    let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
+                    let delta_text = append_live_commit(
+                        &mut committed_text,
+                        &mut continuation_separator,
+                        &decision,
+                    );
+                    buffer.append_committed_delta(delta_text);
                     delta_count += 1;
                     stats.deltas += 1;
                     emit_seq!(robot::transcript_delta_value(
@@ -5167,7 +5200,6 @@ fn run_prepared_listen_session(
                 ));
                 persist_flush!();
                 submit_confirm!(t1);
-                buffer.append_committed_text(&decision.commit_text);
                 buffer.set_committed_through(t1);
                 buffer.trim_to_committed();
                 buffer.end_utterance();
@@ -5175,6 +5207,7 @@ fn run_prepared_listen_session(
                 utterance_id += 1;
                 utterance_t0 = t1;
                 committed_text.clear();
+                continuation_separator = None;
                 utterance_committed_through = 0.0;
                 delta_count = 0;
                 partial_generation = 0;
@@ -5236,15 +5269,19 @@ fn run_prepared_listen_session(
                 // Committing ADVANCES the decode-slice origin past the committed
                 // audio (prefix-advancing): later decodes never re-transcribe it,
                 // so append-only holds by construction; linguistic continuity
-                // rides the prompt (append_committed_text below).
+                // rides the prompt (append_committed_delta below).
                 if !decision.commit_text.is_empty() {
                     let delta_t0 = decoded.start_sec;
                     if let Some(through) = decision.commit_through_sec {
                         utterance_committed_through = (decoded.start_sec - utterance_t0) + through;
                     }
                     let delta_t1 = utterance_t0 + utterance_committed_through;
-                    buffer.append_committed_text(&decision.commit_text);
-                    let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
+                    let delta_text = append_live_commit(
+                        &mut committed_text,
+                        &mut continuation_separator,
+                        &decision,
+                    );
+                    buffer.append_committed_delta(delta_text);
                     delta_count += 1;
                     stats.deltas += 1;
                     if stats.ttft_ms.is_none() {
@@ -6264,7 +6301,9 @@ mod tests {
                             &[20],
                         ))
                     } else {
-                        Err(FwError::InvalidRequest("injected decode failure".to_owned()))
+                        Err(FwError::InvalidRequest(
+                            "injected decode failure".to_owned(),
+                        ))
                     }
                 },
             )
@@ -6283,12 +6322,17 @@ mod tests {
             assert_eq!(closed["delta_count"], 1);
             assert_eq!(closed["t1_sec"], 1.25);
             assert_eq!(
-                events.iter().filter(|v| v["event"] == "utterance_end").count(),
+                events
+                    .iter()
+                    .filter(|v| v["event"] == "utterance_end")
+                    .count(),
                 1
             );
-            assert!(events.iter().any(|v| {
-                v["event"] == "transcript.partial" && v["text"] == "tentative"
-            }));
+            assert!(
+                events
+                    .iter()
+                    .any(|v| { v["event"] == "transcript.partial" && v["text"] == "tentative" })
+            );
             let store = crate::storage::RunStore::open(&config.db_path).unwrap();
             let saved = store
                 .load_run_details(closed["run_id"].as_str().unwrap())
@@ -8893,7 +8937,7 @@ mod tests {
             ),
             policy.finalize(&live_decode_output(&[(0.0, 0.5, "café")], &[]), 0.5),
         ];
-        assert_live_deltas_reconstruct_text(decisions, "alignatt");
+        assert_live_deltas_reconstruct_text(decisions, "alignatt", ["alpha", " beta", " café"]);
     }
 
     #[test]
@@ -8955,10 +8999,115 @@ mod tests {
         assert_live_deltas_reconstruct_text(
             [first_decision, second_decision, final_decision],
             policy.name(),
+            ["alpha", " beta", " café"],
         );
     }
 
-    fn assert_live_deltas_reconstruct_text(decisions: [PolicyDecision; 3], policy: &str) {
+    #[test]
+    fn unicode_word_policies_preserve_source_separators_through_endpoint_and_prompt() {
+        for (first_text, first_words, second_text, second_words, expected_deltas) in [
+            (
+                "你好",
+                ["你", "好"],
+                "好世界",
+                ["好", "世界"],
+                ["你", "好", "世界"],
+            ),
+            (
+                "你好\t Rust",
+                ["你好", "Rust"],
+                "Rust  世界",
+                ["Rust", "世界"],
+                ["你好", "\t Rust", "  世界"],
+            ),
+            (
+                "你好Rust",
+                ["你好", "Rust"],
+                "Rust世界",
+                ["Rust", "世界"],
+                ["你好", "Rust", "世界"],
+            ),
+        ] {
+            for local_agreement in [false, true] {
+                let mut policy: Box<dyn EmissionPolicy> = if local_agreement {
+                    Box::new(LocalAgreementPolicy::word_grain())
+                } else {
+                    Box::new(AlignAttPolicy::with_grain(200, AlignAttGrain::Word))
+                };
+                let make_output = |text: &str, words: [&str; 2]| {
+                    let mut out = live_decode_output(&[(0.0, 1.0, text)], &[5, 30]);
+                    out.language = Some("zh".to_owned());
+                    out.word_timings = Some(vec![
+                        words
+                            .iter()
+                            .enumerate()
+                            .map(|(index, word)| crate::native_engine::dtw::WordTiming {
+                                text: (*word).to_owned(),
+                                start_sec: index as f64 * 0.5,
+                                end_sec: (index + 1) as f64 * 0.5,
+                            })
+                            .collect(),
+                    ]);
+                    out.windows[0].token_attn[0].text_bytes = words[0].as_bytes().to_vec();
+                    out.windows[0].token_attn[1].text_bytes =
+                        text.strip_prefix(words[0]).unwrap().as_bytes().to_vec();
+                    out
+                };
+                let mut buffer = SessionBuffer::new(cfg());
+                buffer.push(&vec![0.1; SAMPLE_RATE / 2]);
+                buffer.push(&vec![0.2; SAMPLE_RATE / 2]);
+                buffer.push(&vec![0.3; SAMPLE_RATE / 2]);
+                let first = decode_listen_window(&buffer, 0.0, 1.5, |_| {
+                    Ok(make_output(first_text, first_words))
+                })
+                .unwrap();
+                if local_agreement {
+                    assert!(
+                        policy
+                            .step(&first.output, first.duration_sec())
+                            .commit_text
+                            .is_empty()
+                    );
+                }
+                let first_decision = policy.step(&first.output, first.duration_sec());
+                assert_eq!(first_decision.commit_through_sec, Some(0.5));
+                let second = decode_listen_window(&buffer, 0.5, 1.5, |samples| {
+                    assert_eq!(samples.len(), SAMPLE_RATE);
+                    assert_eq!(samples.first(), Some(&0.2));
+                    Ok(make_output(second_text, second_words))
+                })
+                .unwrap();
+                if local_agreement {
+                    assert!(
+                        policy
+                            .step(&second.output, second.duration_sec())
+                            .commit_text
+                            .is_empty()
+                    );
+                }
+                let second_decision = policy.step(&second.output, second.duration_sec());
+                assert_eq!(second_decision.commit_through_sec, Some(0.5));
+                let final_decode = decode_listen_window(&buffer, 1.0, 1.5, |samples| {
+                    assert_eq!(samples, vec![0.3; SAMPLE_RATE / 2]);
+                    Ok(live_decode_output(&[(0.0, 0.5, "世界")], &[]))
+                })
+                .unwrap();
+                let final_decision =
+                    policy.finalize(&final_decode.output, final_decode.duration_sec());
+                assert_live_deltas_reconstruct_text(
+                    [first_decision, second_decision, final_decision],
+                    policy.name(),
+                    expected_deltas,
+                );
+            }
+        }
+    }
+
+    fn assert_live_deltas_reconstruct_text(
+        decisions: [PolicyDecision; 3],
+        policy: &str,
+        expected_deltas: [&str; 3],
+    ) {
         let info = ListenSessionInfo {
             source: "file-replay".to_owned(),
             capture_backend: "none".to_owned(),
@@ -8977,10 +9126,14 @@ mod tests {
             robot::speech_started_value("append-only", 1, "t1", 1, 0.0),
         ];
         let mut committed_text = String::new();
+        let mut continuation_separator = None;
         let mut buffer = SessionBuffer::new(cfg());
         for (index, decision) in decisions.iter().enumerate() {
             assert!(!decision.commit_text.is_empty());
-            let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
+            let delta_text =
+                append_live_commit(&mut committed_text, &mut continuation_separator, decision);
+            assert_eq!(delta_text, expected_deltas[index]);
+            buffer.append_committed_delta(delta_text);
             events.push(robot::transcript_delta_value(
                 "append-only",
                 events.len() as u64,
@@ -8992,16 +9145,19 @@ mod tests {
                 decision.commit_tokens,
                 decision.commit_confidence,
             ));
-            // Prompt carry receives each policy chunk, not the transport
-            // separator; its own join semantics stay unchanged.
-            buffer.append_committed_text(&decision.commit_text);
+            let saved_separator = continuation_separator.clone();
+            assert_eq!(
+                append_live_commit(
+                    &mut committed_text,
+                    &mut continuation_separator,
+                    &PolicyDecision::default(),
+                ),
+                ""
+            );
+            assert_eq!(continuation_separator, saved_separator);
         }
-        assert_eq!(committed_text, "alpha beta café");
+        assert_eq!(committed_text, expected_deltas.concat());
         assert_eq!(buffer.prompt().as_deref(), Some(committed_text.as_str()));
-        assert_eq!(events[2]["text"], "alpha");
-        assert_eq!(events[3]["text"], " beta");
-        assert_eq!(events[4]["text"], " café");
-        assert_eq!(append_live_commit(&mut committed_text, ""), "");
         events.push(robot::utterance_end_value(
             "append-only",
             events.len() as u64,
@@ -9153,7 +9309,11 @@ mod tests {
         })
         .unwrap();
         let last = policy.finalize(&final_decode.output, final_decode.duration_sec());
-        assert_live_deltas_reconstruct_text([first, second, last], policy.name());
+        assert_live_deltas_reconstruct_text(
+            [first, second, last],
+            policy.name(),
+            ["alpha", " beta", " café"],
+        );
     }
 
     #[test]

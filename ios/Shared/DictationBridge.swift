@@ -74,6 +74,9 @@ struct DictationDelivery: Codable, Equatable {
     var sessionID: String
     var documentID: UUID
     private(set) var confirmedCharacters = 0
+    /// Append-only delivery uses bytes: a newly committed combining scalar
+    /// can extend a grapheme without increasing String.count.
+    private(set) var confirmedUTF8Bytes: Int?
     private(set) var attempt: Attempt?
     /// Transaction metadata only. The original and candidate text belong
     /// to the containing app's immutable, bounded quality history.
@@ -103,6 +106,28 @@ struct DictationDelivery: Codable, Equatable {
     struct Attempt: Codable, Equatable {
         let id: UUID
         let throughCharacters: Int
+        let throughUTF8Bytes: Int?
+    }
+
+    private func confirmedByteCount(in snapshot: DictationSnapshot) -> Int? {
+        guard snapshot.sessionID == sessionID, confirmedCharacters >= 0 else { return nil }
+        if let confirmedUTF8Bytes {
+            guard confirmedUTF8Bytes >= 0, confirmedUTF8Bytes <= snapshot.text.utf8.count
+            else { return nil }
+            return confirmedUTF8Bytes
+        }
+        // Receipts from segment-only delivery predate the byte cursor.
+        guard confirmedCharacters <= snapshot.text.count else { return nil }
+        return snapshot.text.prefix(confirmedCharacters).utf8.count
+    }
+
+    func hasUndeliveredText(in snapshot: DictationSnapshot) -> Bool {
+        guard let offset = confirmedByteCount(in: snapshot) else { return false }
+        return offset < snapshot.text.utf8.count
+    }
+
+    func hasDelivered(_ snapshot: DictationSnapshot) -> Bool {
+        confirmedByteCount(in: snapshot) == snapshot.text.utf8.count
     }
 
     /// Reserve before calling insertText. A terminated extension can then
@@ -110,19 +135,20 @@ struct DictationDelivery: Codable, Equatable {
     mutating func reserve(
         _ snapshot: DictationSnapshot, document: UUID, explicit: Bool
     ) -> String? {
-        guard snapshot.sessionID == sessionID, confirmedCharacters >= 0,
-              confirmedCharacters < snapshot.text.count,
-              explicit || (document == documentID && attempt == nil)
+        guard let offset = confirmedByteCount(in: snapshot), offset < snapshot.text.utf8.count,
+              explicit || (document == documentID && attempt == nil),
+              let suffix = String(bytes: snapshot.text.utf8.dropFirst(offset), encoding: .utf8)
         else { return nil }
-        let suffix = String(snapshot.text.dropFirst(confirmedCharacters))
         documentID = document
-        attempt = Attempt(id: UUID(), throughCharacters: snapshot.text.count)
+        attempt = Attempt(id: UUID(), throughCharacters: snapshot.text.count,
+                          throughUTF8Bytes: snapshot.text.utf8.count)
         return suffix
     }
 
     mutating func confirm(_ id: UUID) {
         guard let attempt, attempt.id == id else { return }
         confirmedCharacters = attempt.throughCharacters
+        confirmedUTF8Bytes = attempt.throughUTF8Bytes
         self.attempt = nil
     }
 

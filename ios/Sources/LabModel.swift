@@ -373,6 +373,7 @@ final class LabModel {
     private(set) var liveQualityHistory: DictationQualityHistory?
     private(set) var previousQualityHistory: DictationQualityHistory?
     private var activeLiveFirstCharacter: Int?
+    private var activeLiveContinuationSeparator: String?
     private var qualityPausedForPressure = false
     private var liveDetector = LiveUtteranceDetector()
     private var liveCaptureTask: Task<Void, Never>?
@@ -1133,6 +1134,7 @@ final class LabModel {
         liveDetector.reset()
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1338,6 +1340,7 @@ final class LabModel {
         liveIsPreviewDecoding = false
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         liveQueuedUtterances = 0
         // A quick new Start can finish reviewing the retained previous text.
@@ -1464,6 +1467,7 @@ final class LabModel {
         activeLiveUtteranceID = liveUtteranceCounter
         activeLiveFirstCharacter = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1492,7 +1496,8 @@ final class LabModel {
         }
         let admitted = liveQueue.admit(
             pcm, committedSamples: activeLiveCommittedSamples, utteranceID: id,
-            firstCommittedCharacter: first, qualitySkipReason: skipReason)
+            firstCommittedCharacter: first, qualitySkipReason: skipReason,
+            continuationSeparator: activeLiveContinuationSeparator)
         if !admitted {
             qualityReviewer.releaseReservation(id)
         } else if activeLiveCommittedSamples >= pcm.count {
@@ -1505,6 +1510,7 @@ final class LabModel {
         activeLiveFirstCharacter = nil
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1560,7 +1566,9 @@ final class LabModel {
                 if self.activeLiveUtteranceID == utteranceID,
                    self.activeLiveCommittedSamples == start
                 {
-                    self.applyLiveDecision(decision, baseSample: start, sliceSamples: pcm.count)
+                    self.activeLiveContinuationSeparator = self.applyLiveDecision(
+                        decision, baseSample: start, sliceSamples: pcm.count,
+                        continuationSeparator: self.activeLiveContinuationSeparator)
                 }
             } catch {
                 if let engineError = error as? EngineError, engineError.isCancellation {
@@ -1611,7 +1619,9 @@ final class LabModel {
                 // Earlier queued phrases have now published, so the offset
                 // is authoritative even when this phrase had no live preview.
                 let start = entry.firstCommittedCharacter ?? self.nextLiveWordOffset
-                self.applyLiveDecision(decision, baseSample: 0, sliceSamples: pcm.count)
+                self.applyLiveDecision(
+                    decision, baseSample: 0, sliceSamples: pcm.count,
+                    continuationSeparator: entry.continuationSeparator)
                 self.submitQualityReview(
                     id: entry.utteranceID, start: min(start, self.liveDictationText.count),
                     skipReason: entry.qualitySkipReason, language: decision.language ?? language)
@@ -1637,11 +1647,14 @@ final class LabModel {
         liveSessionID == sessionID && (liveDictationState == .listening || liveDictationState == .finishing)
     }
 
+    @discardableResult
     private func applyLiveDecision(
         _ decision: LiveDecodeResult,
         baseSample: Int,
-        sliceSamples: Int
-    ) {
+        sliceSamples: Int,
+        continuationSeparator: String?
+    ) -> String? {
+        var nextSeparator = continuationSeparator
         livePartialText = decision.partialTail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         livePolicyHoldingBack = decision.holdback
         let commit = decision.commitText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1649,20 +1662,21 @@ final class LabModel {
             let advance = Int((through * 16_000).rounded())
             activeLiveCommittedSamples = min(baseSample + max(0, advance), baseSample + sliceSamples)
         }
-        guard !commit.isEmpty || decision.hasFinalGap else { return }
+        guard !commit.isEmpty || decision.hasFinalGap else { return nextSeparator }
         if decision.hasFinalGap { liveTranscriptIncomplete = true }
         if !commit.isEmpty {
             if !decision.endOfUtterance && activeLiveFirstCharacter == nil {
-                activeLiveFirstCharacter = nextLiveWordOffset
+                activeLiveFirstCharacter = liveDictationText.count
+                    + (liveDictationText.isEmpty ? 0 : (nextSeparator ?? " ").count)
             }
-            let separator = liveDictationText.isEmpty ? "" : " "
-            liveDictationText += separator + commit
+            decision.appendCommit(to: &liveDictationText, continuationSeparator: &nextSeparator)
             liveLastPhrase = commit
             liveCommittedDeltaCount += 1
             liveRevision += 1
         }
         let state: DictationSnapshot.State = liveStopRequested ? .finishing : .listening
         publishLiveSnapshot(state: state, message: nil)
+        return nextSeparator
     }
 
     private var nextLiveWordOffset: Int {
@@ -1812,6 +1826,7 @@ final class LabModel {
         liveStopRequested = false
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false

@@ -206,7 +206,8 @@ int32_t fw_run_prepared(FwEngine *engine,
  * reports `commit_through_sec` relative to THIS PCM slice. Endpoint calls use
  * full encoder context and commit the complete remaining transcript. Result:
  *   {language, commit_text, commit_through_sec, partial_tail, commit_tokens,
- *    commit_confidence, holdback, end_of_utterance, dropped_windows}
+ *    commit_confidence, holdback, continuation_separator, end_of_utterance,
+ *    dropped_windows}
  * dropped_windows counts omitted windows in THIS decode. Subsequent previews
  * can recover them. A nonzero endpoint count means commit_text contains only
  * the surviving words and can be empty.
@@ -214,6 +215,11 @@ int32_t fw_run_prepared(FwEngine *engine,
  * `alignatt_grain` accepts "segment" (default) or "word". Word mode runs DTW
  * during previews so stable words can commit before their segment ends.
  * Both modes finalize the complete remainder at the endpoint.
+ * Save continuation_separator after a nonempty commit for the next nonempty
+ * commit in the SAME utterance, including its endpoint: "" preserves adjacent
+ * Unicode groups, other strings preserve source whitespace, null selects the
+ * ordinary space separator. Empty held steps keep the saved value unchanged.
+ * Reset it at a new utterance; queued endpoints retain their own saved value.
  *
  * `alignatt_holdback_ms` is bounded to 0..300000 and 0 retains a one-frame
  * safety floor, matching the core live driver.

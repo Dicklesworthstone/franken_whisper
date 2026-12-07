@@ -120,8 +120,23 @@ struct LiveDecodeResult: Decodable, Equatable {
     var holdback: Bool
     var endOfUtterance: Bool
     var droppedWindows: Int
+    /// Exact separator before the next commit in this utterance. Empty means
+    /// adjacent Unicode units; nil retains the ordinary segment separator.
+    var continuationSeparator: String?
 
     var hasFinalGap: Bool { endOfUtterance && droppedWindows > 0 }
+
+    /// Carry only verified source separators across a mutable-tail boundary.
+    /// An empty decision leaves the pending separator untouched.
+    @discardableResult
+    func appendCommit(to text: inout String, continuationSeparator: inout String?) -> Bool {
+        let commit = commitText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !commit.isEmpty else { return false }
+        if !text.isEmpty { text += continuationSeparator ?? " " }
+        text += commit
+        continuationSeparator = self.continuationSeparator
+        return true
+    }
 }
 
 /// A closed utterance can yield the quality engine to a foreground operation

@@ -209,7 +209,7 @@ extension DictationQualityReview {
         guard outcome == .corrected, snapshot.sessionID == sessionID,
               snapshot.state == .idle || snapshot.state == .armed || snapshot.state == .failed,
               let receipt, receipt.attempt == nil, receipt.sessionID == sessionID, receipt.documentID == document,
-              receipt.confirmedCharacters == snapshot.text.count,
+              receipt.hasDelivered(snapshot),
               receipt.reviewAttempt == nil || receipt.reviewAttempt?.utteranceID == utteranceID,
               let selected, !expected.isEmpty, selected.utf8.elementsEqual(expected.utf8),
               startCharacter >= 0,

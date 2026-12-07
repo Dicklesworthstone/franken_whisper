@@ -1204,6 +1204,7 @@ fn run_live_decode(
         "commit_tokens": decision.commit_tokens,
         "commit_confidence": decision.commit_confidence,
         "holdback": decision.holdback,
+        "continuation_separator": decision.continuation_separator,
         "end_of_utterance": opts.end_of_utterance,
         "dropped_windows": out.dropped_windows.len(),
     })

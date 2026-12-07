@@ -87,6 +87,49 @@ final class FrankenWhisperSharedStoreTests: XCTestCase {
         XCTAssertNotNil(reopened.attempt)
     }
 
+    func testDeliveryCarriesUnicodeScalarsThatExtendAnAlreadyInsertedGrapheme() throws {
+        for (base, continuation) in [("ก", "\u{0E49}"), ("မ", "\u{103C}"), ("👩", "\u{200D}💻")] {
+            let document = UUID()
+            var snapshot = DictationSnapshot.empty
+            snapshot.sessionID = UUID().uuidString
+            snapshot.text = base
+            var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: document)
+            XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false), base)
+            let firstID = try XCTUnwrap(receipt.attempt?.id)
+            // A newer snapshot can arrive before the old insertion is confirmed.
+            snapshot.text += continuation
+            XCTAssertEqual(snapshot.text.count, base.count)
+            receipt = try JSONDecoder().decode(DictationDelivery.self, from: JSONEncoder().encode(receipt))
+            receipt.confirm(firstID)
+            XCTAssertTrue(receipt.hasUndeliveredText(in: snapshot))
+            XCTAssertFalse(receipt.hasDelivered(snapshot))
+            let suffix = try XCTUnwrap(receipt.reserve(snapshot, document: document, explicit: false))
+            XCTAssertTrue(suffix.utf8.elementsEqual(continuation.utf8))
+            XCTAssertTrue(DictationDelivery.insertionIsVisible(
+                before: base, after: snapshot.text, inserted: suffix))
+            receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
+            XCTAssertTrue(receipt.hasDelivered(snapshot))
+            XCTAssertFalse(receipt.hasUndeliveredText(in: snapshot))
+            XCTAssertNil(receipt.reserve(snapshot, document: document, explicit: false))
+        }
+    }
+
+    func testOlderDeliveryReceiptsResumeAtTheirExistingCharacterBoundary() throws {
+        let document = UUID()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "older-session"
+        snapshot.text = "你好 世界"
+        let legacy = try JSONSerialization.data(withJSONObject: [
+            "sessionID": snapshot.sessionID,
+            "documentID": document.uuidString,
+            "confirmedCharacters": 2,
+        ])
+        var receipt = try JSONDecoder().decode(DictationDelivery.self, from: legacy)
+        XCTAssertEqual(receipt.reserve(snapshot, document: document, explicit: false), " 世界")
+        receipt.confirm(try XCTUnwrap(receipt.attempt?.id))
+        XCTAssertTrue(receipt.hasDelivered(snapshot))
+    }
+
     func testMovingToAnotherFieldRequiresExplicitRecovery() throws {
         let original = UUID()
         let destination = UUID()

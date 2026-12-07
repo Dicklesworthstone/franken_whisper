@@ -389,7 +389,7 @@ final class KeyboardViewController: UIInputViewController {
             statusLabel.text = "COPY DICTATION"
         } else if !snapshot.text.isEmpty,
            delivery?.sessionID != snapshot.sessionID || delivery?.attempt != nil
-            || (delivery?.confirmedCharacters ?? 0) < snapshot.text.count {
+            || (delivery?.hasUndeliveredText(in: snapshot) ?? true) {
             statusLabel.text = "RECOVER TEXT"
         }
         if snapshot.incompleteTranscript == true && snapshot.state != .failed {
@@ -486,7 +486,7 @@ final class KeyboardViewController: UIInputViewController {
             observation = nil
             // A newer transcript revision may have arrived while this proxy
             // was still acknowledging the preceding insertion.
-            retryDelivery = (delivery?.confirmedCharacters ?? 0) < latest.text.count
+            retryDelivery = delivery?.hasUndeliveredText(in: latest) ?? !latest.text.isEmpty
         }
     }
 
@@ -519,7 +519,7 @@ final class KeyboardViewController: UIInputViewController {
                 DictationBridge.writeCommand(.endSession, for: session)
             })
         }
-        if deliveryStorageAvailable, (receipt?.confirmedCharacters ?? 0) < snapshot.text.count {
+        if deliveryStorageAvailable, receipt?.hasUndeliveredText(in: snapshot) ?? !snapshot.text.isEmpty {
             let title = receipt?.attempt == nil ? "Insert remaining text here" : "Retry unconfirmed text here"
             actions.append(UIAction(title: title) { [weak self] _ in
                 guard let self else { return }
