@@ -537,10 +537,12 @@ test("run snapshots file, speaker names, language, and denoise before asynchrono
   await ui.choose(file("original.wav", [7, 8], () => read.promise));
   ui.element("speaker-names").value = "Alice";
   ui.element("language").value = "de";
+  ui.element("custom-vocabulary").value = "Edelweiß\nMTR-4482";
   ui.element("clean-audio").checked = false;
   const pendingClick = ui.click("run");
   await ui.choose(file("next.mp3", [9]));
   ui.element("speaker-names").value = "Bob";
+  ui.element("custom-vocabulary").value = "next run";
   ui.element("language").value = "fr";
   ui.element("clean-audio").checked = true;
   read.resolve(Uint8Array.from([7, 8]).buffer);
@@ -548,6 +550,7 @@ test("run snapshots file, speaker names, language, and denoise before asynchrono
   const request = ui.request(worker);
   assert.equal(request.ext, "wav");
   assert.equal(request.prompt, "Speakers: Alice.");
+  assert.equal(request.vocabulary, "Edelweiß\nMTR-4482");
   assert.equal(request.language, "de");
   assert.equal(request.denoise, false);
   assert.deepEqual([...new Uint8Array(request.audio)], [7, 8]);
@@ -776,12 +779,14 @@ test("actual worker serializes loading and carries each operation ID through cal
       context.__fwStage("audio:decode");
       return JSON.stringify({ audio_sec: 12, skipped_leading_sec: 2, denoised: denoise });
     },
-    run_prepared_transcript(prompt, language) {
+    run_prepared_transcript(prompt, language, vocabulary) {
+      assert.equal(vocabulary, "Clermont-Ferrand");
       assert.equal(prompt, "Vocabulary");
       assert.equal(language, "fr");
       return JSON.stringify({ audio_sec: 14, diarized: false, segments: [], speaker_segments: [], turns: [] });
     },
-    run_prepared(prompt, _language, recoverDiarization) {
+    run_prepared(prompt, _language, recoverDiarization, vocabulary) {
+      assert.equal(vocabulary, prompt === "first operation" ? "Edelweiß" : undefined);
       assert.equal(recoverDiarization, true, "the page requests recovery after a completed decode");
       context.__fwStage("whisper:decode");
       context.__fwSegments(JSON.stringify([{ start_sec: 0, end_sec: 1, text: prompt, speaker: null }]));
@@ -848,6 +853,7 @@ test("actual worker serializes loading and carries each operation ID through cal
   ]) {
     self.onmessage({ data: {
       type: "transcribe", operationId, prompt, language: "en", denoise: false,
+      vocabulary: operationId === 101 ? "Edelweiß" : undefined,
       audio: Uint8Array.from([1, 2]).buffer, ext: "wav",
     } });
   }
@@ -889,7 +895,7 @@ test("actual worker serializes loading and carries each operation ID through cal
   self.onmessage({ data: { type: "clear-cache" } });
   self.onmessage({ data: { type: "load-models", diarize: false, denoise: false } });
   const send = (operationId, diarize, denoise) => self.onmessage({ data: {
-    type: "transcribe", operationId, prompt: "Vocabulary", language: "fr", diarize, denoise,
+    type: "transcribe", operationId, prompt: "Vocabulary", language: "fr", vocabulary: "Clermont-Ferrand", diarize, denoise,
     audio: new ArrayBuffer(1), ext: "wav",
   } });
   send(104, false, false);

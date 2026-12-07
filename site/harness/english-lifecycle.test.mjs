@@ -143,6 +143,22 @@ function complete(worker, id, text) {
   } });
 }
 
+test("an invalid vocabulary can be corrected without losing the loaded English model", async () => {
+  const ui = await application();
+  const worker = ui.boot();
+  ui.element("custom-vocabulary").value = "two\tterms";
+  const id = await ui.choose("retry.wav", worker);
+  assert.equal(worker.messages.at(-1).vocabulary, "two\tterms");
+  worker.emit({ type: "error", id, invalidVocabulary: true, message: "Invalid phrase" });
+  assert.ok(!worker.terminated);
+  assert.equal(ui.element("custom-vocabulary").disabled, false);
+  ui.element("custom-vocabulary").value = "MTR-4482";
+  const retry = await ui.choose("retry.wav", worker);
+  assert.equal(worker.messages.at(-1).vocabulary, "MTR-4482");
+  complete(worker, retry, "Done.");
+  assert.match(ui.element("demo-output").textContent, /Done/);
+});
+
 test("lightweight multilingual selection retains each result's actual model and language", async () => {
   const ui = await application();
   const english = ui.boot();
@@ -390,7 +406,8 @@ async function serialWorker(staged = {}) {
     ...staged,
     default() {}, version: () => "test", set_now_micros() {},
     load_model(bytes) { loaded.push(Buffer.from(bytes)); return "{}"; },
-    transcribe_audio(bytes) {
+    transcribe_audio(bytes, _ext, _timestamps, vocabulary) {
+      assert.equal(vocabulary, bytes[0] === 1 ? "MTR-4482" : undefined);
       context.__fwSegments?.(JSON.stringify([windowOne]));
       if (bytes[0] === 2) throw new Error("decode failed after the first window");
       return JSON.stringify({ audio_sec: 10, segments: [windowTwo], dropped_windows: 0 });
@@ -496,7 +513,8 @@ test("pinned windows use source time exactly once and never leak offsets into an
       assert.equal(denoise, false);
       return JSON.stringify({ skipped_leading_sec: 3.25 });
     },
-    run_prepared_transcript(prompt, language) {
+    run_prepared_transcript(prompt, language, vocabulary) {
+      assert.equal(vocabulary, "Dr. Álvarez");
       assert.equal(prompt, undefined);
       assert.equal(language, "es");
       stagedCalls++;
@@ -509,7 +527,8 @@ test("pinned windows use source time exactly once and never leak offsets into an
   await nextTurn();
   assert.equal(emitted.at(-1).canPinLanguage, true);
   for (const [id, language, reportWindows] of [[1, "es", true], [2, "es", false], [3, null, true]]) {
-    context.onmessage({ data: { type: "transcribe", id, ext: "wav", audio: Uint8Array.of(1).buffer, language, reportWindows } });
+    context.onmessage({ data: { type: "transcribe", id, ext: "wav", audio: Uint8Array.of(1).buffer, language, reportWindows,
+      vocabulary: language ? "Dr. Álvarez" : "MTR-4482" } });
     await nextTurn();
     const messages = emitted.filter(m => m.id === id);
     assert.equal(messages.at(-1).type, "result");
@@ -532,6 +551,7 @@ test("the English worker forwards native window callbacks only for the requestin
   for (const [id, reportWindows, marker] of [[10, true, 1], [11, true, 2], [12, false, 1]]) {
     context.onmessage({ data: {
       type: "transcribe", id, ext: "wav", audio: Uint8Array.of(marker).buffer, reportWindows,
+      vocabulary: marker === 1 ? "MTR-4482" : undefined,
     } });
     await nextTurn();
     const messages = emitted.filter((message) => message.id === id);

@@ -143,6 +143,12 @@
           <input id="demo-file" type="file" accept=".m4a,.mp3,.aac,.wav,.webm,.weba,.ogg,.oga,.opus,.flac,audio/*" disabled>
         </div>
         <p class="micro">MP3, M4A/AAC, WAV, FLAC, and Ogg/Vorbis are supported. WebM and Opus depend on this browser’s audio support.</p>
+        <div class="pg-step">
+          <label for="custom-vocabulary">Custom vocabulary (optional)</label>
+            <textarea id="custom-vocabulary" class="text-input" rows="3" maxlength="65536"
+              aria-describedby="vocabulary-help" placeholder="One name or phrase per line"></textarea>
+            <p class="micro" id="vocabulary-help">Add up to 512 names, technical terms, or part numbers. When Whisper starts hearing one of them, it favors the supplied spelling.</p>
+        </div>
         <label><input id="live-captions" type="checkbox" checked> Show a live draft while recording</label>
         <label><input id="keep-transcript" type="checkbox"> Save transcript text on this device</label>
         <p class="micro">Keep decoded words if this tab closes, including live microphone drafts. The recording itself stays in this tab.</p>

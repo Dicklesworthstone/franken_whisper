@@ -48,7 +48,8 @@ function enqueue(e) {
     try {
       await route(e);
     } catch (err) {
-      post("error", { message: describeError(err), command: message.type });
+      post("error", { message: describeError(err), command: message.type,
+        invalidVocabulary: err?.name === "InvalidCustomVocabulary" });
     } finally {
       activeOperationId = null;
     }
@@ -201,8 +202,8 @@ async function route(e) {
       const prompt = m.prompt ?? undefined;
       const language = m.language ?? undefined;
       const result = JSON.parse(diarize
-        ? wasm.run_prepared(prompt, language, true)
-        : wasm.run_prepared_transcript(prompt, language));
+        ? wasm.run_prepared(prompt, language, true, m.vocabulary)
+        : wasm.run_prepared_transcript(prompt, language, m.vocabulary));
       feedClock();
       post("result", { result, wall_ms: Math.round(performance.now() - t0) });
       break;

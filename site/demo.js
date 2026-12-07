@@ -140,6 +140,7 @@ function download(name, text, mime) {
 // ---- wiring --------------------------------------------------------------
 
 function refreshInputs() {
+  $("custom-vocabulary").disabled = !!state.activeFile || !!state.recorder;
   $("keep-transcript").disabled = $("saved-open").disabled = !!state.activeFile || !!state.recorder;
   $("spoken-language-field").hidden = state.modelId !== "tiny";
   $("spoken-language").disabled = !state.ready || !state.canPinLanguage || !!state.activeFile || !!state.recorder;
@@ -177,7 +178,7 @@ function startDraft(recorder, capture) {
     const id = state.nextRequestId++;
     state.pendingDraft = { id, resolve, reject };
     try {
-      worker.postMessage({ type: "transcribe", id, audio, ext: "wav", language: capture.requestedLanguage }, [audio]);
+      worker.postMessage({ type: "transcribe", id, audio, ext: "wav", language: capture.requestedLanguage, vocabulary: capture.vocabulary }, [audio]);
     } catch (error) {
       state.pendingDraft = null;
       reject(error);
@@ -314,6 +315,12 @@ function bootWorker(localModel = null) {
       setStatus(`Transcribed ${run.name} (${m.result.audio_sec.toFixed(1)} s of audio) in ${(m.wall_ms / 1000).toFixed(1)} s${language}.`, "ok");
       refreshInputs();
       $("demo-stop").hidden = true;
+    } else if (m.type === "error" && m.invalidVocabulary && run) {
+      state.activeFile = null;
+      recover(run, "The custom vocabulary was rejected.");
+      refreshInputs();
+      $("demo-stop").hidden = true;
+      setStatus(m.message, "err");
     } else if (m.type === "error") {
       const detail = String(m.message).replace(/[.]+$/, "");
       const retry = usingLocalModel && m.id === 0 ? "Choose a local model file to retry." : "Load the model to retry.";
@@ -346,7 +353,8 @@ async function handleRecording() {
   }
   if (!state.ready || !!state.activeFile) return;
   const capture = { name: "Microphone-" + new Date().toISOString().replace(/[:.]/g, "-"),
-    modelId: state.modelId, requestedLanguage: selectedLanguage(), microphoneDraft: [], writer: saved.begin() };
+    modelId: state.modelId, requestedLanguage: selectedLanguage(), vocabulary: $("custom-vocabulary").value || undefined,
+    microphoneDraft: [], writer: saved.begin() };
   const recorder = new MicrophoneRecorder({
     onProgress({ seconds, level }) {
       if (state.recorder !== recorder) return;
@@ -396,7 +404,8 @@ async function handleRecording() {
 async function transcribeFile(file, capture = null) {
   if (!file || !state.ready || !!state.activeFile || state.recorder) return;
   const worker = state.worker;
-  const run = { ...(capture ?? { modelId: state.modelId, requestedLanguage: selectedLanguage(), microphoneDraft: [], writer: saved.begin() }),
+  const run = { ...(capture ?? { modelId: state.modelId, requestedLanguage: selectedLanguage(),
+    vocabulary: $("custom-vocabulary").value || undefined, microphoneDraft: [], writer: saved.begin() }),
     id: state.nextRequestId++, name: file.name, segments: [] };
   state.activeFile = run;
   refreshInputs();
@@ -407,7 +416,7 @@ async function transcribeFile(file, capture = null) {
     const input = await readAudioInput(file, current);
     if (!input || !current()) return;
     const { buf, ext } = input;
-    worker.postMessage({ type: "transcribe", id: run.id, audio: buf, ext, reportWindows: true, language: run.requestedLanguage }, [buf]);
+    worker.postMessage({ type: "transcribe", id: run.id, audio: buf, ext, reportWindows: true, language: run.requestedLanguage, vocabulary: run.vocabulary }, [buf]);
   } catch (error) {
     if (state.worker !== worker || state.activeFile !== run) return;
     recover(run, "Could not submit the recording.");

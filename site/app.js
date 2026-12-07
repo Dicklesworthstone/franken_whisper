@@ -806,7 +806,7 @@ function handle(m) {
     }
     case "error": {
       if (state.activeRun) {
-        interruptRun(`Processing failed: ${m.message}`, { restartEngine: true });
+        interruptRun(`Processing failed: ${m.message}`, { restartEngine: !m.invalidVocabulary });
         break;
       }
       if (!state.booted) {
@@ -1107,6 +1107,7 @@ async function startRun() {
     fileName: file.name,
     file,
     names,
+    vocabulary: $("custom-vocabulary").value || undefined,
     prompt: names.length ? `Speakers: ${names.join(", ")}.` : undefined,
     language: $("language").value === "auto" ? undefined : $("language").value,
     denoise: $("clean-audio").checked,
@@ -1151,6 +1152,7 @@ async function startRun() {
         audio: buf,
         ext,
         prompt: active.prompt,
+        vocabulary: active.vocabulary,
         language: active.language,
         denoise: active.denoise,
         diarize: active.diarize,

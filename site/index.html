@@ -197,6 +197,10 @@
             <p class="micro">Auto-detection listens to the first 30 seconds; if a recording
               opens with music or noise it can guess wrong (and then transcribe the whole file
               in the wrong language). If you know the language, pin it.</p>
+            <label for="custom-vocabulary">Custom vocabulary (optional)</label>
+            <textarea id="custom-vocabulary" class="text-input" rows="3" maxlength="65536"
+              aria-describedby="vocabulary-help" placeholder="One name or phrase per line"></textarea>
+            <p class="micro" id="vocabulary-help">Add up to 512 names, technical terms, or part numbers. When Whisper starts hearing one of them, it favors the supplied spelling.</p>
             <input id="speaker-names" class="text-input" type="text" maxlength="300"
               placeholder="e.g. Jeff Emanuel (host), Dr. Sarah Chen (guest)"
               aria-label="Speaker names and titles, comma-separated, in speaking order if known">

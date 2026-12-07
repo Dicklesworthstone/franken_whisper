@@ -83,10 +83,10 @@ async function route(e) {
           const meta = JSON.parse(wasm.decode_audio(audio, e.data.ext, false));
           windowRequest = e.data.reportWindows ? { id, offsetSec: meta.skipped_leading_sec ?? 0 } : null;
           feedClock();
-          result = JSON.parse(wasm.run_prepared_transcript(undefined, language));
+          result = JSON.parse(wasm.run_prepared_transcript(undefined, language, e.data.vocabulary));
         } else {
           windowRequest = e.data.reportWindows ? { id, offsetSec: 0 } : null;
-          result = JSON.parse(wasm.transcribe_audio(audio, e.data.ext, true));
+          result = JSON.parse(wasm.transcribe_audio(audio, e.data.ext, true, e.data.vocabulary));
         }
       } finally {
         windowRequest = null;
@@ -97,7 +97,7 @@ async function route(e) {
       throw new Error(`unknown message type: ${type}`);
     }
   } catch (err) {
-    post("error", { id, message: String(err?.message ?? err) });
+    post("error", { id, message: String(err?.message ?? err), invalidVocabulary: err?.name === "InvalidCustomVocabulary" });
   }
 }
 
