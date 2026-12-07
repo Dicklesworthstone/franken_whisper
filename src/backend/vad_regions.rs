@@ -2,16 +2,17 @@
 //!
 //! A single native runner owns the entire request. Each interval is a bounded
 //! read of the original normalized WAV; no concatenated audio or timestamp
-//! reconstruction is involved. Completed intervals can publish previews, but
-//! a failure retracts the whole provisional prefix.
+//! reconstruction is involved. Native windows can publish previews within an
+//! interval. A failure retracts the whole provisional prefix.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use crate::error::{FwError, FwResult};
-use crate::model::{BackendKind, TranscribeRequest, TranscriptionResult};
+use crate::model::{BackendKind, TranscribeRequest, TranscriptionResult, TranscriptionSegment};
 use crate::orchestrator::CancellationToken;
 
 use super::{
@@ -93,36 +94,10 @@ pub(crate) fn execute_native_speech_regions(
                             token,
                             emit,
                             input.common_diarization_planned,
-                            |region_request| match kind {
-                                BackendKind::WhisperCpp => super::whisper_cpp_native::run(
-                                    region_request,
-                                    wav,
-                                    dir,
-                                    timeout,
-                                    token,
-                                ),
-                                BackendKind::InsanelyFast => super::insanely_fast_native::run(
-                                    region_request,
-                                    wav,
-                                    dir,
-                                    timeout,
-                                    token,
-                                ),
-                                BackendKind::WhisperDiarization => {
-                                    super::whisper_diarization_native::run(
-                                        region_request,
-                                        wav,
-                                        dir,
-                                        timeout,
-                                        token,
-                                    )
-                                }
-                                BackendKind::Auto | BackendKind::NativeListen => {
-                                    Err(FwError::ContractViolation(
-                                        "speech-region execution selected a non-ASR backend"
-                                            .to_owned(),
-                                    ))
-                                }
+                            |region_request, preview| {
+                                super::run_native_with_progress(
+                                    kind, region_request, wav, dir, timeout, token, preview,
+                                )
                             },
                         )
                     })
@@ -175,6 +150,20 @@ fn select_native_backend(
 struct SpeechRegion {
     start_ms: u64,
     end_ms: u64,
+}
+
+impl SpeechRegion {
+    fn contains_segment(self, segment: &TranscriptionSegment) -> bool {
+        let epsilon = crate::conformance::CANONICAL_PROJECTION_EPSILON_SEC;
+        [segment.start_sec, segment.end_sec]
+            .into_iter()
+            .flatten()
+            .all(|time| {
+                time.is_finite()
+                    && time + epsilon >= self.start_ms as f64 / 1_000.0
+                    && time <= self.end_ms as f64 / 1_000.0 + epsilon
+            })
+    }
 }
 
 fn contract(message: impl Into<String>) -> FwError {
@@ -232,7 +221,7 @@ fn execute_regions_with_runner(
     token: Option<&CancellationToken>,
     emit: Option<SegmentSink<'_>>,
     common_diarization_planned: bool,
-    mut run: impl FnMut(&TranscribeRequest) -> FwResult<TranscriptionResult>,
+    mut run: impl FnMut(&TranscribeRequest, Option<SegmentSink<'_>>) -> FwResult<TranscriptionResult>,
 ) -> FwResult<TranscriptionResult> {
     if kind == BackendKind::WhisperDiarization
         && !request.backend_params.detect_language_only
@@ -262,7 +251,29 @@ fn execute_regions_with_runner(
                 .language
                 .clone_from(&aggregate.result.language);
         }
-        let mut result = run(&region_request)?;
+        let mut result = if let Some(emit) = emit {
+            // Native callbacks cannot return errors. Suppress a malformed
+            // prefix at the boundary and fail the attempt before accepting
+            // the completed region. The outer observer owns any earlier rows.
+            let invalid_preview = AtomicBool::new(false);
+            let preview = |mut segment: TranscriptionSegment| {
+                if !region.contains_segment(&segment) {
+                    invalid_preview.store(true, Ordering::Relaxed);
+                } else if !invalid_preview.load(Ordering::Relaxed) {
+                    if kind == BackendKind::WhisperDiarization {
+                        segment.speaker = None;
+                    }
+                    emit(segment);
+                }
+            };
+            let result = run(&region_request, Some(&preview))?;
+            if invalid_preview.into_inner() {
+                return Err(contract("runner preview was outside its source interval"));
+            }
+            result
+        } else {
+            run(&region_request, None)?
+        };
         checkpoint(token)?;
         validate_region_result(
             &result,
@@ -278,7 +289,7 @@ fn execute_regions_with_runner(
                 segment.speaker = None;
             }
         }
-        aggregate.append(result, region, token, emit)?;
+        aggregate.append(result, region)?;
         if request.backend_params.detect_language_only {
             break;
         }
@@ -381,17 +392,14 @@ fn validate_region_result(
     }
     crate::conformance::validate_segment_invariants(&result.segments)
         .map_err(|error| contract(error.to_string()))?;
-    let epsilon = crate::conformance::CANONICAL_PROJECTION_EPSILON_SEC;
-    for segment in &result.segments {
-        for time in [segment.start_sec, segment.end_sec].into_iter().flatten() {
-            if time + epsilon < region.start_ms as f64 / 1_000.0
-                || time > region.end_ms as f64 / 1_000.0 + epsilon
-            {
-                return Err(contract(
-                    "runner returned a segment outside its source interval",
-                ));
-            }
-        }
+    if result
+        .segments
+        .iter()
+        .any(|segment| !region.contains_segment(segment))
+    {
+        return Err(contract(
+            "runner returned a segment outside its source interval",
+        ));
     }
     Ok(())
 }
@@ -451,13 +459,7 @@ impl RegionAggregate {
         }
     }
 
-    fn append(
-        &mut self,
-        result: TranscriptionResult,
-        region: SpeechRegion,
-        token: Option<&CancellationToken>,
-        emit: Option<SegmentSink<'_>>,
-    ) -> FwResult<()> {
+    fn append(&mut self, result: TranscriptionResult, region: SpeechRegion) -> FwResult<()> {
         let raw = &result.raw_output;
         for key in [
             "engine",
@@ -538,9 +540,6 @@ impl RegionAggregate {
                 Some(_) => {}
             }
         }
-        // Validate/merge all metadata before releasing this region's preview.
-        // The outer observe_backend_attempt owns and retracts every prior one.
-        super::replay_completed_segments(&result, emit, token)?;
         let transcript = result.transcript.trim();
         if !transcript.is_empty() {
             if !self.result.transcript.is_empty() {
@@ -865,7 +864,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use crate::model::{BackendParams, InputSource, TranscriptionSegment};
+    use crate::model::{BackendParams, InputSource};
     use crate::native_engine::dtw::WordTiming;
 
     use super::*;
@@ -922,6 +921,14 @@ mod tests {
             raw_output: raw,
             artifact_paths: Vec::new(),
         }
+    }
+
+    fn publish_fixture(
+        output: TranscriptionResult,
+        emit: Option<SegmentSink<'_>>,
+    ) -> FwResult<TranscriptionResult> {
+        super::super::replay_completed_segments(&output, emit, None)?;
+        Ok(output)
     }
 
     /// Produce metadata through the real native projection code. The merge
@@ -1012,7 +1019,7 @@ mod tests {
             None,
             None,
             false,
-            |_| panic!("an empty speech intersection must not invoke ASR"),
+            |_, _| panic!("an empty speech intersection must not invoke ASR"),
         )
         .unwrap();
         assert!(result.segments.is_empty());
@@ -1067,7 +1074,7 @@ mod tests {
             None,
             None,
             false,
-            |region_request| {
+            |region_request, _| {
                 calls.push((
                     region_request.backend,
                     region_request.backend_params.offset_ms,
@@ -1112,7 +1119,7 @@ mod tests {
             None,
             None,
             false,
-            |req| {
+            |req, _| {
                 // Native English-only models return their used language,
                 // even when a valid non-English language was requested.
                 assert_eq!(req.language.as_deref(), Some("fr"));
@@ -1148,7 +1155,7 @@ mod tests {
                     None,
                     None,
                     false,
-                    |req| {
+                    |req, _| {
                         let index = seen_languages.len();
                         seen_languages.push(req.language.clone());
                         let mut output = result(req, "speech");
@@ -1179,7 +1186,7 @@ mod tests {
         let mut request = request();
         request.language = Some("fr".to_owned());
         let empty =
-            execute_regions_with_runner(&request, request.backend, &[], None, None, false, |_| {
+            execute_regions_with_runner(&request, request.backend, &[], None, None, false, |_, _| {
                 panic!("empty selection")
             })
             .unwrap();
@@ -1191,7 +1198,7 @@ mod tests {
             None,
             None,
             false,
-            |req| {
+            |req, _| {
                 let mut output = result(req, "");
                 output.segments.clear();
                 output.language.clone_from(&req.language);
@@ -1215,7 +1222,7 @@ mod tests {
             None,
             None,
             false,
-            |region_request| {
+            |region_request, _| {
                 let mut result = projected_result(region_request);
                 let offset = region_request.backend_params.offset_ms.unwrap();
                 let dropped = crate::native_engine::decode::DroppedWindow {
@@ -1294,7 +1301,7 @@ mod tests {
                 None,
                 None,
                 false,
-                |req| {
+                |req, _| {
                     let use_dtw = (call == 0) == dtw_first;
                     call += 1;
                     Ok(if use_dtw {
@@ -1342,7 +1349,7 @@ mod tests {
                 None,
                 None,
                 false,
-                |req| {
+                |req, _| {
                     let mut output = result(req, "speech");
                     calls += 1;
                     if calls == 2 {
@@ -1389,12 +1396,15 @@ mod tests {
                     None,
                     emit,
                     false,
-                    |req| {
+                    |req, preview| {
                         calls += 1;
+                        let output = result(req, "accepted prefix");
+                        let output = publish_fixture(output, preview)?;
+                        assert_eq!(events.lock().unwrap().len(), calls);
                         if calls == 2 {
                             return Err(FwError::Cancelled("caller cancelled".to_owned()));
                         }
-                        Ok(result(req, "accepted prefix"))
+                        Ok(output)
                     },
                 )
             },
@@ -1410,13 +1420,13 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &events[1],
+            &events[2],
             super::super::BackendStreamEvent::Reset {
-                discarded_segments: 1,
+                discarded_segments: 2,
                 ..
             }
         ));
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
     }
 
     #[test]
@@ -1436,7 +1446,7 @@ mod tests {
                     None,
                     emit,
                     false,
-                    |req| Ok(projected_result(req)),
+                    |req, preview| publish_fixture(projected_result(req), preview),
                 )
             },
         )
@@ -1456,6 +1466,51 @@ mod tests {
     }
 
     #[test]
+    fn out_of_region_preview_is_suppressed_and_retracts_the_valid_prefix() {
+        let request = request();
+        let events = Mutex::new(Vec::new());
+        let observer = |event| events.lock().unwrap().push(event);
+        let failure = super::super::observe_backend_attempt(
+            request.backend,
+            BackendImplementation::Native,
+            Some(&observer),
+            |emit| {
+                execute_regions_with_runner(
+                    &request,
+                    request.backend,
+                    &regions()[..1],
+                    None,
+                    emit,
+                    false,
+                    |req, preview| {
+                        let output = result(req, "visible");
+                        let send = preview.expect("incremental sink");
+                        let valid = output.segments[0].clone();
+                        send(valid.clone());
+                        let mut invalid = valid.clone();
+                        invalid.start_sec = Some(0.0);
+                        send(invalid);
+                        send(valid);
+                        // A later, valid completed report cannot legitimize
+                        // malformed previews or resume their publication.
+                        Ok(output)
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(failure, FwError::ContractViolation(_)));
+        let events = events.into_inner().unwrap();
+        assert!(matches!(
+            &events[..],
+            [
+                super::super::BackendStreamEvent::Segment { segment_index: 0, .. },
+                super::super::BackendStreamEvent::Reset { discarded_segments: 1, .. },
+            ]
+        ));
+    }
+
+    #[test]
     fn language_only_uses_first_selected_voiced_region() {
         let mut request = request();
         request.backend_params.detect_language_only = true;
@@ -1468,7 +1523,7 @@ mod tests {
             None,
             None,
             false,
-            |req| {
+            |req, _| {
                 calls += 1;
                 let mut output = result(req, "");
                 output.segments.clear();
@@ -1512,7 +1567,7 @@ mod tests {
             Some(&token),
             None,
             false,
-            |_| panic!("expired shared request budget cannot start inference"),
+            |_, _| panic!("expired shared request budget cannot start inference"),
         )
         .unwrap_err();
         assert!(matches!(failed, FwError::Cancelled(_)));
@@ -1538,7 +1593,7 @@ mod tests {
                     Some(token),
                     emit,
                     false,
-                    |req| Ok(result(req, "completed inference")),
+                    |req, preview| publish_fixture(result(req, "completed inference"), preview),
                 )?;
                 // Inference succeeded and published. Simulate outcome
                 // recording waiting behind a router lock until the original
@@ -1685,7 +1740,7 @@ mod tests {
             None,
             None,
             false,
-            |req| {
+            |req, _| {
                 let mut output = result(req, "");
                 output.segments.clear();
                 output.raw_output["engine"] = json!("whisper-diarization-native");
@@ -1709,7 +1764,7 @@ mod tests {
             None,
             None,
             true,
-            |_| panic!("region-local speaker IDs must not escape as final identities"),
+            |_, _| panic!("region-local speaker IDs must not escape as final identities"),
         )
         .unwrap_err();
         assert!(matches!(failure, FwError::Unsupported(_)));
@@ -1721,26 +1776,30 @@ mod tests {
             None,
             None,
             false,
-            |_| panic!("the flag alone does not prove a custom pipeline has a Diarize stage"),
+            |_, _| panic!("the flag alone does not prove a custom pipeline has a Diarize stage"),
         )
         .unwrap_err();
         assert!(matches!(no_stage, FwError::Unsupported(_)));
+        let previews = Mutex::new(Vec::new());
         let merged = execute_regions_with_runner(
             &request,
             request.backend,
             &regions(),
             None,
-            None,
+            Some(&|segment| previews.lock().unwrap().push(segment)),
             true,
-            |req| {
+            |req, preview| {
                 let mut output = result(req, "speech");
                 output.raw_output["engine"] = json!("whisper-diarization-native");
                 output.raw_output["diarizer"] = json!("text-temporal-heuristic");
                 output.segments[0].speaker = Some("SPEAKER_0".to_owned());
-                Ok(output)
+                publish_fixture(output, preview)
             },
         )
         .unwrap();
+        let previews = previews.into_inner().unwrap();
+        assert_eq!(previews.len(), 2);
+        assert!(previews.iter().all(|segment| segment.speaker.is_none()));
         assert!(
             merged
                 .segments
@@ -1807,7 +1866,7 @@ mod tests {
                         None,
                         emit,
                         false,
-                        |req| Ok(result(req, "provisional")),
+                        |req, preview| publish_fixture(result(req, "provisional"), preview),
                     )?;
                     std::fs::rename(&replacement, &path)?;
                     Ok(output)
@@ -1836,7 +1895,7 @@ mod tests {
             crate::audio::NativePcmSource::open_with_hash(&path, &|| Ok(())).unwrap();
         let request = request();
         let output = with_verified_source(&path, Some(&expected_hash), None, || {
-            execute_regions_with_runner(&request, request.backend, &[], None, None, false, |_| {
+            execute_regions_with_runner(&request, request.backend, &[], None, None, false, |_, _| {
                 panic!("no speech")
             })
         })

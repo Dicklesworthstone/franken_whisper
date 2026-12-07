@@ -2283,7 +2283,7 @@ fn run_backend(
         Duration,
         Option<&CancellationToken>,
     ) -> FwResult<TranscriptionResult>;
-    let (bridge_runner, native_runner): (Runner, Runner) = match kind {
+    let bridge_runner: Runner = match kind {
         BackendKind::Auto => {
             return Err(FwError::InvalidRequest(
                 "internal error: auto backend cannot be run directly".to_owned(),
@@ -2297,11 +2297,9 @@ fn run_backend(
                     .to_owned(),
             ));
         }
-        BackendKind::WhisperCpp => (whisper_cpp::run, whisper_cpp_native::run),
-        BackendKind::InsanelyFast => (insanely_fast::run, insanely_fast_native::run),
-        BackendKind::WhisperDiarization => {
-            (whisper_diarization::run, whisper_diarization_native::run)
-        }
+        BackendKind::WhisperCpp => whisper_cpp::run,
+        BackendKind::InsanelyFast => insanely_fast::run,
+        BackendKind::WhisperDiarization => whisper_diarization::run,
     };
     run_backend_with_mode_and_runners(
         kind,
@@ -2323,38 +2321,51 @@ fn run_backend(
             })
         },
         |request, wav, dir, timeout, token| {
-            observe_backend_attempt(
-                kind,
-                BackendImplementation::Native,
-                on_event,
-                |emit| match (kind, emit) {
-                    (BackendKind::WhisperCpp, Some(emit)) => {
-                        whisper_cpp_native::run_streaming(request, wav, dir, timeout, token, emit)
-                    }
-                    (BackendKind::InsanelyFast, Some(emit)) => {
-                        insanely_fast_native::run_streaming(request, wav, dir, timeout, token, emit)
-                    }
-                    (BackendKind::WhisperDiarization, Some(emit)) => {
-                        // Whole-clip speaker assignment may change labels and
-                        // subtitle boundaries. Pipeline previews are explicitly
-                        // provisional, so expose the unlabeled ASR prefix here;
-                        // the public StreamingEngine still delivers final labels.
-                        whisper_diarization_native::run_with_progress(
-                            request, wav, dir, timeout, token, emit,
-                        )
-                    }
-                    _ => {
-                        let result = native_runner(request, wav, dir, timeout, token)?;
-                        replay_completed_segments(&result, emit, token)?;
-                        Ok(result)
-                    }
-                },
-            )
+            observe_backend_attempt(kind, BackendImplementation::Native, on_event, |emit| {
+                run_native_with_progress(kind, request, wav, dir, timeout, token, emit)
+            })
         },
     )
 }
 
 type SegmentSink<'a> = &'a (dyn Fn(TranscriptionSegment) + Sync);
+
+/// Run the same native pipeline for whole files and bounded source intervals.
+fn run_native_with_progress(
+    kind: BackendKind,
+    request: &TranscribeRequest,
+    wav: &Path,
+    dir: &Path,
+    timeout: Duration,
+    token: Option<&CancellationToken>,
+    emit: Option<SegmentSink<'_>>,
+) -> FwResult<TranscriptionResult> {
+    match (kind, emit) {
+        (BackendKind::WhisperCpp, Some(emit)) => {
+            whisper_cpp_native::run_streaming(request, wav, dir, timeout, token, emit)
+        }
+        (BackendKind::InsanelyFast, Some(emit)) => {
+            insanely_fast_native::run_streaming(request, wav, dir, timeout, token, emit)
+        }
+        (BackendKind::WhisperDiarization, Some(emit)) => {
+            // Whole-source speaker assignment may change subtitle boundaries.
+            // Pipeline previews expose the unlabeled ASR prefix.
+            whisper_diarization_native::run_with_progress(request, wav, dir, timeout, token, emit)
+        }
+        (BackendKind::WhisperCpp, None) => {
+            whisper_cpp_native::run(request, wav, dir, timeout, token)
+        }
+        (BackendKind::InsanelyFast, None) => {
+            insanely_fast_native::run(request, wav, dir, timeout, token)
+        }
+        (BackendKind::WhisperDiarization, None) => {
+            whisper_diarization_native::run(request, wav, dir, timeout, token)
+        }
+        (BackendKind::Auto | BackendKind::NativeListen, _) => Err(FwError::InvalidRequest(
+            "expected a concrete native transcription backend".to_owned(),
+        )),
+    }
+}
 
 /// An attempt owns every segment it publishes. Withdraw the whole prefix on
 /// failure, before the rollout/router starts another producer, so observers

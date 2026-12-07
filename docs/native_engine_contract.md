@@ -222,9 +222,12 @@ policy can change recognition compared with whole-recording decoding. Numerical
 VAD conformance does not certify downstream WER, speaker quality, or speed.
 
 One native backend and one timeout/cancellation scope own the complete request.
-Completed regions may emit provisional previews; any later region, final
-source-validation failure, or timeout during completion of the backend policy
-retracts the complete preview prefix. The source's
+When an observer is present, accepted decoder windows emit provisional ASR
+segments while each selected speech interval is still running. Preview times
+use the source clock. Completing an interval does not publish a second copy.
+A failed interval, a final source-validation failure, or a timeout during
+policy completion retracts the full preview prefix, including segments already
+delivered from the failing interval. The source's
 container hash is bound to normalization and VAD, checked again before ASR,
 and rechecked through the current path after decoding, alongside the original
 descriptor's snapshot. Replacing a waveform through native DTLN clears old VAD
