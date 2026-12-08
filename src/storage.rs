@@ -5179,12 +5179,12 @@ mod tests {
         let export_dir = dir.path().join("export");
         let state = dir.path().join("sync-state");
         let imported_db = dir.path().join("imported.sqlite3");
-        crate::sync_engine::export(&db_path, &export_dir, &state).unwrap();
-        crate::sync_engine::import(
+        crate::sync::export(&db_path, &export_dir, &state).unwrap();
+        crate::sync::import(
             &imported_db,
             &export_dir,
             &state,
-            crate::sync_engine::ConflictPolicy::Reject,
+            crate::sync::ConflictPolicy::Reject,
         )
         .expect("import anonymous, overlap and supervised Sortformer runs together");
         let imported = RunStore::open(&imported_db).unwrap();
