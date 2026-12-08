@@ -117,7 +117,10 @@ insert the remaining text into the current field, mark the last insertion as
 received if you see it in the document, or copy the full current dictation.
 The keyboard remembers its position across restarts. Its private receipt
 stores the session, document identifier and character offsets. The transcript
-remains in the app's existing handoff until you clear it or start a new one.
+remains in the local handoff across a containing-app restart. If capture was
+interrupted, reopen FrankenWhisper to recover the committed prefix and review
+any missing speech. Starting another dictation keeps the previous one available
+for manual recovery. **Clear dictation text** removes both and their reviews.
 
 Open **Phrase review** in Live Dictation or **Review phrases** in the keyboard
 menu to compare each original phrase with the local large model's result. The
