@@ -149,6 +149,35 @@ export function decodeRecording(message, fromBytes, fromFile, ...args) {
   }
 }
 
+// The engine authenticates the entire assembled package against the pinned
+// receipt before building the graph. Each temporary JS buffer is one chunk.
+export async function loadStreamedSortformer(wasm, { directFiles, localFiles }, progress) {
+  const model = MODELS.sortformer;
+  const spec = model.weights;
+  let receipt;
+  let weights;
+  if (directFiles) {
+    weights = selectedFile(spec, directFiles);
+    receipt = await readLocalAsset(model.sidecars[0], directFiles, progress);
+  } else {
+    const dir = await ensureModel("sortformer", progress, localFiles);
+    weights = await (await dir.getFileHandle(spec.name)).getFile();
+    const file = await (await dir.getFileHandle(model.sidecars[0].name)).getFile();
+    receipt = new Uint8Array(await file.arrayBuffer());
+  }
+  const read = positionedFileReader(weights);
+  globalThis.__fwSortformerReadAt = (offset, len) => {
+    const bytes = read(offset, len);
+    progress({ file: spec.name, loaded: offset + len, total: spec.bytes, phase: "reading" });
+    return bytes;
+  };
+  try {
+    return wasm.load_sortformer_streamed(receipt, weights.size);
+  } finally {
+    delete globalThis.__fwSortformerReadAt;
+  }
+}
+
 // Sortformer and FastEnhancer accept contiguous bytes. Hash those same
 // bytes in slices so verification does not allocate a second model buffer.
 export async function readLocalAsset(spec, files, onProgress) {

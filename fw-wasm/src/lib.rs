@@ -140,6 +140,9 @@ mod wasm_api {
     export function fw_audio_read_at(offset, len) {
         return globalThis.__fwAudioReadAt(offset, len);
     }
+    export function fw_sortformer_read_at(offset, len) {
+        return globalThis.__fwSortformerReadAt(offset, len);
+    }
     export function fw_stage(name) {
         const f = globalThis.__fwStage;
         if (f) f(name);
@@ -157,6 +160,8 @@ mod wasm_api {
         fn fw_model_read_at(offset: f64, len: f64) -> Result<js_sys::Uint8Array, JsValue>;
         #[wasm_bindgen(catch)]
         fn fw_audio_read_at(offset: f64, len: f64) -> Result<js_sys::Uint8Array, JsValue>;
+        #[wasm_bindgen(catch)]
+        fn fw_sortformer_read_at(offset: u32, len: u32) -> Result<js_sys::Uint8Array, JsValue>;
         /// Optional host progress hook: names the stage currently running.
         fn fw_stage(name: &str);
         /// Optional host span hook: one engine perf span (name, milliseconds).
@@ -334,6 +339,36 @@ mod wasm_api {
             "speaker_lanes": crate::sortformer_inference::SORTFORMER_SPEAKER_LANES,
         })
         .to_string())
+    }
+
+    /// Load and authenticate a file-backed Sortformer package without also
+    /// allocating the entire safetensors file in the host's JavaScript heap.
+    #[wasm_bindgen]
+    pub fn load_sortformer_streamed(
+        receipt: Vec<u8>,
+        package_bytes: u32,
+    ) -> Result<String, JsValue> {
+        if package_bytes == 0
+            || u64::from(package_bytes) > crate::sortformer_conformance::SORTFORMER_PACKAGE_BYTES
+        {
+            return Err(js_err("invalid Sortformer package length"));
+        }
+        let mut package = Vec::new();
+        package
+            .try_reserve_exact(package_bytes as usize)
+            .map_err(js_err)?;
+        package.resize(package_bytes as usize, 0);
+        let mut offset = 0;
+        for block in package.chunks_mut(4 * 1024 * 1024) {
+            let len = block.len() as u32;
+            let bytes = fw_sortformer_read_at(offset, len)?;
+            if bytes.length() != len {
+                return Err(js_err(format!("incomplete Sortformer package read at {offset}")));
+            }
+            bytes.copy_to(block);
+            offset += len;
+        }
+        load_sortformer(receipt, package)
     }
 
     /// Decode `audio` (mp3/m4a/wav bytes; `ext` is a lowercase extension

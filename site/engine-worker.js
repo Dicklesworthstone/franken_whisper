@@ -164,12 +164,19 @@ async function loadDenoiser(source) {
 
 async function loadSortformer(source) {
   if (sortformerReady) return;
-  const read = await assetReader("sortformer", source);
-  const model = manifest.MODELS.sortformer;
-  const weights = await read(model.weights);
-  const receipt = await read(model.sidecars[0]);
-  feedClock();
-  const info = JSON.parse(wasm.load_sortformer(receipt, weights));
+  let result;
+  if (typeof FileReaderSync === "function" && typeof wasm.load_sortformer_streamed === "function") {
+    feedClock();
+    result = await loaderMod.loadStreamedSortformer(wasm, source, modelProgress("sortformer"));
+  } else {
+    const read = await assetReader("sortformer", source);
+    const model = manifest.MODELS.sortformer;
+    const weights = await read(model.weights);
+    const receipt = await read(model.sidecars[0]);
+    feedClock();
+    result = wasm.load_sortformer(receipt, weights);
+  }
+  const info = JSON.parse(result);
   sortformerReady = true;
   post("sortformer-ready", { info });
 }

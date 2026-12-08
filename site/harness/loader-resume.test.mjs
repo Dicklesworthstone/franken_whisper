@@ -133,7 +133,7 @@ function remaining(start, options = {}) {
   });
 }
 
-async function loader(responses, store = storage(), spec = SPEC) {
+async function loader(responses, store = storage(), spec = SPEC, sidecar = SPEC) {
   assert.equal(typeof vm.SourceTextModule, "function", "enable --experimental-vm-modules");
   const requests = [];
   const delays = [];
@@ -161,7 +161,8 @@ async function loader(responses, store = storage(), spec = SPEC) {
     readFileSync(new URL("../sha256.js", import.meta.url), "utf8"), { context },
   );
   const manifest = new vm.SyntheticModule(["MODELS", "CHUNK_BYTES", "ENDPOINT_BYTES"], function () {
-    this.setExport("MODELS", { whisper: { weights: spec, sidecars: [] } });
+    this.setExport("MODELS", { whisper: { weights: spec, sidecars: [] },
+      sortformer: { weights: spec, sidecars: [sidecar] } });
     this.setExport("CHUNK_BYTES", 5);
     this.setExport("ENDPOINT_BYTES", 4);
   }, { context });
@@ -180,6 +181,9 @@ async function loader(responses, store = storage(), spec = SPEC) {
     ensure: (files) => production.namespace.ensureModel("whisper", (event) => progress.push(event), files),
     openDirect: (files) => production.namespace.openLocalWhisper(files, (event) => progress.push(event)),
     readAsset: (files) => production.namespace.readLocalAsset(spec, files, (event) => progress.push(event)),
+    readPackage: (files, load) => production.namespace.loadStreamedSortformer(
+      { load_sortformer_streamed: load }, { directFiles: files }, (event) => progress.push(event)),
+    packageReader: () => context.__fwSortformerReadAt,
   };
 }
 
@@ -207,6 +211,29 @@ test("direct tensor loading verifies bounded slices before serving random reads 
   }
   assert.equal(app.requests.length, 0);
   assert.equal(store.operations.length, 0);
+});
+
+test("file-backed Sortformer verifies the receipt, feeds exact package ranges and releases the reader on failure", async () => {
+  const receipt = new File(["approved receipt"], "receipt.json");
+  const spec = { name: receipt.name, bytes: receipt.size, sha256: sha256(await receipt.text()) };
+  const app = await loader([], storage(), SPEC, spec);
+  const weights = { name: NAME, size: MODEL.length, slice(start, end) {
+    return { syncBytes: MODEL.slice(start, end) };
+  }};
+  let checks = 0;
+  const verify = (bytes, size) => {
+    checks++;
+    assert.equal(new TextDecoder().decode(bytes), "approved receipt");
+    assert.equal(size, MODEL.length);
+    assert.deepEqual(app.packageReader()(17, 13), MODEL.slice(17, 30));
+    throw new Error("engine rejected package");
+  };
+  await assert.rejects(app.readPackage([weights, receipt], verify), /engine rejected package/);
+  assert.equal(app.packageReader(), undefined);
+  await assert.rejects(app.readPackage([weights, new File(["tampered receipt"], receipt.name)], verify), /pinned SHA-256/);
+  assert.equal(checks, 1);
+  assert.equal(app.requests.length, 0);
+  assert.equal(app.store.operations.length, 0);
 });
 
 test("direct asset loads use pinned bytes and reject corrupt, ambiguous, or missing model files", async () => {
