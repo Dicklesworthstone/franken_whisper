@@ -9,6 +9,25 @@ final class DictationQualityReviewTests: XCTestCase {
         try body(defaults)
     }
 
+    func testInterruptingOneWindowsReviewLeavesTheOtherWindowsQualityPassPending() throws {
+        try withDefaults { defaults in
+            for id in ["first", "second"] {
+                DictationQualityStore.begin(sessionID: id, previousSessionID: "first", in: defaults)
+                XCTAssertTrue(DictationQualityStore.record(
+                    .pending(sessionID: id, utteranceID: 1, startCharacter: 0, original: id), in: defaults))
+            }
+            DictationQualityStore.interruptPending(reason: "An unrelated batch began.", sessions: [], in: defaults)
+            DictationQualityStore.interruptPending(reason: "Previous review stopped.", sessions: ["first"], in: defaults)
+            XCTAssertEqual(DictationQualityStore.read(sessionID: "first", in: defaults)?.reviews.first?.outcome,
+                           .unreviewed)
+            XCTAssertEqual(DictationQualityStore.read(sessionID: "second", in: defaults)?.reviews.first?.outcome,
+                           .pending)
+            XCTAssertTrue(DictationQualityStore.record(
+                .reviewed(sessionID: "second", utteranceID: 1, startCharacter: 0,
+                          original: "second", candidate: "Second", confidence: 0.9), in: defaults))
+        }
+    }
+
     func testQualityOutcomesPreserveExactPhrasesAndNeverInventConfidence() {
         let phrase = " 👩🏽‍🚀 e\u{301} "
         let original = DictationQualityReview.pending(

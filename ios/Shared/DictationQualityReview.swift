@@ -213,13 +213,15 @@ enum DictationQualityStore {
     }
 
     static func interruptPending(
-        reason: String, in defaults: UserDefaults? = UserDefaults(suiteName: DictationBridge.appGroup)
+        reason: String, sessions: Set<String>? = nil,
+        in defaults: UserDefaults? = UserDefaults(suiteName: DictationBridge.appGroup)
     ) {
-        guard let defaults else { return }
+        guard let defaults, sessions?.isEmpty != true else { return }
         writerLock.lock()
         defer { writerLock.unlock() }
         guard var archive = load(defaults) else { return }
         func interrupt(_ history: inout DictationQualityHistory) {
+            guard sessions?.contains(history.sessionID) != false else { return }
             for entry in history.reviews where entry.outcome == .pending {
                 _ = history.record(entry.interrupted(reason), allowNew: false)
             }

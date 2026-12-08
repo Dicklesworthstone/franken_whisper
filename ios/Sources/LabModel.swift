@@ -389,6 +389,9 @@ final class LabModel {
     private var activeLiveLastScheduledSamples = 0
     private(set) var liveSessionID = ""
     private var loadedDictationRecovery = false
+    // All scenes share one AVAudioSession and one keyboard handoff. Reserve
+    // them on the main actor before permission or model loading can suspend.
+    private static weak var microphoneWorkspace: LabModel?
     private var liveServiceID = ""
     private var liveRevision = 0
     private var liveStopRequested = false
@@ -423,11 +426,11 @@ final class LabModel {
 
     /// Hydrate only published terminal text. Mutable previews and lost PCM
     /// cannot be recovered, and a different scene may still own a live mic.
-    private func restoreDictationIfNeeded() {
-        guard !loadedDictationRecovery else { return }
-        loadedDictationRecovery = true
+    private func restoreDictationIfNeeded(refresh: Bool = false) {
+        guard refresh || !loadedDictationRecovery else { return }
         let saved = DictationBridge.read()
         guard saved.state == .idle || saved.state == .failed else { return }
+        loadedDictationRecovery = true
         previousLiveDictation = saved.previousSessionID.flatMap { DictationBridge.readPrevious(sessionID: $0) }
         liveSessionID = saved.sessionID
         liveRevision = saved.revision
@@ -436,7 +439,37 @@ final class LabModel {
         refreshQualityHistories()
         if saved.state == .failed, let reason = saved.message {
             liveDictationState = .failed(reason)
+        } else if case .failed = liveDictationState {
+            liveDictationState = .idle
         }
+    }
+
+    private var managesLiveHandoff: Bool {
+        keyboardStartPending || liveStartTask != nil || isLiveDictationActive ||
+            hasArmedDictationSession || liveDecodeTask != nil
+    }
+
+    private var holdsMicrophoneWorkspace: Bool {
+        micRequestInFlight || recorder.isRecording || managesLiveHandoff
+    }
+
+    private var microphoneBusyInAnotherWindow: Bool {
+        guard let owner = Self.microphoneWorkspace, owner !== self else { return false }
+        return owner.holdsMicrophoneWorkspace
+    }
+
+    func reserveMicrophoneWorkspace(forDictation: Bool) -> Bool {
+        guard !microphoneBusyInAnotherWindow else {
+            lastError = "Finish microphone recording or dictation in the other window first."
+            return false
+        }
+        if forDictation && !managesLiveHandoff {
+            // A different window may have finished a dictation since this
+            // scene opened. Rotate that latest transaction into recovery.
+            restoreDictationIfNeeded(refresh: true)
+        }
+        Self.microphoneWorkspace = self
+        return true
     }
 
     /// One explicit activation buys a useful native-feeling work session.
@@ -1013,7 +1046,7 @@ final class LabModel {
                 lastError = "Recording too short — hold the button and speak."
             }
         } else {
-            guard !isBusy else { return }
+            guard !isBusy, reserveMicrophoneWorkspace(forDictation: false) else { return }
             micRequestInFlight = true
             result = nil
             // Ask for the microphone explicitly: a denied permission would
@@ -1041,12 +1074,12 @@ final class LabModel {
     /// the user swipes back and capture continues under the audio background
     /// mode while all inference stays on device.
     func handleKeyboardURL(_ url: URL) {
-        restoreDictationIfNeeded()
         guard url.scheme?.lowercased() == "frankenwhisper",
               url.host?.lowercased() == "dictate"
         else { return }
 
         keyboardHandoffVisible = true
+        guard reserveMicrophoneWorkspace(forDictation: true) else { return }
         // Reopening the same URL while this service is already starting or
         // active is idempotent. Reinitializing the transaction here could
         // mark it failed while its original permission task still proceeds.
@@ -1084,6 +1117,7 @@ final class LabModel {
     }
 
     func retryKeyboardDictation() {
+        guard reserveMicrophoneWorkspace(forDictation: true) else { return }
         guard runTask == nil, !isImporting, !micRequestInFlight,
               !recorder.isRecording || hasArmedDictationSession
         else {
@@ -1182,7 +1216,7 @@ final class LabModel {
     /// after Finish, allowing subsequent keyboard starts to remain in
     /// the caller's app. While armed, captured samples are discarded locally.
     func startLiveDictation() {
-        restoreDictationIfNeeded()
+        guard reserveMicrophoneWorkspace(forDictation: true) else { return }
         guard runTask == nil, !isImporting, !micRequestInFlight,
               !recorder.isRecording || hasArmedDictationSession
         else {
@@ -1454,6 +1488,16 @@ final class LabModel {
 
     func clearLiveDictationText() {
         guard !isLiveDictationActive else { return }
+        guard !microphoneBusyInAnotherWindow else {
+            lastError = "Finish microphone recording or dictation in the other window first."
+            return
+        }
+        let published = DictationBridge.read()
+        guard published.sessionID == liveSessionID && published.revision == liveRevision else {
+            restoreDictationIfNeeded(refresh: true)
+            lastError = "Dictation changed in another window. Review it before clearing."
+            return
+        }
         interruptQualityReviews(reason: "Dictation was cleared.")
         DictationQualityStore.clear()
         DictationBridge.writePrevious(nil)
@@ -1717,8 +1761,9 @@ final class LabModel {
 
     @discardableResult
     private func interruptQualityReviews(reason: String) -> Task<Void, Never>? {
+        let sessions = qualityReviewer.retainedSessionIDs
         let draining = qualityReviewer.cancel()
-        DictationQualityStore.interruptPending(reason: reason)
+        DictationQualityStore.interruptPending(reason: reason, sessions: sessions)
         refreshQualityHistories()
         if liveDictationState != .finishing { endLiveFinishBackgroundTask() }
         return draining
@@ -1924,7 +1969,7 @@ final class LabModel {
     private func publishLiveActivityState() {
         // A rejected external keyboard handoff must not replace or terminate
         // the Live Activity for a batch transcription already in progress.
-        guard runTask == nil else { return }
+        guard runTask == nil, Self.microphoneWorkspace === self else { return }
         runActivity.transitionLive(
             to: liveDictationState,
             sessionMinutesRemaining: liveSessionMinutesRemaining,

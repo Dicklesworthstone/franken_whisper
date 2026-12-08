@@ -16,6 +16,52 @@ final class EngineSegmentRoutingTests: XCTestCase {
     }
 }
 
+@MainActor
+final class MicrophoneWorkspaceTests: XCTestCase {
+    func testCompetingWindowCannotStartRecordOrClearTheActiveKeyboardHandoff() {
+        let recording = LabModel()
+        let other = LabModel()
+        let initial = DictationBridge.read()
+        XCTAssertTrue(recording.reserveMicrophoneWorkspace(forDictation: false))
+        // Stand in for a successfully started AVAudioEngine tap.
+        recording.recorder.isRecording = true
+        defer { recording.recorder.isRecording = false }
+        other.startLiveDictation()
+        other.handleKeyboardURL(URL(string: "frankenwhisper://dictate")!)
+        other.retryKeyboardDictation()
+        other.toggleRecording()
+        other.clearLiveDictationText()
+        XCTAssertEqual(other.liveDictationState, .idle)
+        XCTAssertNotNil(other.lastError)
+        XCTAssertFalse(other.recorder.isRecording)
+        XCTAssertTrue(recording.recorder.isRecording)
+        XCTAssertEqual(DictationBridge.read(), initial)
+        recording.recorder.isRecording = false
+        XCTAssertTrue(other.reserveMicrophoneWorkspace(forDictation: false))
+    }
+
+    func testStaleWindowRefreshesTheLastDictationBeforeItCanClearOrReplaceIt() {
+        let old = DictationBridge.read()
+        defer { DictationBridge.write(old) }
+        let other = LabModel()
+        let finished = DictationSnapshot(
+            sessionID: UUID().uuidString, state: .idle, text: "Finished in another window",
+            revision: 7, message: nil, level: nil, spectrum: nil, expiresAt: nil, updatedAt: 123)
+        DictationBridge.write(finished)
+        other.clearLiveDictationText()
+        XCTAssertEqual(DictationBridge.read(), finished)
+        XCTAssertEqual(other.liveDictationText, finished.text)
+        XCTAssertEqual(other.liveSessionID, finished.sessionID)
+        let latest = DictationSnapshot(
+            sessionID: UUID().uuidString, state: .idle, text: "More recent dictation",
+            revision: 1, message: nil, level: nil, spectrum: nil, expiresAt: nil, updatedAt: 234)
+        DictationBridge.write(latest)
+        XCTAssertTrue(other.reserveMicrophoneWorkspace(forDictation: true))
+        XCTAssertEqual(other.liveDictationText, latest.text)
+        XCTAssertEqual(other.liveSessionID, latest.sessionID)
+    }
+}
+
 final class NativeEngineAdmissionTests: XCTestCase {
     private final class Flag: @unchecked Sendable {
         private let lock = NSLock()
