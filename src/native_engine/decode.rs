@@ -261,6 +261,10 @@ pub struct DecodeParams {
     /// from a multilingual model are rejected; valid hints are ignored by
     /// English-only models.
     pub language: Option<String>,
+    /// The explicit language was detected for the whole recording by a batch
+    /// caller. Keep auto-detection's leading digital-silence seek in each
+    /// range without running another language classifier there.
+    pub language_already_detected: bool,
     /// Translate to English instead of transcribing in the source language.
     pub translate: bool,
     /// Optional text prompt to bias the transcription (whisper `--prompt` /
@@ -3768,7 +3772,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // For auto-detection, start the first encoder window at the same source
     // position as the language-only API. The whole-recording mel remains on
     // the input clock, so partials, words and segment times need no rebasing.
-    let first_seek_cs = if used_language.is_none() {
+    let first_seek_cs = if used_language.is_none() || params.language_already_detected {
         probe_frame as i64
     } else {
         0
@@ -3926,6 +3930,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // cell where the windows genuinely ARE independent — on the sequential path.
     let prompt_carry_disabled = max_prompt_ctx <= 1 || condition_on_prev_disabled();
     if parallel_no_context_windows_enabled()
+        && first_seek_cs == 0
         && cfg.no_timestamps
         && prompt_carry_disabled
         && supports_independent_window_outputs(
@@ -5344,6 +5349,27 @@ pub fn detect_language_samples(
     samples_16k_mono: &[f32],
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<LanguageDetection> {
+    spoken_language(probe_language_samples(m, samples_16k_mono, checkpoint)?)
+}
+
+/// A silent selected recording has no probe. A model-backed probe also
+/// carries its physical encoder execution into the batch's provenance.
+pub(crate) struct LanguageProbe {
+    pub detection: LanguageDetection,
+    pub execution: Option<encoder::EncoderExecution>,
+}
+
+fn spoken_language(probe: Option<LanguageProbe>) -> FwResult<LanguageDetection> {
+    probe.map(|p| p.detection).ok_or_else(|| {
+        FwError::InvalidRequest("cannot detect a spoken language in digitally silent audio".into())
+    })
+}
+
+pub(crate) fn probe_language_samples(
+    m: &LoadedModel,
+    samples_16k_mono: &[f32],
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<LanguageProbe>> {
     detect_language_with_frontend(m, checkpoint, |mel_threads| {
         mel::recognition_mel(samples_16k_mono, &m.filters, mel_threads, checkpoint)
     })
@@ -5358,6 +5384,15 @@ pub(crate) fn detect_language_source(
     source: &mut dyn mel::PcmSource,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<LanguageDetection> {
+    spoken_language(probe_language_source(m, source, checkpoint)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_language_source(
+    m: &LoadedModel,
+    source: &mut dyn mel::PcmSource,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<LanguageProbe>> {
     detect_language_with_frontend(m, checkpoint, |mel_threads| {
         mel::recognition_mel_spooled(source, &m.filters, mel_threads, checkpoint)
     })
@@ -5367,28 +5402,28 @@ fn detect_language_with_frontend<M: mel::MelSource>(
     m: &LoadedModel,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     prepare_mel: impl FnOnce(usize) -> FwResult<Option<(usize, M)>> + Send,
-) -> FwResult<LanguageDetection> {
+) -> FwResult<Option<LanguageProbe>> {
     if !m.tokenizer.is_multilingual() {
-        return Ok(LanguageDetection {
-            language: "en".to_owned(),
-            probabilities: vec![("en".to_owned(), 1.0)],
-            multilingual: false,
-        });
+        return Ok(Some(LanguageProbe {
+            detection: LanguageDetection {
+                language: "en".to_owned(),
+                probabilities: vec![("en".to_owned(), 1.0)],
+                multilingual: false,
+            },
+            execution: None,
+        }));
     }
     checkpoint()?;
     // No thread request reaches this entry point: a backend run inherits its
     // `--threads` pool; a direct call gets the default width.
     let threads = super::effective_compute_threads(None);
-    let logits = super::with_compute_threads(threads, || {
+    let encoded = super::with_compute_threads(threads, || -> FwResult<_> {
         let mel_threads = super::host_parallelism().min(16);
-        let (probe_frame, full_mel) = prepare_mel(mel_threads)?.ok_or_else(|| {
-            FwError::InvalidRequest(
-                "cannot detect a spoken language in digitally silent audio".into(),
-            )
-        })?;
+        let Some((probe_frame, full_mel)) = prepare_mel(mel_threads)? else {
+            return Ok(None);
+        };
         let frames = FRAMES_PER_CHUNK.min(full_mel.n_frames().saturating_sub(probe_frame));
-        // A language-only probe reports no encoder provenance.
-        let (enc, _execution) = encoder::forward_from_mel_source(
+        let (enc, execution) = encoder::forward_from_mel_source(
             &m.encoder,
             &full_mel,
             probe_frame,
@@ -5397,8 +5432,12 @@ fn detect_language_with_frontend<M: mel::MelSource>(
             checkpoint,
         )?;
         let mut st = DecoderState::new(&m.decoder, &enc)?;
-        decoder::forward_step(&m.decoder, &mut st, &[m.tokenizer.sot], checkpoint)
+        let logits = decoder::forward_step(&m.decoder, &mut st, &[m.tokenizer.sot], checkpoint)?;
+        Ok(Some((logits, execution)))
     })??;
+    let Some((logits, execution)) = encoded else {
+        return Ok(None);
+    };
 
     let mut language_logits: Vec<(&str, f32)> = Vec::new();
     for (code, lang_id, _) in LANGUAGES {
@@ -5445,11 +5484,14 @@ fn detect_language_with_frontend<M: mel::MelSource>(
         })
         .collect();
     probabilities.sort_by(|a, b| b.1.total_cmp(&a.1));
-    Ok(LanguageDetection {
-        language: language.to_owned(),
-        probabilities,
-        multilingual: true,
-    })
+    Ok(Some(LanguageProbe {
+        detection: LanguageDetection {
+            language: language.to_owned(),
+            probabilities,
+            multilingual: true,
+        },
+        execution: Some(execution),
+    }))
 }
 
 fn detect_language_from_enc(

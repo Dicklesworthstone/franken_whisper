@@ -26,11 +26,13 @@ include = [
     "/models/**",
     # Keep the independent, model-free oracle runnable from the shipped crate.
     "/tests/conformance_oracle_tests.rs",
+    "/tests/fixtures/native/dtln_norm_500h_synthetic.f32le",
     # Hardware-required release probes; explicitly run by native qualification.
     "/tests/registry_metal_production.rs",
     "/tests/registry_metal_faults.rs",
     "/scripts/convert_generic_to_safetensors.py",
     "/scripts/convert_to_safetensors.py",
+    "/scripts/export_dtln.py",
     "/scripts/export_sortformer_activations.py",
     "/docs/native_engine_contract.md",
     "/docs/NEGATIVE_EVIDENCE.md",
