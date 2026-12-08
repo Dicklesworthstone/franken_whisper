@@ -1142,3 +1142,68 @@ test("stopping a batch retains its partial recording and permits continuing afte
   await ui.click("run");
   assert.deepEqual([...new Uint8Array(ui.request(replacement).audio)], [4]);
 });
+
+test("batch retries preserve the furthest draft and its file until a complete result supersedes it", async () => {
+  const ui = await application();
+  ui.ready();
+  const worker = ui.workers[0], picker = ui.element("file-input");
+  picker.files = [file("same.wav", [1]), file("same.wav", [2])];
+  await picker.emit("change");
+  await ui.click("run");
+  ui.reply(worker, ui.request(worker), { type: "result", result: result("Other recording.") });
+  await waitUntil(() => new Uint8Array(ui.request(worker).audio)[0] === 2, "second recording");
+
+  function preview(offset, end, text) {
+    const request = ui.request(worker);
+    ui.reply(worker, request, { type: "audio-meta", audio_sec: 60, skipped_leading_sec: offset });
+    ui.reply(worker, request, { type: "partial-segments", segments: [
+      { start_sec: 0, end_sec: end, text, speaker: null, confidence: 0.8 },
+    ] });
+  }
+  function fail(reason) {
+    ui.reply(worker, ui.request(worker), { type: "error", message: reason, invalidAudio: true });
+  }
+  async function retry(lastError) {
+    await ui.click("batch-retry");
+    assert.equal(ui.element("batch-retry").disabled, true);
+    const queued = JSON.parse((await ui.exported("batch")).text).recordings[1];
+    assert.equal(queued.status, "queued");
+    assert.match(queued.error, lastError);
+    await ui.click("run");
+    assert.deepEqual([...new Uint8Array(ui.request(worker).audio)], [2]);
+  }
+  async function checkDraft(text, reason, latestError) {
+    const recordings = JSON.parse((await ui.exported("batch")).text).recordings;
+    assert.equal(recordings[0].transcript.segments[0].text, "Other recording.");
+    const current = recordings[1];
+    assert.equal(current.status, "incomplete");
+    assert.match(current.error, latestError);
+    assert.match(current.transcript.incomplete_reason, reason);
+    assert.equal(current.transcript.segments[0].text, text);
+    assert.ok((await ui.exported("md")).text.includes(text));
+  }
+  preview(20, 4, "Original draft.");
+  fail("Initial failure");
+  await retry(/Initial failure/);
+  preview(0, 16, "Shorter draft.");
+  fail("Shorter retry failed");
+  await checkDraft("Original draft.", /Initial failure/, /Shorter retry failed/);
+  await retry(/Shorter retry failed/);
+  fail("No audio from retry");
+  await checkDraft("Original draft.", /Initial failure/, /No audio from retry/);
+  await retry(/No audio from retry/);
+  preview(0, 24, "Equal draft.");
+  fail("Equal retry failed");
+  await checkDraft("Original draft.", /Initial failure/, /Equal retry failed/);
+  await retry(/Equal retry failed/);
+  preview(0, 26, "More recovered words.");
+  fail("Later failure");
+  await checkDraft("More recovered words.", /Later failure/, /Later failure/);
+  await retry(/Later failure/);
+  ui.reply(worker, ui.request(worker), { type: "result", result: result("Final words.") });
+  const final = JSON.parse((await ui.exported("batch")).text).recordings[1];
+  assert.equal(final.status, "complete");
+  assert.equal(final.error, null);
+  assert.equal(final.transcript.complete, true);
+  assert.equal(final.transcript.segments[0].text, "Final words.");
+});

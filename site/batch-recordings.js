@@ -14,9 +14,19 @@ export function recordingBatch(startFile, openTranscript, downloadBatch, onChang
     locked = isBusy;
     const item = selected();
     el("batch-open").disabled = isBusy || !item?.transcript;
-    el("batch-retry").disabled = isBusy || !item?.failure;
+    el("batch-retry").disabled = isBusy || !item?.failure || item.status === "Queued";
     el("batch-clear").disabled = isBusy;
     el("download-batch").disabled = isBusy || !items.some(item => item.transcript || item.failure);
+  }
+
+  // Streamed segment times already include the skipped leading audio. Compare
+  // source positions across attempts, which may segment the same words differently.
+  function furthestEnd(transcript) {
+    let end = -1;
+    for (const row of transcript.result.speaker_segments) {
+      if (Number.isFinite(row.end_sec)) end = Math.max(end, row.end_sec);
+    }
+    return end;
   }
 
   function describe(item) {
@@ -44,8 +54,7 @@ export function recordingBatch(startFile, openTranscript, downloadBatch, onChang
   });
   el("batch-retry").addEventListener("click", () => {
     const item = selected();
-    if (locked || !item?.failure) return;
-    item.failure = "";
+    if (locked || !item?.failure || item.status === "Queued") return;
     item.status = "Queued";
     describe(item);
     onChange();
@@ -85,11 +94,15 @@ export function recordingBatch(startFile, openTranscript, downloadBatch, onChang
       return next();
     },
     finish(item, transcript, failure = "", pause = false) {
-      if (transcript) item.transcript = transcript;
+      const previous = item.transcript;
+      const retainPrevious = failure && previous && (!transcript || previous.context.complete ||
+        furthestEnd(previous) >= furthestEnd(transcript));
+      if (transcript && !retainPrevious) item.transcript = transcript;
       item.failure = failure;
-      item.status = failure ? (transcript ? "Incomplete" : "Interrupted") : "Complete";
+      item.status = failure ? (item.transcript ? "Incomplete" : "Interrupted") : "Complete";
       describe(item);
       if (pause) settings = null;
+      if (retainPrevious && (!settings || !pending())) openTranscript(item);
       return next();
     },
   };
