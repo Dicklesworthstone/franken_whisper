@@ -225,6 +225,23 @@ test("direct asset loads use pinned bytes and reject corrupt, ambiguous, or miss
   assert.equal(app.requests.length, 0);
 });
 
+test("the ggml directory reader batches sequential metadata and preserves random tensor reads", async () => {
+  const { bufferedModelReader } = await import("../loader.js");
+  const bytes = Uint8Array.from({ length: 30001 }, (_, index) => index % 247);
+  const calls = [];
+  const read = bufferedModelReader((offset, len) => {
+    calls.push([offset, len]);
+    return bytes.slice(offset, offset + len);
+  }, bytes.length);
+  for (let i = 0; i < 8000; i += 4) assert.deepEqual(read(i, 4), bytes.slice(i, i + 4));
+  assert.equal(calls.length, 1);
+  for (const [offset, len] of [[8188, 12], [20000, 9000], [30000, 1], [5, 7], [30001, 0]]) {
+    assert.deepEqual(read(offset, len), bytes.slice(offset, offset + len));
+  }
+  assert.ok(calls.some(([off, size]) => off === 20000 && size === 9000));
+  assert.throws(() => read(30001, 1), /outside/);
+});
+
 test("local import hashes bounded slices and reuses its verified cache without HTTP", async () => {
   const app = await loader([]);
   const file = new File([MODEL], NAME);

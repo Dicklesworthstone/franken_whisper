@@ -130,6 +130,7 @@ async function loadWhisper({ localFiles, directFiles }) {
         return bytes;
       };
     }
+    readWhisperTensor = loaderMod.bufferedModelReader(readWhisperTensor, spec.bytes);
     feedClock();
     info = JSON.parse(wasm.load_whisper_streamed(spec.bytes));
   } finally {

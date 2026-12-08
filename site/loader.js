@@ -113,6 +113,29 @@ function positionedFileReader(file) {
   };
 }
 
+// The ggml directory scanner reads individual token lengths, token strings
+// and tensor headers. Batch adjacent requests before crossing the browser's
+// file boundary. Tensor payloads remain direct reads at their original size.
+export function bufferedModelReader(readAt, size) {
+  const blockBytes = 8192;
+  let block = new Uint8Array(0);
+  let start = 0;
+  return (offset, len) => {
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) ||
+        offset < 0 || len < 0 || offset > size - len) throw new Error("Read outside the model file.");
+    if (!len) return new Uint8Array(0);
+    if (len >= blockBytes) return readAt(offset, len);
+    if (offset < start || offset + len > start + block.length) {
+      const count = Math.min(blockBytes, size - offset);
+      const next = readAt(offset, count);
+      if (next.length !== count) throw new Error("Incomplete model directory read.");
+      block = next;
+      start = offset;
+    }
+    return block.subarray(offset - start, offset - start + len);
+  };
+}
+
 // Both WASM entry points complete synchronously. Release the File even if
 // the source changes on disk, the decoder rejects a packet, or WASM traps.
 export function decodeRecording(message, fromBytes, fromFile, ...args) {

@@ -847,6 +847,7 @@ test("actual worker serializes loading and carries each operation ID through cal
   };
   const loaderBoundary = {
     decodeRecording: (await import("../loader.js")).decodeRecording,
+    bufferedModelReader: (await import("../loader.js")).bufferedModelReader,
     async ensureModel(model, onProgress) {
       modelLoads.push(model);
       onProgress({ file: model, loaded: 1, total: 1, phase: "verified" });
