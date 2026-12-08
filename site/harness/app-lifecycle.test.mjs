@@ -446,9 +446,23 @@ test("the full playground passes local model files only after explicit selection
   const [request] = worker.messages;
   assert.equal(request.type, "load-models");
   assert.equal(request.diarize, false);
-  assert.equal(request.localFiles.length, 1);
-  assert.equal(await request.localFiles[0].text(), "weights fixture");
+  assert.equal(request.directFiles.length, 1);
+  assert.equal(await request.directFiles[0].text(), "weights fixture");
+  assert.equal(request.localFiles, undefined);
   assert.equal(ui.element("consent").hidden, true);
+});
+
+test("the full playground can still import selected files into its verified cache", async () => {
+  const ui = await application();
+  const worker = ui.workers[0];
+  worker.emit({ type: "booted", version: "fixture", lane: "serial" });
+  await ui.click("load-models");
+  ui.element("cache-local-models").checked = true;
+  const picker = ui.element("local-model-files");
+  picker.files = [new File(["local weights"], "weights.safetensors")];
+  await picker.emit("change");
+  assert.equal(worker.messages[0].directFiles, undefined);
+  assert.equal(await worker.messages[0].localFiles[0].text(), "local weights");
 });
 
 test("stop during file reading cancels dispatch and keeps the loaded worker usable", async () => {

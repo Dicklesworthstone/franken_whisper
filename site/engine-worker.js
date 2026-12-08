@@ -59,7 +59,7 @@ function enqueue(e) {
 let wasm = null;
 let loaderMod = null;
 let manifest = null;
-let whisperHandle = null; // FileSystemSyncAccessHandle over the ggml file
+let readWhisperTensor = null;
 let whisperReady = false;
 let sortformerReady = false;
 
@@ -70,16 +70,10 @@ function feedClock() {
 }
 
 // The engine's streamed ggml loader pulls tensor payloads through this hook:
-// a SYNCHRONOUS positioned read against the OPFS access handle. This is why
-// the 1.5 GB model never exists as one blob on either side of the boundary.
+// a synchronous positioned read against the selected file or verified cache.
 globalThis.__fwModelReadAt = (offset, len) => {
-  if (!whisperHandle) throw new Error("whisper OPFS handle not open");
-  const buf = new Uint8Array(len);
-  const got = whisperHandle.read(buf, { at: offset });
-  if (got !== len) {
-    throw new Error(`OPFS read at ${offset}: wanted ${len}, got ${got}`);
-  }
-  return buf;
+  if (!readWhisperTensor) throw new Error("Whisper model reader is closed");
+  return readWhisperTensor(offset, len);
 };
 
 // Engine stage callbacks (named stages, e.g. "whisper:weights",
@@ -113,47 +107,66 @@ globalThis.__fwSpan = (name, ms) => {
   }
 };
 
-async function ensureWithProgress(modelId, localFiles) {
-  return loaderMod.ensureModel(modelId, (p) => post("model-progress", { model: modelId, ...p }), localFiles);
+function modelProgress(model) {
+  return (progress) => post("model-progress", { model, ...progress });
 }
 
-async function loadWhisper(localFiles) {
+async function loadWhisper({ localFiles, directFiles }) {
   if (whisperReady) return;
-  const dir = await ensureWithProgress("whisper", localFiles);
-  const file = await dir.getFileHandle(manifest.MODELS.whisper.weights.name);
-  whisperHandle = await file.createSyncAccessHandle();
+  const spec = manifest.MODELS.whisper.weights;
+  const progress = modelProgress("whisper");
+  let handle;
   let info;
   try {
+    if (directFiles) {
+      readWhisperTensor = await loaderMod.openLocalWhisper(directFiles, progress);
+    } else {
+      const dir = await loaderMod.ensureModel("whisper", progress, localFiles);
+      handle = await (await dir.getFileHandle(spec.name)).createSyncAccessHandle();
+      readWhisperTensor = (offset, len) => {
+        const bytes = new Uint8Array(len);
+        const got = handle.read(bytes, { at: offset });
+        if (got !== len) throw new Error(`OPFS read at ${offset}: wanted ${len}, got ${got}`);
+        return bytes;
+      };
+    }
     feedClock();
-    info = JSON.parse(wasm.load_whisper_streamed(manifest.MODELS.whisper.weights.bytes));
+    info = JSON.parse(wasm.load_whisper_streamed(spec.bytes));
   } finally {
-    // Close on BOTH paths: a leaked sync handle makes every retry fail with
-    // "access handle already open" until the worker restarts.
-    whisperHandle.close();
-    whisperHandle = null;
+    readWhisperTensor = null;
+    handle?.close();
   }
   whisperReady = true;
   post("whisper-ready", { info });
 }
 
 let denoiserReady = false;
-async function loadDenoiser(localFiles) {
+async function assetReader(modelId, { directFiles, localFiles }) {
+  const progress = modelProgress(modelId);
+  if (directFiles) return (spec) => loaderMod.readLocalAsset(spec, directFiles, progress);
+  const dir = await loaderMod.ensureModel(modelId, progress, localFiles);
+  return async (spec) => {
+    const file = await (await dir.getFileHandle(spec.name)).getFile();
+    return new Uint8Array(await file.arrayBuffer());
+  };
+}
+
+async function loadDenoiser(source) {
   if (denoiserReady) return;
-  const dir = await ensureWithProgress("denoiser", localFiles);
-  const file = await (await dir.getFileHandle("fastenhancer-s-48k-denoise.safetensors")).getFile();
+  const read = await assetReader("denoiser", source);
+  const bytes = await read(manifest.MODELS.denoiser.weights);
   feedClock();
-  wasm.load_denoiser(new Uint8Array(await file.arrayBuffer()));
+  wasm.load_denoiser(bytes);
   denoiserReady = true;
   post("denoiser-ready");
 }
 
-async function loadSortformer(localFiles) {
+async function loadSortformer(source) {
   if (sortformerReady) return;
-  const dir = await ensureWithProgress("sortformer", localFiles);
-  const weightsFile = await (await dir.getFileHandle("weights.safetensors")).getFile();
-  const receiptFile = await (await dir.getFileHandle("conversion-receipt.json")).getFile();
-  const weights = new Uint8Array(await weightsFile.arrayBuffer());
-  const receipt = new Uint8Array(await receiptFile.arrayBuffer());
+  const read = await assetReader("sortformer", source);
+  const model = manifest.MODELS.sortformer;
+  const weights = await read(model.weights);
+  const receipt = await read(model.sidecars[0]);
   feedClock();
   const info = JSON.parse(wasm.load_sortformer(receipt, weights));
   sortformerReady = true;
@@ -171,9 +184,9 @@ async function route(e) {
       // the engine keeps its load on the calling thread on wasm), so the
       // parked workers only ever serve compute.
       await armThreadPool();
-      await loadWhisper(m.localFiles);
-      if (m.diarize !== false) await loadSortformer(m.localFiles);
-      if (m.denoise !== false) await loadDenoiser(m.localFiles);
+      await loadWhisper(m);
+      if (m.diarize !== false) await loadSortformer(m);
+      if (m.denoise !== false) await loadDenoiser(m);
       post("ready", { version: wasm.version(), lane, threads, sortformerReady, denoiserReady });
       break;
     }

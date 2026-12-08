@@ -503,7 +503,7 @@ function resetWorker(notice, kind, restart = true) {
   state.recoveryKind = kind;
   $("consent").hidden = true;
   $("progress-wrap").hidden = true;
-  setLoadButton(restart ? "Reload cached models" : "Retry starting engine", restart);
+  setLoadButton(restart ? "Reload models" : "Retry starting engine", restart);
   setStatus(notice, kind);
   maybeEnableRun();
   if (restart) bootWorker();
@@ -577,7 +577,7 @@ function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
   const retained = active.segments.length > 0
     ? " Received transcript is available below as an incomplete download; speakers were not assigned."
     : " No transcript was received from this attempt.";
-  const recovery = restartEngine ? " Reload the cached models to transcribe again." : "";
+  const recovery = restartEngine ? " Reload the models to transcribe again." : "";
   const notice = `${reason}${retained}${recovery}`;
   if (restartEngine) resetWorker(notice, kind);
   else setStatus(notice, kind);
@@ -588,7 +588,7 @@ function workerFailed(message) {
   if (state.activeRun) {
     interruptRun(`Processing failed: ${message}`, { restartEngine: true });
   } else {
-    resetWorker(`Engine error: ${message}. Restart the engine and reload its cached models.`, "err", false);
+    resetWorker(`Engine error: ${message}. Restart the engine and reload the models.`, "err", false);
   }
 }
 
@@ -1208,7 +1208,7 @@ function init() {
   $("load-models").addEventListener("click", () => {
     if (state.busy || state.loadingModels || state.recorder) return;
     if (!state.booted || !state.worker) {
-      resetWorker("Reload the cached models once the engine is ready.", "warn");
+      resetWorker("Reload the models once the engine is ready.", "warn");
       return;
     }
     $("consent").hidden = false;
@@ -1220,14 +1220,15 @@ function init() {
     state.recoveryNotice = null;
     state.loadingModels = true;
     setLoadButton("Loading models…", true);
+    const cacheFiles = $("cache-local-models").checked;
     setStatus(localFiles
-      ? "verifying local model files and reusing cached models…"
+      ? (cacheFiles ? "verifying and caching local model files…" : "verifying models from disk…")
       : "loading models (verified cache first; missing downloads resume where they left off)…");
     maybeEnableRun();
     try {
       state.worker.postMessage({
         type: "load-models", diarize: $("diarize").checked, denoise: $("clean-audio").checked,
-        ...(localFiles ? { localFiles } : {}),
+        ...(localFiles ? (cacheFiles ? { localFiles } : { directFiles: localFiles }) : {}),
       });
     } catch (error) {
       workerFailed(error.message ?? String(error));

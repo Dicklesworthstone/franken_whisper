@@ -140,6 +140,9 @@ async function loader(responses, store = storage(), spec = SPEC) {
   const progress = [];
   const context = vm.createContext({
     Uint8Array,
+    FileReaderSync: class {
+      readAsArrayBuffer(slice) { return slice.syncBytes.buffer; }
+    },
     Uint32Array,
     DataView,
     TextEncoder,
@@ -175,8 +178,52 @@ async function loader(responses, store = storage(), spec = SPEC) {
     store, requests, delays, progress,
     clear: () => production.namespace.clearModels(),
     ensure: (files) => production.namespace.ensureModel("whisper", (event) => progress.push(event), files),
+    openDirect: (files) => production.namespace.openLocalWhisper(files, (event) => progress.push(event)),
+    readAsset: (files) => production.namespace.readLocalAsset(spec, files, (event) => progress.push(event)),
   };
 }
+
+test("direct tensor loading verifies bounded slices before serving random reads with storage unavailable", async () => {
+  const store = storage();
+  Object.defineProperty(store, "root", { get() { throw new Error("OPFS unavailable"); } });
+  const app = await loader([], store);
+  const ranges = [];
+  const source = {
+    name: NAME, size: MODEL.length,
+    slice(start, end) {
+      const syncBytes = MODEL.slice(start, end);
+      ranges.push([start, end]);
+      return { syncBytes, arrayBuffer: async () => syncBytes.buffer };
+    },
+  };
+  const read = await app.openDirect([source]);
+  assert.ok(ranges.every(([start, end]) => end - start <= 5));
+  assert.equal(ranges.at(-1)[1], MODEL.length);
+  for (const [offset, length] of [[34, 7], [2, 8], [47, 0]]) {
+    assert.deepEqual(read(offset, length), MODEL.subarray(offset, offset + length));
+  }
+  for (const range of [[-1, 3], [0, -1], [46, 2], [0.5, 1]]) {
+    assert.throws(() => read(...range), /outside the selected file/);
+  }
+  assert.equal(app.requests.length, 0);
+  assert.equal(store.operations.length, 0);
+});
+
+test("direct asset loads use pinned bytes and reject corrupt, ambiguous, or missing model files", async () => {
+  const app = await loader([]);
+  const correct = new File([MODEL], NAME);
+  assert.deepEqual(await app.readAsset([correct]), MODEL);
+  const wrongBytes = MODEL.slice();
+  wrongBytes[10] ^= 1;
+  const corrupt = new File([wrongBytes], NAME);
+  for (const load of [app.openDirect, app.readAsset]) {
+    await assert.rejects(load([corrupt]), /pinned SHA-256/);
+    await assert.rejects(load([correct, correct]), /Choose one copy/);
+    await assert.rejects(load([]), /Choose one copy/);
+  }
+  assert.equal(app.store.operations.length, 0);
+  assert.equal(app.requests.length, 0);
+});
 
 test("local import hashes bounded slices and reuses its verified cache without HTTP", async () => {
   const app = await loader([]);

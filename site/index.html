@@ -132,8 +132,10 @@
                 <input id="local-model-files" type="file" multiple hidden>
                 <button id="consent-no" class="btn">Not now</button>
               </div>
-              <p>To load without downloading, select the files missing from this browser’s cache.
-                The selected models use <span id="local-model-names"></span>.</p>
+              <p>To run from disk, select <span id="local-model-names"></span>.
+                Files are verified and used for this session.</p>
+              <label><input type="checkbox" id="cache-local-models">
+                Keep a browser copy for future sessions. With this option, you can select just the missing files.</label>
             </div>
             <div id="progress-wrap" hidden>
               <div class="progress"><div id="progress-bar"></div></div>
