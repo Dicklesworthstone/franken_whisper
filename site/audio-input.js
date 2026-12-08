@@ -62,10 +62,13 @@ export function pcm16Header(frames, rate) {
   return header;
 }
 
-export async function readAudioInput(file, isCurrent) {
+export async function readAudioInput(file, isCurrent, streamNative = false) {
   const ext = (file.name.split(".").pop() || "").toLowerCase();
   const mime = (file.type || "").toLowerCase().split(";")[0].trim();
-  const bytes = await file.arrayBuffer();
+  // The longest first Ogg page has a 27-byte header, 255 laces and a
+  // 65,025-byte payload. Codec routing never needs the rest of the file.
+  const fromDisk = streamNative && typeof file.slice === "function";
+  const bytes = await (fromDisk ? file.slice(0, 65307) : file).arrayBuffer();
   if (!isCurrent()) return null;
   const view = new Uint8Array(bytes);
   const ogg = firstOggCodec(view);
@@ -73,14 +76,16 @@ export async function readAudioInput(file, isCurrent) {
     asciiAt(view, 0, "fLaC") || (asciiAt(view, 0, "RIFF") && asciiAt(view, 8, "WAVE"));
   const browser = ogg === "opus" ||
     (ogg === null && !native && (browserExtensions.has(ext) || browserTypes.has(mime)));
-  if (!browser) return { buf: bytes, ext };
+  if (!browser) return fromDisk ? { file, ext } : { buf: bytes, ext };
 
   if (!globalThis.OfflineAudioContext) {
     throw new Error("This browser cannot decode this format locally. Choose a WAV, MP3, or M4A recording.");
   }
   let decoded;
   try {
-    decoded = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(bytes);
+    const encoded = fromDisk && bytes.byteLength !== file.size ? await file.arrayBuffer() : bytes;
+    if (!isCurrent()) return null;
+    decoded = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(encoded);
   } catch (error) {
     throw new Error(`Could not decode ${file.name} in this browser. Check the file or choose a WAV, MP3, or M4A recording.`, { cause: error });
   }

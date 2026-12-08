@@ -92,6 +92,19 @@ test("Ogg Vorbis is identified from its first packet and goes to Rust", async (t
   }
 });
 
+test("native recordings are routed from a bounded header without materializing the encoded file", async () => {
+  const file = new File([new Uint8Array(250000)], "session.wav", { type: "audio/wav" });
+  let largest = 0;
+  file.arrayBuffer = () => assert.fail("native recording was read in full");
+  file.slice = (start, end) => {
+    largest = Math.max(largest, end - start);
+    return Blob.prototype.slice.call(file, start, end);
+  };
+  assert.deepEqual(await readAudioInput(file, () => true, true), { file, ext: "wav" });
+  assert.ok(largest <= 65307);
+  assert.equal(await readAudioInput(file, () => false, true), null);
+});
+
 test("Ogg Opus and WebM retain browser decoding", async (t) => {
   t.after(() => { delete globalThis.OfflineAudioContext; });
   let calls = 0;

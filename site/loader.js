@@ -99,14 +99,31 @@ export async function openLocalWhisper(files, onProgress) {
   const digest = await digestFileRange(file, 0, spec.bytes, (loaded) =>
     onProgress({ file: spec.name, loaded, total: spec.bytes, phase: "verifying" }));
   if (digest !== spec.sha256) throw new Error(`${spec.name} does not match the pinned SHA-256.`);
+  return positionedFileReader(file);
+}
+
+function positionedFileReader(file) {
   const reader = new FileReaderSync();
   return (offset, len) => {
     if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) ||
-        offset < 0 || len < 0 || offset > spec.bytes - len) throw new Error("Model read outside the selected file.");
+        offset < 0 || len < 0 || offset > file.size - len) throw new Error("Read outside the selected file.");
     const bytes = new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + len)));
-    if (bytes.length !== len) throw new Error(`Incomplete tensor read from ${spec.name}.`);
+    if (bytes.length !== len) throw new Error(`Incomplete read from ${file.name}.`);
     return bytes;
   };
+}
+
+// Both WASM entry points complete synchronously. Release the File even if
+// the source changes on disk, the decoder rejects a packet, or WASM traps.
+export function decodeRecording(message, fromBytes, fromFile, ...args) {
+  const ext = message.ext ?? "";
+  if (!message.file) return fromBytes(new Uint8Array(message.audio), ext, ...args);
+  globalThis.__fwAudioReadAt = positionedFileReader(message.file);
+  try {
+    return fromFile(message.file.size, ext, ...args);
+  } finally {
+    delete globalThis.__fwAudioReadAt;
+  }
 }
 
 // Sortformer and FastEnhancer accept contiguous bytes. Hash those same

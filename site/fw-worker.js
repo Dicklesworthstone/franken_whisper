@@ -12,6 +12,7 @@ self.onmessage = (e) => {
 
 let ensureModel;
 let readLocalTinyModel;
+let decodeRecording;
 let models;
 let wasm = null;
 let canPinLanguage = false;
@@ -79,7 +80,6 @@ async function route(e) {
       feedClock();
       const t0 = performance.now();
       let result;
-      const audio = new Uint8Array(e.data.audio);
       const language = e.data.language;
       const task = e.data.task ?? "transcribe";
       if (task !== "transcribe" && task !== "translate") throw new Error("Unknown speech task.");
@@ -89,7 +89,7 @@ async function route(e) {
       try {
         if (task === "translate" || (language && language !== "auto")) {
           if (task === "transcribe" && !canPinLanguage) throw new Error("This model and engine support automatic language detection only.");
-          const meta = JSON.parse(wasm.decode_audio(audio, e.data.ext, false));
+          const meta = JSON.parse(decodeRecording(e.data, wasm.decode_audio, wasm.decode_audio_file, false));
           windowRequest = e.data.reportWindows ? { id, offsetSec: meta.skipped_leading_sec ?? 0 } : null;
           feedClock();
           result = JSON.parse(task === "translate"
@@ -97,7 +97,7 @@ async function route(e) {
             : wasm.run_prepared_transcript(undefined, language, e.data.vocabulary));
         } else {
           windowRequest = e.data.reportWindows ? { id, offsetSec: 0 } : null;
-          result = JSON.parse(wasm.transcribe_audio(audio, e.data.ext, true, e.data.vocabulary));
+          result = JSON.parse(decodeRecording(e.data, wasm.transcribe_audio, wasm.transcribe_audio_file, true, e.data.vocabulary));
         }
       } finally {
         windowRequest = null;
@@ -122,11 +122,13 @@ async function route(e) {
     ]);
     ensureModel = loader.ensureModel;
     readLocalTinyModel = loader.readLocalTinyModel;
+    decodeRecording = loader.decodeRecording;
     models = manifest.MODELS;
     await mod.default({ module_or_path: new URL("./pkg/fw_wasm_bg.wasm?v=@SITEV@", self.location.href) });
     wasm = mod;
     ready = true;
-    post("booted", { version: wasm.version() });
+    post("booted", { version: wasm.version(), canReadFiles: typeof FileReaderSync === "function" &&
+      typeof wasm.decode_audio_file === "function" && typeof wasm.transcribe_audio_file === "function" });
     for (const e of pending.splice(0)) route(e);
   } catch (err) {
     post("error", { id: null, message: `engine failed to boot: ${String(err?.message ?? err)}` });

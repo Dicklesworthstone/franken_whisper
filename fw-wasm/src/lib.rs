@@ -107,7 +107,7 @@ mod wasm_api {
     use wasm_bindgen::prelude::*;
 
     use crate::native_engine::decode::{self, DecodeParams, LoadedModel};
-    use crate::native_engine::ggml::{GgmlModel, HostReader};
+    use crate::native_engine::ggml::{GgmlModel, HostReader, HostStream};
     use crate::sortformer_inference::{SortformerPcm, SortformerSession};
 
     const WASM_DIARIZATION_PROJECTION_SCHEMA_VERSION: &str =
@@ -137,6 +137,9 @@ mod wasm_api {
         if (!f) throw new Error('host model reader not registered (globalThis.__fwModelReadAt)');
         return f(offset, len);
     }
+    export function fw_audio_read_at(offset, len) {
+        return globalThis.__fwAudioReadAt(offset, len);
+    }
     export function fw_stage(name) {
         const f = globalThis.__fwStage;
         if (f) f(name);
@@ -152,6 +155,8 @@ mod wasm_api {
     extern "C" {
         #[wasm_bindgen(catch)]
         fn fw_model_read_at(offset: f64, len: f64) -> Result<js_sys::Uint8Array, JsValue>;
+        #[wasm_bindgen(catch)]
+        fn fw_audio_read_at(offset: f64, len: f64) -> Result<js_sys::Uint8Array, JsValue>;
         /// Optional host progress hook: names the stage currently running.
         fn fw_stage(name: &str);
         /// Optional host span hook: one engine perf span (name, milliseconds).
@@ -347,10 +352,69 @@ mod wasm_api {
         timestamps: bool,
         vocabulary: Option<String>,
     ) -> Result<String, JsValue> {
+        transcribe_untrimmed(timestamps, vocabulary, || {
+            fw_stage("audio:decode");
+            crate::audio_decode::decode_to_16k_mono(audio, ext).map_err(js_err)
+        })
+    }
+
+    impl symphonia::core::io::MediaSource for HostStream<HostReader> {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.byte_length())
+        }
+    }
+
+    fn decode_file_samples(byte_len: f64, ext: &str) -> Result<Vec<f32>, JsValue> {
+        if !byte_len.is_finite()
+            || byte_len.fract() != 0.0
+            || !(0.0..=9_007_199_254_740_991.0).contains(&byte_len)
+        {
+            return Err(js_err("invalid recording byte length"));
+        }
+        fw_stage("audio:decode");
+        let reader = HostReader::new(byte_len as u64, |offset, buf| {
+            let chunk = fw_audio_read_at(offset as f64, buf.len() as f64)
+                .map_err(|e| std::io::Error::other(format!("recording read at {offset}: {e:?}")))?;
+            if chunk.length() as usize != buf.len() {
+                return Err(std::io::Error::other(format!(
+                    "incomplete recording read at {offset}"
+                )));
+            }
+            chunk.copy_to(buf);
+            Ok(())
+        });
+        crate::audio_decode::decode_source_with_checkpoint(
+            Box::new(HostStream::new(reader)),
+            ext,
+            || Ok(()),
+        )
+        .map_err(js_err)
+    }
+
+    /// Transcribe the recording supplied by the worker's positioned reader.
+    #[wasm_bindgen]
+    pub fn transcribe_audio_file(
+        byte_len: f64,
+        ext: &str,
+        timestamps: bool,
+        vocabulary: Option<String>,
+    ) -> Result<String, JsValue> {
+        transcribe_untrimmed(timestamps, vocabulary, || {
+            decode_file_samples(byte_len, ext)
+        })
+    }
+
+    fn transcribe_untrimmed(
+        timestamps: bool,
+        vocabulary: Option<String>,
+        decode_samples: impl FnOnce() -> Result<Vec<f32>, JsValue>,
+    ) -> Result<String, JsValue> {
         let custom_vocab =
             super::browser_vocabulary(vocabulary.as_deref()).map_err(vocabulary_error)?;
-        fw_stage("audio:decode");
-        let samples = crate::audio_decode::decode_to_16k_mono(audio, ext).map_err(js_err)?;
+        let samples = decode_samples()?;
         MODEL.with(|slot| {
             let slot = slot.borrow();
             let model = slot
@@ -416,7 +480,17 @@ mod wasm_api {
     #[wasm_bindgen]
     pub fn decode_audio(audio: Vec<u8>, ext: &str, denoise: bool) -> Result<String, JsValue> {
         fw_stage("audio:decode");
-        let mut samples = crate::audio_decode::decode_to_16k_mono(audio, ext).map_err(js_err)?;
+        let samples = crate::audio_decode::decode_to_16k_mono(audio, ext).map_err(js_err)?;
+        prepare_pcm(samples, denoise)
+    }
+
+    /// Stage a seekable recording from disk using the same decode and denoise path.
+    #[wasm_bindgen]
+    pub fn decode_audio_file(byte_len: f64, ext: &str, denoise: bool) -> Result<String, JsValue> {
+        prepare_pcm(decode_file_samples(byte_len, ext)?, denoise)
+    }
+
+    fn prepare_pcm(mut samples: Vec<f32>, denoise: bool) -> Result<String, JsValue> {
         // Default neural denoise stage (bd-z6kz): before silence detection,
         // so the trim sees the cleaned signal. Length-preserving; timestamps
         // are untouched. The page's checkbox (default on) is the off switch.

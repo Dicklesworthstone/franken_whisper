@@ -27,7 +27,7 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_FLAC, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::default::{get_codecs, get_probe};
@@ -176,16 +176,35 @@ pub fn decode_to_16k_mono(bytes: Vec<u8>, ext: &str) -> FwResult<Vec<f32>> {
 pub fn decode_to_16k_mono_with_checkpoint(
     bytes: Vec<u8>,
     ext: &str,
+    checkpoint: impl FnMut() -> FwResult<()>,
+) -> FwResult<Vec<f32>> {
+    decode_source_with_checkpoint(Box::new(std::io::Cursor::new(bytes)), ext, checkpoint)
+}
+
+pub(crate) fn decode_source_with_checkpoint(
+    mut source: Box<dyn MediaSource>,
+    ext: &str,
     mut checkpoint: impl FnMut() -> FwResult<()>,
 ) -> FwResult<Vec<f32>> {
+    use std::io::{Read, Seek};
+
     checkpoint()?;
     // WAV data lengths are exact, unlike duration estimates in unindexed
     // VBR MP3 files. Identify WAV by its container, not a filename hint.
-    let is_wave = bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WAVE");
-    let mss = MediaSourceStream::new(
-        Box::new(std::io::Cursor::new(bytes)),
-        symphonia::core::io::MediaSourceStreamOptions::default(),
-    );
+    let mut header = [0; 12];
+    let is_wave = match source.read_exact(&mut header) {
+        Ok(()) => &header[..4] == b"RIFF" && &header[8..] == b"WAVE",
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(e) => {
+            return Err(FwError::InvalidRequest(format!(
+                "audio header read failed: {e}"
+            )));
+        }
+    };
+    source
+        .rewind()
+        .map_err(|e| FwError::InvalidRequest(format!("audio rewind failed: {e}")))?;
+    let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if !ext.is_empty() {
         hint.with_extension(ext);

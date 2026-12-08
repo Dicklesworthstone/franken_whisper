@@ -17,6 +17,7 @@ const state = {
   modelId: "tiny-en",
   canPinLanguage: false,
   canTranslate: false,
+  canReadFiles: false,
   recorder: null,
   draft: null,
   pendingDraft: null,
@@ -309,6 +310,7 @@ function bootWorker(localModel = null) {
       return;
     }
     if (m.type === "booted") {
+      state.canReadFiles = m.canReadFiles === true;
       setStatus(usingLocalModel ? `Verifying and loading the local ${modelName} model…` : `Loading the ${modelName} model…`);
       try {
         worker.postMessage(usingLocalModel ? { type: "init-local", id: 0, modelId, file: localModel } : { type: "init", id: 0, modelId });
@@ -434,10 +436,11 @@ async function transcribeFile(file, capture = null) {
   setStatus(`${run.task === "translate" ? "Translating into English" : "Transcribing"} ${file.name}…`);
   try {
     const current = () => state.worker === worker && state.activeFile === run;
-    const input = await readAudioInput(file, current);
+    const input = await readAudioInput(file, current, state.canReadFiles);
     if (!input || !current()) return;
     const { buf, ext } = input;
-    worker.postMessage({ type: "transcribe", id: run.id, audio: buf, ext, reportWindows: true, task: run.task, language: run.requestedLanguage, vocabulary: run.vocabulary }, [buf]);
+    worker.postMessage({ type: "transcribe", id: run.id, ...(input.file ? { file: input.file } : { audio: buf }),
+      ext, reportWindows: true, task: run.task, language: run.requestedLanguage, vocabulary: run.vocabulary }, input.file ? [] : [buf]);
   } catch (error) {
     if (state.worker !== worker || state.activeFile !== run) return;
     recover(run, "Could not submit the recording.");

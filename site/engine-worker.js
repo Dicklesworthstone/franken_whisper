@@ -204,7 +204,7 @@ async function route(e) {
       // remaining-time estimate) from the decoded duration before the long
       // stage starts.
       const meta = JSON.parse(
-        wasm.decode_audio(new Uint8Array(m.audio), m.ext ?? "", m.denoise !== false),
+        loaderMod.decodeRecording(m, wasm.decode_audio, wasm.decode_audio_file, m.denoise !== false),
       );
       post("audio-meta", {
         audio_sec: meta.audio_sec,
@@ -331,7 +331,8 @@ async function armThreadPool() {
     loaderMod = loader;
     manifest = mf;
     ready = true;
-    post("booted", { version: wasm.version(), lane });
+    post("booted", { version: wasm.version(), lane,
+      canReadFiles: typeof FileReaderSync === "function" && typeof wasm.decode_audio_file === "function" });
     for (const queued of pending.splice(0)) {
       enqueue(queued);
     }

@@ -28,6 +28,7 @@ const state = {
   workerGeneration: 0,
   nextOperationId: 1,
   booted: false,
+  canReadFiles: false,
   modelsReady: false,
   loadedModels: new Set(),
   loadingModels: false,
@@ -618,6 +619,7 @@ function handle(m) {
   switch (m.type) {
     case "booted": {
       state.booted = true;
+      state.canReadFiles = m.canReadFiles === true;
       state.lane = m.lane ?? "serial";
       if (state.recoveryNotice) {
         setStatus(state.recoveryNotice, state.recoveryKind);
@@ -1149,7 +1151,7 @@ async function startRun() {
   try {
     const isCurrent = () => state.activeRun === active && state.worker === worker &&
       state.workerGeneration === active.workerGeneration;
-    const input = await readAudioInput(file, isCurrent);
+    const input = await readAudioInput(file, isCurrent, state.canReadFiles);
     if (!input || !isCurrent()) return;
     const { buf, ext } = input;
     active.submitted = true;
@@ -1159,14 +1161,14 @@ async function startRun() {
       worker.postMessage({
         type: "transcribe",
         operationId: active.operationId,
-        audio: buf,
+        ...(input.file ? { file: input.file } : { audio: buf }),
         ext,
         prompt: active.prompt,
         vocabulary: active.vocabulary,
         language: active.language,
         denoise: active.denoise,
         diarize: active.diarize,
-      }, [buf]);
+      }, input.file ? [] : [buf]);
     } catch (error) {
       active.submitted = false;
       throw error;
