@@ -2475,12 +2475,23 @@ impl TranscribeBatch {
         self.speaker_hint_files.contains_key(path)
     }
 
-    /// Load only this recording's supervision before checkpoint lookup or inference.
-    pub fn request_for(&self, path: &Path) -> FwResult<TranscribeRequest> {
+    /// Construct a file request from the shared batch settings without file I/O.
+    /// To execute a batch that can include per-recording speaker-hint bindings,
+    /// use [`Self::try_request_for`] so the recording receives its supervision.
+    #[must_use]
+    pub fn request_for(&self, path: &Path) -> TranscribeRequest {
         let mut request = self.template.clone();
         request.input = InputSource::File {
             path: path.to_path_buf(),
         };
+        request
+    }
+
+    /// Resolve the request for execution, reading this recording's bound
+    /// speaker hints before checkpoint lookup or inference. An unreadable or
+    /// invalid document returns an error for this recording.
+    pub fn try_request_for(&self, path: &Path) -> FwResult<TranscribeRequest> {
+        let mut request = self.request_for(path);
         if let Some(file) = self.speaker_hint_files.get(path) {
             let hints = read_speaker_hints(file)?;
             let diarization = request
@@ -3304,7 +3315,7 @@ mod tests {
         let batch = args.into_batch().unwrap();
         std::fs::write(&path, "changed").unwrap();
         for input in &batch.inputs {
-            let request = batch.request_for(input).unwrap();
+            let request = batch.request_for(input);
             assert_eq!(
                 request.backend_params.prompt.as_deref(),
                 Some("previous transcript")
@@ -3629,8 +3640,7 @@ mod tests {
             single.inputs_from = None;
             let single = single.into_request().expect("single request");
             assert_eq!(
-                serde_json::to_vec(&batch.request_for(path).unwrap())
-                    .expect("serialize batch request"),
+                serde_json::to_vec(&batch.request_for(path)).expect("serialize batch request"),
                 serde_json::to_vec(&single).expect("serialize single request"),
                 "batch input {} must run exactly the single-input request",
                 path.display()
@@ -3685,14 +3695,23 @@ mod tests {
                 .acoustic_diarization;
             assert_eq!(
                 batch
-                    .request_for(path)
+                    .try_request_for(path)
                     .unwrap()
                     .backend_params
                     .acoustic_diarization,
                 expected
             );
         }
-        assert!(batch.request_for(&broken).is_err());
+        let shared: TranscribeRequest = batch.request_for(&broken);
+        assert!(
+            shared
+                .backend_params
+                .acoustic_diarization
+                .unwrap()
+                .known_intervals
+                .is_empty()
+        );
+        assert!(batch.try_request_for(&broken).is_err());
         assert!(!batch.has_speaker_hints(&second));
         assert!(batch.has_speaker_hints(&first));
 
@@ -4173,7 +4192,7 @@ mod tests {
         let batch = batch_args.into_batch().unwrap();
         assert_eq!(
             batch
-                .request_for(&reviewed)
+                .try_request_for(&reviewed)
                 .unwrap()
                 .backend_params
                 .acoustic_diarization,
@@ -4181,7 +4200,7 @@ mod tests {
         );
         assert!(
             batch
-                .request_for(&unrelated)
+                .try_request_for(&unrelated)
                 .unwrap()
                 .backend_params
                 .acoustic_diarization

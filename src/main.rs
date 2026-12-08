@@ -685,7 +685,7 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             break;
         }
         let item = BatchItem::new(index, total, path);
-        let request = batch.request_for(path);
+        let request = batch.try_request_for(path);
         if index == 0
             && let Ok(request) = &request
         {
@@ -776,7 +776,7 @@ fn run_robot_batch(args: cli::TranscribeArgs) -> FwResult<()> {
         let mut input_summary = summary.clone();
         input_summary["speaker_hints_present"] = serde_json::json!(batch.has_speaker_hints(path));
         emit_robot_batch_start(input_summary, &item)?;
-        match run_checkpointed_input(&mut checkpoint, batch.request_for(path), |request| {
+        match run_checkpointed_input(&mut checkpoint, batch.try_request_for(path), |request| {
             stream_robot_run(&transcriber, request)
         })? {
             Ok((report, reused)) => {

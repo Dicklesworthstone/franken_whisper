@@ -848,8 +848,8 @@ mod tests {
         let batch = args.into_batch().unwrap();
         let hints = br#"[{"speaker_ref":"reviewed","start_ms":0,"end_ms":400,"confidence":0.9,"policy":"soft_enrollment"}]"#;
         fs::write(&document, hints).unwrap();
-        let first_request = batch.request_for(first).unwrap();
-        let second_request = batch.request_for(&second).unwrap();
+        let first_request = batch.try_request_for(first).unwrap();
+        let second_request = batch.try_request_for(&second).unwrap();
         let mut checkpoint = open(directory.path(), &first_request);
         for (index, request) in [&first_request, &second_request].into_iter().enumerate() {
             let prepared = checkpoint.prepare(request, &|| Ok(())).unwrap();
@@ -865,7 +865,7 @@ mod tests {
         let checkpoint = open(directory.path(), &first_request);
         let reused = |path| {
             checkpoint
-                .prepare(&batch.request_for(path).unwrap(), &|| Ok(()))
+                .prepare(&batch.try_request_for(path).unwrap(), &|| Ok(()))
                 .unwrap()
                 .reused
                 .is_some()
@@ -878,7 +878,7 @@ mod tests {
         fs::write(&document, hints).unwrap();
         assert!(reused(first));
         fs::write(&document, b"invalid").unwrap();
-        assert!(batch.request_for(first).is_err());
+        assert!(batch.try_request_for(first).is_err());
         assert!(reused(&second));
         let journal = fs::read_to_string(directory.path().join("progress.json")).unwrap();
         assert!(!journal.contains("reviewed"));
