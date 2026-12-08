@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1902,6 +1903,12 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub speaker_hints: Option<PathBuf>,
 
+    /// Batch mode: bind a speaker-hints-v1 or answered speaker-review-v1
+    /// file to one input recording. Repeat the flag for other recordings.
+    #[arg(long, value_names = ["RECORDING", "HINTS"], num_args = 2,
+        conflicts_with_all = ["speaker_hints", "no_diarize", "stdin", "mic"])]
+    pub speaker_hints_for: Vec<PathBuf>,
+
     /// Remove this many milliseconds from each enrollment interval edge.
     #[arg(long, default_value_t = 100)]
     pub enrollment_edge_guard_ms: u32,
@@ -2433,6 +2440,7 @@ pub struct TranscribeBatch {
     template: TranscribeRequest,
     checkpoint: Option<PathBuf>,
     input_list: Option<PathBuf>,
+    speaker_hint_files: HashMap<PathBuf, PathBuf>,
 }
 
 impl TranscribeBatch {
@@ -2444,26 +2452,85 @@ impl TranscribeBatch {
         self.checkpoint
             .as_deref()
             .map(|path| {
-                crate::batch_checkpoint::BatchCheckpoint::open(
+                let sources = self
+                    .input_list
+                    .as_deref()
+                    .filter(|p| p.as_os_str() != "-")
+                    .into_iter()
+                    .chain(self.speaker_hint_files.values().map(PathBuf::as_path));
+                crate::batch_checkpoint::BatchCheckpoint::open_with_sources(
                     path,
                     &self.template,
                     &self.inputs,
-                    self.input_list.as_deref(),
+                    sources,
                     check,
                 )
             })
             .transpose()
     }
 
-    /// The request for one input: the shared request with `path` as its file.
+    /// Whether this input has an explicit speaker-hint binding.
     #[must_use]
-    pub fn request_for(&self, path: &Path) -> TranscribeRequest {
+    pub fn has_speaker_hints(&self, path: &Path) -> bool {
+        self.speaker_hint_files.contains_key(path)
+    }
+
+    /// Load only this recording's supervision before checkpoint lookup or inference.
+    pub fn request_for(&self, path: &Path) -> FwResult<TranscribeRequest> {
         let mut request = self.template.clone();
         request.input = InputSource::File {
             path: path.to_path_buf(),
         };
-        request
+        if let Some(file) = self.speaker_hint_files.get(path) {
+            let hints = read_speaker_hints(file)?;
+            let diarization = request
+                .backend_params
+                .acoustic_diarization
+                .as_mut()
+                .ok_or_else(|| {
+                    FwError::InvalidRequest("speaker hints require diarization".to_owned())
+                })?;
+            diarization.known_intervals = hints.known_intervals;
+            diarization.speaker_review = hints.speaker_review;
+        }
+        Ok(request)
     }
+}
+
+/// Bind using the full recording path, resolving existing aliases once before
+/// the batch starts. Missing inputs keep their spelling and fail individually.
+fn bind_batch_speaker_hints(
+    inputs: &[PathBuf],
+    bindings: &[PathBuf],
+) -> FwResult<HashMap<PathBuf, PathBuf>> {
+    let mut files = HashMap::new();
+    if bindings.is_empty() {
+        return Ok(files);
+    }
+    let recording_key =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mut recordings = HashMap::<_, Vec<&PathBuf>>::new();
+    for input in inputs {
+        recordings
+            .entry(recording_key(input))
+            .or_default()
+            .push(input);
+    }
+    let (pairs, remainder) = bindings.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(FwError::InvalidRequest(
+            "--speaker-hints-for requires RECORDING and HINTS".to_owned(),
+        ));
+    }
+    for [recording, document] in pairs {
+        let paths = recordings.remove(&recording_key(recording)).ok_or_else(|| {
+            FwError::InvalidRequest(format!("--speaker-hints-for recording `{}` must name an input and may be bound only once", recording.display()))
+        })?;
+        for path in paths {
+            files.insert(path.clone(), document.clone());
+        }
+    }
+    Ok(files)
 }
 
 /// Parse an `--inputs-from` list: one path per line, taken verbatim apart
@@ -2520,6 +2587,7 @@ fn reject_batch_artifact_collisions(
     inputs: &[PathBuf],
     list: Option<&Path>,
     template: &TranscribeRequest,
+    hint_files: &HashMap<PathBuf, PathBuf>,
 ) -> FwResult<()> {
     use std::collections::hash_map::{Entry, HashMap};
     use std::ffi::OsString;
@@ -2532,6 +2600,15 @@ fn reject_batch_artifact_collisions(
     // A missing input keeps its spelling; it fails on its own when it runs.
     let file_of = |input: &Path| std::fs::canonicalize(input).unwrap_or_else(|_| input.to_owned());
     let mut protected = crate::export::ProtectedInputPaths::default();
+    for document in hint_files.values() {
+        protected.protect(document);
+    }
+    if template.persist {
+        protected.check_destination(&template.db_path)?;
+    }
+    if template.backend_params.output_formats.is_empty() {
+        return Ok(());
+    }
     for input in inputs {
         protected.protect(input);
     }
@@ -2679,7 +2756,10 @@ impl TranscribeArgs {
     /// any `--inputs-from` list (even one naming zero or one path).
     #[must_use]
     pub fn is_batch(&self) -> bool {
-        self.input.len() > 1 || self.inputs_from.is_some() || self.checkpoint.is_some()
+        self.input.len() > 1
+            || self.inputs_from.is_some()
+            || self.checkpoint.is_some()
+            || !self.speaker_hints_for.is_empty()
     }
 
     /// Consume batch-mode arguments into the ordered input list plus the
@@ -2713,6 +2793,11 @@ impl TranscribeArgs {
                 "--speaker-hints describes one recording and cannot apply to a batch".to_owned(),
             ));
         }
+        if self.no_diarize && !self.speaker_hints_for.is_empty() {
+            return Err(FwError::InvalidRequest(
+                "--speaker-hints-for requires diarization".to_owned(),
+            ));
+        }
         if self.transcript_path.is_some() {
             return Err(FwError::InvalidRequest(
                 "--transcript-path names one output file and cannot be shared by a batch"
@@ -2725,11 +2810,17 @@ impl TranscribeArgs {
         if let Some(path) = &list {
             inputs.extend(read_input_list(path)?);
         }
+        let speaker_hint_files = bind_batch_speaker_hints(&inputs, &self.speaker_hints_for)?;
         let template = self.into_request_for(InputSource::File {
             path: PathBuf::new(),
         })?;
-        if !template.backend_params.output_formats.is_empty() {
-            reject_batch_artifact_collisions(&inputs, list.as_deref(), &template)?;
+        if !template.backend_params.output_formats.is_empty() || !speaker_hint_files.is_empty() {
+            reject_batch_artifact_collisions(
+                &inputs,
+                list.as_deref(),
+                &template,
+                &speaker_hint_files,
+            )?;
         }
         if checkpoint.is_some() && inputs.is_empty() {
             return Err(FwError::InvalidRequest(
@@ -2741,6 +2832,7 @@ impl TranscribeArgs {
             template,
             checkpoint,
             input_list: list,
+            speaker_hint_files,
         })
     }
 
@@ -2971,7 +3063,7 @@ impl TranscribeArgs {
             "diarization_engine": self.diarization_engine,
             "diarization_fallback": self.diarization_fallback,
             "speaker_count": self.speaker_count_request().ok(),
-            "speaker_hints_present": self.speaker_hints.is_some(),
+            "speaker_hints_present": self.speaker_hints.is_some() || !self.speaker_hints_for.is_empty(),
             "persist_speaker_profiles": self.persist_speaker_profiles,
             "persist": !self.no_persist,
             "db": self.db,
@@ -3212,7 +3304,7 @@ mod tests {
         let batch = args.into_batch().unwrap();
         std::fs::write(&path, "changed").unwrap();
         for input in &batch.inputs {
-            let request = batch.request_for(input);
+            let request = batch.request_for(input).unwrap();
             assert_eq!(
                 request.backend_params.prompt.as_deref(),
                 Some("previous transcript")
@@ -3316,6 +3408,7 @@ mod tests {
             diarization_engine: DiarizationEngine::Auto,
             diarization_fallback: DiarizationFallbackPolicy::Acoustic,
             speaker_hints: None,
+            speaker_hints_for: Vec::new(),
             enrollment_edge_guard_ms: 100,
             diarization_max_prototypes: 512,
             persist_speaker_profiles: false,
@@ -3536,12 +3629,119 @@ mod tests {
             single.inputs_from = None;
             let single = single.into_request().expect("single request");
             assert_eq!(
-                serde_json::to_vec(&batch.request_for(path)).expect("serialize batch request"),
+                serde_json::to_vec(&batch.request_for(path).unwrap())
+                    .expect("serialize batch request"),
                 serde_json::to_vec(&single).expect("serialize single request"),
                 "batch input {} must run exactly the single-input request",
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn file_batch_speaker_hints_bind_full_paths_and_preserve_unhinted_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        for day in ["day 1", "day=2"] {
+            std::fs::create_dir(directory.path().join(day)).unwrap();
+        }
+        let first = directory.path().join("day 1/talk.wav");
+        let second = directory.path().join("day=2/talk.wav");
+        let broken = directory.path().join("broken.wav");
+        let hints = directory.path().join("hints = one.json");
+        let missing = directory.path().join("missing.json");
+        for input in [&first, &second, &broken] {
+            std::fs::write(input, b"audio fixture").unwrap();
+        }
+        std::fs::write(&hints, br#"[{"speaker_ref":"host","start_ms":100,"end_ms":600,"confidence":0.95,"policy":"hard_must_link"}]"#).unwrap();
+        let command = Cli::try_parse_from([
+            Path::new("fw"),
+            Path::new("transcribe"),
+            Path::new("--input"),
+            &first,
+            Path::new("--input"),
+            &second,
+            Path::new("--input"),
+            &broken,
+            Path::new("--speaker-hints-for"),
+            &first,
+            &hints,
+            Path::new("--speaker-hints-for"),
+            &broken,
+            &missing,
+        ])
+        .unwrap();
+        let Command::Transcribe(args) = command.command else {
+            panic!("expected transcribe");
+        };
+        let batch = args.into_batch().unwrap();
+        for (path, document) in [(&first, Some(hints)), (&second, None)] {
+            let mut single = minimal_args();
+            single.input = vec![path.clone()];
+            single.speaker_hints = document;
+            let expected = single
+                .into_request()
+                .unwrap()
+                .backend_params
+                .acoustic_diarization;
+            assert_eq!(
+                batch
+                    .request_for(path)
+                    .unwrap()
+                    .backend_params
+                    .acoustic_diarization,
+                expected
+            );
+        }
+        assert!(batch.request_for(&broken).is_err());
+        assert!(!batch.has_speaker_hints(&second));
+        assert!(batch.has_speaker_hints(&first));
+
+        let mut args = minimal_args();
+        args.input = vec![first.clone(), second.clone()];
+        args.speaker_hints_for = vec![directory.path().join("absent.wav"), missing.clone()];
+        assert!(args.clone().into_batch().is_err());
+        args.speaker_hints_for = vec![first.clone(), missing.clone(), first, missing];
+        assert!(args.into_batch().is_err());
+    }
+
+    #[test]
+    fn file_batch_speaker_hints_cannot_be_overwritten_by_db_checkpoint_or_exports() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let recording = directory.path().join("talk.wav");
+        std::fs::write(&recording, b"recording").unwrap();
+        let hints = directory.path().join("supervision.json");
+        std::fs::write(&hints, b"[]").unwrap();
+        let mut args = minimal_args();
+        args.input = vec![recording.clone()];
+        args.speaker_hints_for = vec![recording, hints.clone()];
+        args.db = hints.clone();
+        assert!(args.clone().into_batch().is_err());
+        args.db = directory.path().join("history.sqlite3");
+        args.checkpoint = Some(hints.clone());
+        assert!(
+            args.clone()
+                .into_batch()
+                .unwrap()
+                .open_checkpoint(&|| Ok(()))
+                .is_err()
+        );
+        args.checkpoint = None;
+        args.output_srt = true;
+        // Export names use the cwd. A unique file in the cwd avoids changing
+        // the process's current directory while other tests are running.
+        let export_hint = tempfile::Builder::new()
+            .prefix("fw-hint-")
+            .suffix(".srt")
+            .tempfile_in(".")
+            .unwrap();
+        let recording = directory
+            .path()
+            .join(export_hint.path().file_stem().unwrap())
+            .with_extension("wav");
+        args.input = vec![recording.clone()];
+        args.speaker_hints_for = vec![recording, export_hint.path().to_owned()];
+        assert!(args.into_batch().is_err());
+        assert_eq!(std::fs::read(hints).unwrap(), b"[]");
     }
 
     #[test]
@@ -3963,6 +4163,31 @@ mod tests {
             diarization
                 .validate_recording_input(&"b".repeat(64))
                 .is_err()
+        );
+
+        let mut batch_args = minimal_args();
+        let reviewed = batch_args.input[0].clone();
+        let unrelated = PathBuf::from("unreviewed.wav");
+        batch_args.input.push(unrelated.clone());
+        batch_args.speaker_hints_for = vec![reviewed.clone(), path.clone()];
+        let batch = batch_args.into_batch().unwrap();
+        assert_eq!(
+            batch
+                .request_for(&reviewed)
+                .unwrap()
+                .backend_params
+                .acoustic_diarization,
+            Some(diarization.clone())
+        );
+        assert!(
+            batch
+                .request_for(&unrelated)
+                .unwrap()
+                .backend_params
+                .acoustic_diarization
+                .unwrap()
+                .speaker_review
+                .is_none()
         );
 
         let direct = SortformerDiarizeArgs {

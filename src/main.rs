@@ -586,9 +586,13 @@ fn checkpoint_interrupt() -> FwResult<()> {
 /// boundary while sharing checkpoint preparation/publication across both CLIs.
 fn run_checkpointed_input(
     checkpoint: &mut Option<franken_whisper::batch_checkpoint::BatchCheckpoint>,
-    mut request: TranscribeRequest,
+    request: FwResult<TranscribeRequest>,
     run: impl FnOnce(TranscribeRequest) -> FwResult<FwResult<RunReport>>,
 ) -> FwResult<FwResult<(RunReport, bool)>> {
+    let mut request = match request {
+        Ok(request) => request,
+        Err(error) => return Ok(Err(error)),
+    };
     let started = std::time::Instant::now();
     let budget = request.timeout_ms;
     let check = || {
@@ -669,9 +673,6 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
     {
         eprintln!("warning: {warning}");
     }
-    if let Some(first) = batch.inputs.first() {
-        warn_if_threads_clamped(&batch.request_for(first));
-    }
     let total = batch.inputs.len();
     let mut tally = BatchTally {
         total,
@@ -684,7 +685,13 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             break;
         }
         let item = BatchItem::new(index, total, path);
-        match run_checkpointed_input(&mut checkpoint, batch.request_for(path), |request| {
+        let request = batch.request_for(path);
+        if index == 0
+            && let Ok(request) = &request
+        {
+            warn_if_threads_clamped(request);
+        }
+        match run_checkpointed_input(&mut checkpoint, request, |request| {
             Ok(transcriber.transcribe(request))
         })? {
             Ok((report, reused)) => {
@@ -766,7 +773,9 @@ fn run_robot_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             break;
         }
         let item = BatchItem::new(index, total, path);
-        emit_robot_batch_start(summary.clone(), &item)?;
+        let mut input_summary = summary.clone();
+        input_summary["speaker_hints_present"] = serde_json::json!(batch.has_speaker_hints(path));
+        emit_robot_batch_start(input_summary, &item)?;
         match run_checkpointed_input(&mut checkpoint, batch.request_for(path), |request| {
             stream_robot_run(&transcriber, request)
         })? {

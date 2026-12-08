@@ -2478,6 +2478,7 @@ fn batch_capability_value() -> Value {
             "--input PATH": "repeatable; two or more select batch mode",
             "--inputs-from FILE": "one path per line, `-` reads stdin; always batch mode",
             "--checkpoint FILE": "durable automatic resume for file inputs; requires persistence; selects batch mode even for one input",
+            "--speaker-hints-for RECORDING HINTS": "repeatable local file binding, selects batch mode; malformed or unreadable hints fail only their recording; answered reviews must match its normalized audio hash",
         },
         "input_order": "every --input, then each --inputs-from line; blank lines skipped",
         "model_loads": "once per process; every input reuses the authenticated, parsed models",

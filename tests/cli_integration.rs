@@ -2940,6 +2940,7 @@ fn transcribe_args_rejects_no_input() {
         diarization_engine: DiarizationEngine::Auto,
         diarization_fallback: DiarizationFallbackPolicy::Unknown,
         speaker_hints: None,
+        speaker_hints_for: Vec::new(),
         enrollment_edge_guard_ms: 100,
         diarization_max_prototypes: 512,
         persist_speaker_profiles: false,
@@ -3039,6 +3040,7 @@ fn transcribe_args_rejects_multiple_inputs() {
         diarization_engine: DiarizationEngine::Auto,
         diarization_fallback: DiarizationFallbackPolicy::Unknown,
         speaker_hints: None,
+        speaker_hints_for: Vec::new(),
         enrollment_edge_guard_ms: 100,
         diarization_max_prototypes: 512,
         persist_speaker_profiles: false,
@@ -3853,6 +3855,7 @@ fn transcribe_args_maps_output_formats_to_backend_params() {
         diarization_engine: DiarizationEngine::Auto,
         diarization_fallback: DiarizationFallbackPolicy::Unknown,
         speaker_hints: None,
+        speaker_hints_for: Vec::new(),
         enrollment_edge_guard_ms: 100,
         diarization_max_prototypes: 512,
         persist_speaker_profiles: false,
@@ -5096,6 +5099,7 @@ fn transcribe_args_maps_mic_line_in_envelope_into_request() {
         diarization_engine: DiarizationEngine::Auto,
         diarization_fallback: DiarizationFallbackPolicy::Unknown,
         speaker_hints: None,
+        speaker_hints_for: Vec::new(),
         enrollment_edge_guard_ms: 100,
         diarization_max_prototypes: 512,
         persist_speaker_profiles: false,
@@ -7280,6 +7284,61 @@ fn batch_fixture_clips(dir: &std::path::Path) -> Vec<PathBuf> {
             path
         })
         .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn file_batch_speaker_hints_isolate_invalid_documents_on_both_cli_surfaces() {
+    let dir = tempdir().unwrap();
+    let clips = batch_fixture_clips(dir.path());
+    let stub = write_whisper_cpp_checksum_stub_binary(dir.path());
+    let invalid = dir.path().join("invalid-review.json");
+    std::fs::write(&invalid, b"broken JSON").unwrap();
+    for (prefix, robot) in [
+        (vec!["transcribe", "--json"], false),
+        (vec!["robot", "run"], true),
+    ] {
+        let mut args = prefix;
+        args.extend(["--backend", "whisper-cpp", "--no-persist"]);
+        for clip in &clips {
+            args.extend(["--input", clip.to_str().unwrap()]);
+        }
+        args.extend([
+            "--speaker-hints-for",
+            clips[1].to_str().unwrap(),
+            invalid.to_str().unwrap(),
+        ]);
+        let output = run_fw_with_stub(&args, None, &stub, &dir.path().join("state"));
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let records = ndjson_lines(&output);
+        if robot {
+            let starts: Vec<_> = records
+                .iter()
+                .filter(|r| r["event"] == "run_start")
+                .map(|r| r["request"]["speaker_hints_present"].as_bool().unwrap())
+                .collect();
+            assert_eq!(starts, [false, true, false]);
+            let failures: Vec<_> = records
+                .iter()
+                .filter(|r| r["event"] == "run_error")
+                .collect();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0]["batch"]["index"], 1);
+            assert_eq!(records.last().unwrap()["succeeded"], 2);
+        } else {
+            let statuses: Vec<_> = records
+                .iter()
+                .map(|r| r["status"].as_str().unwrap())
+                .collect();
+            assert_eq!(statuses, ["ok", "error", "ok"]);
+        }
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("invalid-review.json"));
+    }
 }
 
 #[cfg(unix)]

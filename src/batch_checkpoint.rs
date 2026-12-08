@@ -71,6 +71,22 @@ impl BatchCheckpoint {
         input_list: Option<&Path>,
         check: &dyn Fn() -> FwResult<()>,
     ) -> FwResult<Self> {
+        Self::open_with_sources(
+            path,
+            template,
+            inputs,
+            input_list.filter(|p| p.as_os_str() != "-"),
+            check,
+        )
+    }
+
+    pub(crate) fn open_with_sources<'a>(
+        path: &Path,
+        template: &TranscribeRequest,
+        inputs: &[PathBuf],
+        supporting_files: impl IntoIterator<Item = &'a Path>,
+        check: &dyn Fn() -> FwResult<()>,
+    ) -> FwResult<Self> {
         check()?;
         if !template.persist {
             return Err(FwError::InvalidRequest(
@@ -84,8 +100,8 @@ impl BatchCheckpoint {
         for input in inputs {
             protected.protect(input);
         }
-        if let Some(list) = input_list.filter(|list| list.as_os_str() != "-") {
-            protected.protect(list);
+        for source in supporting_files {
+            protected.protect(source);
         }
         protected.protect(&template.db_path);
         protected.check_destination(path)?;
@@ -794,6 +810,79 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("no inference ran"))
         );
+    }
+
+    #[test]
+    fn file_batch_speaker_hints_change_only_the_bound_recording_checkpoint_identity() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser as _;
+
+        let (directory, fixture) = fixture();
+        let first = file_input(&fixture).unwrap();
+        let second = directory.path().join("unhinted.wav");
+        fs::write(&second, b"second recording").unwrap();
+        let document = directory.path().join("hints.json");
+        let model = Path::new(fixture.model.as_deref().unwrap());
+        let Command::Transcribe(args) = Cli::try_parse_from([
+            Path::new("fw"),
+            Path::new("transcribe"),
+            Path::new("--input"),
+            first,
+            Path::new("--input"),
+            &second,
+            Path::new("--speaker-hints-for"),
+            first,
+            &document,
+            Path::new("--backend"),
+            Path::new("whisper-cpp"),
+            Path::new("--model"),
+            model,
+            Path::new("--db"),
+            &fixture.db_path,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected transcribe");
+        };
+        let batch = args.into_batch().unwrap();
+        let hints = br#"[{"speaker_ref":"reviewed","start_ms":0,"end_ms":400,"confidence":0.9,"policy":"soft_enrollment"}]"#;
+        fs::write(&document, hints).unwrap();
+        let first_request = batch.request_for(first).unwrap();
+        let second_request = batch.request_for(&second).unwrap();
+        let mut checkpoint = open(directory.path(), &first_request);
+        for (index, request) in [&first_request, &second_request].into_iter().enumerate() {
+            let prepared = checkpoint.prepare(request, &|| Ok(())).unwrap();
+            let mut report = report(request);
+            report.run_id = format!("file-hints-{index}");
+            RunStore::open(&request.db_path)
+                .unwrap()
+                .persist_report(&report)
+                .unwrap();
+            checkpoint.complete(prepared, &report, &|| Ok(())).unwrap();
+        }
+        drop(checkpoint);
+        let checkpoint = open(directory.path(), &first_request);
+        let reused = |path| {
+            checkpoint
+                .prepare(&batch.request_for(path).unwrap(), &|| Ok(()))
+                .unwrap()
+                .reused
+                .is_some()
+        };
+        assert!(reused(first));
+        assert!(reused(&second));
+        fs::write(&document, b"[]").unwrap();
+        assert!(!reused(first));
+        assert!(reused(&second));
+        fs::write(&document, hints).unwrap();
+        assert!(reused(first));
+        fs::write(&document, b"invalid").unwrap();
+        assert!(batch.request_for(first).is_err());
+        assert!(reused(&second));
+        let journal = fs::read_to_string(directory.path().join("progress.json")).unwrap();
+        assert!(!journal.contains("reviewed"));
+        assert!(!journal.contains("hints.json"));
     }
 
     #[test]

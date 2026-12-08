@@ -954,6 +954,22 @@ file on the default macOS and Windows file systems), on every OS, so a batch is
 accepted or rejected the same way everywhere; one file named twice (`a.wav`,
 `./a.wav`) is just a repeated input.
 
+To apply known speaker intervals or an answered review to selected recordings
+in a local batch, pass each recording and its hints file together:
+
+```bash
+fw robot run --inputs-from recordings.txt \
+  --speaker-hints-for day1/interview.wav day1/review.json \
+  --speaker-hints-for day2/interview.wav day2/hints.json \
+  --checkpoint batch-progress.json
+```
+
+Each recording must appear in the inputs and can have one binding. Existing
+path aliases resolve to the same recording. An unreadable or invalid document
+fails its recording and the batch continues. Answered reviews must match the
+normalized audio hash. On resume, changing the parsed hints retries that
+recording while other valid receipts remain reusable.
+
 For a long-running file batch, add an explicit checkpoint and rerun the same
 command after interruption:
 
