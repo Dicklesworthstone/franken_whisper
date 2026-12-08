@@ -452,13 +452,6 @@ fn run_in_compute_pool(
         token,
     )?;
 
-    let language = output.language.clone().or_else(|| {
-        request
-            .language
-            .clone()
-            .filter(|language| language != "auto")
-    });
-
     // Honest audio provenance from the energy pre-gate (frame RMS, active
     // regions): this is the cheap waveform analysis, NOT the diarizer's clusters.
     let audio_provenance = analysis
@@ -486,6 +479,14 @@ fn run_in_compute_pool(
         ));
     }
     projected.annotate_raw_output(&mut raw_output);
+    let language = super::native_transcript_language(
+        model.loaded().tokenizer.is_multilingual(),
+        output.language.as_deref(),
+        !output.windows.is_empty(),
+        &projected.transcript,
+        request.language.as_deref(),
+        &mut raw_output,
+    );
     super::annotate_native_tiny_diarize(request, &mut raw_output, &output.speaker_turns_ms);
     super::tag_audio_window(&mut raw_output, audio_window, false);
     if let Some(emitted) = preview_segments {

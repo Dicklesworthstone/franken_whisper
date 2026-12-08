@@ -869,12 +869,6 @@ fn run_in_compute_pool(
         output.word_timings.as_deref(),
         token,
     )?;
-    let language = output.language.clone().or_else(|| {
-        request
-            .language
-            .clone()
-            .filter(|language| language != "auto")
-    });
 
     let t_tag = std::time::Instant::now();
     let version_tag = model.version_tag_with_checkpoint(&checkpoint)?;
@@ -892,6 +886,14 @@ fn run_in_compute_pool(
         request.backend_params.split_on_word,
         false,
         projected.dtw_projection.as_ref(),
+    );
+    let language = super::native_transcript_language(
+        model.loaded().tokenizer.is_multilingual(),
+        output.language.as_deref(),
+        !output.windows.is_empty(),
+        &projected.transcript,
+        request.language.as_deref(),
+        &mut raw_output,
     );
     super::annotate_native_tiny_diarize(request, &mut raw_output, &output.speaker_turns_ms);
     tag_audio_window(&mut raw_output, audio_window, false);
@@ -2399,6 +2401,31 @@ mod tests {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         std::fs::write(path, bytes).expect("write wav");
+    }
+
+    #[test]
+    #[ignore = "requires FRANKEN_WHISPER_TEST_TINY_EN and FRANKEN_WHISPER_TEST_SPEECH_WAV"]
+    fn english_only_speech_reports_the_working_language_on_all_native_backends() {
+        let model = std::env::var("FRANKEN_WHISPER_TEST_TINY_EN").expect("path to ggml-tiny.en.bin");
+        let wav = std::env::var("FRANKEN_WHISPER_TEST_SPEECH_WAV").expect("16 kHz mono speech WAV");
+        let directory = tempfile::tempdir().unwrap();
+        let engines: [&dyn crate::backend::Engine; 3] = [
+            &crate::backend::WhisperCppNativeEngine,
+            &crate::backend::InsanelyFastNativeEngine,
+            &crate::backend::WhisperDiarizationNativeEngine,
+        ];
+        let mut request = native_request();
+        request.model = Some(model);
+        request.language = Some("fr".to_owned());
+        for engine in engines {
+            request.backend = engine.kind();
+            let output = engine
+                .run(&request, Path::new(&wav), directory.path(), Duration::from_secs(180), None)
+                .expect("real native inference");
+            assert!(!output.transcript.trim().is_empty(), "{:?}", request.backend);
+            assert_eq!(output.language.as_deref(), Some("en"));
+            assert_eq!(output.raw_output["language_from_inference"], true);
+        }
     }
 
     #[test]

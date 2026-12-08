@@ -756,12 +756,6 @@ fn run_in_compute_pool(
         merged.word_timings.as_deref(),
         token,
     )?;
-    let language = merged.language.or_else(|| {
-        request
-            .language
-            .clone()
-            .filter(|language| language != "auto")
-    });
     let version_tag = model.version_tag_with_checkpoint(&checkpoint)?;
 
     let mut raw_output = raw_output_json(
@@ -790,6 +784,14 @@ fn run_in_compute_pool(
         ));
     }
     projected.annotate_raw_output(&mut raw_output);
+    let language = super::native_transcript_language(
+        model.loaded().tokenizer.is_multilingual(),
+        merged.language.as_deref(),
+        !merged.windows.is_empty(),
+        &projected.transcript,
+        request.language.as_deref(),
+        &mut raw_output,
+    );
     super::annotate_native_tiny_diarize(request, &mut raw_output, &merged.speaker_turns_ms);
     super::tag_audio_window(&mut raw_output, audio_window, false);
     if let Some(stream) = stream {

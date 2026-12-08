@@ -1576,6 +1576,28 @@ pub(crate) fn reject_external_custom_vocabulary(request: &TranscribeRequest) -> 
 /// How many of the most probable languages a detection result reports.
 const DETECTED_LANGUAGE_TOP_K: usize = 10;
 
+/// The low-level English-only decoder has no language tokens and therefore
+/// no reported source-language decision. It still transcribes in English.
+/// Keep hints on empty results separate so they cannot pin VAD regions.
+fn native_transcript_language(
+    multilingual: bool,
+    decoder_language: Option<&str>,
+    ran_window: bool,
+    transcript: &str,
+    requested: Option<&str>,
+    raw: &mut Value,
+) -> Option<String> {
+    let working_language = if multilingual {
+        decoder_language.filter(|_| ran_window)
+    } else {
+        (!transcript.trim().is_empty()).then_some("en")
+    };
+    raw["language_from_inference"] = Value::Bool(working_language.is_some());
+    working_language
+        .or(requested.filter(|&language| language != "auto"))
+        .map(str::to_owned)
+}
+
 /// The native `--detect-language-only` result (whisper `--detect-language`):
 /// no transcript or segments, the detected language, and the top of the
 /// language posterior in `raw_output`. Shared by every native backend.
@@ -5063,6 +5085,25 @@ impl ConcurrentTwoLaneExecutor {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn native_transcript_language_distinguishes_working_language_from_a_hint() {
+        for (multilingual, decoded, ran, text, requested, expected, inferred) in [
+            (false, None, true, "Hello", Some("fr"), Some("en"), true),
+            (false, None, true, "Hello", None, Some("en"), true),
+            (false, None, true, " ", Some("fr"), Some("fr"), false),
+            (false, None, false, "", Some("auto"), None, false),
+            (true, Some("de"), true, "Hallo", Some("auto"), Some("de"), true),
+            (true, Some("fr"), false, "", Some("fr"), Some("fr"), false),
+        ] {
+            let mut raw = serde_json::json!({});
+            let language = super::native_transcript_language(
+                multilingual, decoded, ran, text, requested, &mut raw,
+            );
+            assert_eq!(language.as_deref(), expected);
+            assert_eq!(raw["language_from_inference"].as_bool(), Some(inferred));
+        }
+    }
 
     // ---- bd-z20h: whisper.cpp v1.7.5 tiny-diarize (tdrz) artifact shape ----
     // Captured verbatim from `whisper-cli -tdrz -oj` (v1.7.5, ggml-small.en-tdrz)

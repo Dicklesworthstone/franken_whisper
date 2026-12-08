@@ -209,11 +209,13 @@ interval in order. Adjacent maximum-duration splits stay separate. Reads use
 the original WAV with absolute `offset_ms` and positive `duration_ms`; audio is
 not concatenated. Segment timestamps, decoder windows, recovery gaps, word-unit
 plans, and TinyDiarize boundaries keep the source timebase. The first interval
-that performs inference establishes the reported language; automatic requests
-reuse it for subsequent intervals. This preserves English-only models' use of
-English even when a valid different language hint was supplied. Silence results
-that load no model cannot pin or overwrite an inference language. Language-only
-requests independently detect the first selected voiced interval alone.
+with a model-backed language result establishes the reported language for later
+automatic requests. An English-only checkpoint reports English when it emits
+text, including when the request supplied another valid source-language hint.
+Empty excerpts can repeat a request hint even when the model was loaded. Native
+transcription results mark this case with `language_from_inference: false` so
+the hint cannot pin or overwrite the language of a later speech interval.
+Language-only requests independently detect the first selected voiced interval.
 
 Decoder context resets at each interval. The aggregate records this policy,
 the exact selected/executed intervals, each region's native diagnostics,

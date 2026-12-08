@@ -3352,12 +3352,14 @@ fn decode_independent_no_timestamp_windows(
     let results = results
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(merge_independent_window_results(results, language))
+    // English-only models have no language-token decision to report.
+    let reported = m.tokenizer.is_multilingual().then_some(language);
+    Ok(merge_independent_window_results(results, reported))
 }
 
 fn merge_independent_window_results(
     mut results: Vec<IndependentWindowResult>,
-    language: &str,
+    language: Option<&str>,
 ) -> DecodeOutput {
     results.sort_by_key(|result| result.seek_cs);
     let mut segments = Vec::new();
@@ -3373,7 +3375,7 @@ fn merge_independent_window_results(
 
     DecodeOutput {
         segments,
-        language: Some(language.to_owned()),
+        language: language.map(str::to_owned),
         windows,
         dropped_windows,
         speaker_turns_ms: Vec::new(),
@@ -6362,8 +6364,9 @@ mod tests {
                 window(3_000, 6_025, &[2, 3, tk.eot]),
                 window(0, 6_025, &[tk.eot]),
             ],
-            "en",
+            None,
         );
+        assert_eq!(output.language, None);
         assert_eq!(output.segments.len(), 1);
         assert_eq!(output.segments[0].text, "hello world");
         assert_eq!(output.segments[0].start_sec, Some(30.0));
