@@ -1,4 +1,5 @@
 mod live_rttm;
+mod live_speaker_labels;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -836,6 +837,18 @@ impl RunStore {
         formats: &[crate::model::OutputFormat],
         output_prefix: &Path,
     ) -> FwResult<Option<Vec<PathBuf>>> {
+        self.export_run_artifacts_with_live_speakers(run_id, formats, output_prefix, false)
+    }
+
+    /// Optionally attribute timed live segments to one unambiguous speaker using
+    /// the finalized evidence in this snapshot. Only the exported copy is labeled.
+    pub fn export_run_artifacts_with_live_speakers(
+        &self,
+        run_id: &str,
+        formats: &[crate::model::OutputFormat],
+        output_prefix: &Path,
+        live_speaker_labels: bool,
+    ) -> FwResult<Option<Vec<PathBuf>>> {
         let saved = self.with_read_snapshot(|| {
             let rows = self
                 .connection
@@ -857,13 +870,23 @@ impl RunStore {
                 }
             }
             protected.check_formats(output_prefix, formats)?;
-            let Some(result) = self.load_export_result(run_id)? else {
+            let Some(mut result) = self.load_export_result(run_id)? else {
                 return Ok(None);
             };
+            if live_speaker_labels && result.backend != BackendKind::NativeListen {
+                return Err(FwError::InvalidRequest(
+                    "--live-speaker-labels requires a saved native-listen session".into(),
+                ));
+            }
+            let wants_rttm = formats.contains(&crate::model::OutputFormat::Rttm);
             let live_rttm = if result.backend == BackendKind::NativeListen
-                && formats.contains(&crate::model::OutputFormat::Rttm)
+                && (wants_rttm || live_speaker_labels)
             {
-                Some(self.spool_live_rttm(run_id, output_prefix)?)
+                self.prepare_live_speaker_export(
+                    run_id,
+                    wants_rttm.then_some(output_prefix),
+                    live_speaker_labels.then_some(result.segments.as_mut_slice()),
+                )?
             } else {
                 None
             };

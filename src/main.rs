@@ -1119,7 +1119,12 @@ fn run(cli: Cli) -> FwResult<()> {
                         FwError::InvalidRequest("--export requires --output-prefix".to_owned())
                     })?;
                     let paths = store
-                        .export_run_artifacts(run_id, &args.export, prefix)?
+                        .export_run_artifacts_with_live_speakers(
+                            run_id,
+                            &args.export,
+                            prefix,
+                            args.live_speaker_labels,
+                        )?
                         .ok_or_else(|| {
                             FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
                         })?;
@@ -2028,6 +2033,7 @@ mod tests {
                 until: None,
                 offset: 0,
                 speaker_review: false,
+                live_speaker_labels: false,
                 export: vec![OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
                 output_prefix: Some(prefix.clone()),
                 limit: 20,
@@ -2084,6 +2090,7 @@ mod tests {
                 until: None,
                 offset: 0,
                 speaker_review: false,
+                live_speaker_labels: false,
                 export: vec![franken_whisper::model::OutputFormat::Txt],
                 output_prefix: Some(prefix.clone()),
                 limit: 20,

@@ -1,4 +1,4 @@
-//! Regenerate a live speaker timeline without retaining a session's events in memory.
+//! Regenerate live speaker activity and attributed exports within one read snapshot.
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
@@ -7,16 +7,27 @@ use std::path::Path;
 use fsqlite_types::value::SqliteValue;
 use serde_json::Value;
 
-use super::{RunStore, listen_projection_error};
+use super::{RunStore, listen_projection_error, live_speaker_labels::LiveSpeakerLabels};
 use crate::error::{FwError, FwResult};
+use crate::model::TranscriptionSegment;
 
 impl RunStore {
     /// Called inside the transcript's read snapshot. Spool before publication so
     /// an invalid late event cannot replace an existing artifact.
-    pub(super) fn spool_live_rttm(&self, run_id: &str, prefix: &Path) -> FwResult<File> {
-        let recording = crate::export::rttm_recording_id(prefix)?;
-        let mut file = tempfile::tempfile()?;
-        let mut writer = BufWriter::new(&mut file);
+    pub(super) fn prepare_live_speaker_export(
+        &self,
+        run_id: &str,
+        rttm_prefix: Option<&Path>,
+        label_segments: Option<&mut [TranscriptionSegment]>,
+    ) -> FwResult<Option<File>> {
+        let mut rttm = match rttm_prefix {
+            Some(prefix) => Some((
+                crate::export::rttm_recording_id(prefix)?,
+                BufWriter::new(tempfile::tempfile()?),
+            )),
+            None => None,
+        };
+        let mut labels = label_segments.as_deref().map(LiveSpeakerLabels::new);
         let mut cursor = -1_i64;
         let mut coverage_end = 0;
         let mut revision = 0;
@@ -61,10 +72,19 @@ impl RunStore {
                         .map_err(|error| listen_projection_error(seq, &error))?;
                     coverage.validate_after(coverage_end, revision)
                         .map_err(|error| listen_projection_error(seq, &error.to_string()))?;
-                    for turn in &coverage.turns {
-                        writeln!(writer, "SPEAKER {recording} 1 {} {} <NA> <NA> SPEAKER_{:02} <NA> <NA>",
-                            sample_seconds(turn.start_sample), sample_seconds(turn.end_sample - turn.start_sample),
-                            turn.speaker)?;
+                    if let Some(labels) = &mut labels {
+                        labels.observe(&coverage);
+                    }
+                    if let Some((recording, writer)) = &mut rttm {
+                        for turn in &coverage.turns {
+                            writeln!(
+                                writer,
+                                "SPEAKER {recording} 1 {} {} <NA> <NA> SPEAKER_{:02} <NA> <NA>",
+                                sample_seconds(turn.start_sample),
+                                sample_seconds(turn.end_sample - turn.start_sample),
+                                turn.speaker,
+                            )?;
+                        }
                     }
                     revision = coverage.revision;
                     coverage_end = coverage.end_sample;
@@ -74,13 +94,18 @@ impl RunStore {
         }
         if revision == 0 {
             return Err(FwError::InvalidRequest(
-                "live RTTM export requires a finalized diarization.update from the saved session".into(),
+                "live speaker export requires a finalized diarization.update from the saved session".into(),
             ));
         }
-        writer.flush()?;
-        drop(writer);
-        file.rewind()?;
-        Ok(file)
+        if let (Some(labels), Some(segments)) = (labels, label_segments) {
+            labels.apply(segments, coverage_end);
+        }
+        rttm.map(|(_, writer)| {
+            let mut file = writer.into_inner().map_err(|error| error.into_error())?;
+            file.rewind()?;
+            Ok(file)
+        })
+        .transpose()
     }
 }
 
@@ -97,7 +122,7 @@ mod tests {
     use super::*;
     use crate::listen_diarization::{ListenDiarizationCoverage, ListenDiarizationTurn};
     use crate::model::OutputFormat;
-    use crate::storage::{ListenEventRow, ListenRunOpen};
+    use crate::storage::{ListenEventRow, ListenRunOpen, ListenSegmentRow};
     use serde_json::json;
 
     #[test]
@@ -154,10 +179,24 @@ mod tests {
             "SPEAKER session%201 1 0.0160625 0.0000625 <NA> <NA> SPEAKER_00 <NA> <NA>\n",
         );
         assert_eq!(std::fs::read_to_string(&rttm).unwrap(), expected);
+        let segment = ListenSegmentRow {
+            idx: 0, start_sec: 258.0 / 16_000.0, end_sec: 265.0 / 16_000.0,
+            text: "one voice".into(), confidence: Some(0.8),
+        };
+        store.listen_flush_utterance(run, &[segment], &[], "one voice", ts).unwrap();
+        let formats = [OutputFormat::Txt, OutputFormat::Vtt, OutputFormat::Rttm];
+        store.export_run_artifacts_with_live_speakers(run, &formats, &prefix, true).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&txt).unwrap(), "[SPEAKER_01] one voice\n");
+        assert!(std::fs::read_to_string(prefix.with_extension("vtt")).unwrap().contains("<v SPEAKER_01>one voice"));
+        assert_eq!(std::fs::read_to_string(&rttm).unwrap(), expected);
+        assert!(store.load_export_result(run).unwrap().unwrap().segments[0].speaker.is_none());
+        store.export_run_artifacts(run, &[OutputFormat::Txt], &prefix).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&txt).unwrap(), "one voice\n");
         std::fs::write(&txt, "untouched").unwrap();
         // A skipped revision beyond page one must fail the entire artifact set.
         append(18,update(18,19,vec![]));
         assert!(store.export_run_artifacts(run, &formats, &prefix).is_err());
+        assert!(store.export_run_artifacts_with_live_speakers(run, &[OutputFormat::Txt], &prefix, true).is_err());
         assert_eq!(std::fs::read_to_string(rttm).unwrap(), expected);
         assert_eq!(std::fs::read_to_string(txt).unwrap(), "untouched");
     }

@@ -2276,6 +2276,10 @@ pub struct RunsArgs {
     )]
     pub export: Vec<OutputFormat>,
 
+    /// Label exported live segments supported by one finalized speaker lane.
+    #[arg(long, requires = "export")]
+    pub live_speaker_labels: bool,
+
     /// Destination prefix for exported artifacts; parent directories are created.
     #[arg(long, requires = "export")]
     pub output_prefix: Option<PathBuf>,
@@ -4344,6 +4348,15 @@ mod tests {
         );
         assert_eq!(args.format, RunsOutputFormat::Json);
         assert!(!args.speaker_review);
+    }
+
+    #[test]
+    fn live_speaker_labels_require_a_saved_export() {
+        assert!(Cli::try_parse_from(["fw", "runs", "--id", "saved", "--live-speaker-labels"]).is_err());
+        let cli = Cli::try_parse_from(["fw", "runs", "--id", "saved", "--export", "srt,rttm",
+            "--output-prefix", "out", "--live-speaker-labels"]).unwrap();
+        let Command::Runs(args) = cli.command else { panic!("expected runs command") };
+        assert!(args.live_speaker_labels);
     }
 
     #[test]

@@ -1918,6 +1918,7 @@ franken_whisper runs --id <RUN_ID> \
 | `--id <UUID>` | — | Fetch a specific run by ID |
 | `--export <FORMATS>` | — | Comma-separated `txt,vtt,srt,csv,json,json-full,lrc,rttm`; requires `--id` and `--output-prefix` |
 | `--output-prefix <PATH>` | — | Artifact destination prefix; parent directories are created |
+| `--live-speaker-labels` | off | Label exported segments from a saved `robot listen --diarize` session using finalized speaker activity |
 
 Filters combine with AND and cannot be combined with `--id`. Search examines
 the complete durable transcript, including text beyond the displayed preview;
@@ -1933,8 +1934,15 @@ full backend metadata. For live sessions it reads the durable transcript and
 segments from one database snapshot, including committed text available before
 session close. Its text includes the still-open utterance's durable delta tail,
 with exact intra-utterance spacing and no duplication after the utterance closes.
-In-flight audio or text that has not reached the database is not included. Live speaker updates remain a separate event timeline and are not
-reconstructed into these exported segments.
+Export includes only data already persisted. To
+export speaker-attributed captions and the underlying timeline together, use
+`fw runs --id RUN_ID --export vtt,srt,rttm --live-speaker-labels --output-prefix meeting`.
+A timed segment receives a session-local label such as `SPEAKER_01` when its
+entire span is finalized, just one lane was active, and that lane covered at
+least 70% of the span. Speaker changes, crosstalk, sparse activity and pending
+coverage leave unlabeled segments unresolved. Original words, timing, confidence
+and existing labels are preserved. The option requires a finalized speaker update.
+Ordinary live transcript export continues to use the materialized segment labels.
 
 The example writes `meeting.txt`, `meeting.srt`, `meeting.vtt`, and
 `meeting.json_full`. Plain output lists the completed paths; JSON and NDJSON
