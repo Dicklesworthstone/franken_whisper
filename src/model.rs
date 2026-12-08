@@ -6,7 +6,7 @@ pub use speaker_review::{
     SpeakerReviewValidationCode, SpeakerReviewValidationError,
 };
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use clap::ValueEnum;
@@ -255,6 +255,9 @@ pub const MAX_HINT_PROVENANCE_BYTES: usize = 4_096;
 pub const MAX_SPEAKER_COUNT: u32 = 64;
 const MAX_SPEAKER_QUERIES: usize = 32;
 pub const SORTFORMER_QUERY_CONTRACT_VERSION: &str = "sortformer-diarization-v2";
+/// Model lanes named from uniquely supported caller intervals. The report
+/// distinguishes exact caller-attributed spans from inferred speech elsewhere.
+pub const SORTFORMER_SUPERVISED_CONTRACT_VERSION: &str = "sortformer-diarization-v3";
 
 /// Stable validation code for malformed diarization requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1674,7 +1677,9 @@ fn classify_diarization_report(
         ),
         "native-sortformer-v1" => (
             DiarizationReportKind::NativeSortformer,
-            if report.contract_version == SORTFORMER_QUERY_CONTRACT_VERSION {
+            if report.contract_version == SORTFORMER_SUPERVISED_CONTRACT_VERSION {
+                SORTFORMER_SUPERVISED_CONTRACT_VERSION
+            } else if report.contract_version == SORTFORMER_QUERY_CONTRACT_VERSION {
                 SORTFORMER_QUERY_CONTRACT_VERSION
             } else {
                 SORTFORMER_CONTRACT
@@ -2146,6 +2151,17 @@ fn validate_report_hint_binding(
             "diarization report hint evidence does not cover every requested interval".to_owned(),
         );
     }
+    if report.contract_version == SORTFORMER_SUPERVISED_CONTRACT_VERSION {
+        let expected = merged_speaker_intervals(
+            request
+                .known_intervals
+                .iter()
+                .map(|hint| (hint.speaker_ref.as_str(), hint.start_ms, hint.end_ms)),
+        );
+        if expected != sortformer_asserted_spans(&report.turns) {
+            return Err("Sortformer caller-attributed spans differ from the hard intervals".into());
+        }
+    }
     for (index, (evidence, hint)) in report
         .hint_evidence
         .iter()
@@ -2218,6 +2234,38 @@ fn validate_report_hint_binding(
         }
     }
     Ok(())
+}
+
+pub(crate) fn merged_speaker_intervals<'a>(
+    intervals: impl Iterator<Item = (&'a str, u64, u64)>,
+) -> BTreeMap<&'a str, Vec<(u64, u64)>> {
+    let mut result: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (speaker, start, end) in intervals {
+        result.entry(speaker).or_default().push((start, end));
+    }
+    for spans in result.values_mut() {
+        spans.sort_unstable();
+        spans.dedup_by(|later, earlier| {
+            if later.0 > earlier.1 {
+                return false;
+            }
+            earlier.1 = earlier.1.max(later.1);
+            true
+        });
+    }
+    result
+}
+
+pub(crate) fn sortformer_asserted_spans(
+    turns: &[DiarizationTurn],
+) -> BTreeMap<&str, Vec<(u64, u64)>> {
+    merged_speaker_intervals(turns.iter().filter_map(|turn| {
+        turn.hard_hint_attributed.then_some((
+            turn.speaker_ref.as_deref()?,
+            turn.start_ms,
+            turn.end_ms,
+        ))
+    }))
 }
 
 fn validate_hard_hint_attribution(
@@ -2425,13 +2473,15 @@ fn validate_report_kind_invariants(
             }
         }
         DiarizationReportKind::NativeSortformer => {
+            let supervised = report.contract_version == SORTFORMER_SUPERVISED_CONTRACT_VERSION;
             if report.speaker_count.estimate.is_some()
                 || report.operational_partition.is_some()
                 || report.neural_representation.is_some()
-                || (report.contract_version != SORTFORMER_QUERY_CONTRACT_VERSION
+                || (!supervised
+                    && report.contract_version != SORTFORMER_QUERY_CONTRACT_VERSION
                     && !report.speaker_queries.is_empty())
-                || !report.hint_evidence.is_empty()
-                || report.hint_document_sha256.is_some()
+                || supervised == report.hint_evidence.is_empty()
+                || supervised != report.hint_document_sha256.is_some()
             {
                 return Err(
                     "native Sortformer report claims unsupported count, profile-query, or hint authority"
@@ -2452,15 +2502,44 @@ fn validate_report_kind_invariants(
                         .to_owned(),
                 );
             }
+            let anchors: BTreeSet<_> = report
+                .hint_evidence
+                .iter()
+                .map(|hint| hint.speaker_ref.as_str())
+                .collect();
+            if report.hint_evidence.iter().any(|hint| {
+                hint.policy != KnownSpeakerPolicy::HardMustLink
+                    || hint.disposition != SpeakerHintDisposition::HardAttributed
+                    || hint.accepted_tracklet_count == 0
+                    || hint.profile_accepted_tracklet_count != 0
+                    || hint.profile_downweighted_tracklet_count != 0
+                    || hint.profile_quarantined_tracklet_count != 0
+                    || hint.applied_weight != 0.0
+                    || hint.contradiction_score.is_some()
+            }) || anchors
+                != sortformer_asserted_spans(&report.turns)
+                    .into_keys()
+                    .collect()
+            {
+                return Err("Sortformer hard attribution lacks matching caller evidence".into());
+            }
             if report
                 .speaker_count
                 .speaker_evidence
                 .iter()
                 .any(|evidence| {
-                    evidence.hard_anchored
+                    let anchored = anchors.contains(evidence.speaker_ref.as_str());
+                    let expected: &[SpeakerEvidenceReason] = if anchored {
+                        &[
+                            SpeakerEvidenceReason::SupportedByLearnedModelActivity,
+                            SpeakerEvidenceReason::SupportedByHardHint,
+                        ]
+                    } else {
+                        &[SpeakerEvidenceReason::SupportedByLearnedModelActivity]
+                    };
+                    evidence.hard_anchored != anchored
                         || !evidence.supported
-                        || evidence.reasons
-                            != vec![SpeakerEvidenceReason::SupportedByLearnedModelActivity]
+                        || evidence.reasons != expected
                 })
             {
                 return Err(
@@ -3184,7 +3263,7 @@ fn validate_speaker_count_outcome(
             return Err("supported speaker evidence is not robustly separated".to_owned());
         }
         if evidence.supported
-            && !evidence.hard_anchored
+            && (!evidence.hard_anchored || kind == DiarizationReportKind::NativeSortformer)
             && kind != DiarizationReportKind::External
             && (evidence.assigned_tracklet_count == 0
                 || evidence.independent_tracklet_count == 0
@@ -3192,9 +3271,7 @@ fn validate_speaker_count_outcome(
                 || evidence.mean_assignment_confidence.to_bits() == 0.0_f64.to_bits()
                 || evidence.profile_reliability.to_bits() == 0.0_f64.to_bits())
         {
-            return Err(
-                "native non-hard speaker support lacks observable identity evidence".to_owned(),
-            );
+            return Err("native speaker support lacks observable identity evidence".to_owned());
         }
         if matches!(
             kind,
@@ -3696,7 +3773,10 @@ fn validate_speaker_query_grounding(
     report: &DiarizationReport,
     active_refs: &BTreeSet<&str>,
 ) -> Result<(), String> {
-    if report.contract_version == SORTFORMER_QUERY_CONTRACT_VERSION {
+    if matches!(
+        report.contract_version.as_str(),
+        SORTFORMER_QUERY_CONTRACT_VERSION | SORTFORMER_SUPERVISED_CONTRACT_VERSION
+    ) {
         if active_refs.len() > 4 {
             return Err("native Sortformer report exceeds its four-lane capacity".to_owned());
         }
@@ -3705,7 +3785,9 @@ fn validate_speaker_query_grounding(
             &report.normalized_input_sha256,
             || Ok::<(), String>(()),
         )?;
-        if expected.is_empty() || expected != report.speaker_queries {
+        if (expected.is_empty() && report.contract_version == SORTFORMER_QUERY_CONTRACT_VERSION)
+            || expected != report.speaker_queries
+        {
             return Err(
                 "Sortformer queries disagree with its two-speaker overlap intervals".to_owned(),
             );

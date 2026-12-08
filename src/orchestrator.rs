@@ -7062,7 +7062,10 @@ async fn execute_diarize(
                         word_boundaries_ms,
                         tiny_diarize_boundaries_ms,
                     };
-                    let sortformer_attempt = if acoustic_request.known_intervals.is_empty()
+                    let sortformer_attempt = if acoustic_request
+                        .known_intervals
+                        .iter()
+                        .all(|hint| hint.policy == KnownSpeakerPolicy::HardMustLink)
                         && sortformer_count_request_is_capacity_eligible(
                             &acoustic_request.speaker_count,
                         ) {
@@ -7076,7 +7079,7 @@ async fn execute_diarize(
                         )
                     } else {
                         Err(FwError::InvalidRequest(
-                            "native Sortformer cannot authoritatively apply this hint or greater-than-four-speaker request"
+                            "native Sortformer cannot perform soft speaker enrollment or apply this speaker-count request"
                                 .to_owned(),
                         ))
                     };
@@ -7856,25 +7859,43 @@ fn run_native_sortformer_diarization(
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<(DiarizationReport, diarization::DiarizationProjection)> {
     checkpoint()?;
-    if !request.known_intervals.is_empty() {
-        return Err(FwError::InvalidRequest(
-            "native Sortformer report construction requires the acoustic hint-preserving fallback"
-                .to_owned(),
-        ));
-    }
+    let audio_duration_ms = normalized_pcm_duration_ms(samples.len())?;
+    crate::sortformer_identity::validate_sortformer_hints(
+        &request.known_intervals,
+        audio_duration_ms,
+    )?;
     let session = resident_sortformer_session(checkpoint)?;
     let output = session.diarize_with_checkpoint(
         crate::sortformer_inference::SortformerPcm::mono_16khz(samples),
         checkpoint,
     )?;
-    checkpoint()?;
+    project_native_sortformer_output(
+        &output,
+        audio_duration_ms,
+        normalized_input_sha256,
+        segments,
+        word_aligned,
+        request,
+        checkpoint,
+    )
+}
 
+fn project_native_sortformer_output(
+    output: &crate::sortformer_inference::SortformerDiarizationOutput,
+    audio_duration_ms: u64,
+    normalized_input_sha256: &str,
+    segments: &[crate::model::TranscriptionSegment],
+    word_aligned: bool,
+    request: &DiarizationRequest,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<(DiarizationReport, diarization::DiarizationProjection)> {
+    checkpoint()?;
     const LANES: usize = crate::sortformer_inference::SORTFORMER_SPEAKER_LANES;
     // Turn mapping relocated VERBATIM to the portable projection module
     // (bd-m2jm) so the wasm pipeline runs the exact same code; `labels` and
     // the active-lane set feed the report machinery below unchanged.
     let (mut turns, labels) =
-        crate::diarization_projection::sortformer_output_to_diarization_turns(&output, checkpoint)?;
+        crate::diarization_projection::sortformer_output_to_diarization_turns(output, checkpoint)?;
     // The authoritative report-layer duration, computed exactly once. Turn
     // boundaries arrive as f32 seconds and are converted to milliseconds with
     // round-to-nearest, while this bound floor-truncates from the sample
@@ -7883,7 +7904,6 @@ fn run_native_sortformer_diarization(
     // 1 ms past the floored bound and `validate_against_request` rejects the
     // report. Clamp every turn to the same value the validator receives and
     // drop turns the clamp empties.
-    let audio_duration_ms = normalized_pcm_duration_ms(samples.len())?;
     clamp_diarization_turns_to_duration_ms(&mut turns, audio_duration_ms);
     let active_lanes: BTreeSet<usize> = labels
         .iter()
@@ -8006,19 +8026,9 @@ fn run_native_sortformer_diarization(
     )?;
     let (dominant_speaker_share, unknown_voiced_share) =
         sortformer_activity_shares(&turns, timed_speech_ms)?;
-    let speaker_queries = crate::model::sortformer_queries::overlap_queries(
-        &turns,
-        normalized_input_sha256,
-        checkpoint,
-    )?;
-    let contract_version = if speaker_queries.is_empty() {
-        diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION
-    } else {
-        crate::model::SORTFORMER_QUERY_CONTRACT_VERSION
-    };
-    let report = DiarizationReport {
+    let mut report = DiarizationReport {
         implementation: "native-sortformer-v1".to_owned(),
-        contract_version: contract_version.to_owned(),
+        contract_version: diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION.to_owned(),
         feature_schema: "sortformer-activity-80ms-v1".to_owned(),
         speaker_evidence_mode: DiarizationSpeakerEvidenceMode::SortformerActivity,
         normalized_input_sha256: normalized_input_sha256.to_owned(),
@@ -8026,7 +8036,7 @@ fn run_native_sortformer_diarization(
         turns,
         profiles,
         hint_evidence: Vec::new(),
-        speaker_queries,
+        speaker_queries: Vec::new(),
         speaker_count: SpeakerCountOutcome {
             request: request.speaker_count.clone(),
             estimate: None,
@@ -8044,6 +8054,30 @@ fn run_native_sortformer_diarization(
         speaker_segments: Vec::new(),
         diagnostics: Vec::new(),
     };
+    if !request.known_intervals.is_empty() {
+        let mapping = crate::sortformer_identity::map_sortformer_lanes_with_checkpoint(
+            &output.turns,
+            &request.known_intervals,
+            audio_duration_ms,
+            checkpoint,
+        )?;
+        crate::sortformer_identity::apply_hard_intervals(
+            &mut report,
+            &labels,
+            &mapping,
+            request,
+            checkpoint,
+        )?;
+        report.contract_version = crate::model::SORTFORMER_SUPERVISED_CONTRACT_VERSION.to_owned();
+    }
+    report.speaker_queries = crate::model::sortformer_queries::overlap_queries(
+        &report.turns,
+        normalized_input_sha256,
+        checkpoint,
+    )?;
+    if request.known_intervals.is_empty() && !report.speaker_queries.is_empty() {
+        report.contract_version = crate::model::SORTFORMER_QUERY_CONTRACT_VERSION.to_owned();
+    }
     report
         .validate_against_request(request, Some(audio_duration_ms))
         .map_err(FwError::ContractViolation)?;
@@ -14831,6 +14865,176 @@ mod tests {
         assert!(!sortformer_count_request_is_capacity_eligible(
             &SpeakerCountRequest::Prior { bins: Vec::new() }
         ));
+    }
+
+    #[test]
+    fn sortformer_hard_intervals_name_active_lanes_and_bind_exact_caller_spans() {
+        use crate::sortformer_inference::{
+            SortformerActivityOutput, SortformerDiarizationOutput, SortformerSpeakerTurn,
+        };
+        let frames = 50;
+        let mut activity = vec![0; frames * 4];
+        for frame in 0..frames {
+            activity[frame * 4] = i64::from(frame < 25);
+            activity[frame * 4 + 1] = i64::from(frame >= 20);
+        }
+        let output = SortformerDiarizationOutput {
+            frames,
+            probabilities: activity
+                .iter()
+                .map(|v| if *v == 1 { 0.8 } else { 0.1 })
+                .collect(),
+            activity: SortformerActivityOutput {
+                frames,
+                activity,
+                speech: vec![1; frames],
+                overlap: (0..frames)
+                    .map(|i| i64::from((20..25).contains(&i)))
+                    .collect(),
+                change_indices: vec![],
+            },
+            turns: vec![
+                SortformerSpeakerTurn {
+                    start_seconds: 0.0,
+                    end_seconds: 2.0,
+                    speaker: 0,
+                },
+                SortformerSpeakerTurn {
+                    start_seconds: 1.6,
+                    end_seconds: 4.0,
+                    speaker: 1,
+                },
+            ],
+        };
+        let hint = |start_ms, end_ms| KnownSpeakerInterval {
+            speaker_ref: "SPEAKER_01".into(),
+            start_ms,
+            end_ms,
+            confidence: 1.0,
+            policy: KnownSpeakerPolicy::HardMustLink,
+            provenance: None,
+        };
+        let segments = [
+            (0.1, 0.3, "before"),
+            (0.45, 0.6, "inside"),
+            (2.2, 3.0, "other"),
+        ]
+        .map(|(start, end, text)| TranscriptionSegment {
+            start_sec: Some(start),
+            end_sec: Some(end),
+            text: text.into(),
+            speaker: None,
+            confidence: Some(0.75),
+        });
+        let digest = "b".repeat(64);
+        let project = |request: &DiarizationRequest| {
+            super::project_native_sortformer_output(
+                &output,
+                4000,
+                &digest,
+                &segments,
+                false,
+                request,
+                &|| Ok(()),
+            )
+        };
+        let mut request = DiarizationRequest {
+            engine: DiarizationEngine::Sortformer,
+            speaker_count: SpeakerCountRequest::HardConstraint { count: 2 },
+            ..Default::default()
+        };
+        let (anonymous, _) = project(&request).unwrap();
+        assert_eq!(
+            anonymous.contract_version,
+            crate::model::SORTFORMER_QUERY_CONTRACT_VERSION
+        );
+        request.known_intervals = vec![hint(700, 1000), hint(400, 800)];
+        let (report, projection) = project(&request).unwrap();
+        assert_eq!(
+            report.contract_version,
+            crate::model::SORTFORMER_SUPERVISED_CONTRACT_VERSION
+        );
+        assert_eq!(
+            report.hint_document_sha256,
+            Some(crate::model::speaker_hint_document_sha256(&request))
+        );
+        assert_eq!(report.hint_evidence.len(), 2);
+        assert!(
+            report
+                .hint_evidence
+                .iter()
+                .all(|h| h.accepted_tracklet_count == 1 && h.profile_accepted_tracklet_count == 0)
+        );
+        let turns: Vec<_> = report
+            .turns
+            .iter()
+            .map(|turn| {
+                (
+                    turn.start_ms,
+                    turn.end_ms,
+                    turn.speaker_ref.as_deref().unwrap(),
+                    turn.hard_hint_attributed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            turns,
+            [
+                (0, 400, "SPEAKER_01", false),
+                (400, 1000, "SPEAKER_01", true),
+                (1000, 2000, "SPEAKER_01", false),
+                (1600, 4000, "SPEAKER_04", false)
+            ]
+        );
+        assert_eq!(report.turns[1].speaker_confidence, Some(1.0));
+        assert_eq!(
+            report.turns[0].speaker_confidence,
+            anonymous.turns[0].speaker_confidence
+        );
+        assert!(report.profiles[0].anchored && !report.profiles[1].anchored);
+        assert_eq!(
+            report.speaker_count.speaker_evidence[0].assigned_tracklet_count,
+            1
+        );
+        assert_eq!(
+            report.speaker_queries[0].candidate_speaker_refs,
+            ["SPEAKER_01", "SPEAKER_04"]
+        );
+        assert_ne!(
+            report.speaker_queries[0].query_id_sha256,
+            anonymous.speaker_queries[0].query_id_sha256
+        );
+        for ((actual, original), speaker) in projection.segments.iter().zip(segments.iter()).zip([
+            "SPEAKER_01",
+            "SPEAKER_01",
+            "SPEAKER_04",
+        ]) {
+            assert_eq!(actual.text, original.text);
+            assert_eq!(actual.start_sec, original.start_sec);
+            assert_eq!(actual.speaker.as_deref(), Some(speaker));
+        }
+        let mut restored: DiarizationReport =
+            serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        restored
+            .validate_against_request(&request, Some(4000))
+            .unwrap();
+        restored.turns[0].hard_hint_attributed = true;
+        restored.turns[0].speaker_confidence = Some(1.0);
+        assert!(
+            restored
+                .validate_against_request(&request, Some(4000))
+                .is_err()
+        );
+        // The total overlap still favors lane zero, but this extra hint has
+        // no activity from that lane and cannot borrow its other assertions.
+        request.known_intervals.push(hint(3100, 3170));
+        let error = project(&request).unwrap_err();
+        assert!(super::sortformer_acoustic_fallback_eligible(&error));
+        request.known_intervals = vec![hint(1680, 1920)];
+        assert!(
+            project(&request).is_err(),
+            "equally active lanes cannot establish identity"
+        );
     }
 
     #[test]

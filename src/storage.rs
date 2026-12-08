@@ -2178,11 +2178,12 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                             | Some(crate::diarization::NEURAL_DIARIZATION_CONTRACT_VERSION)
                             | Some(crate::diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION)
                             | Some(crate::model::SORTFORMER_QUERY_CONTRACT_VERSION)
+                            | Some(crate::model::SORTFORMER_SUPERVISED_CONTRACT_VERSION)
                     );
                     if !contract_supported || value.get("speaker_count").is_none() {
                         return Err(FwError::Storage(format!(
                             "cannot rebuild diarization report for run {run_id}: contract {:?} \
-                             is unsupported; expected exactly {}, {}, {} or {}; export or recover \
+                             is unsupported; expected exactly {}, {}, {}, {} or {}; export or recover \
                              the canonical run JSON with a matching franken_whisper version \
                              before migrating",
                             contract_version,
@@ -2190,6 +2191,7 @@ CREATE INDEX IF NOT EXISTS idx_speaker_profile_summaries_run_id
                             crate::diarization::NEURAL_DIARIZATION_CONTRACT_VERSION,
                             crate::diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION,
                             crate::model::SORTFORMER_QUERY_CONTRACT_VERSION,
+                            crate::model::SORTFORMER_SUPERVISED_CONTRACT_VERSION,
                         )));
                     }
                     serde_json::from_value::<crate::model::DiarizationReport>(value.clone())
@@ -5034,6 +5036,7 @@ mod tests {
             loaded.diarization.expect("report").contract_version,
             crate::diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION
         );
+        let mut supervised_run = report.clone();
 
         // A second simultaneous active lane produces the query-bearing
         // contract. Both versions must survive the same index reconstruction.
@@ -5096,6 +5099,59 @@ mod tests {
             .expect("load")
             .expect("run");
         assert_eq!(loaded.diarization.expect("report").speaker_queries, queries);
+
+        supervised_run.run_id = "run-sortformer-named".into();
+        let request = DiarizationRequest {
+            engine: DiarizationEngine::Sortformer,
+            known_intervals: vec![KnownSpeakerInterval {
+                speaker_ref: "narrator".into(),
+                start_ms: 240,
+                end_ms: 960,
+                confidence: 1.0,
+                policy: KnownSpeakerPolicy::HardMustLink,
+                provenance: None,
+            }],
+            ..DiarizationRequest::default()
+        };
+        let mapping = crate::sortformer_identity::map_sortformer_lanes(
+            &[crate::sortformer_inference::SortformerSpeakerTurn {
+                start_seconds: 0.0,
+                end_seconds: 6.0,
+                speaker: 0,
+            }],
+            &request.known_intervals,
+            6000,
+        )
+        .unwrap();
+        let named = supervised_run.result.diarization.as_mut().unwrap();
+        crate::sortformer_identity::apply_hard_intervals(
+            named,
+            &[(0, "SPEAKER_00".to_owned())].into_iter().collect(),
+            &mapping,
+            &request,
+            &|| Ok(()),
+        )
+        .unwrap();
+        named.contract_version = crate::model::SORTFORMER_SUPERVISED_CONTRACT_VERSION.into();
+        supervised_run.result.segments[0].speaker = Some("narrator".into());
+        supervised_run.request.backend_params.acoustic_diarization = Some(request.clone());
+        store
+            .persist_report(&supervised_run)
+            .expect("persist named lane");
+        store
+            .rebuild_diarization_index()
+            .expect("rebuild v1, v2 and v3");
+        let restored = store
+            .load_run_details(&supervised_run.run_id)
+            .unwrap()
+            .unwrap();
+        let restored = restored.diarization.unwrap();
+        restored
+            .validate_against_request(&request, Some(6000))
+            .unwrap();
+        assert_eq!(restored.turns.len(), 3);
+        assert!(restored.turns[1].hard_hint_attributed);
+        assert_eq!(restored.hint_evidence[0].speaker_ref, "narrator");
     }
 
     #[test]

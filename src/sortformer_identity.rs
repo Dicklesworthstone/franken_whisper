@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{FwError, FwResult};
 use crate::model::{
-    DiarizationRequest, KnownSpeakerInterval, KnownSpeakerPolicy, MAX_KNOWN_SPEAKER_INTERVALS,
+    DiarizationReport, DiarizationRequest, DiarizationTurn, KnownSpeakerInterval,
+    KnownSpeakerPolicy, MAX_KNOWN_SPEAKER_INTERVALS, SpeakerEvidenceReason, SpeakerHintDisposition,
+    SpeakerHintEvidenceSummary,
 };
 use crate::sortformer_inference::{SORTFORMER_SPEAKER_LANES, SortformerSpeakerTurn};
 
@@ -186,6 +188,155 @@ pub fn validate_sortformer_hints(
 /// requests before hashing and materializing the large model package.
 pub fn validate_sortformer_hint_structure(hints: &[KnownSpeakerInterval]) -> FwResult<()> {
     validate_sortformer_hints(hints, u64::MAX)
+}
+
+/// Apply unique caller-to-lane bindings to a freshly inferred, anonymous
+/// report. Only the intersection with the actual assertion has hard authority.
+/// Splitting a turn for display does not create another model observation.
+pub(crate) fn apply_hard_intervals(
+    report: &mut DiarizationReport,
+    labels: &BTreeMap<usize, String>,
+    mapping: &SortformerIdentityMapping,
+    request: &DiarizationRequest,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<()> {
+    let hints = &request.known_intervals;
+    if hints
+        .iter()
+        .any(|hint| hint.policy != KnownSpeakerPolicy::HardMustLink)
+    {
+        return Err(identity_error(
+            "Sortformer cannot apply soft profile enrollment",
+        ));
+    }
+    let spans = crate::model::merged_speaker_intervals(
+        hints
+            .iter()
+            .map(|hint| (hint.speaker_ref.as_str(), hint.start_ms, hint.end_ms)),
+    );
+    let mut renamed = BTreeMap::new();
+    let mut reserved: BTreeSet<String> = spans.keys().map(|name| (*name).to_owned()).collect();
+    reserved.extend(labels.values().cloned());
+    let mut next = SORTFORMER_SPEAKER_LANES;
+    for (lane, original) in labels {
+        let name = if let Some(name) = mapping.hard_speaker_ref(*lane) {
+            name.to_owned()
+        } else if spans.contains_key(original.as_str()) {
+            // A caller can legitimately use another lane's usual SPEAKER_NN
+            // as a reference. Keep both identities and every unaffected name.
+            loop {
+                let name = format!("SPEAKER_{next:02}");
+                next += 1;
+                if reserved.insert(name.clone()) {
+                    break name;
+                }
+            }
+        } else {
+            original.clone()
+        };
+        renamed.insert(original.as_str(), name);
+    }
+
+    let mut turns = Vec::with_capacity(report.turns.len());
+    let mut observed: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+    for (index, turn) in report.turns.iter().enumerate() {
+        if index.is_multiple_of(256) {
+            checkpoint()?;
+        }
+        let name = turn
+            .speaker_ref
+            .as_ref()
+            .and_then(|name| renamed.get(name.as_str()))
+            .ok_or_else(|| {
+                FwError::ContractViolation("Sortformer turn lacks a model lane".into())
+            })?;
+        let ranges = spans
+            .get(name.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut start = turn.start_ms;
+        let mut push = |start_ms, end_ms, asserted| {
+            turns.push(DiarizationTurn {
+                start_ms,
+                end_ms,
+                speaker_ref: Some(name.clone()),
+                speaker_confidence: if asserted {
+                    Some(1.0)
+                } else {
+                    turn.speaker_confidence
+                },
+                hard_hint_attributed: asserted,
+                ..turn.clone()
+            });
+        };
+        if !ranges.is_empty() {
+            observed.entry(name).or_default().push((start, turn.end_ms));
+        }
+        let first = ranges.partition_point(|&(_, hi)| hi <= start);
+        for &(lo, hi) in ranges[first..]
+            .iter()
+            .take_while(|&&(lo, _)| lo < turn.end_ms)
+        {
+            if start < lo {
+                push(start, lo, false);
+            }
+            let end = hi.min(turn.end_ms);
+            push(start.max(lo), end, true);
+            start = end;
+        }
+        if start < turn.end_ms {
+            push(start, turn.end_ms, false);
+        }
+    }
+    if crate::model::sortformer_asserted_spans(&turns) != spans {
+        return Err(identity_error(
+            "a hard interval is not fully covered by its assigned model lane",
+        ));
+    }
+    turns.sort_unstable_by(|a, b| {
+        (a.start_ms, a.end_ms, &a.speaker_ref).cmp(&(b.start_ms, b.end_ms, &b.speaker_ref))
+    });
+    let mut audit = Vec::with_capacity(hints.len());
+    for (index, hint) in hints.iter().enumerate() {
+        checkpoint()?;
+        let observations = &observed[hint.speaker_ref.as_str()];
+        let first = observations.partition_point(|&(_, end)| end <= hint.start_ms);
+        let count = observations[first..].partition_point(|&(start, _)| start < hint.end_ms) as u64;
+        audit.push(SpeakerHintEvidenceSummary {
+            hint_index: index as u64,
+            speaker_ref: hint.speaker_ref.clone(),
+            policy: hint.policy,
+            disposition: SpeakerHintDisposition::HardAttributed,
+            usable_tracklet_count: count,
+            accepted_tracklet_count: count,
+            rejected_tracklet_count: 0,
+            profile_accepted_tracklet_count: 0,
+            profile_downweighted_tracklet_count: 0,
+            profile_quarantined_tracklet_count: 0,
+            applied_weight: 0.0,
+            contradiction_score: None,
+        });
+    }
+    for profile in &mut report.profiles {
+        profile.speaker_ref = renamed[profile.speaker_ref.as_str()].clone();
+        profile.anchored = spans.contains_key(profile.speaker_ref.as_str());
+    }
+    for evidence in &mut report.speaker_count.speaker_evidence {
+        evidence.speaker_ref = renamed[evidence.speaker_ref.as_str()].clone();
+        evidence.hard_anchored = spans.contains_key(evidence.speaker_ref.as_str());
+        if evidence.hard_anchored {
+            evidence
+                .reasons
+                .push(SpeakerEvidenceReason::SupportedByHardHint);
+        }
+    }
+    for name in &mut report.speaker_count.active_speaker_refs {
+        *name = renamed[name.as_str()].clone();
+    }
+    report.turns = turns;
+    report.hint_evidence = audit;
+    report.hint_document_sha256 = Some(crate::model::speaker_hint_document_sha256(request));
+    Ok(())
 }
 
 fn validate_turns(
