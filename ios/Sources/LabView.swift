@@ -738,7 +738,8 @@ struct LabView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                if model.liveTranscriptIncomplete || !model.liveDictationText.isEmpty || model.previousLiveDictation != nil {
+                if model.liveTranscriptIncomplete || !model.liveDictationText.isEmpty || model.previousLiveDictation != nil
+                    || model.liveQualityHistory?.reviews.isEmpty == false {
                     Button("Clear dictation text") { model.clearLiveDictationText() }
                         .buttonStyle(GhostButtonStyle(tint: Lab.danger))
                         .disabled(model.isLiveDictationActive)

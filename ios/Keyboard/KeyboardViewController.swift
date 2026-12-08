@@ -136,7 +136,7 @@ final class KeyboardViewController: UIInputViewController {
     private var pollTimer: Timer?
     private var delivery: DictationDelivery?
     private var deliveryStorageAvailable = true
-    private var observedSession: (id: String, document: UUID)?
+    private var deliveryContext = DictationKeyboardDelivery()
     private var observation: (id: UUID, document: UUID, before: String?, suffix: String)?
     private var lastRecoveryMenu: RecoveryMenuState?
     private struct RecoveryMenuState: Equatable {
@@ -173,7 +173,7 @@ final class KeyboardViewController: UIInputViewController {
         pollTimer = nil
         observation = nil
         lastDocument = nil
-        observedSession = nil
+        deliveryContext = DictationKeyboardDelivery()
         closePhraseReview()
     }
 
@@ -336,30 +336,22 @@ final class KeyboardViewController: UIInputViewController {
                 refreshReviewHistory(session: session)
             }
         }
-        let expired = (snapshot.expiresAt ?? .infinity) <= Date().timeIntervalSince1970
-        let active = snapshot.state == .listening || snapshot.state == .finishing
-        if active && !expired {
-            observedSession = (snapshot.sessionID, document)
-        } else if observedSession?.document != document {
-            observedSession = nil
-        }
-        let mayDrain = observedSession?.id == snapshot.sessionID
-            && (snapshot.state == .armed || snapshot.state == .idle)
+        let now = Date().timeIntervalSince1970
+        let access = deliveryContext.observe(snapshot, document: document, at: now)
         reconcileInsertion()
         // Meter-only updates carry the same transcript revision. Keep them
         // off the file coordinator and document proxy insertion path.
         if reviewHost == nil, !snapshot.sessionID.isEmpty,
            previous.sessionID != snapshot.sessionID || previous.revision != snapshot.revision
-            || previous.state != snapshot.state || lastDocument != document || retryDelivery {
-            let mayAttach = active && !expired
-            updateInsertion(snapshot, document: document, mayAttach: mayAttach,
-                            mayInsert: !expired && (active || mayDrain))
+            || previous.state != snapshot.state || lastDocument != document || retryDelivery || access.resumed {
+            updateInsertion(snapshot, document: document, mayAttach: access.mayAttach,
+                            mayInsert: access.mayInsert)
         }
         lastDocument = document
         updateRecoveryMenu(snapshot)
 
         if let expiresAt = snapshot.expiresAt,
-           expiresAt <= Date().timeIntervalSince1970,
+           expiresAt <= now,
            snapshot.state == .armed || snapshot.state == .listening || snapshot.state == .finishing
         {
             // The host can be terminated before publishing its final idle
@@ -368,6 +360,14 @@ final class KeyboardViewController: UIInputViewController {
             statusLabel.text = "SESSION EXPIRED"
             let interrupted = snapshot.state != .armed
             showStartLink(title: interrupted ? "Open app" : "🎙  Start", reviewOnly: interrupted)
+            spectrumView.update(bands: [], level: 0, active: false)
+            return
+        }
+
+        if access.missingSignal {
+            statusLabel.text = "NO RECENT MIC SIGNAL"
+            statusLabel.accessibilityHint = "Open FrankenWhisper to check capture and recover committed words."
+            showStartLink(title: "Check dictation", reviewOnly: true)
             spectrumView.update(bands: [], level: 0, active: false)
             return
         }
@@ -403,8 +403,13 @@ final class KeyboardViewController: UIInputViewController {
             statusLabel.text = "PROCESSING…"
             showActionButton(title: "Finishing…", enabled: false)
         case .failed:
-            statusLabel.text = "NEEDS APP"
-            showStartLink(title: "🎙  Retry")
+            if snapshot.incompleteTranscript == true {
+                statusLabel.text = "DICTATION INTERRUPTED"
+                showStartLink(title: "Review dictation", reviewOnly: true)
+            } else {
+                statusLabel.text = "NEEDS APP"
+                showStartLink(title: "🎙  Retry")
+            }
         case .idle:
             statusLabel.text = hasFullAccess ? "ON-DEVICE" : "FULL ACCESS"
             showStartLink(title: "🎙  Start")

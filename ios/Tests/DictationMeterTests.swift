@@ -2,6 +2,86 @@ import Foundation
 import XCTest
 
 final class DictationMeterTests: XCTestCase {
+    func testOnlyFreshCaptureCanAttachToAFieldAndSilentMeterCanResumeDelivery() throws {
+        let suite = "DictationSignal." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let document = UUID()
+        var base = DictationSnapshot.empty
+        base.sessionID = "speech"
+        base.state = .listening
+        base.text = "private words"
+        base.revision = 2
+        base.updatedAt = 100
+        base.expiresAt = 3_700
+        DictationBridge.write(base, in: defaults)
+        var reader = DictationBridge.SnapshotReader()
+        var context = DictationKeyboardDelivery()
+        let stale = context.observe(reader.read(in: defaults), document: document, at: 110)
+        XCTAssertTrue(stale.missingSignal)
+        XCTAssertFalse(stale.mayAttach)
+        XCTAssertFalse(stale.mayInsert)
+
+        XCTAssertTrue(DictationBridge.writeMeter(sessionID: base.sessionID, revision: base.revision,
+            level: 0, spectrum: [0, 0], updatedAt: 111, in: defaults))
+        let fresh = reader.read(in: defaults)
+        XCTAssertEqual(fresh.revision, base.revision)
+        let resumed = context.observe(fresh, document: document, at: 111.25)
+        XCTAssertTrue(resumed.resumed)
+        XCTAssertTrue(resumed.mayAttach)
+        XCTAssertTrue(resumed.mayInsert)
+        XCTAssertFalse(context.observe(fresh, document: document, at: 112).resumed)
+        XCTAssertFalse(context.observe(fresh, document: document, at: 115).mayInsert)
+        XCTAssertFalse(context.observe(fresh, document: document, at: 104).mayInsert)
+    }
+
+    func testOnlyTheListeningFieldCanDrainFinishingOrIdleText() {
+        let original = UUID(), other = UUID()
+        var context = DictationKeyboardDelivery()
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "current"
+        snapshot.state = .listening
+        snapshot.text = "final words"
+        snapshot.updatedAt = 10
+        XCTAssertTrue(context.observe(snapshot, document: original, at: 10).mayAttach)
+        snapshot.state = .finishing
+        let finishing = context.observe(snapshot, document: original, at: 23)
+        XCTAssertTrue(finishing.mayInsert)
+        XCTAssertFalse(finishing.mayAttach)
+        snapshot.state = .idle
+        XCTAssertTrue(context.observe(snapshot, document: original, at: 24).mayInsert)
+        XCTAssertFalse(context.observe(snapshot, document: other, at: 24).mayInsert)
+        snapshot.state = .finishing
+        XCTAssertFalse(context.observe(snapshot, document: other, at: 24).mayAttach)
+        XCTAssertFalse(context.observe(snapshot, document: original, at: 24).mayInsert)
+        var receipt = DictationDelivery(sessionID: snapshot.sessionID, documentID: original)
+        XCTAssertEqual(receipt.reserve(snapshot, document: other, explicit: true), "final words")
+        snapshot.state = .listening
+        snapshot.updatedAt = 30
+        snapshot.expiresAt = 29
+        XCTAssertFalse(context.observe(snapshot, document: original, at: 30).mayAttach)
+    }
+
+    func testFinishedQualityOnlyDictationRemainsAvailableForManualRecovery() throws {
+        let suite = "DictationQualityRecovery." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var snapshot = DictationSnapshot.empty
+        snapshot.sessionID = "finished"
+        DictationBridge.write(snapshot, in: defaults)
+        DictationQualityStore.begin(sessionID: snapshot.sessionID, previousSessionID: nil, in: defaults)
+        XCTAssertTrue(DictationQualityStore.record(.reviewed(
+            sessionID: snapshot.sessionID, utteranceID: 1, startCharacter: 0, original: "",
+            candidate: "Recovered by the quality model", confidence: nil), in: defaults))
+        DictationBridge.recoverAfterRelaunch(in: defaults, now: 20)
+        let restored = DictationBridge.read(in: defaults)
+        let history = try XCTUnwrap(DictationQualityStore.read(sessionID: restored.sessionID, in: defaults))
+        XCTAssertEqual(history.reviewedTranscript(for: restored.sessionID, original: restored.text),
+                       "Recovered by the quality model")
+        var context = DictationKeyboardDelivery()
+        XCTAssertFalse(context.observe(restored, document: UUID(), at: 21).mayInsert)
+    }
+
     func testRelaunchRecoversCommittedSuffixAndSettlesOrphanedReview() throws {
         let suite = "DictationRelaunchTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -215,6 +215,41 @@ struct DictationCommand: Codable, Equatable {
     }
 }
 
+/// A persisted "listening" value can outlive the process that owns the mic.
+/// Automatic delivery belongs to a field that observed recent capture. The
+/// same field can drain final decoder output after the mic stops.
+struct DictationKeyboardDelivery {
+    struct Access {
+        let mayAttach: Bool
+        let mayInsert: Bool
+        let resumed: Bool
+        let missingSignal: Bool
+    }
+
+    private var observed: (session: String, document: UUID)?
+    private var wasReceiving = false
+
+    mutating func observe(_ snapshot: DictationSnapshot, document: UUID, at now: TimeInterval) -> Access {
+        let expired = snapshot.expiresAt.map { $0 <= now } ?? false
+        // Capture publishes at roughly 4 Hz, including silent PCM. Give the
+        // app's three-second input watchdog time to publish its final state.
+        let age = now - snapshot.updatedAt
+        let listening = snapshot.state == .listening && !snapshot.sessionID.isEmpty && !expired
+        let receiving = listening && age >= 0 && age < 4
+        let resumed = receiving && !wasReceiving
+        wasReceiving = receiving
+        if receiving {
+            observed = (snapshot.sessionID, document)
+        } else if observed?.session != snapshot.sessionID || observed?.document != document {
+            observed = nil
+        }
+        let canDrain = observed != nil && !expired
+            && (snapshot.state == .finishing || snapshot.state == .armed || snapshot.state == .idle)
+        return Access(mayAttach: receiving, mayInsert: receiving || canDrain,
+                      resumed: resumed, missingSignal: listening && !receiving)
+    }
+}
+
 /// Tracks only a keyboard request and elapsed time. The containing app remains
 /// authoritative for capture; a timeout simply offers a user-initiated link.
 struct DictationCommandWait {

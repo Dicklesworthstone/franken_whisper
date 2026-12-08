@@ -111,6 +111,11 @@ sandbox only for this local command/transcript handoff: the extension contains
 no network client and never receives audio or model bytes. Background audio
 mode exists solely to keep that explicit recording session alive across apps.
 
+If microphone updates stop arriving, the keyboard pauses automatic insertion
+and offers **Check dictation**. Open it to inspect the committed words. A fresh
+microphone update resumes delivery, including during silence. Once the mic
+stops, only the field that observed capture can receive final words automatically.
+
 If you switch fields or the host app gives the keyboard insufficient context
 to confirm an insertion, open the **Recover dictation** (•••) menu. You can
 insert the remaining text into the current field, mark the last insertion as
@@ -139,8 +144,8 @@ original in the host field, tap **Refresh** in the review panel and choose
 **Replace selected original**. Undo works by selecting the replacement. These
 actions require the keyboard to verify the document, delivery receipt and
 surrounding dictation. When a host supplies insufficient context, use Copy.
-The current and previous dictations retain bounded review history during the
-app session. Starting the app again clears the shared text and reviews.
+The current and previous dictations retain bounded review history for manual
+recovery across app launches. Use **Clear dictation text** to erase them.
 
 ## How it hangs together
 

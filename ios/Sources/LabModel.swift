@@ -1833,10 +1833,13 @@ final class LabModel {
         // The keyboard polls at 4 Hz. Publishing faster only burns energy in
         // UserDefaults synchronization without making the animation smoother.
         let now = Date().timeIntervalSince1970
-        guard now - lastLiveMeterPublishedAt >= 0.22 else { return }
+        let clockMovedBack = now < lastLiveMeterPublishedAt
+        guard clockMovedBack || now - lastLiveMeterPublishedAt >= 0.22 else { return }
         lastLiveMeterPublishedAt = now
-        if !DictationBridge.writeMeter(sessionID: liveSessionID, revision: liveRevision,
-                                       level: liveMeterLevel, spectrum: liveSpectrum, updatedAt: now) {
+        // Re-anchor the authoritative timestamp after a wall-clock change;
+        // the reader correctly rejects meter frames older than its base.
+        if clockMovedBack || !DictationBridge.writeMeter(sessionID: liveSessionID, revision: liveRevision,
+                                                         level: liveMeterLevel, spectrum: liveSpectrum, updatedAt: now) {
             publishLiveSnapshot(state: .listening, message: nil)
         }
     }
