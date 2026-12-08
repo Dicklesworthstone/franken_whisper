@@ -623,3 +623,46 @@
   decoder's real context-limit error. These tests do not measure speech
   accuracy, long-form WER, or performance.
 - **Review date:** 2026-12-07
+
+## DISC-024: DTLN uses the recurrent activation serialized by the 500h model
+
+The converted normalized 500h HDF5 checkpoint contains weights only. The
+corresponding upstream TensorFlow 2.2.0 SavedModel explicitly records
+`recurrent_activation="sigmoid"` on `lstm`, `lstm_1`, `lstm_2` and
+`lstm_3`. Earlier conversion receipts inferred hard sigmoid from a historical
+Keras default. Both native separator stages now use logistic sigmoid for the
+input, forget and output gates. Existing converted tensor bytes remain valid.
+New receipts use version 2 to distinguish the corrected model contract.
+This changes audio produced by model-enabled DTLN separation.
+
+The model regression compares every output sample to an independent serving
+graph evaluation with an absolute tolerance of `1e-4`. Its synthetic input
+covers 13 consecutive overlapping frames and exercises carried state in
+all four layers. The reference came from TensorFlow CPU 2.18.1 running the
+[`DTLN_norm_500h_saved_model` at the pinned upstream revision](https://github.com/breizhn/DTLN/tree/1de1f15a8b5b7e1c44905618ff2ef70ca8277fbc/pretrained_model/DTLN_norm_500h_saved_model).
+The serialized graph SHA-256 is
+`9dad8f2a52cfd174150cbb73b23afbc34bceb3628a5096024848dfdbec1fbef3`.
+The HDF5 checkpoint and tensor payload pins are separate from the graph.
+
+To reproduce the reference with NumPy and TensorFlow on CPU, load one fresh
+copy of the upstream SavedModel and preserve its state between calls:
+
+```python
+infer = tf.saved_model.load("pretrained_model/DTLN_norm_500h_saved_model").signatures["serving_default"]
+x = np.array([((7*i % 128) - 64)/256 + ((3*i % 29) - 14)/128
+              for i in range(2048)], dtype="<f4")
+y = np.zeros_like(x)
+for i in range(0, len(x) - 511, 128):
+    block = tf.constant(x[None, i:i+512])
+    y[i:i+512] += infer(input_1=block)["conv1d_1"].numpy().reshape(512)
+```
+
+The committed little-endian f32 output has SHA-256
+`cb75673cae7f4d70f3e564dadfca3976b17fdddbcf27e871a124b9167ae9b9fe`.
+With the converted weights in `FRANKEN_WHISPER_DTLN_WEIGHTS`, run
+`cargo test --lib real_weights_match_normalized_500h_tensorflow_saved_model -- --ignored`.
+This measures numerical fidelity on a synthetic input. Perceptual speech
+quality and downstream transcription accuracy require separate evaluations.
+
+- **Tracked by:** GitHub issue #12.
+- **Review date:** 2026-12-08

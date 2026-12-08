@@ -18,8 +18,9 @@
 //! raw encoded features (upstream `Multiply()([encoded_frames, mask_2])`).
 //!
 //! NUMERICS CONTRACT (from scripts/export_dtln.py receipt): Keras gate
-//! columns are [i, f, g, o]; recurrent activation is hard_sigmoid
-//! clip(0.2*x + 0.5, 0, 1); output/candidate activations are tanh; the fused
+//! columns are [i, f, g, o]; the normalized 500h TensorFlow SavedModel
+//! serializes logistic sigmoid for all four LSTMs. Output/candidate
+//! activations are tanh; the fused
 //! bias applies once (b_ih) with zero recurrent bias. Kernel matrices are
 //! stored [input, 4H] and transposed once at load into the native
 //! [`nn::LstmWeights`] row convention.
@@ -173,7 +174,7 @@ impl DtlnSeparator {
                 transpose(r)?,
                 get(b)?.data.clone(),
                 zeros4(),
-                LstmRecurrentActivation::HardSigmoid,
+                LstmRecurrentActivation::LogisticSigmoid,
             )
         };
         let as_mat = |name: &str| -> FwResult<Mat> {
@@ -563,13 +564,13 @@ mod tests {
             Mat::from_vec(4, 1, recurrent_weights.to_vec()),
             input_bias.to_vec(),
             vec![0.0; 4],
-            LstmRecurrentActivation::HardSigmoid,
+            LstmRecurrentActivation::LogisticSigmoid,
         )
         .expect("one-unit LSTM fixture")
     }
 
     #[test]
-    fn dtln_loader_selects_hard_sigmoid_for_every_lstm_layer() {
+    fn dtln_loader_selects_the_saved_model_gate_for_every_lstm_layer() {
         let separator = write_and_load(&contract_fixture_bytes(0.0, false), "gate_activation");
         for (name, weights) in [
             ("s1.lstm0", &separator.s1.lstm0),
@@ -579,8 +580,8 @@ mod tests {
         ] {
             assert_eq!(
                 weights.recurrent_activation(),
-                LstmRecurrentActivation::HardSigmoid,
-                "{name} must follow the Keras v2 checkpoint contract"
+                LstmRecurrentActivation::LogisticSigmoid,
+                "{name} must follow the normalized 500h SavedModel contract"
             );
         }
     }
@@ -1066,6 +1067,32 @@ mod tests {
             .expect_err("final checkpoint cancellation must suppress completed output");
         assert!(matches!(error, FwError::Cancelled(_)));
         assert_eq!(checkpoints.load(Ordering::SeqCst), 4);
+    }
+
+    /// The independently generated waveform is from the pinned TensorFlow
+    /// serving graph, with state preserved across 13 frames. The exact input
+    /// and reference generation procedure are recorded in DISC-024.
+    #[test]
+    #[ignore = "requires the converted DTLN_norm_500h.h5 in FRANKEN_WHISPER_DTLN_WEIGHTS"]
+    fn real_weights_match_normalized_500h_tensorflow_saved_model() {
+        let path = weights_path_from_env().expect("set FRANKEN_WHISPER_DTLN_WEIGHTS");
+        let mut separator = DtlnSeparator::from_safetensors(&path).expect("load DTLN weights");
+        let reference = include_bytes!("../tests/fixtures/native/dtln_norm_500h_synthetic.f32le");
+        let samples = (0..2048)
+            .map(|i| ((i * 7 % 128) - 64) as f32 / 256.0 + ((i * 3 % 29) - 14) as f32 / 128.0)
+            .collect::<Vec<_>>();
+        let actual = separator
+            .separate(&samples)
+            .expect("separate synthetic input");
+        assert_eq!(actual.len(), samples.len());
+        assert_eq!(actual.len() * 4, reference.len());
+        for (i, (&observed, bytes)) in actual.iter().zip(reference.chunks_exact(4)).enumerate() {
+            let expected = f32::from_le_bytes(bytes.try_into().unwrap());
+            assert!(
+                (observed - expected).abs() <= 1e-4,
+                "TensorFlow sample {i}: expected {expected}, got {observed}"
+            );
+        }
     }
 
     /// Model-gated acceptance: speech+tone mixture through the REAL converted
