@@ -300,6 +300,7 @@ struct LabView: View {
         }
         .onAppear {
             if !profilingRequested {
+                ShortcutWorkspace.shared.activate(model)
                 model.prepareEngines()
                 consumeRequestedAction()
                 consumeStagedMedia()
@@ -373,6 +374,7 @@ struct LabView: View {
             // switch. Unloading here made every keyboard handoff pay the full
             // hydration cost. Real memory warnings still unload it above.
             if phase == .active, !profilingRequested {
+                ShortcutWorkspace.shared.activate(model)
                 refreshHistoryRetention()
                 model.prepareEngines()
                 consumeRequestedAction()
@@ -1001,7 +1003,8 @@ struct LabView: View {
                 if model.isImporting {
                     HStack(spacing: 8) {
                         ProgressView().tint(Lab.emerald)
-                        StatusLine(kind: .neutral, text: "preparing private local media…")
+                        StatusLine(kind: .neutral, text: model.transcribingShortcut
+                            ? "transcribing audio for Shortcuts…" : "preparing private local media…")
                     }
                 }
 

@@ -246,7 +246,9 @@ final class LabModel {
         }
     }
     var input: Input = .none
-    var isImporting = false
+    private var importingMedia = false
+    private(set) var transcribingShortcut = false
+    var isImporting: Bool { importingMedia || transcribingShortcut }
     var inputName: String {
         switch input {
         case .none: ""
@@ -500,6 +502,8 @@ final class LabModel {
     private var generation = 0
     private var liveEngineGeneration = 0
     private var runTask: Task<Void, Never>?
+    private var liveLoadTask: Task<Void, Never>?
+    private var batchLoadTask: Task<Void, Never>?
     private let runActivity = WhisperActivityController.shared
     private var eta = WhisperAdaptiveETA()
     private(set) var runStarted: Date?
@@ -844,6 +848,7 @@ final class LabModel {
     }
 
     func assembleLiveEngine() {
+        guard !transcribingShortcut else { return }
         guard Self.usesFastLiveModel else {
             if engineState == .ready {
                 liveEngineState = .ready
@@ -866,7 +871,8 @@ final class LabModel {
         liveEngineState = .loading(stage: "waking the realtime model")
         let modelURL = store.url(for: ModelManifest.tiny)
 
-        Task { [liveEngine] in
+        liveLoadTask = Task { [liveEngine] in
+            defer { self.liveLoadTask = nil }
             do {
                 liveEngine.resetCancel()
                 try await liveEngine.load(
@@ -899,7 +905,7 @@ final class LabModel {
     /// Load whisper (+ Sortformer + denoiser) from the verified cache. The
     /// stage markers stream through EngineHooks into `engineState`.
     func assembleEngine() {
-        guard runTask == nil, !recorder.isRecording, !isLiveDictationActive,
+        guard !transcribingShortcut, runTask == nil, !recorder.isRecording, !isLiveDictationActive,
               liveDecodeTask == nil, store.phase == .ready,
               engineState == .notLoaded || isFailed(engineState)
         else {
@@ -915,7 +921,8 @@ final class LabModel {
         let receipt = store.url(for: ModelManifest.sortformerReceipt)
         let package = store.url(for: ModelManifest.sortformerWeights)
         let denoiser = store.url(for: ModelManifest.denoiser)
-        Task { [engine] in
+        batchLoadTask = Task { [engine] in
+            defer { self.batchLoadTask = nil }
             do {
                 // Cancellation is process-wide and sticky; a run cancelled
                 // earlier must not fail the Sortformer load's checkpoints.
@@ -1997,14 +2004,14 @@ final class LabModel {
             return true
         }
         let scoped = url.startAccessingSecurityScopedResource()
-        isImporting = true
+        importingMedia = true
         Task {
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
                 if removeSourceAfterImport {
                     try? FileManager.default.removeItem(at: url)
                 }
-                self.isImporting = false
+                self.importingMedia = false
             }
             do {
                 let data = try await Task.detached(priority: .userInitiated) {
@@ -2048,7 +2055,7 @@ final class LabModel {
             return
         }
         let scoped = alreadyManaged ? false : url.startAccessingSecurityScopedResource()
-        isImporting = true
+        importingMedia = true
         Task {
             var preparedMedia: VideoInput?
             defer {
@@ -2056,7 +2063,7 @@ final class LabModel {
                 if removeSourceAfterImport {
                     try? FileManager.default.removeItem(at: url)
                 }
-                self.isImporting = false
+                self.importingMedia = false
             }
             do {
                 let media: VideoInput
@@ -2106,6 +2113,51 @@ final class LabModel {
     }
 
     // ── The run ────────────────────────────────────────────────────────────
+
+    func transcribeShortcutAudio(_ data: Data, filename: String) async throws -> String {
+        try Task.checkCancellation()
+        guard store.qualityModelVerified else {
+            throw EngineError.invalid("Download or import Whisper large-v3-turbo in FrankenWhisper, then run this shortcut again.")
+        }
+        guard canAcceptInput, !microphoneBusyInAnotherWindow else {
+            throw EngineError.invalid("Finish the current recording, import, or transcription before running this shortcut.")
+        }
+        if case .loading = engineState, batchLoadTask == nil {
+            throw EngineError.invalid("The local models are being cleared. Retry after this finishes.")
+        }
+        transcribingShortcut = true
+        defer {
+            transcribingShortcut = false
+            prepareEngines()
+        }
+        let review = interruptQualityReviews(reason: "Review yielded to a Shortcuts transcription.")
+        let pending = [review, liveLoadTask, batchLoadTask].compactMap { $0 }
+        if !pending.isEmpty {
+            // The action can be cancelled while a shared model load finishes.
+            // A cancelled iterator returns immediately and leaves the load alone.
+            let (finished, signal) = AsyncStream<Void>.makeStream()
+            Task {
+                for task in pending { await task.value }
+                signal.finish()
+            }
+            for await _ in finished {}
+        }
+        try Task.checkCancellation()
+        // The native callbacks and cancellation flag belong to this workspace.
+        // Leave its chosen media, displayed transcript and local history intact.
+        engine.hooks.set(span: nil, segments: nil)
+        engine.resetCancel()
+        defer { engine.resetCancel() }
+        let cancellation = LiveDecodeCancellation()
+        return try await withTaskCancellationHandler {
+            try await engine.transcribeAudioFile(
+                data, filename: filename, modelPath: store.url(for: ModelManifest.whisper),
+                lifecycleToken: UInt64(generation), cancellation: cancellation)
+        } onCancel: { [engine] in
+            cancellation.cancel()
+            engine.requestCancel()
+        }
+    }
 
     func transcribe() {
         guard engineState == .ready, input != .none, !isBusy else { return }

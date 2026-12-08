@@ -365,6 +365,22 @@ actor Engine {
         return try Self.takeJSON(StageInfo.self, code: code, out: out)
     }
 
+    /// Keep one file's staging and decode together on the resident batch actor.
+    /// A Shortcut transcribes the original language without workspace prompts.
+    func transcribeAudioFile(
+        _ data: Data, filename: String, modelPath: URL,
+        lifecycleToken: UInt64, cancellation: LiveDecodeCancellation
+    ) throws -> String {
+        guard !data.isEmpty else { throw EngineError.invalid("The audio file is empty.") }
+        try load(modelPath: modelPath, lifecycleToken: lifecycleToken, cancellation: cancellation)
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        _ = try stage(fileData: data, ext: (filename as NSString).pathExtension, denoise: false)
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        let result = try run(options: RunOptions())
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        return result.transcript
+    }
+
     /// Run the fused whisper (+ optional Sortformer + fusion) pipeline over
     /// the staged PCM. Minutes for long audio; live windows stream through
     /// EngineHooks while this call is still running.

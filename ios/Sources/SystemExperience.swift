@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import UniformTypeIdentifiers
 import WidgetKit
 
 #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
@@ -236,6 +237,65 @@ struct NewTranscriptionIntent: AppIntent {
     }
 }
 
+/// A cold foreground intent can run before SwiftUI has attached its first
+/// window. Use that window's resident engine, including on multiwindow Macs.
+@MainActor
+final class ShortcutWorkspace {
+    static let shared = ShortcutWorkspace()
+    private weak var current: LabModel?
+    private var pending: [UUID: CheckedContinuation<LabModel, Error>] = [:]
+
+    func activate(_ workspace: LabModel) {
+        current = workspace
+        let requests = pending
+        pending.removeAll()
+        for request in requests.values { request.resume(returning: workspace) }
+    }
+
+    func resolve() async throws -> LabModel {
+        try Task.checkCancellation()
+        if let current { return current }
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { pending[id] = $0 }
+        } onCancel: {
+            Task { @MainActor in
+                self.pending.removeValue(forKey: id)?.resume(throwing: CancellationError())
+            }
+        }
+    }
+}
+
+struct TranscribeAudioFileIntent: AppIntent {
+    static let title: LocalizedStringResource = "Transcribe Audio File"
+    static let description = IntentDescription(
+        "Transcribe an audio file on this device and pass its text to the next Shortcuts action."
+    )
+    static let openAppWhenRun = true
+
+    @Parameter(title: "Audio File", supportedTypeIdentifiers: [UTType.audio.identifier])
+    var audio: IntentFile
+
+    static var parameterSummary: some ParameterSummary { Summary("Transcribe \(\.$audio)") }
+
+    @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let workspace = try await ShortcutWorkspace.shared.resolve()
+        let data: Data
+        if let url = audio.fileURL {
+            data = try await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return try Data(contentsOf: url, options: .mappedIfSafe)
+            }.value
+        } else {
+            data = audio.data
+        }
+        try Task.checkCancellation()
+        let text = try await workspace.transcribeShortcutAudio(data, filename: audio.filename)
+        return .result(value: text)
+    }
+}
+
 struct OpenLiveDictationIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Live Dictation"
     static let description = IntentDescription(
@@ -254,6 +314,12 @@ struct FrankenWhisperShortcuts: AppShortcutsProvider {
             intent: NewTranscriptionIntent(),
             phrases: ["Transcribe audio with \(.applicationName)"],
             shortTitle: "New Transcription",
+            systemImageName: "waveform"
+        )
+        AppShortcut(
+            intent: TranscribeAudioFileIntent(),
+            phrases: ["Transcribe an audio file with \(.applicationName)"],
+            shortTitle: "Transcribe Audio File",
             systemImageName: "waveform"
         )
         AppShortcut(

@@ -5,6 +5,11 @@ record or import audio or video and get a speaker-attributed transcript entirely
 on device — the same pure-Rust engine (`src/native_engine`) the CLI and the
 website run, compiled for the phone through the `fw-ios` boundary crate.
 
+In Shortcuts, pass a recording or file to **Transcribe Audio File** and use
+its text output in the next action. Download or import Whisper large-v3-turbo
+once in the app first. The action opens FrankenWhisper, transcribes in the
+recording's original language and leaves the current project and history intact.
+
 Videos from Photos, Files, and the Share sheet keep their pixels on the device.
 AVFoundation extracts a local audio track for the Rust engine; the original
 video is retained only in the app's purgeable cache. Decoder-provided DTW word
