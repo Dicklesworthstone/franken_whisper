@@ -5,6 +5,10 @@
 //! download best-audio for each via [`super::ytdlp`], transcribe with the
 //! engine, and render markdown + JSON via [`super::render`]. A per-video
 //! manifest makes the whole run idempotent and resumable.
+//! A matching completed request checks its transcript pair and, when the
+//! recording was requested, its retained media. Online resume restores missing
+//! media without running ASR again. Offline resume reports missing media and
+//! can recognize a recording restored locally under `audio/<id>.<ext>`.
 //!
 //! ## Concurrency & the asupersync boundary
 //!
@@ -80,6 +84,17 @@ pub enum VideoState {
         json_path: String,
         wall_ms: u64,
         rtf: Option<f64>,
+        #[serde(default)]
+        attempts: u32,
+        #[serde(default)]
+        last_error: Option<String>,
+    },
+    /// Both rendered outputs are complete for this request. Only the
+    /// retained recording needs recovery; an offline attempt or failed
+    /// download must never invalidate these transcript paths.
+    AudioRepairPending {
+        markdown_path: String,
+        json_path: String,
         #[serde(default)]
         attempts: u32,
         #[serde(default)]
@@ -207,6 +222,7 @@ impl Manifest {
             Some(
                 VideoState::Downloaded { attempts, .. }
                 | VideoState::CleanupPending { attempts, .. }
+                | VideoState::AudioRepairPending { attempts, .. }
                 | VideoState::Failed { attempts, .. },
             ) => *attempts,
             _ => 0,
@@ -260,6 +276,9 @@ impl Manifest {
                 json_path,
                 ..
             }) => (Some(audio_path), markdown_path, json_path),
+            Some(VideoState::AudioRepairPending {
+                markdown_path, json_path, ..
+            }) => (None, markdown_path, json_path),
             _ => return Ok(()),
         };
         if rendered_outputs_present(manifest_path, markdown_path, json_path)? {
@@ -278,6 +297,42 @@ impl Manifest {
         };
         self.set_state(&video.id, state);
         Ok(())
+    }
+
+    /// Reconcile the kept recording independently of its completed transcripts.
+    /// Run after checking the output pair and binding the request fingerprint.
+    fn check_retained_audio(&mut self, video: &VideoRef, audio_dir: &Path) {
+        let Some(state) = self.entries.get_mut(&video.id).and_then(|e| e.state.as_mut()) else {
+            return;
+        };
+        let (markdown_path, json_path, was_done) = match state {
+            VideoState::Done { audio_path, markdown_path, json_path } => {
+                if audio_path.as_ref().is_some_and(|p| {
+                    ytdlp::is_reusable_download_path(Path::new(p), audio_dir, &video.id)
+                }) {
+                    return;
+                }
+                (markdown_path, json_path, true)
+            }
+            VideoState::AudioRepairPending { markdown_path, json_path, .. } => (markdown_path, json_path, false),
+            _ => return,
+        };
+        // A completed download may survive cancellation or be restored by
+        // the operator under a different supported media extension.
+        if let Some(audio) = ytdlp::find_downloaded_by_id(audio_dir, &video.id) {
+            *state = VideoState::Done {
+                audio_path: Some(audio.display().to_string()),
+                markdown_path: markdown_path.clone(),
+                json_path: json_path.clone(),
+            };
+        } else if was_done {
+            *state = VideoState::AudioRepairPending {
+                markdown_path: std::mem::take(markdown_path),
+                json_path: std::mem::take(json_path),
+                attempts: 0,
+                last_error: None,
+            };
+        }
     }
 }
 
@@ -720,6 +775,7 @@ fn resolve_source(
 /// A unit of work handed from the download pool to the transcription consumer.
 struct DownloadResult {
     video: VideoRef,
+    elapsed: std::time::Duration,
     /// The retained recording and source metadata, or a download diagnostic.
     ///
     /// The worker fetches metadata exactly once (the single authoritative
@@ -757,6 +813,7 @@ impl Drop for DownloadWaveGuard {
 #[derive(Debug, Clone)]
 enum DownloadWork {
     Fetch(VideoRef),
+    RestoreAudio(VideoRef),
     Reuse {
         video: VideoRef,
         audio_path: PathBuf,
@@ -766,7 +823,7 @@ enum DownloadWork {
 impl DownloadWork {
     fn video(&self) -> &VideoRef {
         match self {
-            Self::Fetch(video) | Self::Reuse { video, .. } => video,
+            Self::Fetch(video) | Self::RestoreAudio(video) | Self::Reuse { video, .. } => video,
         }
     }
 
@@ -780,6 +837,9 @@ fn select_download_work(
     state: Option<&VideoState>,
     audio_dir: &Path,
 ) -> DownloadWork {
+    if matches!(state, Some(VideoState::AudioRepairPending { .. })) {
+        return DownloadWork::RestoreAudio(video.clone());
+    }
     let recorded = match state {
         Some(VideoState::Downloaded { audio_path, .. }) => Some(PathBuf::from(audio_path)),
         _ => None,
@@ -973,6 +1033,9 @@ fn run_with_info_body(
         if !stop_after_discovery && eligible(&v.id) {
             manifest.bind_request(&v.id, fingerprint_for(&v.id));
             manifest.recover_missing_outputs(v, &manifest_path)?;
+            if opts.keep_audio {
+                manifest.check_retained_audio(v, &audio_dir);
+            }
         }
     }
     manifest.save(&manifest_path)?;
@@ -1049,7 +1112,7 @@ fn run_with_info_body(
         return Ok(summary);
     }
 
-    let engine = FrankenWhisperEngine::new()?;
+    let mut engine = None;
 
     // ── bd-lun9 batch waves ─────────────────────────────────────────────
     // batch_size > 0 partitions work into waves so downloaded-but-untranscribed
@@ -1085,6 +1148,7 @@ fn run_with_info_body(
                             guard.next()
                         };
                         let Some(work_item) = next else { break };
+                        let started = std::time::Instant::now();
                         let video = work_item.video().clone();
                         // Worker-side emission cannot propagate errors (this
                         // closure returns ()); a broken stdout pipe surfaces on
@@ -1114,7 +1178,7 @@ fn run_with_info_body(
                                 }),
                             );
                         }
-                        if tx.send(DownloadResult { video, outcome }).is_err() {
+                        if tx.send(DownloadResult { video, elapsed: started.elapsed(), outcome }).is_err() {
                             break; // consumer gone (cancel/abort)
                         }
                     }
@@ -1124,11 +1188,16 @@ fn run_with_info_body(
 
             // ── Transcription consumer: sequential, on this thread. ──
             for result in rx {
-                let DownloadResult { video, outcome } = result;
+                let DownloadResult { video, elapsed, outcome } = result;
+                let repair = manifest.entries.get(&video.id).and_then(|entry| match entry.state.as_ref() {
+                    Some(VideoState::AudioRepairPending { markdown_path, json_path, .. }) =>
+                        Some((markdown_path.clone(), json_path.clone())),
+                    _ => None,
+                });
                 if token.checkpoint().is_err() {
                     // Cancelled while this download sat in the channel: persist its
                     // state so a resume reuses the audio rather than orphaning it.
-                    if let Ok(download) = &outcome {
+                    if repair.is_none() && let Ok(download) = &outcome {
                         persist_cancelled_download(
                             &mut manifest,
                             &manifest_path,
@@ -1160,15 +1229,36 @@ fn run_with_info_body(
                 // output transition so a future work-path bypass cannot silently
                 // reintroduce split identities.
                 debug_assert_eq!(meta.id, video.id);
+                if let Some((markdown_path, json_path)) = repair {
+                    if rendered_outputs_present(&manifest_path, &markdown_path, &json_path)? {
+                        persist_rendered_done_with(
+                            &mut manifest, &manifest_path, &video, Some(audio_path.display().to_string()),
+                            &markdown_path, &json_path, elapsed.as_millis() as u64, None,
+                            events, &mut summary, &mut Manifest::save,
+                        )?;
+                        continue;
+                    }
+                    // The transcript was removed while the recording was being
+                    // restored. Resume ordinary transcription with the new file.
+                    manifest.set_state(&video.id, VideoState::Downloaded {
+                        audio_path: audio_path.display().to_string(),
+                        attempts: 0,
+                    });
+                    manifest.save(&manifest_path)?;
+                }
                 // We intentionally avoid a full-manifest `Downloaded` save on the
                 // hot path. A crash after download is recovered by scanning the
                 // controlled `<id>.*` audio directory on the next run; explicit
                 // `Downloaded` state written by the cancellation path is also
                 // honored. This keeps one terminal manifest rewrite per video
                 // without sacrificing artifact reuse.
+                let engine = match &mut engine {
+                    Some(engine) => engine,
+                    slot @ None => slot.insert(FrankenWhisperEngine::new()?),
+                };
                 events.emit("transcribing", serde_json::json!({ "id": video.id }))?;
                 let params = supervised.get(video.id.as_str()).map(|(params, _)| params);
-                let result = transcribe_and_render(&engine, opts, params, manifest_metadata, &meta, &audio_path);
+                let result = transcribe_and_render(engine, opts, params, manifest_metadata, &meta, &audio_path);
                 if let Err(error) = &result
                     && let Some(recovery) = error.recovery()
                 {
@@ -1449,6 +1539,11 @@ where
         DownloadWork::Fetch(video) => retry_download_stage(&video.id, token, || {
             download_one_attempt(info, video, audio_dir, token)
         }),
+        DownloadWork::RestoreAudio(video) => retry_download_stage(&video.id, token, || {
+            let meta = fetch_metadata(info, &video.url, token)?;
+            let path = restore_retained_audio(info, video, &meta, audio_dir, token)?;
+            Ok((path, meta))
+        }),
         DownloadWork::Reuse { video, audio_path } => retry_download_stage(&video.id, token, || {
             token.checkpoint()?;
             let meta = match cached_metadata(audio_dir, video)? {
@@ -1462,6 +1557,35 @@ where
             Ok((audio_path.clone(), meta))
         }),
     }
+}
+
+/// Stage the transfer privately so a failed repair leaves existing files
+/// untouched, including a directory or symlink at the expected media path.
+fn restore_retained_audio(
+    info: &YtdlpInfo,
+    video: &VideoRef,
+    meta: &VideoMeta,
+    audio_dir: &Path,
+    token: &CancellationToken,
+) -> FwResult<PathBuf> {
+    validate_metadata_identity(video, meta)?;
+    let staging = tempfile::Builder::new().prefix(".fw-audio-repair-").tempdir_in(audio_dir)?;
+    let staged = ytdlp::download_audio(info, meta, staging.path(), token)?;
+    let name = staged.file_name().ok_or_else(|| FwError::MissingArtifact(staged.clone()))?;
+    let destination = audio_dir.join(name);
+    token.checkpoint()?;
+    std::fs::OpenOptions::new().write(true).open(&staged)?.sync_all()?;
+    tempfile::TempPath::try_from_path(staged)?
+        .persist_noclobber(&destination)
+        .map_err(|error| FwError::Storage(format!(
+            "cannot restore audio to {}: {}", destination.display(), error.error
+        )))?;
+    #[cfg(unix)]
+    std::fs::File::open(audio_dir)?.sync_all()?;
+    if !matches!(cached_metadata(audio_dir, video)?, MetadataRecord::Ready(_)) {
+        save_metadata(audio_dir, video, meta)?;
+    }
+    Ok(destination)
 }
 
 /// Execute one download-stage operation with the same bounded transient retry
@@ -1577,13 +1701,17 @@ fn record_failure(
     error: &str,
 ) -> FwResult<()> {
     let attempts = manifest.attempts(&video.id) + 1;
-    manifest.set_state(
-        &video.id,
-        VideoState::Failed {
+    if let Some(VideoState::AudioRepairPending { attempts: previous, last_error, .. }) =
+        manifest.entries.get_mut(&video.id).and_then(|entry| entry.state.as_mut())
+    {
+        *previous = attempts;
+        *last_error = Some(error.to_owned());
+    } else {
+        manifest.set_state(&video.id, VideoState::Failed {
             error: error.to_owned(),
             attempts,
-        },
-    );
+        });
+    }
     manifest.save(manifest_path)?;
     tracing::warn!(id = %video.id, attempts, error, "video failed");
     Ok(())

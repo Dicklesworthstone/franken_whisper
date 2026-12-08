@@ -541,6 +541,88 @@ fn youtube_resume_reprocesses_changed_and_legacy_requests_without_redownloading(
 }
 
 #[test]
+fn youtube_resume_repairs_missing_retained_audio_without_retranscribing() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let url = "https://youtu.be/REPAIRAUD01";
+    let run = |source: &[&str]| {
+        let mut args = source.to_vec();
+        args.extend(["--output-dir", out.to_str().unwrap(), "--backend", "whisper-cpp",
+                     "--model", "mock-model", "--no-diarize", "--robot"]);
+        run_mock_youtube(&args, dir.path(), None)
+    };
+    let entry = || -> serde_json::Value {
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join(".fw_youtube_manifest.json")).unwrap()
+        ).unwrap();
+        manifest["entries"]["REPAIRAUD01"].clone()
+    };
+    successful_robot_events(run(&[url]));
+    let first = entry();
+    let audio = Path::new(first["state"]["audio_path"].as_str().unwrap());
+    let markdown = Path::new(first["state"]["markdown_path"].as_str().unwrap());
+    let json = Path::new(first["state"]["json_path"].as_str().unwrap());
+    let original_audio = std::fs::read(audio).unwrap();
+    let transcripts = || (std::fs::read(markdown).unwrap(), std::fs::read(json).unwrap());
+    let original_transcripts = transcripts();
+    let metadata = out.join("audio/.REPAIRAUD01.fw-metadata-v1.json");
+    let original_metadata = std::fs::read(&metadata).unwrap();
+    let log = dir.path().join("ytdlp-calls.log");
+    let calls = std::fs::read(&log).unwrap();
+
+    // The unchanged request must notice the missing promised output offline.
+    std::fs::remove_file(audio).unwrap();
+    for _ in 0..4 {
+        let offline = run(&["--offline"]);
+        assert!(!offline.status.success());
+        assert!(offline.stdout.contains("no retained audio"));
+    }
+    assert_eq!(std::fs::read(&log).unwrap(), calls);
+    let pending = entry();
+    assert_eq!(pending["state"]["state"], "audio_repair_pending");
+    assert_eq!(pending["state"]["attempts"], 0);
+    assert_eq!(pending["request_fingerprint"], first["request_fingerprint"]);
+    assert_eq!(transcripts(), original_transcripts);
+    assert_eq!(std::fs::read(&metadata).unwrap(), original_metadata);
+
+    // An occupied destination must survive a failed repair. It can be moved
+    // aside before an online retry without spending another ASR pass.
+    std::fs::create_dir(audio).unwrap();
+    let blocked = run(&[url]);
+    assert!(!blocked.status.success());
+    assert!(blocked.stdout.contains("cannot restore audio"));
+    assert!(audio.is_dir());
+    assert_eq!(entry()["state"]["attempts"], 1);
+    assert_eq!(transcripts(), original_transcripts);
+    std::fs::remove_dir(audio).unwrap();
+
+    // Restoring the file locally satisfies the request even after a failed
+    // online attempt. The operator need not retry yt-dlp or rerun ASR.
+    std::fs::write(audio, &original_audio).unwrap();
+    let before_local = std::fs::read(&log).unwrap();
+    let local = successful_robot_events(run(&["--offline", "--no-retry"]));
+    assert!(local.iter().any(|event| event["reason"] == "already_done"));
+    assert_eq!(entry()["state"], first["state"]);
+    assert_eq!(std::fs::read(&log).unwrap(), before_local);
+    std::fs::remove_file(audio).unwrap();
+    let repaired = successful_robot_events(run(&[url]));
+    assert!(repaired.iter().any(|event| event["event"] == "youtube.done"));
+    assert!(!repaired.iter().any(|event| event["event"] == "youtube.transcribing"));
+    assert_eq!(entry()["state"], first["state"]);
+    assert_eq!(std::fs::read(audio).unwrap(), original_audio);
+    assert_eq!(transcripts(), original_transcripts);
+    assert_eq!(std::fs::read(&metadata).unwrap(), original_metadata);
+
+    let complete = successful_robot_events(run(&["--offline"]));
+    assert!(complete.iter().any(|event| event["reason"] == "already_done"));
+
+    successful_robot_events(run(&[url, "--no-keep-audio"]));
+    assert!(!audio.exists());
+    let intentionally_removed = successful_robot_events(run(&["--offline", "--no-keep-audio"]));
+    assert!(intentionally_removed.iter().any(|event| event["reason"] == "already_done"));
+}
+
+#[test]
 fn youtube_offline_reprocesses_retained_audio_and_metadata_without_ytdlp() {
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("out");
