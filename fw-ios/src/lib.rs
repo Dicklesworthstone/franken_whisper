@@ -925,6 +925,7 @@ pub unsafe extern "C" fn fw_engine_has_denoiser(engine: *const FwEngine) -> i32 
     i32::from(unsafe { &*engine }.denoiser.is_some())
 }
 
+mod translation;
 mod waveform;
 
 // ── Staging ────────────────────────────────────────────────────────────────
@@ -1094,6 +1095,8 @@ struct RunOptions {
     initial_prompt: Option<String>,
     /// Translate to English instead of transcribing.
     translate: bool,
+    /// Optional pinned multilingual tiny weights used only for this translation.
+    translation_model_path: Option<std::path::PathBuf>,
     /// Run the loaded Sortformer diarizer and project turns onto segments.
     /// Errors if no diarizer was loaded.
     diarize: bool,
@@ -1294,6 +1297,23 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
                 .to_string(),
         ));
     }
+    if opts.translation_model_path.is_some() && !opts.translate {
+        return Err(FwError::InvalidRequest(
+            "translation_model_path requires translate".into(),
+        ));
+    }
+    if engine.staged.is_none() {
+        return Err(FwError::InvalidRequest("no audio prepared: call fw_stage_* first".into()));
+    }
+
+    // Keep the batch handle's staged audio, denoiser and diarizer. Only the
+    // ASR decoder changes, and its extra weights live for one decode.
+    let translation_model = opts.translation_model_path.as_deref()
+        .map(|path| translation::load(path, &checkpoint)).transpose()?;
+    let model = translation_model.as_ref().unwrap_or(&engine.model);
+    if opts.translate {
+        model.hparams.require_translation()?;
+    }
     let (samples, offset_sec) = engine.staged.take().ok_or_else(|| {
         FwError::InvalidRequest("no audio prepared: call fw_stage_* first".to_string())
     })?;
@@ -1310,8 +1330,8 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
         word_timestamps: opts.word_timestamps
             || (opts.diarize
                 && opts.timestamps.unwrap_or(true)
-                && !(engine.model.hparams.n_text_layer == 32
-                    && engine.model.hparams.n_text_state == 1_280)),
+                && !(model.hparams.n_text_layer == 32
+                    && model.hparams.n_text_state == 1_280)),
         beam_size: opts.beam_size,
         initial_prompt: opts.initial_prompt.clone().filter(|p| !p.trim().is_empty()),
         language: opts
@@ -1321,7 +1341,8 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
         ..DecodeParams::default()
     };
     emit_stage("whisper:decode", 0.0);
-    let out = decode::transcribe_samples(&engine.model, &samples, &params, &checkpoint)?;
+    let out = decode::transcribe_samples(model, &samples, &params, &checkpoint)?;
+    drop(translation_model);
 
     let mut segments = out.segments;
     let mut word_timings = out.word_timings;

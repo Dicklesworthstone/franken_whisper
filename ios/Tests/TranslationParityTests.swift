@@ -7,6 +7,7 @@ final class TranslationParityTests: XCTestCase {
             language: "es",
             initialPrompt: nil,
             translate: true,
+            translationModelPath: "/models/ggml-tiny.bin",
             diarize: false,
             wordTimestamps: false
         )
@@ -17,6 +18,7 @@ final class TranslationParityTests: XCTestCase {
 
         XCTAssertEqual(object["language"] as? String, "es")
         XCTAssertEqual(object["translate"] as? Bool, true)
+        XCTAssertEqual(object["translation_model_path"] as? String, "/models/ggml-tiny.bin")
     }
 
     func testDefaultTaskRemainsSourceLanguageTranscription() throws {
@@ -26,6 +28,7 @@ final class TranslationParityTests: XCTestCase {
         )
 
         XCTAssertEqual(object["translate"] as? Bool, false)
+        XCTAssertNil(object["translation_model_path"])
     }
 
     func testCarefulDecodeModeReachesTheExistingBeamSearchABI() throws {
@@ -68,7 +71,7 @@ final class TranslationParityTests: XCTestCase {
         XCTAssertNil(TranscriptionPrompt.combined(speakerNames: [], context: "  \n "))
     }
 
-    func testHumanReadableExportsLabelTranslatedOutput() {
+    func testHumanReadableExportsLabelTranslatedOutput() throws {
         let result = Transcription(
             language: "es",
             segments: [
@@ -95,6 +98,15 @@ final class TranslationParityTests: XCTestCase {
             translatedToEnglish: true
         )
 
+        for format in [TranscriptFormat.markdown, .html] {
+            let text = TranscriptExport.content(format, from: result, context: context)
+            XCTAssertTrue(text.contains(ModelManifest.tiny.label))
+            XCTAssertFalse(text.contains(ModelManifest.whisper.label))
+        }
+        let json = TranscriptExport.content(.json, from: result, context: context)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(object["asr_model_sha256"] as? String, ModelManifest.tiny.sha256)
+        XCTAssertEqual(object["translated_to_english"] as? Bool, true)
         XCTAssertTrue(TranscriptExport.markdown(from: result, context: context).contains("translated to English"))
         XCTAssertTrue(TranscriptExport.html(from: result, context: context).contains("translated to English"))
 

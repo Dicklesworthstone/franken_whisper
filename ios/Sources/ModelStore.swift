@@ -65,7 +65,7 @@ enum ModelManifest {
     // The multilingual tiny package preserves the app's auto-detect contract
     // without a model swap when the user changes languages.
     static let tiny = ModelFile(
-        label: "Whisper tiny multilingual realtime model",
+        label: "Whisper tiny multilingual f16",
         relativePath: "whisper/ggml-tiny.bin",
         bytes: 77_691_713,
         sha256: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",

@@ -146,12 +146,18 @@ int32_t fw_stage_pcm(FwEngine *engine,
  *     "language": "en" | null,        // null/"auto" = auto-detect
  *     "initial_prompt": "…" | null,
  *     "translate": false,
+ *     "translation_model_path": null, // optional pinned ggml-tiny.bin for translate=true
  *     "diarize": false,               // needs fw_engine_load_sortformer
  *     "timestamps": true,
  *     "word_timestamps": false,       // DTW word timings -> "words"
  *     "beam_size": 1,                 // clamped [1,8]; 1 = greedy
  *     "n_threads": 4                  // default: engine host policy
  *   }
+ *
+ * An explicit translation model is verified for exact size and SHA-256 before
+ * staged PCM is consumed. Its weights are released after ASR. The engine
+ * retains its original weights, denoiser and diarizer for later runs. Without
+ * a translation model path, translate requires a translation-capable primary.
  *
  * Result JSON:
  *   {

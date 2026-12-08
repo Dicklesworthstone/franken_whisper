@@ -1019,7 +1019,7 @@ struct LabView: View {
                         cancel: model.cancelRun
                     )
                 default:
-                    Button("Transcribe") { model.transcribe() }
+                    Button(model.translateToEnglish ? "Translate to English" : "Transcribe") { model.transcribe() }
                         .buttonStyle(PrimaryButtonStyle())
                         .accessibilityIdentifier("fw.transcribe")
                         .disabled(
@@ -1066,8 +1066,8 @@ struct LabView: View {
                 .accessibilityIdentifier("fw.translationTask")
                 Text(
                     model.translateToEnglish
-                        ? "Use the selected or auto-detected source language and produce English text on device."
-                        : "Keep the transcript in the language that was spoken."
+                        ? "Whisper tiny multilingual translates the selected or detected language into English on device."
+                        : "Whisper large-v3-turbo transcribes in the language that was spoken."
                 )
                 .font(.system(size: Lab.typeSize(10), design: .monospaced))
                 .foregroundStyle(Lab.textSecondary.opacity(0.8))

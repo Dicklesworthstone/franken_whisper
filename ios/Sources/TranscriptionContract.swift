@@ -43,6 +43,10 @@ struct Transcription: Codable {
     /// Completed decode windows recovered after a cancelled or failed batch.
     /// Absent from successful native results and older saved JSON.
     var interruptionReason: String? = nil
+    /// Provenance attached when a batch is exported, including partial runs.
+    var asrModel: String? = nil
+    var asrModelSha256: String? = nil
+    var translatedToEnglish: Bool? = nil
 
     var isPartial: Bool { interruptionReason != nil }
 
@@ -130,6 +134,7 @@ struct RunOptions {
     var language: String?
     var initialPrompt: String?
     var translate = false
+    var translationModelPath: String?
     var diarize = false
     /// `nil` preserves the native engine's normal timestamped transcript.
     /// Live keyboard dictation sets this to false because it only needs text.
@@ -145,6 +150,9 @@ struct RunOptions {
             "diarize": diarize,
             "word_timestamps": wordTimestamps
         ]
+        if translate, let translationModelPath {
+            object["translation_model_path"] = translationModelPath
+        }
         if let language, !language.isEmpty, language != "auto" {
             object["language"] = language
         }

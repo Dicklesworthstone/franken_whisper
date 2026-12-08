@@ -66,6 +66,10 @@ struct ExportContext {
         return names[speaker] ?? speaker
     }
 
+    var asrModel: ModelFile {
+        translatedToEnglish ? ModelManifest.tiny : ModelManifest.whisper
+    }
+
     var taskDescription: String {
         translatedToEnglish ? "translated to English" : "transcribed"
     }
@@ -92,7 +96,7 @@ enum TranscriptExport {
         case .text: text(from: result, context: context)
         case .srt: srt(from: result, context: context)
         case .webVTT: captions(from: result, context: context, webVTT: true)
-        case .json: json(from: result)
+        case .json: json(from: result, context: context)
         }
     }
 
@@ -118,7 +122,7 @@ enum TranscriptExport {
         var lines: [String] = [
             "# Transcript — \(context.sourceName)",
             "",
-            "- Engine: franken_whisper on-device (Whisper large-v3-turbo q8_0 + Sortformer diarization)",
+            "- Engine: franken_whisper on-device (\(context.asrModel.label))",
             String(
                 format: "- Audio: %.1f s · %@%@ in %.1f s on device",
                 result.audioSec,
@@ -193,8 +197,8 @@ enum TranscriptExport {
             "<div class=\"warn\">Partial transcript — \(escape($0))</div>"
         } ?? ""
         let meta = String(
-            format: "franken_whisper on-device (large-v3-turbo q8_0 + Sortformer) · %.1f s of audio · %@ locally in %.1f s",
-            result.audioSec, context.taskDescription, context.wallSeconds)
+            format: "franken_whisper on-device (%@) · %.1f s of audio · %@ locally in %.1f s",
+            context.asrModel.label, result.audioSec, context.taskDescription, context.wallSeconds)
         return """
             <!doctype html>
             <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -308,7 +312,13 @@ enum TranscriptExport {
     /// The full structured result — segments, speaker runs, turns, and the
     /// DTW word timings when they were requested — in the engine's own
     /// snake_case key style. This is the only export that carries `words`.
-    static func json(from result: Transcription) -> String {
+    static func json(from result: Transcription, context: ExportContext? = nil) -> String {
+        var result = result
+        if let context {
+            result.asrModel = context.asrModel.label
+            result.asrModelSha256 = context.asrModel.sha256
+            result.translatedToEnglish = context.translatedToEnglish
+        }
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

@@ -2109,6 +2109,10 @@ final class LabModel {
 
     func transcribe() {
         guard engineState == .ready, input != .none, !isBusy else { return }
+        guard !translateToEnglish || store.realtimeModelVerified else {
+            lastError = "Download the multilingual Whisper tiny translation model in Models first."
+            return
+        }
         let drainingQuality = interruptQualityReviews(reason: "Review yielded to batch transcription.")
         generation += 1
         let gen = generation
@@ -2141,6 +2145,7 @@ final class LabModel {
                 context: vocabularyPrompt
             ),
             translate: translateToEnglish,
+            translationModelPath: translateToEnglish ? store.url(for: ModelManifest.tiny).path : nil,
             diarize: usesDiarization,
             wordTimestamps: wordTimestamps || input.isVideo,
             beamSize: decodeMode.beamSize)
