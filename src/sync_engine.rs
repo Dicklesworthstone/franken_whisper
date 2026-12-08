@@ -5701,12 +5701,14 @@ mod tests {
                 .to_string()
                 .contains("cannot rebuild diarization report")
         );
+        let diagnostic = error.to_string();
         assert!(
-            error.to_string().contains(
-                "expected exactly acoustic-diarization-v3, neural-diarization-common-v2 or \
-                 sortformer-diarization-v1"
-            ),
-            "unknown acoustic contract versions must remain fail-closed: {error}"
+            diagnostic.contains("acoustic-diarization-v999"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains(crate::model::SORTFORMER_SUPERVISED_CONTRACT_VERSION),
+            "import should identify an admitted replacement contract: {diagnostic}"
         );
 
         let target =

@@ -5175,6 +5175,31 @@ mod tests {
         assert_eq!(restored.turns.len(), 3);
         assert!(restored.turns[1].hard_hint_attributed);
         assert_eq!(restored.hint_evidence[0].speaker_ref, "narrator");
+
+        let export_dir = dir.path().join("export");
+        let state = dir.path().join("sync-state");
+        let imported_db = dir.path().join("imported.sqlite3");
+        crate::sync_engine::export(&db_path, &export_dir, &state).unwrap();
+        crate::sync_engine::import(
+            &imported_db,
+            &export_dir,
+            &state,
+            crate::sync_engine::ConflictPolicy::Reject,
+        )
+        .expect("import anonymous, overlap and supervised Sortformer runs together");
+        let imported = RunStore::open(&imported_db).unwrap();
+        assert_eq!(table_row_count(&imported, "diarization_reports"), 3);
+        let details = imported
+            .load_run_details(&supervised_run.run_id)
+            .unwrap()
+            .unwrap();
+        let imported_report = details.diarization.unwrap();
+        assert_eq!(imported_report, restored);
+        let imported_review = imported
+            .load_speaker_review(&supervised_run.run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported_review.known_intervals, request.known_intervals);
     }
 
     #[test]

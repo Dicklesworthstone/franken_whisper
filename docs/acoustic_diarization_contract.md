@@ -955,8 +955,10 @@ Native Sortformer asks for optional confirmation where exactly two labeled
 lanes are active together. Each query spans the continuous intersection of
 those lanes. A third active lane, silence, or a different pair ends that
 query. The first 32 intervals appear in time order, with soft enrollment as
-the suggested policy. These reports use `sortformer-diarization-v2`.
-Recordings without a two-speaker query retain `sortformer-diarization-v1`.
+the suggested policy. Without known intervals, a report uses
+`sortformer-diarization-v2` when it contains a query and
+`sortformer-diarization-v1` otherwise. A report grounded in hard intervals
+uses `sortformer-diarization-v3` and omits questions on caller-attributed spans.
 
 Export the stored run's questions into a recording-bound review document.
 

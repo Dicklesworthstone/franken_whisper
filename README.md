@@ -117,7 +117,7 @@ Agent workflows make the problem worse. Modern LLM agents need **structured**, *
 `franken_whisper` is a single Rust binary that wraps every major Whisper backend behind a unified, agent-first interface — and ships its own engine:
 
 - **A real in-process Whisper engine, in pure Rust.** ggml model parsing, log-mel frontend, encoder/decoder transformer inference on FrankenTorch CPU kernels, greedy decoding with whisper.cpp's full timestamp-rule suite, and cross-attention DTW word timestamps. No FFI, no Python, no subprocess — drop a ggml model file in place and transcribe.
-- **Rust-native Sortformer speaker diarization by default.** The in-process fused model emits anonymous activity lanes and overlapping turns for up to four speakers, then projects that independent timeline onto Whisper segments. It remains development-uncertified: four lanes are a hard capacity boundary, not proof that a recording has no additional speakers. Known intervals and requests beyond that capacity use the bounded acoustic path, which is an available but uncertified fallback. Explicit ECAPA modes remain available for experiments with pinned speaker embeddings. None of these modes claims gender or biometric identity.
+- **Rust-native Sortformer speaker diarization by default.** The in-process model projects up to four speaker lanes and overlapping turns onto Whisper segments. A caller can name a lane with a hard interval when the model supports a unique assignment across the full interval. The report preserves the distinction between the caller's assertion and other speech inferred on that lane. Soft enrollment, ambiguous or uncovered hard intervals, and requests beyond the four-lane capacity use the configured acoustic fallback. Sortformer remains development-uncertified. Explicit ECAPA modes are available for experiments with pinned speaker embeddings.
 - **Adaptive Bayesian backend routing.** Each `auto` request runs a formal decision contract with an explicit loss matrix, per-backend Beta posteriors, Brier-scored calibration, and deterministic fallback when the model is mis-calibrated.
 - **Real-time NDJSON streaming.** Every pipeline stage emits sequenced, timestamped events on stable schema `v1.1.0` (the 1.0.0 contract plus the additive listen-event family). No fragile regex; agents parse JSON.
 - **Durable run history.** Every transcription persists to SQLite with full event logs, replay envelopes, and JSONL export/import, even when the process crashes mid-run.
@@ -5870,14 +5870,15 @@ The router is doing nothing exotic: it blends priors with empirical data via Bet
 | Speaker identity evidence | Learned anonymous activity lanes; no biometric identity claim | Hand-authored waveform voice features | Pinned ECAPA embeddings; no acoustic channel evidence in pair scoring | Pinned ECAPA embeddings plus bounded acoustic channel evidence when a selected consensus merge joins a compatible usable pair; otherwise generic consensus provenance | Backend-defined, normalized only after provenance checks | Decoder turn tokens |
 | Dependencies | Built-in Rust + installer-provisioned, SHA-256-pinned Sortformer package | Built-in Rust + normalized PCM | Built-in Rust + user-installed, hash-pinned ECAPA safetensors | Same pinned local ECAPA package | Typically Python, model files, and possibly an HF token | whisper-cli |
 | Output | Independent overlapping turns plus conservative projection to ASR segments | Independent turns plus conservative projection to ASR segments | The common turn/report/projection contract | The common turn/report/projection contract | Timed backend labels normalized to the common report | Inline turn hints |
-| Known intervals | Identity enrollment routes to the acoustic fallback | Hard must-link and soft enrollment | Hard must-link and soft enrollment | Hard must-link and soft enrollment | Backend-specific | No |
+| Known intervals | Hard must-link on uniquely supported lanes. Soft enrollment uses the acoustic fallback | Hard must-link and soft enrollment | Hard must-link and soft enrollment | Hard must-link and soft enrollment | Backend-specific | No |
 | Speaker count | Inferred active lanes without a required count; hard capacity of four | Infer by default; optional soft range/prior or exact search constraint | Same bounded inference and constraint contract | Same bounded inference and constraint contract | Backend-specific | No |
 | Unknown/overlap | Explicit independent overlap; unmatched evidence remains unknown | Explicit unknown and overlap suspicion | Same common handling | Same common handling | Backend-specific | No calibrated assignment |
 | Accuracy authority | `DevelopmentUncertified`; selected by `auto` as the product default | Public-development evidence exists; rollout remains uncertified | `DevelopmentUncertified`; outside `auto` | `DevelopmentUncertified`; outside `auto` | Depends on the installed backend and corpus | No project accuracy certification |
 
-Native Sortformer is the default for anonymous calls with no more than four
-active speakers. Use acoustic diarization for dependency-light waveform evidence,
-recordings outside the four-lane capacity, and auditable known intervals. Use
+Native Sortformer is the default for recordings with up to four active speakers.
+It supports anonymous lanes and caller-confirmed hard intervals. Use acoustic
+diarization for dependency-light waveform evidence, recordings outside the
+four-lane capacity, or soft enrollment. Use
 explicit `ecapa` when the pinned model is installed and
 speaker identity should come only from ECAPA; use `ecapa-fused` when bounded
 channel evidence is also appropriate and may be available. The supported-profile
