@@ -271,6 +271,8 @@ async function application(audioOptions = {}) {
     context,
     identifier: APP_URL.href,
   });
+  const batchURL = new URL("../batch-recordings.js", import.meta.url);
+  const batch = new vm.SourceTextModule(readFileSync(batchURL, "utf8"), { context });
   const audioInputURL = new URL("../audio-input.js", import.meta.url);
   const audioInput = new vm.SourceTextModule(readFileSync(audioInputURL, "utf8"), { context });
   const captionsURL = new URL("../captions.js", import.meta.url);
@@ -281,6 +283,7 @@ async function application(audioOptions = {}) {
   const saved = new vm.SourceTextModule(readFileSync(savedURL, "utf8"), { context });
   await app.link((specifier) => {
     const resolved = new URL(specifier, APP_URL);
+    if (fileURLToPath(resolved) === fileURLToPath(batchURL)) return batch;
     if (fileURLToPath(resolved) === fileURLToPath(audioInputURL)) return audioInput;
     if (fileURLToPath(resolved) === fileURLToPath(captionsURL)) return captions;
     if (fileURLToPath(resolved) === fileURLToPath(editorURL)) return editor;
@@ -1047,4 +1050,82 @@ test("denied permission has an actionable status and leaves file input usable", 
   assert.equal(ui.element("file-input").disabled, false);
   assert.equal(ui.element("record").disabled, false);
   assert.equal(ui.audio.contexts[0].closes, 1);
+});
+
+test("multiple recordings share the worker and settings, and reviewed outputs stay independent", async () => {
+  const ui = await application();
+  ui.ready();
+  const worker = ui.workers[0], picker = ui.element("file-input");
+  const list = ui.element("batch-list");
+  picker.files = [file("same.wav", [1]), file("damaged.wav", [2]), file("same.wav", [3])];
+  await picker.emit("change");
+  ui.element("language").value = "fr";
+  await ui.click("run");
+  const first = ui.request(worker);
+  assert.deepEqual([...new Uint8Array(first.audio)], [1]);
+  assert.equal(ui.element("batch-clear").disabled, true);
+  ui.element("language").value = "de";
+  ui.reply(worker, first, { type: "result", result: result("First words.") });
+  // A mock native codec rejection applies only to the second input.
+  await waitUntil(() => list.children[2].textContent.includes("Processing") ||
+    worker.messages.filter(m => m.type === "transcribe").length === 2, "next recording");
+  const second = ui.request(worker);
+  if (new Uint8Array(second.audio)[0] === 2) {
+    ui.reply(worker, second, { type: "error", message: "Unsupported audio", invalidAudio: true });
+  }
+  await waitUntil(() => new Uint8Array(ui.request(worker).audio)[0] === 3, "last recording");
+  const third = ui.request(worker);
+  assert.equal(third.language, "fr");
+  assert.match(list.children[1].textContent, /Interrupted/);
+  ui.reply(worker, first, { type: "result", result: result("Stale words.") });
+  ui.reply(worker, third, { type: "result", result: result("Third words.") });
+  assert.equal(worker.terminations, 0);
+  assert.equal(ui.element("run").disabled, true);
+  async function open(index) {
+    list.value = String(index);
+    await list.emit("change");
+    await ui.click("batch-open");
+  }
+  await open(0);
+  const panel = ui.element("transcript-editor");
+  panel.open = true;
+  await panel.emit("toggle");
+  ui.element("edit-words").value = "Reviewed first.";
+  await ui.click("edit-apply");
+  await open(2);
+  assert.match((await ui.exported("md")).text, /Third words/);
+  await open(0);
+  assert.match((await ui.exported("md")).text, /Reviewed first/);
+  assert.doesNotMatch((await ui.exported("srt")).text, /Third|Stale/);
+  assert.equal(ui.workers.length, 1);
+});
+
+test("stopping a batch retains its partial recording and permits continuing after model reload", async () => {
+  const ui = await application();
+  ui.ready();
+  const worker = ui.workers[0], picker = ui.element("file-input");
+  picker.files = [file("first.wav", [4]), file("next.wav", [5])];
+  await picker.emit("change");
+  await ui.click("run");
+  const request = ui.request(worker);
+  partial(ui, worker, request, "Prefix from first.");
+  await ui.click("stop");
+  assert.match(ui.element("batch-list").children[0].textContent, /Incomplete/);
+  assert.match(ui.element("batch-list").children[1].textContent, /Queued/);
+  assert.equal(ui.element("run").disabled, true);
+  assert.equal(ui.workers.length, 2);
+  const replacement = ui.workers[1];
+  ui.ready(replacement);
+  await ui.click("run");
+  const next = ui.request(replacement);
+  assert.deepEqual([...new Uint8Array(next.audio)], [5]);
+  ui.reply(replacement, next, { type: "result", result: result("Second recording.") });
+  ui.element("batch-list").value = "0";
+  await ui.element("batch-list").emit("change");
+  await ui.click("batch-open");
+  assert.match((await ui.exported("md")).text, /Prefix from first/);
+  await ui.click("batch-retry");
+  assert.match(ui.element("batch-list").children[0].textContent, /Queued/);
+  await ui.click("run");
+  assert.deepEqual([...new Uint8Array(ui.request(replacement).audio)], [4]);
 });

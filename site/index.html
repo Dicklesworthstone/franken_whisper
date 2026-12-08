@@ -147,12 +147,12 @@
           <div class="pg-step">
             <p class="label">02 · The recording</p>
             <div id="drop" class="drop" role="button" tabindex="0"
-              aria-label="Drop an audio file here or click to pick one">
-              <span id="drop-hint">Drop an audio file here, or click to pick one.
+              aria-label="Drop recordings here or click to choose files">
+              <span id="drop-hint">Drop one or more recordings here, or click to choose.
                 A meeting, an interview, a voice memo: anything with people talking.</span>
             </div>
             <p class="micro">MP3, M4A/AAC, WAV, FLAC, and Ogg/Vorbis are supported. WebM and Opus depend on this browser’s audio support.</p>
-            <input type="file" id="file-input" accept=".mp3,.m4a,.mp4,.aac,.wav,.webm,.weba,.ogg,.oga,.opus,.flac,audio/*" hidden>
+            <input type="file" id="file-input" multiple accept=".mp3,.m4a,.mp4,.aac,.wav,.webm,.weba,.ogg,.oga,.opus,.flac,audio/*" hidden>
             <div class="row">
               <button id="sample" class="btn subtle">Use a sample clip (JFK, 11 s)</button>
             </div>
@@ -222,6 +222,17 @@
             <div class="row">
               <button id="run" class="btn primary" disabled>Transcribe + diarize</button>
               <button id="stop" class="btn danger" hidden disabled>Stop</button>
+            </div>
+            <div id="batch-panel" hidden>
+              <label for="batch-list">Batch recordings</label>
+              <select class="btn" id="batch-list"></select>
+              <div class="row">
+                <button id="batch-open" class="btn" disabled>Open transcript</button>
+                <button id="batch-retry" class="btn" disabled>Queue again</button>
+                <button id="batch-clear" class="btn">Clear batch list</button>
+              </div>
+              <p class="micro">Recordings run one at a time with the settings you chose at start.
+                Open a finished transcript to review or download it. Unsaved results stay in this tab.</p>
             </div>
             <p class="kv" id="stage-line" hidden></p>
             <p class="micro">Stop keeps any text already received as an incomplete transcript

@@ -49,6 +49,7 @@ function enqueue(e) {
       await route(e);
     } catch (err) {
       post("error", { message: describeError(err), command: message.type,
+        invalidAudio: err?.name === "InvalidAudioInput",
         invalidVocabulary: err?.name === "InvalidCustomVocabulary" });
     } finally {
       activeOperationId = null;
@@ -211,9 +212,18 @@ async function route(e) {
       // Two stages so the page can build its progress model (window total,
       // remaining-time estimate) from the decoded duration before the long
       // stage starts.
-      const meta = JSON.parse(
-        loaderMod.decodeRecording(m, wasm.decode_audio, wasm.decode_audio_file, m.denoise !== false),
-      );
+      let decoded;
+      try {
+        decoded = loaderMod.decodeRecording(m, wasm.decode_audio, wasm.decode_audio_file, m.denoise !== false);
+      } catch (error) {
+        // The Rust audio reader returns format/data failures as JsValue strings.
+        // A WASM trap still goes through worker recovery.
+        if (typeof error !== "string") throw error;
+        const invalid = new Error(error);
+        invalid.name = "InvalidAudioInput";
+        throw invalid;
+      }
+      const meta = JSON.parse(decoded);
       post("audio-meta", {
         audio_sec: meta.audio_sec,
         skipped_leading_sec: meta.skipped_leading_sec ?? 0,

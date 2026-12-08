@@ -49,7 +49,7 @@ export function transcriptEditor(redraw, formatTime) {
     else changes.set(index, replacement);
     if (select.children[index]) select.children[index].textContent = label(index);
     selectRow();
-    redraw();
+    redraw([...changes]);
     status.textContent = "Updated the transcript and downloads.";
     const attempt = ++revision;
     if (!persist) return;

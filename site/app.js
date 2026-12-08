@@ -1,6 +1,7 @@
 // franken_whisper playground driver: consent → verified downloads → fused
 // transcribe+diarize → speaker-attributed transcript + exports.
 import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
+import { recordingBatch } from "./batch-recordings.js?v=@SITEV@";
 import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { captionFile } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
@@ -10,6 +11,7 @@ import { editSavedText, savedTranscriptControls, renameSavedSpeaker } from "./sa
 const $ = (id) => document.getElementById(id);
 let saved;
 let editor;
+let batch;
 
 function selectedModels() {
   const models = ["whisper"];
@@ -529,6 +531,12 @@ function savedMetadata(active, context) {
 }
 
 function restoreSaved(row) {
+  showTranscript(row, null,
+    (index, previous, text) => editSavedText(row.id, index, previous, text),
+    (label, name) => renameSavedSpeaker(row.id, label, name));
+}
+
+function showTranscript(row, file, saveText, saveName) {
   state.resultContext = row.context;
   state.wallMs = row.wallMs;
   state.result = row.result ?? { audio_sec: row.audioSec, skipped_leading_sec: row.offsetSec,
@@ -538,13 +546,12 @@ function restoreSaved(row) {
     if (name) state.nameMap.set(label, name);
     else state.nameMap.delete(label);
   }
-  editor.open(row.context.complete ? originalRows(state.result) : [], row.context.textEdits,
-    (index, previous, text) => editSavedText(row.id, index, previous, text));
-  setReviewSource(null, (label, name) => renameSavedSpeaker(row.id, label, name));
+  editor.open(row.context.complete ? originalRows(state.result) : [], row.context.textEdits, saveText);
+  setReviewSource(file, saveName);
   renderResult();
 }
 
-function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
+function interruptRun(reason, { restartEngine = false, pauseBatch = true, kind = "err" } = {}) {
   const active = state.activeRun;
   if (!active) return;
   state.activeRun = null;
@@ -583,6 +590,12 @@ function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
   if (restartEngine) resetWorker(notice, kind);
   else setStatus(notice, kind);
   maybeEnableRun();
+  if (active.batchItem) batch.finish(active.batchItem,
+    active.segments.length ? currentBatchTranscript(active) : null, reason, pauseBatch);
+}
+
+function currentBatchTranscript(active) {
+  return { result: state.result, context: state.resultContext, wallMs: state.wallMs, writer: active.writer };
 }
 
 function workerFailed(message) {
@@ -803,6 +816,7 @@ function handle(m) {
         setStatus("Done.", "ok");
       }
       maybeEnableRun();
+      if (active.batchItem) batch.finish(active.batchItem, currentBatchTranscript(active));
       break;
     }
     case "cache-cleared": {
@@ -814,7 +828,10 @@ function handle(m) {
     }
     case "error": {
       if (state.activeRun) {
-        interruptRun(`Processing failed: ${m.message}`, { restartEngine: !m.invalidVocabulary });
+        interruptRun(`Processing failed: ${m.message}`, {
+          restartEngine: !m.invalidVocabulary && !m.invalidAudio,
+          pauseBatch: !m.invalidAudio,
+        });
         break;
       }
       if (!state.booted) {
@@ -1016,7 +1033,6 @@ function refreshModelSelection() {
     setLoadButton(state.modelsReady ? "Models loaded ✓" : `Load models (${fmtBytes(selectionBytes())})`,
       !state.booted || state.modelsReady || state.loadingModels || state.busy);
   }
-  $("run").textContent = $("diarize").checked ? "Transcribe + diarize" : "Transcribe";
 }
 
 function maybeEnableRun() {
@@ -1026,7 +1042,11 @@ function maybeEnableRun() {
   $("keep-transcript").disabled = state.busy;
   $("diarize").disabled = state.busy || state.loadingModels || recording;
   $("clean-audio").disabled = state.busy || state.loadingModels || recording;
-  $("run").disabled = !(state.modelsReady && state.file && !state.busy && !state.loadingModels && !recording);
+  const available = batch.count ? batch.hasPending : !!state.file;
+  $("run").textContent = batch.count ? "Transcribe queued recordings" :
+    ($("diarize").checked ? "Transcribe + diarize" : "Transcribe");
+  $("run").disabled = !(state.modelsReady && available && !state.busy && !state.loadingModels && !recording);
+  batch.controls(state.busy || recording || state.loadingModels);
   $("stop").hidden = !state.busy;
   $("stop").disabled = !state.busy;
   $("clear-cache").disabled = !state.booted || state.busy || state.loadingModels || recording;
@@ -1035,14 +1055,27 @@ function maybeEnableRun() {
   $("record-stop").disabled = !state.recorder?.running || state.recorder?.stopping;
   $("record-cancel").hidden = !recording;
   $("record-meter").hidden = !recording;
-  $("file-input").disabled = recording;
-  $("sample").disabled = recording;
-  $("drop").setAttribute("aria-disabled", String(recording));
+  const inputLocked = recording || batch.active;
+  $("file-input").disabled = inputLocked;
+  $("sample").disabled = inputLocked || batch.count > 0;
+  $("record").disabled ||= batch.count > 0;
+  $("drop").setAttribute("aria-disabled", String(inputLocked));
   if (recording) $("load-models").disabled = true;
 }
 
+function acceptFiles(selection) {
+  const files = Array.from(selection ?? []);
+  if (!files.length || state.recorder || batch.active) return;
+  if (files.length === 1 && !batch.count) {
+    acceptFile(files[0]);
+    return;
+  }
+  state.file = null;
+  batch.add(files);
+}
+
 function acceptFile(file) {
-  if (!file || state.recorder) return false;
+  if (!file || state.recorder || batch.count) return false;
   state.file = file;
   $("record-status").textContent = "";
   $("drop-hint").textContent = `${file.name} (${fmtBytes(file.size)}), ready.`;
@@ -1106,24 +1139,30 @@ function cancelRecording() {
   $("record-status").textContent = "Recording cancelled.";
 }
 
-async function startRun() {
-  if (!state.file || state.busy || state.loadingModels || state.recorder || !state.modelsReady || !state.worker) return;
-  releaseReviewAudio();
-  const file = state.file;
-  const worker = state.worker;
+function runOptions() {
   const names = parseSpeakerNames($("speaker-names").value);
-  const active = {
-    operationId: state.nextOperationId++,
-    writer: saved.begin(),
-    workerGeneration: state.workerGeneration,
-    fileName: file.name,
-    file,
+  return {
     names,
     vocabulary: $("custom-vocabulary").value || undefined,
     prompt: names.length ? `Speakers: ${names.join(", ")}.` : undefined,
     language: $("language").value === "auto" ? undefined : $("language").value,
     denoise: $("clean-audio").checked,
     diarize: $("diarize").checked,
+  };
+}
+
+async function startRun(file, options, batchItem = null) {
+  if (!file || state.busy || state.loadingModels || state.recorder || !state.modelsReady || !state.worker) return;
+  releaseReviewAudio();
+  const worker = state.worker;
+  const active = {
+    ...options,
+    operationId: state.nextOperationId++,
+    writer: saved.begin(),
+    workerGeneration: state.workerGeneration,
+    fileName: file.name,
+    file,
+    batchItem,
     startedAt: performance.now(),
     submitted: false,
     audioSec: null,
@@ -1177,12 +1216,24 @@ async function startRun() {
     // A stopped file read may settle after a different run has already
     // started. Its failure belongs only to the retired attempt.
     if (state.activeRun !== active) return;
-    interruptRun(`Could not read or send ${active.fileName}: ${error.message ?? error}`);
+    interruptRun(`Could not read or send ${active.fileName}: ${error.message ?? error}`, { pauseBatch: false });
   }
 }
 
 function init() {
-  editor = transcriptEditor(() => renderResult(false), fmtTime);
+  editor = transcriptEditor(edits => {
+    state.resultContext.textEdits = edits;
+    renderResult(false);
+  }, fmtTime);
+  batch = recordingBatch(startRun, item => {
+    const row = item.transcript;
+    showTranscript(row, item.file, row.writer?.editText, row.writer?.rename);
+  }, () => {
+    $("drop-hint").textContent = batch.count
+      ? batch.count + " recordings in this batch. Choose more to add them."
+      : "Drop recordings here, or click to choose.";
+    maybeEnableRun();
+  });
   saved = savedTranscriptControls("turbo", () => !state.busy && !state.recorder, restoreSaved);
   $("review-player").addEventListener("timeupdate", () => {
     const audio = $("review-player");
@@ -1274,9 +1325,12 @@ function init() {
   drop.addEventListener("drop", (e) => {
     e.preventDefault();
     drop.classList.remove("hover");
-    acceptFile(e.dataTransfer?.files?.[0]);
+    acceptFiles(e.dataTransfer?.files);
   });
-  input.addEventListener("change", () => acceptFile(input.files?.[0]));
+  input.addEventListener("change", () => {
+    acceptFiles(input.files);
+    input.value = "";
+  });
 
   $("sample").addEventListener("click", async () => {
     if (state.recorder) return;
@@ -1314,7 +1368,8 @@ function init() {
   $("record-cancel").addEventListener("click", cancelRecording);
   globalThis.addEventListener("pagehide", cancelRecording);
   refreshModelSelection();
-  $("run").addEventListener("click", startRun);
+  $("run").addEventListener("click", () => batch.count
+    ? batch.start(runOptions()) : startRun(state.file, runOptions()));
   $("stop").addEventListener("click", stopRun);
 
   for (const format of ["srt", "vtt"]) {
