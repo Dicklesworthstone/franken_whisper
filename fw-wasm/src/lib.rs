@@ -560,7 +560,8 @@ mod wasm_api {
     }
 
     /// Stage two: run the fused whisper + Sortformer + fusion pipeline over
-    /// the PCM staged by [`decode_audio`] (consumed by this call).
+    /// the PCM staged by [`decode_audio`]. Setup errors leave the input available
+    /// for a corrected request. Starting inference consumes it.
     /// With `recover_diarization`, a returned speaker-stage error yields the
     /// finished ASR segments and `diarization_error`. Existing two-argument
     /// JavaScript callers retain strict fused-pipeline semantics.
@@ -605,7 +606,7 @@ mod wasm_api {
     ///
     /// # Errors
     ///
-    /// Missing staged audio, an English-only model, or a decoder failure.
+    /// Missing staged audio, a checkpoint that cannot translate, or a decoder failure.
     #[wasm_bindgen]
     pub fn translate_prepared_to_english(
         language: Option<String>,
@@ -628,9 +629,9 @@ mod wasm_api {
         vocabulary: Option<String>,
         translate: bool,
     ) -> Result<String, JsValue> {
-        let (samples, offset_sec) = PCM
-            .with(|slot| slot.borrow_mut().take())
-            .ok_or_else(|| js_err("no audio prepared: call decode_audio first"))?;
+        if PCM.with(|slot| slot.borrow().is_none()) {
+            return Err(js_err("no audio prepared: call decode_audio first"));
+        }
         let params = DecodeParams {
             timestamps: true,
             translate,
@@ -641,6 +642,24 @@ mod wasm_api {
                 .map_err(vocabulary_error)?,
             ..DecodeParams::default()
         };
+        // Validate caller-correctable setup while the source PCM still
+        // belongs to the worker. A retry can reuse both audio and offset.
+        MODEL.with(|slot| {
+            let slot = slot.borrow();
+            let model = slot.as_ref()
+                .ok_or_else(|| js_err("no model loaded: call load_whisper_streamed first"))?;
+            if params.translate {
+                model.hparams.require_translation().map_err(js_err)?;
+            }
+            model.tokenizer.resolve_decode_language(params.language.as_deref()).map_err(js_err)?;
+            Ok::<(), JsValue>(())
+        })?;
+        if speakers == SpeakerMode::Required && DIARIZER.with(|slot| slot.borrow().is_none()) {
+            return Err(js_err("no diarizer loaded: call load_sortformer first"));
+        }
+        let (samples, offset_sec) = PCM
+            .with(|slot| slot.borrow_mut().take())
+            .ok_or_else(|| js_err("no audio prepared: call decode_audio first"))?;
         run_staged(&samples, offset_sec, params, speakers)
     }
 
