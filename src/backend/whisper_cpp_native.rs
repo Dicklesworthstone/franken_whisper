@@ -525,7 +525,7 @@ const GGML_MAGIC: u32 = 0x6767_6d6c;
 ///
 /// Header-only: 48 bytes, no weight load, no network, never panics. The eleven
 /// `i32` hparams follow the magic in declaration order.
-fn header_hparams(path: &Path) -> Option<WhisperHParams> {
+pub(super) fn header_hparams(path: &Path) -> Option<WhisperHParams> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; HEADER_SNIFF_LEN];
@@ -571,27 +571,13 @@ fn header_hparams(path: &Path) -> Option<WhisperHParams> {
 /// are `false`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NativeProbe {
-    /// The resolved model carries the multilingual vocabulary, so the decoder's
-    /// `translate` task token exists. English-only models (`*.en`) cannot
-    /// translate, whatever the CLI accepts.
-    pub multilingual: bool,
+    /// The selected translation checkpoint can produce English output.
+    pub translation: bool,
     /// DTW alignment heads resolve for the resolved model, so word timestamps
     /// come from real cross-attention alignment.
     pub word_timestamps: bool,
     /// A real GPU encoder path is compiled in and enabled on this machine.
     pub gpu: bool,
-}
-
-impl NativeProbe {
-    /// The honest capability set when no model resolves: nothing model-derived
-    /// is supported. `gpu` still reflects the build and machine.
-    fn without_model(gpu: bool) -> Self {
-        Self {
-            multilingual: false,
-            word_timestamps: false,
-            gpu,
-        }
-    }
 }
 
 /// Probe what the native engine can actually do (see [`NativeProbe`]).
@@ -603,39 +589,18 @@ impl NativeProbe {
 pub(crate) fn capability_probe() -> NativeProbe {
     let gpu = native_engine::encoder::gpu_encoder_available();
 
-    // Mirror execution selection while retaining discovery's header-only
-    // authority. Full release-package authentication remains mandatory in
-    // `effective_model_spec` immediately before tensors are loaded.
-    let spec = native_engine::default_model_spec().unwrap_or_else(|| "large-v3-turbo".to_owned());
-    let path = native_engine::model_probe_path(&spec);
-
-    let Some(path) = path else {
-        return NativeProbe::without_model(gpu);
-    };
-    let Some(hparams) = header_hparams(&path) else {
-        return NativeProbe::without_model(gpu);
-    };
-
-    // Fall back to the file stem as the preset hint when no spec was configured;
-    // `alignment_heads` normalizes it and drops back to the openai "top half of
-    // layers" rule for anything it does not recognize.
-    let hint = Some(spec);
-
+    let configured = native_engine::default_model_spec();
+    let asr = super::NativeAsrModel::select(None, configured.clone(), false);
+    let translation = super::NativeAsrModel::select(None, configured, true);
+    let header = |selection: &super::NativeAsrModel| header_hparams(&selection.probe_path()?);
+    let word_timestamps = header(&asr).is_some_and(|params| {
+        !native_engine::dtw::alignment_heads(&params, Some(asr.spec())).is_empty()
+    });
     NativeProbe {
-        multilingual: hparams.is_multilingual(),
-        word_timestamps: !native_engine::dtw::alignment_heads(&hparams, hint.as_deref()).is_empty(),
+        translation: header(&translation).is_some_and(|params| params.supports_translation()),
+        word_timestamps,
         gpu,
     }
-}
-
-/// Precedence: `request.model` (when set), then
-/// `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`, then the authenticated default
-/// release-package sentinel. Authentication happens once at execution.
-fn effective_model_spec(request: &TranscribeRequest) -> String {
-    if let Some(model) = request.model.clone().filter(|m| !m.is_empty()) {
-        return model;
-    }
-    native_engine::configured_or_release_model_spec()
 }
 
 /// Build the [`decode::DecodeParams`] for a request.
@@ -758,7 +723,9 @@ fn run_in_compute_pool(
 
     // Select the model spec up front. Package authentication stays below the
     // silence pre-gate so silent clips avoid hashing multi-GB weights.
-    let spec = effective_model_spec(request);
+    let selection = super::NativeAsrModel::for_request(BackendKind::WhisperCpp, request);
+    selection.validate_task(request)?;
+    let spec = selection.spec().to_owned();
 
     // Requested audio window (bd-vgod): `--offset-ms` / `--duration-ms` slice
     // the normalized PCM before decode, so wall-clock scales with the slice.
@@ -785,14 +752,14 @@ fn run_in_compute_pool(
 
     // Resolve + load the model (cached). A resolution miss here is unavailable.
     let is_cancelled = || token.is_some_and(|token| token.checkpoint().is_err());
-    let model_source = native_engine::resolve_model_source_with_cancel(&spec, &is_cancelled)
+    let model_source = selection.resolve(&is_cancelled)
         .map_err(|error| match error {
             error @ FwError::Cancelled(_) => token
                 .and_then(|token| token.checkpoint().err())
                 .unwrap_or(error),
             error @ FwError::StageTimeout { .. } => error,
             other => FwError::BackendUnavailable(format!(
-                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `fw pull whisper`"
+                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `{}`", selection.install_hint()
             )),
         })?;
     let model_path = model_source.path().to_path_buf();

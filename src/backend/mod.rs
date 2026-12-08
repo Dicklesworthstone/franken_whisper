@@ -974,7 +974,7 @@ impl Engine for WhisperCppNativeEngine {
         let probe = whisper_cpp_native::capability_probe();
         EngineCapabilities {
             supports_diarization: false,
-            supports_translation: probe.multilingual,
+            supports_translation: probe.translation,
             supports_word_timestamps: probe.word_timestamps,
             supports_gpu: probe.gpu,
             supports_streaming: true,
@@ -1090,7 +1090,7 @@ impl Engine for InsanelyFastNativeEngine {
         let probe = whisper_cpp_native::capability_probe();
         EngineCapabilities {
             supports_diarization: false,
-            supports_translation: probe.multilingual,
+            supports_translation: probe.translation,
             supports_word_timestamps: probe.word_timestamps,
             supports_gpu: probe.gpu,
             supports_streaming: true,
@@ -1196,14 +1196,14 @@ impl Engine for WhisperDiarizationNativeEngine {
     /// Probed, not declared (bd-0522). This engine does own its diarization —
     /// it calls the orchestrator's local heuristic diarizer in-process, which is
     /// always present and needs no HuggingFace token — so the flag is a true
-    /// constant rather than a probe. It does not expose the translate task;
+    /// constant rather than a probe. Its native decoder supports translation;
     /// word timings use the same model-dependent alignment heads as the other
     /// native adapters.
     fn capabilities(&self) -> EngineCapabilities {
         let probe = whisper_cpp_native::capability_probe();
         EngineCapabilities {
             supports_diarization: true,
-            supports_translation: false,
+            supports_translation: probe.translation,
             supports_word_timestamps: probe.word_timestamps,
             supports_gpu: probe.gpu,
             supports_streaming: false,
@@ -2233,12 +2233,105 @@ fn requested_native_model(kind: BackendKind, request: &TranscribeRequest) -> Opt
     request.model.as_deref().filter(|spec| !spec.is_empty())
 }
 
+/// Keep inferred translation defaults separate from user-selected names. A
+/// bare user-specified "tiny" retains normal model search semantics; the
+/// automatic translation route always uses the package installed by fw pull.
+#[derive(Debug, PartialEq, Eq)]
+enum NativeAsrModel {
+    Spec(String),
+    InstalledTranslation,
+}
+
+impl NativeAsrModel {
+    fn select(explicit: Option<&str>, configured: Option<String>, translate: bool) -> Self {
+        if let Some(spec) = explicit {
+            return Self::Spec(spec.to_owned());
+        }
+        if let Some(spec) = configured {
+            return Self::Spec(spec);
+        }
+        if translate {
+            Self::InstalledTranslation
+        } else {
+            Self::Spec("default".to_owned())
+        }
+    }
+
+    fn for_request(kind: BackendKind, request: &TranscribeRequest) -> Self {
+        Self::select(
+            requested_native_model(kind, request),
+            native_engine::default_model_spec(),
+            request.translate && !request.backend_params.detect_language_only,
+        )
+    }
+
+    fn spec(&self) -> &str {
+        match self {
+            Self::Spec(spec) => spec,
+            Self::InstalledTranslation => "tiny",
+        }
+    }
+
+    fn probe_path(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Self::Spec(spec) => native_engine::model_probe_path(spec),
+            Self::InstalledTranslation => {
+                let directory = crate::model_distribution::fast_lane_cache_dir(
+                    crate::model_distribution::FastLaneModel::Tiny,
+                )
+                .ok()?;
+                let path = directory.join(crate::model_distribution::TINY_WEIGHTS_FILENAME);
+                native_engine::native_model_available(path.to_str()?).then_some(path)
+            }
+        }
+    }
+
+    /// A loaded checkpoint is checked again by the decoder. Reject an
+    /// incompatible local header even on the digital-silence shortcut.
+    fn validate_task(&self, request: &TranscribeRequest) -> FwResult<()> {
+        if request.translate
+            && !request.backend_params.detect_language_only
+            && let Some(params) = self
+                .probe_path()
+                .and_then(|p| whisper_cpp_native::header_hparams(&p))
+        {
+            params.require_translation()?;
+        }
+        Ok(())
+    }
+
+    fn resolve(
+        &self,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> FwResult<native_engine::ResolvedWhisperModel> {
+        match self {
+            Self::Spec(spec) => native_engine::resolve_model_source_with_cancel(spec, is_cancelled),
+            Self::InstalledTranslation => {
+                crate::model_distribution::resolve_cached_fast_lane_with_cancel(
+                    crate::model_distribution::FastLaneModel::Tiny,
+                    is_cancelled,
+                )
+                .map(native_engine::ResolvedWhisperModel::Authenticated)
+            }
+        }
+    }
+
+    fn install_hint(&self) -> &'static str {
+        match self {
+            Self::InstalledTranslation => "fw pull tiny",
+            Self::Spec(_) => "fw pull whisper",
+        }
+    }
+}
+
 fn native_available_for_request(kind: BackendKind, request: &TranscribeRequest) -> bool {
     if kind == BackendKind::Auto {
         return false;
     }
-    if let Some(spec) = requested_native_model(kind, request) {
-        return native_engine::native_model_available(spec);
+    if requested_native_model(kind, request).is_some() || request.translate {
+        return NativeAsrModel::for_request(kind, request)
+            .probe_path()
+            .is_some();
     }
     native_available(kind)
 }
@@ -2707,16 +2800,21 @@ fn unavailable_reason(
     if matches!(
         mode,
         NativeExecutionMode::NativePreferred | NativeExecutionMode::NativeOnly
-    ) && let Some(spec) = requested_native_model(kind, request)
-        && !native_engine::native_model_available(spec)
+    ) && (request.translate || requested_native_model(kind, request).is_some())
     {
-        return match native_engine::resolve_model(spec) {
-            Ok(path) => format!(
-                "requested native model is unavailable after validation: `{}`",
-                path.display()
-            ),
-            Err(error) => format!("requested native model is unavailable: {error}"),
-        };
+        let selection = NativeAsrModel::for_request(kind, request);
+        if selection.probe_path().is_none() {
+            if selection == NativeAsrModel::InstalledTranslation {
+                return "no multilingual translation package; run `fw pull tiny` or pass --model with a compatible multilingual checkpoint".to_owned();
+            }
+            return match native_engine::resolve_model(selection.spec()) {
+                Ok(path) => format!(
+                    "requested native model is unavailable after validation: `{}`",
+                    path.display()
+                ),
+                Err(error) => format!("requested native model is unavailable: {error}"),
+            };
+        }
     }
 
     match mode {
@@ -6299,6 +6397,67 @@ mod tests {
     // --- Engine trait implementation tests ---
 
     #[test]
+    fn translation_selects_a_pinned_multilingual_package_only_for_unspecified_models() {
+        use super::NativeAsrModel;
+        assert_eq!(
+            NativeAsrModel::select(None, None, true),
+            NativeAsrModel::InstalledTranslation
+        );
+        assert_eq!(NativeAsrModel::select(None, None, false).spec(), "default");
+        for (request, configured, expected) in [
+            (Some("tiny"), None, "tiny"),
+            (None, Some("/custom/base.bin"), "/custom/base.bin"),
+            (Some("./custom.ggml"), Some("default"), "./custom.ggml"),
+            (Some("default"), None, "default"),
+        ] {
+            assert_eq!(
+                NativeAsrModel::select(request, configured.map(str::to_owned), true),
+                NativeAsrModel::Spec(expected.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn native_translation_rejects_renamed_transcription_checkpoints_before_audio_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_path = tmp.path().join("renamed.bin");
+        let mut request = test_request(false);
+        request.model = Some(model_path.to_string_lossy().into_owned());
+        request.translate = true;
+        for (vocab, enc_layers, dec_layers, supported) in [
+            (51_864_i32, 4_i32, 4_i32, false),
+            (51_866, 32, 4, false),
+            (51_865, 4, 4, true),
+            (51_866, 32, 32, true),
+        ] {
+            let fields = [
+                0x67676d6c_i32,
+                vocab,
+                1500,
+                384,
+                6,
+                enc_layers,
+                448,
+                384,
+                6,
+                dec_layers,
+                80,
+                1,
+            ];
+            let bytes: Vec<_> = fields.into_iter().flat_map(i32::to_le_bytes).collect();
+            std::fs::write(&model_path, bytes).unwrap();
+            for kind in [
+                BackendKind::WhisperCpp,
+                BackendKind::InsanelyFast,
+                BackendKind::WhisperDiarization,
+            ] {
+                let selection = super::NativeAsrModel::for_request(kind, &request);
+                assert_eq!(selection.validate_task(&request).is_ok(), supported);
+            }
+        }
+    }
+
+    #[test]
     fn whisper_cpp_engine_metadata() {
         let engine = super::WhisperCppEngine;
         assert_eq!(engine.name(), "whisper.cpp");
@@ -6350,7 +6509,7 @@ mod tests {
         // Probed: agree with the probe rather than pinning a machine-dependent
         // constant (a model may or may not be installed on the test host).
         let probe = super::whisper_cpp_native::capability_probe();
-        assert_eq!(caps.supports_translation, probe.multilingual);
+        assert_eq!(caps.supports_translation, probe.translation);
         assert_eq!(caps.supports_word_timestamps, probe.word_timestamps);
         assert_eq!(caps.supports_gpu, probe.gpu);
     }
@@ -6367,7 +6526,7 @@ mod tests {
         assert!(!caps.supports_diarization);
         assert!(caps.supports_streaming);
         let probe = super::whisper_cpp_native::capability_probe();
-        assert_eq!(caps.supports_translation, probe.multilingual);
+        assert_eq!(caps.supports_translation, probe.translation);
         assert_eq!(caps.supports_word_timestamps, probe.word_timestamps);
         assert_eq!(caps.supports_gpu, probe.gpu);
     }
@@ -6381,9 +6540,9 @@ mod tests {
         // This engine does own its diarization: the local heuristic diarizer is
         // compiled in and needs no HuggingFace token.
         assert!(caps.supports_diarization);
-        assert!(!caps.supports_translation);
         assert!(!caps.supports_streaming);
         let probe = super::whisper_cpp_native::capability_probe();
+        assert_eq!(caps.supports_translation, probe.translation);
         assert_eq!(caps.supports_word_timestamps, probe.word_timestamps);
         assert_eq!(caps.supports_gpu, probe.gpu);
     }

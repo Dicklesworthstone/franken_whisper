@@ -85,12 +85,10 @@ pub fn is_available() -> bool {
     super::whisper_cpp_native::is_available()
 }
 
-/// Use the same request-specific checkpoint as routing and DTW head selection.
 fn effective_model_spec(request: &TranscribeRequest) -> String {
-    super::requested_native_model(BackendKind::WhisperDiarization, request).map_or_else(
-        native_engine::configured_or_release_model_spec,
-        str::to_owned,
-    )
+    super::NativeAsrModel::for_request(BackendKind::WhisperDiarization, request)
+        .spec()
+        .to_owned()
 }
 
 /// Build the [`decode::DecodeParams`] for a request. Native speaker projection
@@ -291,7 +289,9 @@ fn run_in_compute_pool(
 
     // Select the model spec up front. Package authentication stays below the
     // silence pre-gate so silent clips avoid hashing multi-GB weights.
-    let spec = effective_model_spec(request);
+    let selection = super::NativeAsrModel::for_request(BackendKind::WhisperDiarization, request);
+    selection.validate_task(request)?;
+    let spec = selection.spec().to_owned();
 
     // Requested audio window (`--offset-ms` / `--duration-ms`): the normalized
     // PCM is sliced before decode and timestamps are shifted back into the
@@ -319,14 +319,14 @@ fn run_in_compute_pool(
 
     // Resolve + load the model (cached). A resolution miss here is unavailable.
     let is_cancelled = || token.is_some_and(|token| token.checkpoint().is_err());
-    let model_source = native_engine::resolve_model_source_with_cancel(&spec, &is_cancelled)
+    let model_source = selection.resolve(&is_cancelled)
         .map_err(|error| match error {
             error @ FwError::Cancelled(_) => token
                 .and_then(|token| token.checkpoint().err())
                 .unwrap_or(error),
             error @ FwError::StageTimeout { .. } => error,
             other => FwError::BackendUnavailable(format!(
-                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `fw pull whisper`"
+                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `{}`", selection.install_hint()
             )),
         })?;
     let model_path = model_source.path().to_path_buf();

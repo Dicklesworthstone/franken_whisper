@@ -2486,21 +2486,9 @@ fn resolve_fast_model(
     };
     let model = source.load_with_checkpoint(&checkpoint)?;
     if config.translate {
-        require_translation_model(&model.loaded().hparams)?;
+        model.loaded().hparams.require_translation()?;
     }
     Ok((model, label, warning))
-}
-
-/// Check the loaded shape so aliases, custom names, and quantizations obey
-/// the same task contract. Turbo's pruned 4-layer decoder was trained for
-/// transcription and can silently return source-language text for translation.
-fn require_translation_model(model: &crate::native_engine::WhisperHParams) -> FwResult<()> {
-    if !model.is_multilingual() || (model.n_audio_layer == 32 && model.n_text_layer == 4) {
-        return Err(FwError::Unsupported(
-            "live translation requires a multilingual non-turbo Whisper model; use `fw pull tiny` or provide an explicit multilingual checkpoint".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 /// (source, capture-backend label, device label, optional fallback warning).
@@ -4290,7 +4278,7 @@ pub fn run_listen_session(
                             .and_then(std::convert::identity)
                             .and_then(|m| {
                                 if translate {
-                                    require_translation_model(&m.loaded().hparams)?;
+                                    m.loaded().hparams.require_translation()?;
                                 }
                                 Ok((m, spec_owned.clone()))
                             })
@@ -6670,17 +6658,17 @@ mod tests {
             n_mels: 80,
             ftype: 1,
         };
-        assert!(require_translation_model(&model).is_err());
+        assert!(model.require_translation().is_err());
         model.n_vocab = 51_865;
-        assert!(require_translation_model(&model).is_ok());
+        assert!(model.require_translation().is_ok());
         model.n_vocab = 51_866;
         model.n_audio_layer = 32;
         for ftype in [1, 7] {
             model.ftype = ftype;
-            assert!(require_translation_model(&model).is_err());
+            assert!(model.require_translation().is_err());
         }
         model.n_text_layer = 32;
-        assert!(require_translation_model(&model).is_ok());
+        assert!(model.require_translation().is_ok());
     }
 
     #[test]

@@ -3584,6 +3584,9 @@ pub fn transcribe_samples_with_window_hook(
     on_window: Option<WindowHook<'_>>,
 ) -> FwResult<DecodeOutput> {
     checkpoint()?;
+    if params.translate {
+        m.hparams.require_translation()?;
+    }
     let effective_params = params_for_decode_language(params, &m.tokenizer)?;
     let params = effective_params.as_ref();
     // Enter before cache lookup too: a cached result's hook and checkpoints
@@ -3609,6 +3612,9 @@ pub(crate) fn transcribe_source_with_window_hook(
     on_window: Option<WindowHook<'_>>,
 ) -> FwResult<DecodeOutput> {
     checkpoint()?;
+    if params.translate {
+        m.hparams.require_translation()?;
+    }
     let effective_params = params_for_decode_language(params, &m.tokenizer)?;
     let params = effective_params.as_ref();
     super::with_compute_policy(

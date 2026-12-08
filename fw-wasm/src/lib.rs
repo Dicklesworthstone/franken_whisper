@@ -641,9 +641,6 @@ mod wasm_api {
             let model = slot
                 .as_ref()
                 .ok_or_else(|| js_err("no model loaded: call load_whisper_streamed first"))?;
-            if params.translate && !model.tokenizer.is_multilingual() {
-                return Err(js_err("English translation requires a multilingual Whisper model"));
-            }
             // `language`: the CLI's --language. None = auto-detect, which can
             // misfire when the first window is music/noise (a real user got a
             // Japanese guess on an English recording); the page exposes a

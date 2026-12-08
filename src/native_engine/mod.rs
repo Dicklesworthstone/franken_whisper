@@ -74,6 +74,24 @@ impl WhisperHParams {
     pub fn is_multilingual(&self) -> bool {
         self.n_vocab >= 51865
     }
+
+    /// Turbo has a multilingual tokenizer, but its pruned four-layer decoder
+    /// was trained for transcription. Use architecture rather than the filename
+    /// so renamed paths and quantized versions follow the same task contract.
+    #[must_use]
+    pub fn supports_translation(&self) -> bool {
+        self.is_multilingual() && !(self.n_audio_layer == 32 && self.n_text_layer == 4)
+    }
+
+    pub fn require_translation(&self) -> FwResult<()> {
+        if self.supports_translation() {
+            Ok(())
+        } else {
+            Err(FwError::Unsupported(
+                "English translation requires a multilingual non-turbo Whisper model; use `fw pull tiny` or select a compatible checkpoint".to_owned(),
+            ))
+        }
+    }
 }
 
 /// Tensor element type found in a ggml tensor directory entry.

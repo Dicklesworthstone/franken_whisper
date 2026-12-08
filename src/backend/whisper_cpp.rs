@@ -46,7 +46,18 @@ pub fn run(
     {
         utf8_path_arg(model_path)?;
     }
-    let args = build_args(request, normalized_wav, &output_prefix);
+    let mut args = build_args(request, normalized_wav, &output_prefix);
+    if request.translate && !request.backend_params.detect_language_only {
+        // whisper-cli's own default may be English-only. A bridge fallback
+        // must apply the same task contract as the native run it replaces.
+        let selection = super::NativeAsrModel::for_request(BackendKind::WhisperCpp, request);
+        selection.validate_task(request)?;
+        if request.model.is_none() {
+            let model = selection.resolve(&|| token.is_some_and(|tok| tok.checkpoint().is_err()))?;
+            args.push("-m".to_owned());
+            args.push(utf8_path_arg(model.path())?.to_owned());
+        }
+    }
 
     if let Some(tok) = token {
         run_command_cancellable(&binary, &args, None, tok, Some(timeout))?;
