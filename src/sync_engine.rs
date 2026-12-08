@@ -104,7 +104,7 @@ impl ImportExec for Connection {
 
 const SCHEMA_VERSION: &str = "1.1";
 const EXPORT_FORMAT_VERSION: &str = "1.0";
-const FULL_EXPORT_FORMAT_VERSION: &str = "2.0";
+const SNAPSHOT_FORMAT_VERSION: &str = "2.0";
 const LOCK_STALE_SECONDS: i64 = 300; // 5 minutes
 const MAX_SYNC_VALIDATION_CHILD_MISMATCHES: usize = 128;
 
@@ -609,7 +609,7 @@ fn export_full_snapshot(
     let connection = Connection::open(db_path.display().to_string())
         .map_err(|error| FwError::Storage(error.to_string()))?;
     verify_schema_exists(&connection)?;
-    let staging = FullExportStaging::create(output_dir)?;
+    let staging = SnapshotStaging::create(output_dir)?;
     let channel_dir = staging.path();
 
     let (
@@ -813,6 +813,9 @@ pub enum ExportMode {
 pub struct IncrementalExportManifest {
     pub schema_version: String,
     pub export_format_version: String,
+    /// Immutable channel directory selected by a format-2 archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels_dir: Option<String>,
     pub export_mode: String,
     pub created_at_rfc3339: String,
     pub source_db_path: String,
@@ -1016,7 +1019,7 @@ pub fn export_incremental_with_compression(
         output_dir,
         state_root,
         compression,
-        || Ok(()),
+        |_| Ok(()),
     )
 }
 
@@ -1025,20 +1028,19 @@ fn export_incremental_with_compression_and_hook(
     output_dir: &Path,
     state_root: &Path,
     compression: CompressionMode,
-    before_compress: impl FnOnce() -> FwResult<()>,
+    before_compress: impl FnOnce(&Path) -> FwResult<()>,
 ) -> FwResult<(IncrementalExportManifest, Vec<String>)> {
     let _lock = SyncLock::acquire(state_root, "export_incremental")?;
     let (destination, _destination_lock) = export_destination_lock(output_dir)?;
-    let (manifest, cursor_path, cursor_after) =
-        export_incremental_stage_with_after_runs(db_path, &destination, state_root, || {})?;
-    let compressed = match compression {
-        CompressionMode::None => Vec::new(),
-        CompressionMode::Gzip => {
-            before_compress()?;
-            gzip_export_files(&destination)?
-        }
-    };
-    save_cursor(&cursor_path, &cursor_after)?;
+    let (manifest, compressed) = publish_incremental_snapshot(
+        db_path,
+        &destination,
+        state_root,
+        || {},
+        compression,
+        before_compress,
+    )?;
+    save_cursor(&state_root.join(CURSOR_FILENAME), &manifest.cursor_after)?;
     Ok((manifest, compressed))
 }
 
@@ -1056,18 +1058,26 @@ fn export_incremental_inner_with_after_runs(
     state_root: &Path,
     after_runs: impl FnOnce(),
 ) -> FwResult<IncrementalExportManifest> {
-    let (manifest, cursor_path, cursor_after) =
-        export_incremental_stage_with_after_runs(db_path, output_dir, state_root, after_runs)?;
-    save_cursor(&cursor_path, &cursor_after)?;
+    let (manifest, _) = publish_incremental_snapshot(
+        db_path,
+        output_dir,
+        state_root,
+        after_runs,
+        CompressionMode::None,
+        |_| Ok(()),
+    )?;
+    save_cursor(&state_root.join(CURSOR_FILENAME), &manifest.cursor_after)?;
     Ok(manifest)
 }
 
-fn export_incremental_stage_with_after_runs(
+fn publish_incremental_snapshot(
     db_path: &Path,
     output_dir: &Path,
     state_root: &Path,
     after_runs: impl FnOnce(),
-) -> FwResult<(IncrementalExportManifest, PathBuf, SyncCursor)> {
+    compression: CompressionMode,
+    before_compress: impl FnOnce(&Path) -> FwResult<()>,
+) -> FwResult<(IncrementalExportManifest, Vec<String>)> {
     fs::create_dir_all(output_dir)?;
 
     // Preserve export's fail-closed behavior for a missing/non-schema DB, then
@@ -1088,6 +1098,7 @@ fn export_incremental_stage_with_after_runs(
     let cursor_used = load_cursor(&cursor_path)?;
 
     let (
+        staging,
         runs_export,
         (segments_count, segments_sha256),
         (events_count, events_sha256),
@@ -1096,41 +1107,31 @@ fn export_incremental_stage_with_after_runs(
         let authority = load_mutation_authority(&connection)?;
         require_incremental_export_destination(output_dir, cursor_used.as_ref(), &authority)?;
 
-        // --- runs ---
-        let runs_tmp = output_dir.join("runs.jsonl.tmp");
-        let runs_final = output_dir.join("runs.jsonl");
-        let runs_export =
-            export_table_runs_incremental_snapshot(&connection, &runs_tmp, cursor_used.as_ref())?;
-        atomic_rename(&runs_tmp, &runs_final)?;
-
+        let staging = SnapshotStaging::create(output_dir)?;
+        let directory = staging.path();
+        let runs = export_table_runs_incremental_snapshot(
+            &connection,
+            &directory.join("runs.jsonl"),
+            cursor_used.as_ref(),
+        )?;
         after_runs();
-
-        // --- segments ---
-        let segments_tmp = output_dir.join("segments.jsonl.tmp");
-        let segments_final = output_dir.join("segments.jsonl");
-        let segments =
-            export_table_segments_for_runs(&connection, &segments_tmp, &runs_export.run_ids)?;
-        atomic_rename(&segments_tmp, &segments_final)?;
-
-        // --- events ---
-        let events_tmp = output_dir.join("events.jsonl.tmp");
-        let events_final = output_dir.join("events.jsonl");
-        let events = export_table_events_for_runs(&connection, &events_tmp, &runs_export.run_ids)?;
-        atomic_rename(&events_tmp, &events_final)?;
-
-        // --- deleted runs (explicit tombstones, bd-768k) ---
-        let deleted_tmp = output_dir.join(format!("{DELETED_RUNS_STEM}.jsonl.tmp"));
-        let deleted_final = output_dir.join(format!("{DELETED_RUNS_STEM}.jsonl"));
-        let deleted =
-            export_deleted_runs_snapshot(&connection, &deleted_tmp, cursor_used.as_ref())?;
-        atomic_rename(&deleted_tmp, &deleted_final)?;
-
-        Ok((runs_export, segments, events, deleted))
+        let segments = export_table_segments_for_runs(
+            &connection,
+            &directory.join("segments.jsonl"),
+            &runs.run_ids,
+        )?;
+        let events = export_table_events_for_runs(
+            &connection,
+            &directory.join("events.jsonl"),
+            &runs.run_ids,
+        )?;
+        let deleted = export_deleted_runs_snapshot(
+            &connection,
+            &directory.join(format!("{DELETED_RUNS_STEM}.jsonl")),
+            cursor_used.as_ref(),
+        )?;
+        Ok((staging, runs, segments, events, deleted))
     })?;
-    remove_stale_compressed_jsonl(
-        output_dir,
-        &["runs", "segments", "events", DELETED_RUNS_STEM],
-    )?;
     let runs_count = runs_export.count;
     let runs_sha256 = runs_export.sha256;
 
@@ -1164,6 +1165,7 @@ fn export_incremental_stage_with_after_runs(
     let manifest = IncrementalExportManifest {
         schema_version: SCHEMA_VERSION.to_owned(),
         export_format_version: EXPORT_FORMAT_VERSION.to_owned(),
+        channels_dir: None,
         export_mode: "incremental".to_owned(),
         created_at_rfc3339: Utc::now().to_rfc3339(),
         source_db_path: db_path.display().to_string(),
@@ -1173,8 +1175,8 @@ fn export_incremental_stage_with_after_runs(
             events: events_count,
         },
         checksums,
-        cursor_used: cursor_used.clone(),
-        cursor_after: cursor_after.clone(),
+        cursor_used,
+        cursor_after,
         deleted_runs: Some(DeletedRunsChannel {
             format_version: DELETED_RUNS_FORMAT_VERSION.to_owned(),
             file: format!("{DELETED_RUNS_STEM}.jsonl"),
@@ -1183,14 +1185,17 @@ fn export_incremental_stage_with_after_runs(
         }),
     };
 
-    let manifest_path = output_dir.join("manifest.json");
-    let manifest_json = serde_json::to_string_pretty(&manifest)?;
-    atomic_write_bytes(&manifest_path, manifest_json.as_bytes())?;
-
-    // Return the new cursor without persisting yet so callers that also
-    // compress the exported files can advance the cursor strictly after
-    // compression succeeds (#13).
-    Ok((manifest, cursor_path, cursor_after))
+    let compressed = match compression {
+        CompressionMode::None => Vec::new(),
+        CompressionMode::Gzip => {
+            before_compress(staging.path())?;
+            gzip_export_files(staging.path())?
+                .into_iter()
+                .map(|name| format!("{}/{name}", staging.directory_name()))
+                .collect()
+        }
+    };
+    Ok((staging.publish_incremental(manifest)?, compressed))
 }
 
 /// Load the cursor from `path`, returning `None` if the file does not exist.
@@ -3356,19 +3361,10 @@ fn validate_schema_version(manifest: &SyncManifest) -> FwResult<()> {
 }
 
 fn validate_export_format_version(manifest: &SyncManifest) -> FwResult<()> {
-    let actual_major = manifest
-        .export_format_version
-        .split('.')
-        .next()
-        .unwrap_or("0");
-
-    if !matches!(actual_major, "1" | "2") {
-        return Err(FwError::Storage(format!(
-            "export format version mismatch: expected major 1 or 2, got {}",
-            manifest.export_format_version
-        )));
-    }
-    validate_manifest_channel_layout(manifest)
+    validate_manifest_channel_layout(
+        &manifest.export_format_version,
+        manifest.channels_dir.as_deref(),
+    )
 }
 
 fn validate_checksums(manifest: &SyncManifest, input_dir: &Path) -> FwResult<JsonlInputPaths> {
@@ -3493,16 +3489,8 @@ fn atomic_rename(from: &Path, to: &Path) -> FwResult<()> {
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> FwResult<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-    }
-    replace_file_atomically(&tmp, path)?;
-    sync_parent_dir(path)?;
-    Ok(())
+    persist_replacement(path, bytes)?;
+    sync_parent_dir(path)
 }
 
 fn replace_file_atomically(from: &Path, to: &Path) -> FwResult<()> {
@@ -3914,25 +3902,6 @@ fn gzip_export_files(output_dir: &Path) -> FwResult<Vec<String>> {
     }
     sync_parent_dir(&output_dir.join("manifest.json"))?;
     Ok(compressed)
-}
-
-/// Remove a `{stem}.jsonl.gz` left in `output_dir` by an earlier compressed
-/// export before a plain export publishes its manifest. Readers prefer the
-/// `.gz` spelling, so a stale compressed file would shadow the freshly
-/// written `{stem}.jsonl` and make the new archive fail its checksums.
-fn remove_stale_compressed_jsonl(output_dir: &Path, stems: &[&str]) -> FwResult<()> {
-    let mut removed = false;
-    for stem in stems {
-        match fs::remove_file(output_dir.join(format!("{stem}.jsonl.gz"))) {
-            Ok(()) => removed = true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if removed {
-        sync_parent_dir(&output_dir.join("manifest.json"))?;
-    }
-    Ok(())
 }
 
 /// Whether the archive in `input_dir` is an incremental (partial) snapshot,
@@ -6047,7 +6016,7 @@ mod tests {
             &archive,
             &state,
             CompressionMode::Gzip,
-            || {
+            |_| {
                 let before = incremental_archive_bytes(&archive);
                 assert!(!state.join(CURSOR_FILENAME).exists());
                 let error =
@@ -8088,7 +8057,7 @@ mod tests {
         let manifest = export(&db_path, &export_dir, &state_root).expect("export");
 
         assert_eq!(manifest.schema_version, SCHEMA_VERSION);
-        assert_eq!(manifest.export_format_version, FULL_EXPORT_FORMAT_VERSION);
+        assert_eq!(manifest.export_format_version, SNAPSHOT_FORMAT_VERSION);
         assert!(manifest.channels_dir.is_some());
         assert!(!manifest.created_at_rfc3339.is_empty());
         assert!(manifest.source_db_path.contains("version_check.sqlite3"));
@@ -11243,6 +11212,10 @@ mod tests {
             .expect("persist baseline");
         drop(store);
         export_incremental(&source, &dir.path().join("baseline"), &state).expect("baseline");
+        let archive = dir.path().join("retry");
+        export_incremental(&source, &archive, &state).expect("published empty delta");
+        let previous = fs::read(archive.join("manifest.json")).expect("previous manifest");
+        let previous_dir = exported_channel_dir(&archive);
         delete_run_aggregate(&source, "run-gone");
         let store = RunStore::open(&source).expect("source");
         store
@@ -11250,30 +11223,49 @@ mod tests {
             .expect("persist new");
         drop(store);
         let cursor_before = fs::read(state.join(CURSOR_FILENAME)).expect("cursor");
-        let archive = dir.path().join("retry");
-        let blocker = archive.join("segments.jsonl.tmp");
+        let mut failed_stage = PathBuf::new();
         export_incremental_with_compression_and_hook(
             &source,
             &archive,
             &state,
             CompressionMode::Gzip,
-            || {
-                fs::create_dir(&blocker)?;
+            |staging| {
+                failed_stage = staging.to_path_buf();
+                fs::create_dir(staging.join("segments.jsonl.tmp"))?;
                 Ok(())
             },
         )
         .expect_err("fail after the first channel compressed");
-        assert!(archive.join("runs.jsonl.gz").is_file());
-        assert!(!archive.join("runs.jsonl").exists());
-        assert!(archive.join("segments.jsonl").is_file());
-        assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), cursor_before);
-        fs::remove_dir(&blocker).expect("remove injected obstruction");
+        assert!(failed_stage.join("runs.jsonl.gz").is_file());
+        assert!(failed_stage.join("segments.jsonl").is_file());
+        assert!(!failed_stage.join("manifest.json").exists());
+        assert_eq!(fs::read(archive.join("manifest.json")).unwrap(), previous);
+        assert!(
+            pin_import(&archive)
+                .expect("visible previous delta")
+                .deleted_runs
+                .is_empty()
+        );
+        assert_eq!(
+            fs::read(state.join(CURSOR_FILENAME)).unwrap(),
+            cursor_before
+        );
 
         let (retried, _) =
             export_incremental_with_compression(&source, &archive, &state, CompressionMode::Gzip)
                 .expect("retry with the original cursor");
         assert_eq!(retried.row_counts.runs, 1);
         assert_eq!(retried.deleted_runs.expect("deleted channel").count, 1);
+        assert_ne!(previous_dir, exported_channel_dir(&archive));
+        assert!(
+            pin_import(&previous_dir)
+                .expect("previous standalone delta")
+                .run_ids
+                .is_empty()
+        );
+        let pinned = pin_import(&archive).expect("current gzip delta");
+        assert_eq!(pinned.deleted_runs[0].run_id, "run-gone");
+        assert_eq!(pinned.run_ids, ["run-new"]);
 
         let store = RunStore::open(&source).expect("source");
         store
@@ -11281,14 +11273,15 @@ mod tests {
             .expect("persist later");
         drop(store);
         let pending = dir.path().join("pending");
-        export_incremental_with_compression_and_hook(
+        publish_incremental_snapshot(
             &source,
             &pending,
             &state,
+            || {},
             CompressionMode::Gzip,
-            || Err(FwError::Storage("injected compression failure".to_owned())),
+            |_| Ok(()),
         )
-        .expect_err("leave a published manifest without advancing the cursor");
+        .expect("publish delta before the cursor is saved");
         let pending_before = incremental_archive_bytes(&pending);
         export_incremental(&source, &dir.path().join("other-output"), &state)
             .expect("another output advances the cursor");
@@ -11298,6 +11291,74 @@ mod tests {
         assert!(error.to_string().contains("new --output directory"), "{error}");
         assert_eq!(incremental_archive_bytes(&pending), pending_before);
         assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), advanced_cursor);
+    }
+
+    #[test]
+    fn incremental_export_legacy_retry_retains_verified_deletions() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("source.sqlite3");
+        let state = dir.path().join("state");
+        RunStore::open(&db)
+            .expect("source")
+            .persist_report(&fixture_report("deleted", &db))
+            .expect("baseline run");
+        export_incremental(&db, &dir.path().join("baseline"), &state).expect("baseline");
+        delete_run_aggregate(&db, "deleted");
+
+        // A standalone generation is a byte-for-byte legacy layout. Use one as
+        // an existing destination whose original writer never saved its cursor.
+        let (original, _) = publish_incremental_snapshot(
+            &db,
+            &dir.path().join("seed"),
+            &state,
+            || {},
+            CompressionMode::Gzip,
+            |_| Ok(()),
+        )
+        .expect("seed legacy archive");
+        let legacy = original
+            .channel_directory(&dir.path().join("seed"))
+            .expect("legacy");
+        let archive = dir.path().join("retry");
+        fs::create_dir(&archive).unwrap();
+        for entry in fs::read_dir(&legacy).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), archive.join(entry.file_name())).unwrap();
+        }
+        let original_bytes = fs::read(archive.join("manifest.json")).unwrap();
+        let cursor = fs::read(state.join(CURSOR_FILENAME)).unwrap();
+        let tombstone = archive.join("deleted_runs.jsonl.gz");
+        fs::write(&tombstone, b"damaged deletion channel").unwrap();
+        assert!(export_incremental(&db, &archive, &state).is_err());
+        assert_eq!(
+            fs::read(archive.join("manifest.json")).unwrap(),
+            original_bytes
+        );
+        assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), cursor);
+
+        fs::copy(legacy.join("deleted_runs.jsonl.gz"), &tombstone).unwrap();
+        RunStore::open(&db)
+            .expect("source")
+            .persist_report(&fixture_report("later", &db))
+            .expect("additional change");
+        let latest = export_incremental(&db, &archive, &state).expect("upgrade legacy archive");
+        assert_eq!(latest.row_counts.runs, 1);
+        let retained: Vec<_> = fs::read_dir(&archive)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.is_dir()
+                    && fs::read(path.join("manifest.json"))
+                        .is_ok_and(|bytes| bytes == original_bytes)
+            })
+            .collect();
+        assert_eq!(retained.len(), 1);
+        let pinned = pin_import(&retained[0]).expect("restore standalone legacy deletion");
+        assert_eq!(pinned.deleted_runs[0].run_id, "deleted");
+        assert!(pinned.run_ids.is_empty());
+        let current = pin_import(&archive).expect("restore current delta");
+        assert_eq!(current.deleted_runs[0].run_id, "deleted");
+        assert_eq!(current.run_ids, ["later"]);
     }
 
     #[test]
@@ -11315,11 +11376,26 @@ mod tests {
             if invalid == "full" {
                 export(&source, &archive, &state).expect("full export");
             } else {
-                export_incremental_stage_with_after_runs(&source, &archive, &state, || {})
-                    .expect("stage an unpublished delta");
+                publish_incremental_snapshot(
+                    &source,
+                    &archive,
+                    &state,
+                    || {},
+                    CompressionMode::None,
+                    |_| Ok(()),
+                )
+                .expect("publish delta before saving the cursor");
                 let path = archive.join("manifest.json");
                 match invalid {
-                    "missing" => fs::rename(&path, archive.join("manifest.saved")).unwrap(),
+                    "missing" => {
+                        // A legacy archive with root channels and a lost manifest.
+                        fs::copy(
+                            exported_channel_path(&archive, "runs.jsonl"),
+                            archive.join("runs.jsonl"),
+                        )
+                        .unwrap();
+                        fs::rename(&path, archive.join("manifest.saved")).unwrap();
+                    }
                     "malformed" => fs::write(&path, b"{").unwrap(),
                     "foreign" | "unsupported" => {
                         let mut manifest: serde_json::Value =
@@ -11456,11 +11532,12 @@ mod tests {
             ("segments.jsonl", "run_id"),
             ("events.jsonl", "run_id"),
         ] {
-            let rows: Vec<serde_json::Value> = fs::read_to_string(first_export_dir.join(file_name))
-                .expect("read first snapshot file")
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("parse first snapshot row"))
-                .collect();
+            let rows: Vec<serde_json::Value> =
+                fs::read_to_string(exported_channel_path(&first_export_dir, file_name))
+                    .expect("read first snapshot file")
+                    .lines()
+                    .map(|line| serde_json::from_str(line).expect("parse first snapshot row"))
+                    .collect();
             assert!(
                 !rows.is_empty(),
                 "{file_name} should contain first run rows"
@@ -11503,7 +11580,7 @@ mod tests {
             ("events.jsonl", "run_id"),
         ] {
             let rows: Vec<serde_json::Value> =
-                fs::read_to_string(second_export_dir.join(file_name))
+                fs::read_to_string(exported_channel_path(&second_export_dir, file_name))
                     .expect("read next delta file")
                     .lines()
                     .map(|line| serde_json::from_str(line).expect("parse next delta row"))
@@ -11597,7 +11674,8 @@ mod tests {
         );
 
         // Verify that the exported runs.jsonl contains only the new run
-        let runs_content = fs::read_to_string(export_dir_2.join("runs.jsonl")).expect("read runs");
+        let runs_content = fs::read_to_string(exported_channel_path(&export_dir_2, "runs.jsonl"))
+            .expect("read runs");
         let lines: Vec<&str> = runs_content
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -11636,7 +11714,7 @@ mod tests {
             "database mutation sequence must advance independently of finished_at"
         );
         let row: serde_json::Value = serde_json::from_str(
-            fs::read_to_string(second_export.join("runs.jsonl"))
+            fs::read_to_string(exported_channel_path(&second_export, "runs.jsonl"))
                 .expect("read backdated run")
                 .trim(),
         )
@@ -11679,7 +11757,7 @@ mod tests {
             .expect("export parent update");
         assert_eq!(second.row_counts.runs, 1);
         let row: serde_json::Value = serde_json::from_str(
-            fs::read_to_string(second_export.join("runs.jsonl"))
+            fs::read_to_string(exported_channel_path(&second_export, "runs.jsonl"))
                 .expect("read updated parent")
                 .trim(),
         )
@@ -11727,17 +11805,18 @@ mod tests {
         assert_eq!(second.row_counts.events, 2);
 
         let segments: Vec<serde_json::Value> =
-            fs::read_to_string(second_export.join("segments.jsonl"))
+            fs::read_to_string(exported_channel_path(&second_export, "segments.jsonl"))
                 .expect("read segments")
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("parse segment"))
                 .collect();
         assert!(segments.iter().any(|row| row["text"] == "revised segment"));
-        let events: Vec<serde_json::Value> = fs::read_to_string(second_export.join("events.jsonl"))
-            .expect("read events")
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("parse event"))
-            .collect();
+        let events: Vec<serde_json::Value> =
+            fs::read_to_string(exported_channel_path(&second_export, "events.jsonl"))
+                .expect("read events")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("parse event"))
+                .collect();
         assert!(events.iter().any(|row| row["message"] == "revised event"));
 
         let third = export_incremental(&db_path, &dir.path().join("export3"), &state_root)
@@ -11937,7 +12016,8 @@ mod tests {
             "a later run with an older finished_at must still be exported after an empty initial export"
         );
 
-        let runs = fs::read_to_string(export_dir_2.join("runs.jsonl")).expect("read runs");
+        let runs = fs::read_to_string(exported_channel_path(&export_dir_2, "runs.jsonl"))
+            .expect("read runs");
         let lines: Vec<&str> = runs
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -12044,29 +12124,12 @@ mod tests {
         store.persist_report(&report).expect("persist");
 
         let export_dir = dir.path().join("export");
-        let incr_manifest =
-            export_incremental(&db_path, &export_dir, &state_root).expect("incremental export");
-
-        // Write a standard SyncManifest so import() can consume it.
-        let sync_manifest = SyncManifest {
-            schema_version: incr_manifest.schema_version.clone(),
-            export_format_version: incr_manifest.export_format_version.clone(),
-            channels_dir: None,
-            created_at_rfc3339: incr_manifest.created_at_rfc3339.clone(),
-            source_db_path: incr_manifest.source_db_path.clone(),
-            row_counts: incr_manifest.row_counts.clone(),
-            checksums: incr_manifest.checksums.clone(),
-        };
-        let manifest_path = export_dir.join("manifest.json");
-        fs::write(
-            &manifest_path,
-            serde_json::to_string_pretty(&sync_manifest).expect("ser"),
-        )
-        .expect("write manifest");
+        export_incremental(&db_path, &export_dir, &state_root).expect("incremental export");
 
         let target_db = dir.path().join("target.sqlite3");
         let result = import(&target_db, &export_dir, &state_root, ConflictPolicy::Reject)
             .expect("import incremental output");
+        assert_eq!(result.archive_mode, ArchiveMode::Incremental);
         assert_eq!(result.runs_imported, 1);
         assert_eq!(result.segments_imported, 2);
         assert_eq!(result.events_imported, 2);
@@ -12088,9 +12151,12 @@ mod tests {
         let manifest = export_incremental(&db_path, &export_dir, &state_root).expect("export");
 
         // Re-compute checksums and compare.
-        let actual_runs = sha256_file(&export_dir.join("runs.jsonl")).expect("hash");
-        let actual_segments = sha256_file(&export_dir.join("segments.jsonl")).expect("hash");
-        let actual_events = sha256_file(&export_dir.join("events.jsonl")).expect("hash");
+        let actual_runs =
+            sha256_file(&exported_channel_path(&export_dir, "runs.jsonl")).expect("hash");
+        let actual_segments =
+            sha256_file(&exported_channel_path(&export_dir, "segments.jsonl")).expect("hash");
+        let actual_events =
+            sha256_file(&exported_channel_path(&export_dir, "events.jsonl")).expect("hash");
 
         assert_eq!(manifest.checksums.runs_jsonl_sha256, actual_runs);
         assert_eq!(manifest.checksums.segments_jsonl_sha256, actual_segments);
@@ -12131,6 +12197,7 @@ mod tests {
         let manifest = IncrementalExportManifest {
             schema_version: "1.1".to_owned(),
             export_format_version: "1.0".to_owned(),
+            channels_dir: None,
             export_mode: "incremental".to_owned(),
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             source_db_path: "test.sqlite3".to_owned(),
@@ -12283,7 +12350,8 @@ mod tests {
             second_manifest.row_counts.runs, 1,
             "new run with identical finished_at should still be exported"
         );
-        let runs = fs::read_to_string(export_dir_2.join("runs.jsonl")).expect("read runs");
+        let runs = fs::read_to_string(exported_channel_path(&export_dir_2, "runs.jsonl"))
+            .expect("read runs");
         let lines: Vec<&str> = runs
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -15528,7 +15596,8 @@ mod tests {
         let channel = manifest.deleted_runs.expect("channel");
         assert_eq!(channel.format_version, DELETED_RUNS_FORMAT_VERSION);
         assert_eq!(channel.count, 1);
-        let records = fs::read_to_string(second.join("deleted_runs.jsonl")).expect("read");
+        let records =
+            fs::read_to_string(exported_channel_path(&second, "deleted_runs.jsonl")).expect("read");
         let record: DeletedRunRecord =
             serde_json::from_str(records.trim()).expect("one tombstone record");
         assert_eq!(record.run_id, "run-gone");
@@ -15813,7 +15882,7 @@ mod tests {
         let archive = dir.path().join("e2");
         export_incremental(&source, &archive, &state).expect("export 2");
 
-        let tombstones = archive.join("deleted_runs.jsonl");
+        let tombstones = exported_channel_path(&archive, "deleted_runs.jsonl");
         let original = fs::read_to_string(&tombstones).expect("read");
         fs::write(&tombstones, original.replace("run-gone", "run-othr")).expect("tamper");
         let error = import(
@@ -16886,6 +16955,7 @@ mod tests {
         let manifest = IncrementalExportManifest {
             schema_version: "0.1.0".to_owned(),
             export_format_version: "1".to_owned(),
+            channels_dir: None,
             export_mode: "incremental".to_owned(),
             created_at_rfc3339: "2026-01-01T00:00:00Z".to_owned(),
             source_db_path: "/tmp/test.sqlite3".to_owned(),
@@ -17915,14 +17985,13 @@ mod tests {
 
         // Inject a failure during the gzip phase by obstructing the temporary
         // staging path (`runs.jsonl.tmp`) that `compress_jsonl` creates.
-        let blocker = output_dir.join("runs.jsonl.tmp");
         let err = export_incremental_with_compression_and_hook(
             &db_path,
             &output_dir,
             &state_root,
             CompressionMode::Gzip,
-            || {
-                fs::create_dir(&blocker)?;
+            |staging| {
+                fs::create_dir(staging.join("runs.jsonl.tmp"))?;
                 Ok(())
             },
         )
@@ -17938,8 +18007,7 @@ mod tests {
             "cursor must not advance when gzip compression fails"
         );
 
-        // Clear the injected obstruction and retry into the same output dir.
-        fs::remove_dir(&blocker).expect("clear injected obstruction");
+        assert!(!output_dir.join("manifest.json").exists());
         let (manifest, compressed) = export_incremental_with_compression(
             &db_path,
             &output_dir,
@@ -17948,9 +18016,14 @@ mod tests {
         )
         .expect("retry after gzip failure should succeed");
         assert_eq!(manifest.row_counts.runs, 2);
-        assert!(compressed.iter().any(|name| name == "runs.jsonl.gz"));
-        assert!(output_dir.join("runs.jsonl.gz").is_file());
-        assert!(!output_dir.join("runs.jsonl").exists());
+        assert_eq!(compressed.len(), 4);
+        assert!(
+            compressed
+                .iter()
+                .all(|name| output_dir.join(name).is_file())
+        );
+        assert!(exported_channel_path(&output_dir, "runs.jsonl.gz").is_file());
+        assert!(!exported_channel_path(&output_dir, "runs.jsonl").exists());
 
         let saved = load_cursor(&cursor_path)
             .expect("load cursor after retry")

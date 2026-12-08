@@ -2338,7 +2338,23 @@ fn sync_cli_incremental_gzip_export_import_and_validate() {
     let manifest: serde_json::Value = serde_json::from_str(&stdout).expect("manifest json");
     assert_eq!(manifest["export_mode"], "incremental");
     assert_eq!(manifest["row_counts"]["runs"], 2);
-    assert!(inc1.join("runs.jsonl.gz").exists() && !inc1.join("runs.jsonl").exists());
+    let channels = inc1.join(
+        manifest["channels_dir"]
+            .as_str()
+            .expect("snapshot directory"),
+    );
+    let gzip_files = manifest["gzip_files"]
+        .as_array()
+        .expect("compressed file paths");
+    assert_eq!(gzip_files.len(), 4);
+    for file in gzip_files {
+        let path = inc1.join(file.as_str().expect("relative channel path"));
+        assert_eq!(path.parent(), Some(channels.as_path()));
+        assert!(path.is_file());
+    }
+    assert!(channels.join("runs.jsonl.gz").is_file());
+    assert!(channels.join("deleted_runs.jsonl.gz").is_file());
+    assert!(!channels.join("runs.jsonl").exists());
     let (ok, stdout, stderr) = fw(&[
         "sync",
         "import-jsonl",

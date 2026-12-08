@@ -121,19 +121,20 @@ exports refuse to replace that incremental archive before touching its channel
 files or manifest. This preserves changes and deletion records that a receiver
 may not have imported yet.
 
-A failed gzip attempt can be retried in the same directory when its manifest
-was published and the persisted cursor still matches `cursor_used`. This also
-covers a partially compressed archive containing both plain and gzip channels.
-If another export advances the shared cursor, the old directory can no longer
-be retried in place. An empty no-op delta is safe to reuse because its starting
-and ending mutation positions are equal. Invalid or foreign manifests, and
-final channel files without a usable manifest, fail closed; preserve those
-files and retry into a new directory. Full-on-full replacement remains supported.
+Incremental export uses the same immutable snapshot layout and atomic manifest
+replacement as full export. The selected directory also contains the declared
+`deleted_runs` channel. A gzip failure leaves the previous manifest and cursor
+intact. Retrying stages a fresh directory and can leave the failed directory in place.
+An importer that already captured the preceding manifest can finish using its
+original channels.
 
-These checks run under both the state-root sync lock and the destination writer
-lock. Incremental archives retain their format-1 publication and retry contract;
-imports using other state roots continue to validate them and reject inconsistent
-bytes. Full exports use the atomic manifest publication described above.
+The state-root and destination locks cover publication and cursor persistence.
+If cursor persistence fails after publication, a retry can replace the archive
+while the persisted cursor still matches its starting position. An empty delta
+can also be reused. Replacing a legacy format-1 delta first preserves its
+original manifest and verified channels, including any declared deletions.
+Invalid or foreign manifests and legacy root channels with a missing manifest
+require a fresh output directory.
 
 Schema v6 triggers replace the single `sync_run_mutations` row for a run when
 its parent, segment, or event rows change. The resulting SQLite-assigned
@@ -145,8 +146,10 @@ Within one read transaction, incremental export reads the sequence high-water
 mark, selects every current run above the prior cursor, and exports each
 selected run with its complete segment and event set. A concurrent commit after
 that snapshot remains above the published cursor for the next export. The
-manifest is published before `sync_cursor.json`; any failure retains the old
-cursor and may repeat work, but cannot skip an unpublished delta. A legacy
+manifest is published before `sync_cursor.json`. A failure before cursor
+replacement may repeat work. If directory sync fails after cursor replacement,
+the new cursor may already be visible. Both positions refer to data that has
+already been published. A legacy
 timestamp-only cursor defaults to sequence zero and causes one safe full
 re-export. More generally, any legacy cursor without a database identity
 ignores its numeric sequence for that one upgrade export. A cursor with a
