@@ -1,6 +1,6 @@
 // File handles stay in the tab. Only the current file is read into memory.
 // Each result keeps its own review context and optional transcript writer.
-export function recordingBatch(startFile, openTranscript, onChange) {
+export function recordingBatch(startFile, openTranscript, downloadBatch, onChange) {
   const el = id => document.getElementById(id);
   const items = [];
   const list = el("batch-list");
@@ -16,6 +16,7 @@ export function recordingBatch(startFile, openTranscript, onChange) {
     el("batch-open").disabled = isBusy || !item?.transcript;
     el("batch-retry").disabled = isBusy || !item?.failure;
     el("batch-clear").disabled = isBusy;
+    el("download-batch").disabled = isBusy || !items.some(item => item.transcript || item.failure);
   }
 
   function describe(item) {
@@ -48,6 +49,9 @@ export function recordingBatch(startFile, openTranscript, onChange) {
     item.status = "Queued";
     describe(item);
     onChange();
+  });
+  el("download-batch").addEventListener("click", () => {
+    if (!locked) downloadBatch(items);
   });
   el("batch-clear").addEventListener("click", () => {
     if (locked) return;

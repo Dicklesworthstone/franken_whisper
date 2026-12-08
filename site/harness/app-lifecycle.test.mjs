@@ -1097,6 +1097,15 @@ test("multiple recordings share the worker and settings, and reviewed outputs st
   await open(0);
   assert.match((await ui.exported("md")).text, /Reviewed first/);
   assert.doesNotMatch((await ui.exported("srt")).text, /Third|Stale/);
+  const archive = JSON.parse((await ui.exported("batch")).text);
+  assert.equal(archive.schema, "franken_whisper.browser_batch.v1");
+  assert.deepEqual(archive.recordings.map(row => [row.index, row.file_name]),
+    [[1, "same.wav"], [2, "damaged.wav"], [3, "same.wav"]]);
+  assert.equal(archive.recordings[0].transcript.segments[0].text, "Reviewed first.");
+  assert.equal(archive.recordings[0].transcript.segments[0].original_text, "First words.");
+  assert.equal(archive.recordings[1].transcript, null);
+  assert.match(archive.recordings[1].error, /Unsupported audio/);
+  assert.equal(archive.recordings[2].transcript.segments[0].text, "Third words.");
   assert.equal(ui.workers.length, 1);
 });
 
@@ -1124,6 +1133,10 @@ test("stopping a batch retains its partial recording and permits continuing afte
   await ui.element("batch-list").emit("change");
   await ui.click("batch-open");
   assert.match((await ui.exported("md")).text, /Prefix from first/);
+  const archive = JSON.parse((await ui.exported("batch")).text);
+  assert.equal(archive.recordings[0].transcript.complete, false);
+  assert.match(archive.recordings[0].transcript.incomplete_reason, /Stopped/);
+  assert.equal(archive.recordings[0].transcript.segments[0].text, "Prefix from first.");
   await ui.click("batch-retry");
   assert.match(ui.element("batch-list").children[0].textContent, /Queued/);
   await ui.click("run");

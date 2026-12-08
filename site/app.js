@@ -536,16 +536,21 @@ function restoreSaved(row) {
     (label, name) => renameSavedSpeaker(row.id, label, name));
 }
 
+function reviewedSpeakerNames(result, context) {
+  const names = context.complete ? buildSpeakerNameMap(result, context.names) : new Map();
+  for (const [label, name] of context.speakerEdits ?? []) {
+    if (name) names.set(label, name);
+    else names.delete(label);
+  }
+  return names;
+}
+
 function showTranscript(row, file, saveText, saveName) {
   state.resultContext = row.context;
   state.wallMs = row.wallMs;
   state.result = row.result ?? { audio_sec: row.audioSec, skipped_leading_sec: row.offsetSec,
     speaker_segments: row.segments, turns: [] };
-  state.nameMap = row.context.complete ? buildSpeakerNameMap(state.result, row.context.names) : new Map();
-  for (const [label, name] of row.context.speakerEdits ?? []) {
-    if (name) state.nameMap.set(label, name);
-    else state.nameMap.delete(label);
-  }
+  state.nameMap = reviewedSpeakerNames(state.result, row.context);
   editor.open(row.context.complete ? originalRows(state.result) : [], row.context.textEdits, saveText);
   setReviewSource(file, saveName);
   renderResult();
@@ -592,6 +597,32 @@ function interruptRun(reason, { restartEngine = false, pauseBatch = true, kind =
   maybeEnableRun();
   if (active.batchItem) batch.finish(active.batchItem,
     active.segments.length ? currentBatchTranscript(active) : null, reason, pauseBatch);
+}
+
+function downloadBatch(items) {
+  const recordings = items.map(item => {
+    const entry = { index: item.index + 1, file_name: item.file.name, source_bytes: item.file.size,
+      status: item.status.toLowerCase(), error: item.failure || null };
+    if (!item.transcript) return { ...entry, transcript: null };
+    const { result, context, wallMs } = item.transcript;
+    const names = reviewedSpeakerNames(result, context);
+    const edits = new Map(context.textEdits);
+    const segments = originalRows(result).map((row, index) => ({
+      ...row,
+      ...(edits.has(index) ? { original_text: row.text, text: edits.get(index) } : {}),
+      ...(names.has(row.speaker) ? { speaker_name: names.get(row.speaker) } : {}),
+    }));
+    return { ...entry, transcript: {
+      complete: context.complete, incomplete_reason: context.reason || null,
+      audio_sec: result.audio_sec, wall_ms: wallMs, language: result.language ?? null,
+      skipped_leading_sec: result.skipped_leading_sec ?? 0,
+      dropped_windows: result.dropped_windows ?? null, diarization_error: result.diarization_error ?? null,
+      segments, speaker_turns: result.turns,
+    } };
+  });
+  download("franken-whisper-batch.transcripts.json",
+    JSON.stringify({ schema: "franken_whisper.browser_batch.v1", recordings }, null, 2),
+    "application/json");
 }
 
 function currentBatchTranscript(active) {
@@ -1228,7 +1259,7 @@ function init() {
   batch = recordingBatch(startRun, item => {
     const row = item.transcript;
     showTranscript(row, item.file, row.writer?.editText, row.writer?.rename);
-  }, () => {
+  }, downloadBatch, () => {
     $("drop-hint").textContent = batch.count
       ? batch.count + " recordings in this batch. Choose more to add them."
       : "Drop recordings here, or click to choose.";
