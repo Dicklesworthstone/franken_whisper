@@ -1093,6 +1093,7 @@ struct RunOptions {
     language: Option<String>,
     /// The CLI's `--prompt`. None/empty is byte-identical to no prompt.
     initial_prompt: Option<String>,
+    custom_vocab: Option<crate::native_engine::tokenizer::CustomVocabulary>,
     /// Translate to English instead of transcribing.
     translate: bool,
     /// Optional pinned multilingual tiny weights used only for this translation.
@@ -1118,6 +1119,7 @@ struct RunOptions {
 struct LiveDecodeOptions {
     language: Option<String>,
     initial_prompt: Option<String>,
+    custom_vocab: Option<crate::native_engine::tokenizer::CustomVocabulary>,
     end_of_utterance: bool,
     alignatt_holdback_ms: u64,
     alignatt_grain: crate::live_policy::AlignAttGrain,
@@ -1134,6 +1136,7 @@ impl Default for LiveDecodeOptions {
         Self {
             language: None,
             initial_prompt: None,
+            custom_vocab: None,
             end_of_utterance: false,
             alignatt_holdback_ms: 200,
             alignatt_grain: crate::live_policy::AlignAttGrain::Segment,
@@ -1176,6 +1179,7 @@ fn run_live_decode(
             .initial_prompt
             .clone()
             .filter(|prompt| !prompt.trim().is_empty()),
+        custom_vocab: opts.custom_vocab.clone(),
         timestamps: true,
         n_threads: opts.n_threads.clamp(1, 32),
         audio_ctx: if opts.end_of_utterance {
@@ -1334,6 +1338,7 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
                     && model.hparams.n_text_state == 1_280)),
         beam_size: opts.beam_size,
         initial_prompt: opts.initial_prompt.clone().filter(|p| !p.trim().is_empty()),
+        custom_vocab: opts.custom_vocab.clone(),
         language: opts
             .language
             .clone()
@@ -1341,7 +1346,15 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
         ..DecodeParams::default()
     };
     emit_stage("whisper:decode", 0.0);
-    let out = decode::transcribe_samples(model, &samples, &params, &checkpoint)?;
+    let out = match decode::transcribe_samples(model, &samples, &params, &checkpoint) {
+        // A vocabulary can be valid as text but unencodable by this model.
+        // Let the caller correct the request and retry the staged audio.
+        Err(err @ FwError::InvalidRequest(_)) if opts.custom_vocab.is_some() => {
+            engine.staged = Some((samples, offset_sec));
+            return Err(err);
+        }
+        result => result?,
+    };
     drop(translation_model);
 
     let mut segments = out.segments;
@@ -1533,4 +1546,32 @@ pub unsafe extern "C" fn fw_string_free(s: *mut c_char) {
     // SAFETY: documented as a pointer previously returned by this library
     // through a `char **` out-parameter and not yet freed.
     drop(unsafe { CString::from_raw(s) });
+}
+
+#[cfg(test)]
+mod apple_vocabulary_options_tests {
+    use super::{LiveDecodeOptions, RunOptions};
+
+    #[test]
+    fn apple_vocabulary_reaches_both_ffi_option_schemas() {
+        let options = r#"{"initial_prompt":"prior speech","custom_vocab":{"phrases":["東京駅","ACME, Inc."],"bias":3.5}}"#;
+        let batch: RunOptions = serde_json::from_str(options).unwrap();
+        let live: LiveDecodeOptions = serde_json::from_str(options).unwrap();
+        assert_eq!(batch.initial_prompt.as_deref(), Some("prior speech"));
+        assert_eq!(live.initial_prompt, batch.initial_prompt);
+        let vocab = batch.custom_vocab.as_ref().unwrap();
+        assert_eq!(vocab.phrases(), &["ACME, Inc.", "東京駅"]);
+        assert_eq!(vocab.bias(), 3.5);
+        assert_eq!(live.custom_vocab, batch.custom_vocab);
+        assert!(RunOptions::default().custom_vocab.is_none());
+        assert!(LiveDecodeOptions::default().custom_vocab.is_none());
+        for invalid in [
+            r#"{"custom_vocab":{"phrases":[]}}"#,
+            r#"{"custom_vocab":{"phrases":["ok"],"bias":6}}"#,
+            r#"{"custom_vocab":{"phrases":["ok"],"strength":1}}"#,
+        ] {
+            assert!(serde_json::from_str::<RunOptions>(invalid).is_err());
+            assert!(serde_json::from_str::<LiveDecodeOptions>(invalid).is_err());
+        }
+    }
 }

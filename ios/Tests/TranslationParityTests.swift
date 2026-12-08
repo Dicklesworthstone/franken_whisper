@@ -2,6 +2,37 @@ import Foundation
 import XCTest
 
 final class TranslationParityTests: XCTestCase {
+    func testDomainVocabularyReachesBatchAndBothLivePhasesSeparatelyFromThePrompt() throws {
+        let vocabulary = try XCTUnwrap(DomainVocabulary.parse("ACME, Inc.\r\n  東京駅  \n\n", bias: 3.5))
+        let batch = RunOptions(initialPrompt: "context", customVocab: vocabulary)
+        let preview = LiveDecodeOptions(initialPrompt: "context", endOfUtterance: false, customVocab: vocabulary)
+        let endpoint = LiveDecodeOptions(initialPrompt: "context", endOfUtterance: true, customVocab: vocabulary)
+        for json in [batch.json, preview.json, endpoint.json] {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            let config = try XCTUnwrap(object["custom_vocab"] as? [String: Any])
+            XCTAssertEqual(config["phrases"] as? [String], ["ACME, Inc.", "東京駅"])
+            XCTAssertEqual(config["bias"] as? Double, 3.5)
+            XCTAssertEqual(object["initial_prompt"] as? String, "context")
+        }
+        for json in [RunOptions().json, LiveDecodeOptions(endOfUtterance: true).json] {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            XCTAssertNil(object["custom_vocab"])
+        }
+    }
+
+    func testDomainVocabularyValidatesUtf8LimitsBeforeCapture() throws {
+        XCTAssertNil(try DomainVocabulary.parse(" \r\n ", bias: 2))
+        let largest = String(repeating: "é", count: 128)
+        XCTAssertNotNil(try DomainVocabulary.parse(largest, bias: 0))
+        for invalid in [largest + "a", "ab\tcd", String(repeating: "name\n", count: 513),
+                        String(repeating: " ", count: 65_537)] {
+            XCTAssertThrowsError(try DomainVocabulary.parse(invalid, bias: 2))
+        }
+        for invalid in [Double.nan, .infinity, -1, 5.1] {
+            XCTAssertThrowsError(try DomainVocabulary.parse("FrankenWhisper", bias: invalid))
+        }
+    }
+
     func testRunOptionsCarriesTranslateTaskAcrossTheSwiftBoundary() throws {
         let options = RunOptions(
             language: "es",

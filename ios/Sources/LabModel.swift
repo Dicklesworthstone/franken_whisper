@@ -284,6 +284,8 @@ final class LabModel {
     /// Optional proper nouns, jargon, or domain context for batch decoding.
     /// Kept only in this in-memory workspace and never written to history.
     var vocabularyPrompt = ""
+    var domainPhrases = ""
+    var domainPhraseBias = 2.0
     /// The website's speaker-names field: comma- or newline-separated names
     /// and titles ("Jeff Emanuel (host), Dr. Sarah Chen (guest)"). Feeds
     /// Whisper's decoding prompt so the names come out spelled right, then
@@ -372,6 +374,9 @@ final class LabModel {
         }
     }
     private let qualityReviewer = LiveQualityReviewer()
+    // One immutable vocabulary for the armed microphone service. Closed-phrase
+    // jobs capture their own value and may finish after a later service starts.
+    private var liveVocabulary: DomainVocabulary?
     private(set) var liveQualityHistory: DictationQualityHistory?
     private(set) var previousQualityHistory: DictationQualityHistory?
     private var activeLiveFirstCharacter: Int?
@@ -1268,6 +1273,13 @@ final class LabModel {
         }
         guard liveStartTask == nil, !micRequestInFlight else { return }
 
+        let vocabulary: DomainVocabulary?
+        do {
+            vocabulary = try DomainVocabulary.parse(domainPhrases, bias: domainPhraseBias)
+        } catch {
+            rejectLiveDictation(error.localizedDescription)
+            return
+        }
         micRequestInFlight = true
         liveDictationState = .starting("Checking microphone access…")
         liveStartTask = Task {
@@ -1307,6 +1319,7 @@ final class LabModel {
                 return
             }
 
+            self.liveVocabulary = vocabulary
             self.liveServiceID = UUID().uuidString
             self.liveSessionExpiresAt = Date().addingTimeInterval(Self.liveSessionDuration)
             self.liveEndSessionRequested = false
@@ -1632,7 +1645,8 @@ final class LabModel {
             language: language,
             initialPrompt: prompt.isEmpty ? nil : prompt,
             endOfUtterance: false,
-            alignattGrain: liveCommitGrain)
+            alignattGrain: liveCommitGrain,
+            customVocab: liveVocabulary)
         let inferenceEngine = Self.usesFastLiveModel ? liveEngine : engine
 
         liveDecodeTask = Task { [inferenceEngine] in
@@ -1678,7 +1692,8 @@ final class LabModel {
         let options = LiveDecodeOptions(
             language: language,
             initialPrompt: prompt.isEmpty ? nil : prompt,
-            endOfUtterance: true)
+            endOfUtterance: true,
+            customVocab: liveVocabulary)
 
         let inferenceEngine = Self.usesFastLiveModel ? liveEngine : engine
         liveDecodeTask = Task { [inferenceEngine] in
@@ -1812,12 +1827,12 @@ final class LabModel {
         let fastURL = store.url(for: ModelManifest.tiny)
         let allowLoad = canLoadQualityModelForLive
         let lifecycleToken = UInt64(generation)
-        let queued = qualityReviewer.enqueue(id: id) { [engine, liveEngine] pcm, token in
+        let queued = qualityReviewer.enqueue(id: id) { [engine, liveEngine, vocabulary = liveVocabulary] pcm, token in
             guard !token.isCancelled, qualityURL.standardizedFileURL != fastURL.standardizedFileURL,
                   await liveEngine.hasLoadedModel(at: fastURL)
             else { throw EngineError.invalid("The distinct live and quality models were unavailable.") }
             let options = LiveDecodeOptions(
-                language: language, endOfUtterance: true, nThreads: 1)
+                language: language, endOfUtterance: true, nThreads: 1, customVocab: vocabulary)
             return try await engine.reviewClosedPhrase(
                 pcm: pcm, options: options, modelURL: qualityURL, allowLoad: allowLoad,
                 lifecycleToken: lifecycleToken, sessionID: sessionID, cancellation: token)
@@ -2165,6 +2180,13 @@ final class LabModel {
             lastError = "Download the multilingual Whisper tiny translation model in Models first."
             return
         }
+        let vocabulary: DomainVocabulary?
+        do {
+            vocabulary = try DomainVocabulary.parse(domainPhrases, bias: domainPhraseBias)
+        } catch {
+            lastError = error.localizedDescription
+            return
+        }
         let drainingQuality = interruptQualityReviews(reason: "Review yielded to batch transcription.")
         generation += 1
         let gen = generation
@@ -2200,7 +2222,8 @@ final class LabModel {
             translationModelPath: translateToEnglish ? store.url(for: ModelManifest.tiny).path : nil,
             diarize: usesDiarization,
             wordTimestamps: wordTimestamps || input.isVideo,
-            beamSize: decodeMode.beamSize)
+            beamSize: decodeMode.beamSize,
+            customVocab: vocabulary)
         let denoise = self.denoise && denoiserLoaded
         let recovery = BatchTranscriptRecovery()
         let historyBatch = history.beginBatch()

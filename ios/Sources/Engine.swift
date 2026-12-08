@@ -196,6 +196,7 @@ struct LiveDecodeOptions: Encodable {
     var alignattHoldbackMs: UInt64 = 200
     var alignattGrain: LiveCommitGrain = .segment
     var nThreads: Int = 4
+    var customVocab: DomainVocabulary?
 
     var json: String {
         let encoder = JSONEncoder()

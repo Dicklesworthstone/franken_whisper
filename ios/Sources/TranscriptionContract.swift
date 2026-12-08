@@ -130,6 +130,45 @@ enum TranscriptionPrompt {
     }
 }
 
+/// The workspace keeps this list in memory. A line is one literal phrase,
+/// including embedded commas. Rust validates it again for the selected model.
+struct DomainVocabulary: Encodable, Equatable, Sendable {
+    let phrases: [String]
+    let bias: Double
+
+    enum InputError: String, LocalizedError {
+        case inputLength = "The vocabulary exceeds 64 KiB. Shorten the phrase list."
+        case phraseCount = "Use at most 512 domain phrases."
+        case phraseLength = "Each domain phrase must fit in 256 UTF-8 bytes."
+        case controlCharacter = "Remove control characters from the domain phrases."
+        case bias = "Choose a vocabulary bias between 0 and 5."
+
+        var errorDescription: String? { rawValue }
+    }
+
+    private init(phrases: [String], bias: Double) {
+        self.phrases = phrases
+        self.bias = bias
+    }
+
+    static func parse(_ text: String, bias: Double) throws -> Self? {
+        guard text.utf8.count <= 65_536 else { throw InputError.inputLength }
+        var phrases: [String] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            let phrase = line.trimmingCharacters(in: .whitespaces)
+            guard !phrase.isEmpty else { continue }
+            guard phrases.count < 512 else { throw InputError.phraseCount }
+            guard phrase.utf8.count <= 256 else { throw InputError.phraseLength }
+            guard !phrase.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
+            else { throw InputError.controlCharacter }
+            phrases.append(phrase)
+        }
+        guard !phrases.isEmpty else { return nil }
+        guard bias.isFinite, (0...5).contains(bias) else { throw InputError.bias }
+        return Self(phrases: phrases, bias: bias)
+    }
+}
+
 struct RunOptions {
     var language: String?
     var initialPrompt: String?
@@ -143,6 +182,7 @@ struct RunOptions {
     /// `nil` keeps the engine's byte-identical greedy default. The careful
     /// UI mode sends five, matching whisper.cpp's quality-oriented default.
     var beamSize: Int?
+    var customVocab: DomainVocabulary?
 
     var json: String {
         var object: [String: Any] = [
@@ -164,6 +204,9 @@ struct RunOptions {
         }
         if let beamSize {
             object["beam_size"] = beamSize
+        }
+        if let customVocab {
+            object["custom_vocab"] = ["phrases": customVocab.phrases, "bias": customVocab.bias] as [String: Any]
         }
         let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
         return String(bytes: data, encoding: .utf8) ?? "{}"

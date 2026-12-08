@@ -9,6 +9,8 @@ import UniformTypeIdentifiers
 private enum LabTextEntry: Hashable {
     case speakerNames
     case vocabulary
+    case liveDomainPhrases
+    case batchDomainPhrases
     case speakerLane(String)
 }
 
@@ -618,6 +620,9 @@ struct LabView: View {
                         .font(.footnote)
                         .foregroundStyle(Lab.textSecondary)
                 }
+                DisclosureGroup("Domain vocabulary") {
+                    domainVocabularyEditor(.liveDomainPhrases)
+                }
 
                 switch model.liveDictationState {
                 case .idle:
@@ -1128,7 +1133,7 @@ struct LabView: View {
                     .foregroundStyle(Lab.textSecondary.opacity(0.8))
 
                     TextField(
-                        "Vocabulary or context — names, jargon, topic…",
+                        "Batch context — topic, names or previous speech…",
                         text: $model.vocabularyPrompt,
                         axis: .vertical
                     )
@@ -1147,9 +1152,10 @@ struct LabView: View {
                         }
                     }
 
-                    Text("This biases spelling locally and is never saved in transcript history.")
+                    Text("This context is included in the batch model’s initial prompt.")
                         .font(.system(size: Lab.typeSize(10), design: .monospaced))
                         .foregroundStyle(Lab.textSecondary.opacity(0.8))
+                    domainVocabularyEditor(.batchDomainPhrases)
                 }
                 .padding(.top, 6)
             } label: {
@@ -1167,6 +1173,27 @@ struct LabView: View {
         Text(text)
             .font(.system(size: Lab.typeSize(12), design: .monospaced))
             .foregroundStyle(Lab.textSecondary)
+    }
+
+    private func domainVocabularyEditor(_ entry: LabTextEntry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Domain phrases, one per line", text: $model.domainPhrases, axis: .vertical)
+                .lineLimit(2...6)
+                .focused($focusedTextEntry, equals: entry)
+                .labTextField()
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .reportLabTextEntryFrame(entry)
+            if !model.domainPhrases.isEmpty {
+                Stepper(value: $model.domainPhraseBias, in: 0...5, step: 0.5) {
+                    Text("Phrase bias: \(model.domainPhraseBias.formatted())")
+                }
+            }
+            Text("These phrases guide word completions during transcription, dictation, and phrase review. The list stays in this workspace until you close it.")
+                .font(.footnote)
+                .foregroundStyle(Lab.textSecondary)
+        }
+        .disabled(model.isLiveDictationActive || model.hasArmedDictationSession)
     }
 
     private var languagePicker: some View {

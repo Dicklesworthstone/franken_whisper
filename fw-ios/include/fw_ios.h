@@ -145,6 +145,7 @@ int32_t fw_stage_pcm(FwEngine *engine,
  *   {
  *     "language": "en" | null,        // null/"auto" = auto-detect
  *     "initial_prompt": "…" | null,
+ *     "custom_vocab": {"phrases":["FrankenWhisper"],"bias":2} | null,
  *     "translate": false,
  *     "translation_model_path": null, // optional pinned ggml-tiny.bin for translate=true
  *     "diarize": false,               // needs fw_engine_load_sortformer
@@ -158,6 +159,10 @@ int32_t fw_stage_pcm(FwEngine *engine,
  * staged PCM is consumed. Its weights are released after ASR. The engine
  * retains its original weights, denoiser and diarizer for later runs. Without
  * a translation model path, translate requires a translation-capable primary.
+ * custom_vocab uses the selected model's tokenizer. Bias (default 2, range
+ * 0..5) favors matching phrase continuations without using prompt tokens.
+ * The list accepts 1..512 phrases, at most 256 UTF-8 bytes per phrase and
+ * 64 KiB total. Invalid vocabulary leaves the staged PCM available to retry.
  *
  * Result JSON:
  *   {
@@ -204,7 +209,7 @@ int32_t fw_run_prepared(FwEngine *engine,
  * AlignAtt durability decision shared with `fw robot listen`.
  *
  * options_json (NULL or "" = defaults; unknown keys rejected):
- *   {"language":null,"initial_prompt":null,"end_of_utterance":false,
+ *   {"language":null,"initial_prompt":null,"custom_vocab":null,"end_of_utterance":false,
  *    "alignatt_holdback_ms":200,"alignatt_grain":"segment","n_threads":4}
  *
  * Mid-utterance calls use dynamic AudioCtx and the real attention tap. The
@@ -225,6 +230,7 @@ int32_t fw_run_prepared(FwEngine *engine,
  * commit in the SAME utterance, including its endpoint: "" preserves adjacent
  * Unicode groups, other strings preserve source whitespace, null selects the
  * ordinary space separator. Empty held steps keep the saved value unchanged.
+ * custom_vocab has the same meaning and limits as fw_run_prepared.
  * Reset it at a new utterance; queued endpoints retain their own saved value.
  *
  * `alignatt_holdback_ms` is bounded to 0..300000 and 0 retains a one-frame

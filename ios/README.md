@@ -200,9 +200,14 @@ recovery across app launches. Use **Clear dictation text** to erase them.
   and is labeled in the result and human-readable exports.
 - **Advanced decoding without clutter**: a compact disclosure exposes the
   native engine's byte-identical greedy default, its real beam-5 careful mode,
-  and a bounded in-memory vocabulary/context prompt. Speaker-name prompting is
-  preserved and composed with that context; live keyboard dictation keeps its
-  separate low-latency policy.
+  and a batch context prompt that can include speaker names. Domain vocabulary
+  is separate: enter one phrase per line under Advanced decoding or Live →
+  Domain vocabulary. A comma belongs to the phrase. The decoder biases an
+  already-matched phrase continuation without using prompt tokens. Bias defaults
+  to 2 (range 0–5). Each batch or armed keyboard service snapshots the list;
+  fast previews, endpoints and queued quality reviews use that service's terms.
+  The list stays in the containing workspace's memory. End the keyboard service
+  to edit it. Shortcuts transcriptions use their own default options.
 - **Exports**: a styled self-contained HTML page and GitHub-flavored Markdown
   (both matching the browser demo's exports), plus plain text; SRT and JSON
   live behind the "More" menu. Video results additionally offer an entirely
