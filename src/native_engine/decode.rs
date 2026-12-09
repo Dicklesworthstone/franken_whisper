@@ -3038,7 +3038,7 @@ fn decode_independent_no_timestamp_window(
     super::perf_span("encoder_window", t_enc.elapsed().as_secs_f64() * 1e3, "");
 
     let t_xkv = crate::native_engine::plat::Instant::now();
-    let mut st = DecoderState::new(&m.decoder, &enc)?;
+    let mut st = DecoderState::new_with_checkpoint(&m.decoder, &enc, checkpoint)?;
     super::perf_span("cross_kv", t_xkv.elapsed().as_secs_f64() * 1e3, "");
 
     // This fast path is admitted only when cross-window prompt carry is
@@ -4131,7 +4131,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 }
                 super::perf_span("encoder_window", t_enc.elapsed().as_secs_f64() * 1e3, "");
                 let t_xkv = crate::native_engine::plat::Instant::now();
-                let mut state = DecoderState::new(&m.decoder, &enc)?;
+                let mut state = DecoderState::new_with_checkpoint(&m.decoder, &enc, checkpoint)?;
                 if params.word_timestamps || params.record_token_attn {
                     state.select_recording_heads(&align_heads);
                 }
@@ -5436,7 +5436,7 @@ fn detect_language_with_frontend<M: mel::MelSource>(
             threads,
             checkpoint,
         )?;
-        let mut st = DecoderState::new(&m.decoder, &enc)?;
+        let mut st = DecoderState::new_with_checkpoint(&m.decoder, &enc, checkpoint)?;
         let logits = decoder::forward_step(&m.decoder, &mut st, &[m.tokenizer.sot], checkpoint)?;
         Ok(Some((logits, execution)))
     })??;

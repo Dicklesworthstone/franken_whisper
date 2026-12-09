@@ -155,10 +155,81 @@ pub fn take_sub_ns() -> [u128; SUB_COUNT] {
     })
 }
 
-/// One worker band's cross-K/V precompute result: the band's starting layer
-/// index plus its layers' `(Kcross, Vcross)` pairs, in layer order. Used to
-/// reassemble [`DecoderState::new`]'s parallel layer fan-out deterministically.
-type CrossKvBand = FwResult<(usize, Vec<(Mat, Mat)>)>;
+/// A head keeps only the representation read by its cross-attention kernels.
+#[derive(Debug)]
+enum CrossHead {
+    F32 {
+        keys_t: Mat,
+        values: Mat,
+    },
+    Packed {
+        keys: PackedKeys,
+        values_t: PackedValues,
+    },
+}
+
+#[derive(Debug)]
+enum PackedKeys {
+    F16(Vec<Float16>),
+    I8(nn::I8Mat),
+}
+
+#[derive(Debug)]
+enum PackedValues {
+    F16(Vec<Float16>),
+    I8(nn::I8Mat),
+    Blocked(nn::I8BlockMat),
+}
+
+impl CrossHead {
+    fn pack(keys: &Mat, values: &Mat, head: usize, width: usize) -> Self {
+        let frames = keys.rows;
+        let start = head * width;
+        if !cross_f16_enabled() {
+            let mut keys_t = Mat::zeros(width, frames);
+            let mut gathered = Vec::with_capacity(frames * width);
+            for frame in 0..frames {
+                for (d, &key) in keys.row(frame)[start..start + width].iter().enumerate() {
+                    keys_t.data[d * frames + frame] = key;
+                }
+                gathered.extend_from_slice(&values.row(frame)[start..start + width]);
+            }
+            return Self::F32 {
+                keys_t,
+                values: Mat::from_vec(frames, width, gathered),
+            };
+        }
+
+        // Keep f16 rounding before quantization and the original layouts:
+        // keys [frame, dim] and values [dim, frame].
+        let mut k = Vec::with_capacity(frames * width);
+        let mut v = vec![Float16::from_bits(0); frames * width];
+        for frame in 0..frames {
+            k.extend(
+                keys.row(frame)[start..start + width]
+                    .iter()
+                    .copied()
+                    .map(Float16::from_f32),
+            );
+            for (d, &value) in values.row(frame)[start..start + width].iter().enumerate() {
+                v[d * frames + frame] = Float16::from_f32(value);
+            }
+        }
+        if !int8_cross_kv_enabled() {
+            return Self::Packed {
+                keys: PackedKeys::F16(k),
+                values_t: PackedValues::F16(v),
+            };
+        }
+        let keys = PackedKeys::I8(nn::quantize_f16_to_i8(&k, frames, width));
+        let values_t = if cross_v_block_enabled() {
+            PackedValues::Blocked(nn::quantize_f16_to_i8_blocked(&v, width, frames, 32))
+        } else {
+            PackedValues::I8(nn::quantize_f16_to_i8(&v, width, frames))
+        };
+        Self::Packed { keys, values_t }
+    }
+}
 
 /// Linear weight (in one of two representations) plus its optional bias `[out]`.
 ///
@@ -990,35 +1061,8 @@ impl DecoderWeights {
 pub struct DecoderState {
     /// One self-attention KV cache per layer.
     kv: Vec<KvCache>,
-    /// Per-`(layer, head)` pre-transposed cross-key head `[d_head, enc_frames]`
-    /// (in `layer * n_head + head` order). The cross K/V are fixed for the
-    /// whole window, so the per-step cross path's key transpose and value
-    /// gather are hoisted here once at construction instead of being rebuilt
-    /// every decode step (a large per-step scatter on wide models — `enc_frames`
-    /// is ~1500). Byte-for-byte the per-step gather the old path produced.
-    cross_kh_t: Arc<Vec<Mat>>,
-    /// Per-`(layer, head)` gathered cross-value head `[enc_frames, d_head]`
-    /// (in `layer * n_head + head` order). See [`Self::cross_kh_t`].
-    cross_vh: Arc<Vec<Mat>>,
-    /// f16 cross-attention K/V (bd-b4hp): natural cross-key `[enc_frames, d_head]`
-    /// and transposed cross-value `[d_head, enc_frames]`, per `(layer, head)`.
-    /// These layouts let the per-step cross path run the existing `nn::gemv_f16`
-    /// (f16c fused dot) for BOTH matmuls — half the per-token K/V bandwidth of the
-    /// f32 `nn::matmul` path AND no dead scores zero-init (the f32 m=1 matmul
-    /// `vec![0.0; enc_frames]`s a ~1500-elt buffer per head/token). Default path;
-    /// `FW_CROSS_F16=0` falls back to the f32 `cross_kh_t`/`cross_vh` above.
-    cross_kh_f16: Arc<Vec<Vec<Float16>>>,
-    cross_vh_f16: Arc<Vec<Vec<Float16>>>,
-    /// int8/Q8 copies of `cross_kh_f16`/`cross_vh_f16` (same layout, per head),
-    /// built when [`int8_cross_kv_enabled`] is on. Empty ⇒ f16 path. Halves the
-    /// per-token DRAM read of the encoder K/V. See [`int8_cross_kv_enabled`].
-    cross_kh_i8: Arc<Vec<nn::I8Mat>>,
-    cross_vh_i8: Arc<Vec<nn::I8Mat>>,
-    /// BLOCK-WISE int8 copy of `cross_vh_f16` (per head), built when
-    /// [`cross_v_block_enabled`] is on. Empty ⇒ the per-row `cross_vh_i8` (or f16)
-    /// V path runs. Finer enc-frames scales than `cross_vh_i8` + f32 activation via
-    /// [`nn::gemv_i8w_f32a_blocked`]. See [`cross_v_block_enabled`].
-    cross_vh_i8_block: Arc<Vec<nn::I8BlockMat>>,
+    /// Immutable [layer][head] cache shared across beam hypotheses.
+    cross: Arc<Vec<Vec<CrossHead>>>,
     /// Number of tokens currently in the self-attention cache.
     len: usize,
     /// Number of encoder frames (cross-attention key/value length).
@@ -1051,6 +1095,14 @@ impl DecoderState {
     /// [`FwError::InvalidRequest`] if `encoder_out` width != `n_state`;
     /// propagates projection matmul errors.
     pub fn new(w: &DecoderWeights, encoder_out: &Mat) -> FwResult<Self> {
+        Self::new_with_checkpoint(w, encoder_out, &|| Ok(()))
+    }
+
+    pub(super) fn new_with_checkpoint(
+        w: &DecoderWeights,
+        encoder_out: &Mat,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
         if encoder_out.cols != w.n_state {
             return Err(FwError::InvalidRequest(format!(
                 "encoder_out width {} != decoder n_state {}",
@@ -1061,230 +1113,51 @@ impl DecoderState {
         let d_head = w.n_state / w.n_head;
         let k_scale = (d_head as f32).powf(-0.25);
 
-        // Per-layer cross K/V precompute. Each layer's K/V is an independent
-        // pair of `[enc_frames, n_state]` projections of the same encoder_out;
-        // the per-layer arithmetic is identical to the serial loop (same
-        // forward → same scale), only fanned out across layer bands. The
-        // results are reassembled in layer order, so `cross_k[li]`/`cross_v[li]`
-        // are bit-identical to the serial build. Threshold keeps tiny shapes
-        // (and the unit-test synthetic models) serial.
-        let n_layer = w.layers.len();
-        let compute_layer = |li: usize| -> FwResult<(Mat, Mat)> {
-            let layer = &w.layers[li];
-            // Kcross = (encoder_out @ Wk^T) * d_head^-0.25  (no bias).
-            let mut k = layer.cross_attn_k.forward(encoder_out)?;
-            for val in &mut k.data {
+        let n_head = w.n_head;
+        let build_layer = |layer: &DecoderLayer| -> FwResult<Vec<CrossHead>> {
+            checkpoint()?;
+            let mut keys = layer.cross_attn_k.forward(encoder_out)?;
+            for val in &mut keys.data {
                 *val *= k_scale;
             }
-            // Vcross = encoder_out @ Wv^T + bv.
-            let v = layer.cross_attn_v.forward(encoder_out)?;
-            Ok((k, v))
+            checkpoint()?;
+            let values = layer.cross_attn_v.forward(encoder_out)?;
+            (0..n_head)
+                .into_par_iter()
+                .map(|head| {
+                    checkpoint()?;
+                    Ok(CrossHead::pack(&keys, &values, head, d_head))
+                })
+                .collect()
         };
 
-        const PAR_THRESHOLD: usize = 1 << 16; // enc_frames*n_state per projection
-        let work = enc_frames.saturating_mul(w.n_state);
-        let workers = nn::worker_count();
-        let mut cross_k: Vec<Mat> = Vec::with_capacity(n_layer);
-        let mut cross_v: Vec<Mat> = Vec::with_capacity(n_layer);
-        if n_layer < 2 || work < PAR_THRESHOLD || workers < 2 {
-            for li in 0..n_layer {
-                let (k, v) = compute_layer(li)?;
-                cross_k.push(k);
-                cross_v.push(v);
-            }
+        // A layer releases its f32 projections as soon as its heads are
+        // packed. Limit outstanding layers even when nested matmuls steal work.
+        let parallel_layers = if enc_frames.saturating_mul(w.n_state) >= 1 << 16 {
+            nn::worker_count()
         } else {
-            let workers = workers.min(n_layer);
-            let band = n_layer.div_ceil(workers).max(1);
-            let bands: Vec<CrossKvBand> = crate::native_engine::plat::scope(|s| {
-                let compute_layer = &compute_layer;
-                let mut handles = Vec::new();
-                let mut l0 = 0;
-                while l0 < n_layer {
-                    let l1 = (l0 + band).min(n_layer);
-                    handles.push(s.spawn(move || -> CrossKvBand {
-                        let mut local = Vec::with_capacity(l1 - l0);
-                        for li in l0..l1 {
-                            local.push(compute_layer(li)?);
-                        }
-                        Ok((l0, local))
-                    }));
-                    l0 = l1;
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            // Reassemble in layer order.
-            let mut ordered: Vec<Option<(Mat, Mat)>> = (0..n_layer).map(|_| None).collect();
-            for b in bands {
-                let (l0, local) = b?;
-                for (off, kv) in local.into_iter().enumerate() {
-                    ordered[l0 + off] = Some(kv);
-                }
-            }
-            for kv in ordered {
-                let (k, v) = kv.expect("every layer computed");
-                cross_k.push(k);
-                cross_v.push(v);
+            1
+        };
+        let mut cross = Vec::with_capacity(w.layers.len());
+        for layers in w.layers.chunks(parallel_layers.max(1)) {
+            if let [layer] = layers {
+                cross.push(build_layer(layer)?);
+            } else {
+                let packed = layers
+                    .par_iter()
+                    .map(&build_layer)
+                    .collect::<FwResult<Vec<_>>>()?;
+                cross.extend(packed);
             }
         }
-
+        checkpoint()?;
         let kv = (0..w.layers.len())
             .map(|_| KvCache::new(w.n_text_ctx, w.n_state))
             .collect();
 
-        // Hoist the per-head cross-key transpose ([d_head, enc_frames]) and
-        // cross-value gather ([enc_frames, d_head]) out of the per-step loop:
-        // the cross K/V are constant for the whole window, so building these
-        // once here makes the per-step cross path a pure matmul→softmax→matmul
-        // with no scatter. The gathers reproduce exactly the bytes the old
-        // per-step path computed (same indexing, same order → bit-identical).
-        let n_head = w.n_head;
-        let d_head = w.n_state / n_head;
-        let mut cross_kh_t: Vec<Mat> = Vec::with_capacity(n_layer * n_head);
-        let mut cross_vh: Vec<Mat> = Vec::with_capacity(n_layer * n_head);
-        // bd-b4hp f16 layouts: natural K [enc_frames, d_head] (rows = key positions,
-        // for `scores = gemv_f16(K, qh)`) and transposed V [d_head, enc_frames]
-        // (rows = output dims, for `out = gemv_f16(Vt, scores)`).
-        let mut cross_kh_f16: Vec<Vec<Float16>> = Vec::with_capacity(n_layer * n_head);
-        let mut cross_vh_f16: Vec<Vec<Float16>> = Vec::with_capacity(n_layer * n_head);
-        // PARALLEL per-head build (BlackThrush, 2026-07-02): the n_layer×n_head
-        // (layer,head) pairs are independent; the serial nested loop ran ~63 ms/
-        // window on turbo (4×20 pairs, each 4 buffer builds with f16 conversions
-        // over enc×d_head = 96 K elems). Fanning the OUTER loop across rayon is
-        // MEASURED 4.99× (63.1→12.7 ms, `examples/cross_build_probe.rs`) and
-        // BYTE-IDENTICAL — the indexed `collect` preserves the li-major/h-minor
-        // push order and each pair's per-element arithmetic is unchanged (probe:
-        // parallel == serial for all four buffers). Same granularity-flip as the
-        // sibling cross-cache quantize below (b22f8ae).
-        // The f32 kh_t/vh buffers are consumed ONLY by the `FW_CROSS_F16=0` escape-hatch
-        // cross path (`cross_step`'s `!use_f16` branch); the default f16/i8 path uses only
-        // k_nat/v_t (+ DTW `scores_all`, built in the f16 path too). So when the f16 path is
-        // active (default), skip building kh_t (a large-stride transpose) + vh entirely —
-        // MEASURED 1.95× on the cross-build (`examples/cross_f32skip_probe`), the f16 buffers
-        // bit-identical. `need_f32` mirrors the exact `use_f16` gate in `cross_step`, so the
-        // (empty) kh_t/vh are never read.
-        let need_f32 = !cross_f16_enabled();
-        type CrossHeadBuffers = (Vec<f32>, Vec<Float16>, Vec<f32>, Vec<Float16>);
-        let built: Vec<CrossHeadBuffers> = (0..n_layer * n_head)
-            .into_par_iter()
-            .map(|idx| {
-                let (li, h) = (idx / n_head, idx % n_head);
-                let ck = &cross_k[li];
-                let cv = &cross_v[li];
-                let base = h * d_head;
-                // kh_t [d_head, enc_frames]: kh_t[d][j] = ck.row(j)[base + d] (f32 path only).
-                let mut kh_t = if need_f32 {
-                    vec![0.0f32; d_head * enc_frames]
-                } else {
-                    Vec::new()
-                };
-                // k_nat [enc_frames, d_head] f16: row j = ck.row(j)[base..base+d_head].
-                let mut k_nat = Vec::<Float16>::with_capacity(enc_frames * d_head);
-                if need_f32 {
-                    for j in 0..enc_frames {
-                        let src = &ck.row(j)[base..base + d_head];
-                        for (d, &s) in src.iter().enumerate() {
-                            kh_t[d * enc_frames + j] = s;
-                            k_nat.push(Float16::from_f32(s));
-                        }
-                    }
-                } else {
-                    for j in 0..enc_frames {
-                        let src = &ck.row(j)[base..base + d_head];
-                        for &s in src {
-                            k_nat.push(Float16::from_f32(s));
-                        }
-                    }
-                }
-                // vh [enc_frames, d_head] (f32 path only); v_t [d_head, enc_frames] f16.
-                let mut vh = if need_f32 {
-                    vec![0.0f32; enc_frames * d_head]
-                } else {
-                    Vec::new()
-                };
-                let mut v_t = vec![Float16::from_bits(0); d_head * enc_frames];
-                for j in 0..enc_frames {
-                    let src = &cv.row(j)[base..base + d_head];
-                    if need_f32 {
-                        vh[j * d_head..(j + 1) * d_head].copy_from_slice(src);
-                    }
-                    for (d, &s) in src.iter().enumerate() {
-                        v_t[d * enc_frames + j] = Float16::from_f32(s);
-                    }
-                }
-                (kh_t, k_nat, vh, v_t)
-            })
-            .collect();
-        for (kh_t, k_nat, vh, v_t) in built {
-            // Empty (0×0) placeholders when the f32 path is inactive — never indexed.
-            cross_kh_t.push(if need_f32 {
-                Mat::from_vec(d_head, enc_frames, kh_t)
-            } else {
-                Mat::from_vec(0, 0, Vec::new())
-            });
-            cross_kh_f16.push(k_nat);
-            cross_vh.push(if need_f32 {
-                Mat::from_vec(enc_frames, d_head, vh)
-            } else {
-                Mat::from_vec(0, 0, Vec::new())
-            });
-            cross_vh_f16.push(v_t);
-        }
-
-        // int8/Q8 the window-constant cross K/V once (gated). K is [enc_frames,
-        // d_head] (per-key-row scale), V is [d_head, enc_frames] (per-output-dim
-        // scale) — the exact `out×inp` layouts `gemv_i8` consumes. Only when the
-        // f16 cross path is active (the i8 GEMV replaces the f16 one there).
-        let (cross_kh_i8, cross_vh_i8) = if int8_cross_kv_enabled() && cross_f16_enabled() {
-            (
-                // PARALLEL outer loop over the ~n_layer×n_head small per-head mats
-                // (BlackThrush, 2026-07-02): the serial `.iter()` quantized each mat
-                // one-at-a-time, and for the K mats `quantize_f16_to_i8`'s inner
-                // `par_chunks` is over 1500 tiny 64-elem rows (rayon-overhead-bound),
-                // so the whole pass ran at ~half speed. Fanning the OUTER loop across
-                // rayon (each mat then quantized on one worker) is MEASURED 1.87× on
-                // the cross-cache quantize (7.15→3.82 ms, cross_quant_probe) and
-                // BYTE-IDENTICAL — `collect` from an indexed parallel iterator
-                // preserves layer/head order, and each mat's per-row arithmetic is
-                // unchanged (probe: i8 data + scales bit-equal to the serial form).
-                cross_kh_f16
-                    .par_iter()
-                    .map(|k| nn::quantize_f16_to_i8(k, enc_frames, d_head))
-                    .collect(),
-                cross_vh_f16
-                    .par_iter()
-                    .map(|v| nn::quantize_f16_to_i8(v, d_head, enc_frames))
-                    .collect(),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        // Block-wise int8 V (FW_CROSS_V_BLOCK): finer enc-frames scales than the
-        // per-row `cross_vh_i8` (which uses ONE scale per output-dim over all
-        // enc_frames — coarse). Block=32 matches whisper.cpp Q8_0. Only when the
-        // int8 f16 cross path is active; the per-token GEMV keeps softmax weights f32.
-        const CROSS_V_BLOCK: usize = 32;
-        let cross_vh_i8_block: Vec<nn::I8BlockMat> =
-            if cross_v_block_enabled() && int8_cross_kv_enabled() && cross_f16_enabled() {
-                cross_vh_f16
-                    .par_iter()
-                    .map(|v| nn::quantize_f16_to_i8_blocked(v, d_head, enc_frames, CROSS_V_BLOCK))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
         Ok(Self {
             kv,
-            // Window-constant + immutable after construction ⇒ Arc-shared so beam
-            // forks bump a refcount instead of deep-copying the cross-K/V.
-            cross_kh_t: Arc::new(cross_kh_t),
-            cross_vh: Arc::new(cross_vh),
-            cross_kh_f16: Arc::new(cross_kh_f16),
-            cross_vh_f16: Arc::new(cross_vh_f16),
-            cross_kh_i8: Arc::new(cross_kh_i8),
-            cross_vh_i8: Arc::new(cross_vh_i8),
-            cross_vh_i8_block: Arc::new(cross_vh_i8_block),
+            cross: Arc::new(cross),
             len: 0,
             enc_frames,
             n_state: w.n_state,
@@ -1478,25 +1351,6 @@ fn logits_argmax_u32(l: &[f32]) -> u32 {
     bi
 }
 
-/// Per-layer head slice of the (optionally empty) int8 cross K/V. Empty vec (gate
-/// off) ⇒ `&[]`, which `cross_attention` reads as "use the f16 path".
-fn cross_kv_i8_slice(all: &[nn::I8Mat], h0: usize, n_head: usize) -> &[nn::I8Mat] {
-    if all.is_empty() {
-        &[]
-    } else {
-        &all[h0..h0 + n_head]
-    }
-}
-
-/// Band slice for the block-wise cross-V cache (empty ⇒ empty). See
-/// [`cross_v_block_enabled`].
-fn cross_vblock_slice(all: &[nn::I8BlockMat], h0: usize, n_head: usize) -> &[nn::I8BlockMat] {
-    if all.is_empty() {
-        &[]
-    } else {
-        &all[h0..h0 + n_head]
-    }
-}
 
 /// Whether to int8/Q8 the window-constant cross-attention K/V (encoder keys and
 /// values) on the per-token decode path. The encoder K/V (~30 MB f16 for turbo)
@@ -1555,13 +1409,7 @@ fn cross_v_block_enabled() -> bool {
 #[allow(clippy::too_many_arguments)]
 fn cross_attention(
     q: &Mat,
-    cross_kh_t: &[Mat],
-    cross_vh: &[Mat],
-    cross_kh_f16: &[Vec<Float16>],
-    cross_vh_f16: &[Vec<Float16>],
-    cross_kh_i8: &[nn::I8Mat],
-    cross_vh_i8: &[nn::I8Mat],
-    cross_vh_i8_block: &[nn::I8BlockMat],
+    heads: &[CrossHead],
     tk: usize,
     n_head: usize,
     record: bool,
@@ -1577,7 +1425,6 @@ fn cross_attention(
     let tq = q.rows;
     let d_head = n_state / n_head;
     let q_scale = (d_head as f32).powf(-0.25);
-    let use_f16 = cross_f16_enabled();
     // Build the full softmax-scores matrix only when a consumer exists: DTW
     // recording (`record`), or the A/B kill-switch. Otherwise it is discarded.
     let force_scores = cross_scores_keep_enabled();
@@ -1587,79 +1434,67 @@ fn cross_attention(
     // returned so the caller can either record `scores` (serial path) or
     // scatter `out_h` (parallel path) deterministically. The key transpose
     // ([d_head, tk]) and value gather ([tk, d_head]) are precomputed once per
-    // window in `DecoderState::new` (cross K/V are window-constant) and passed
-    // in as `cross_kh_t[h]` / `cross_vh[h]`, so the per-step path only scales
-    // the query and runs the two matmuls + softmax.
+    // window in `DecoderState::new`; each head owns the layout its kernel reads.
     let compute_head = |h: usize| -> FwResult<(Mat, Mat)> {
         let base = h * d_head;
         let retain_scores = record && recording_heads.is_none_or(|mask| mask[h]);
 
-        if use_f16 {
-            // f16 path (bd-b4hp): both matmuls via the existing f16c `gemv_f16`
-            // over natural-K `[tk, d_head]` and transposed-V `[d_head, tk]`. Per
-            // query row this is `scores = gemv_f16(K, qh)` → softmax → `out =
-            // gemv_f16(Vt, scores)`; no dead scores zero-init (gemv_out_buf is
-            // uninit), half the K/V bandwidth (f16). Numerics-affecting (f16
-            // dequant + dot8 order) — transcription-tolerance, like the rest of
-            // the f16 decode path.
-            // int8/Q8 the two GEMVs when the quantized K/V are present (gated in
-            // `DecoderState::new`); `gemv_i8` quantizes the query/softmax-weight
-            // input vector internally, so the DRAM read of the encoder K/V is
-            // halved. Otherwise the f16c `gemv_f16` path.
-            let use_i8 = !cross_kh_i8.is_empty();
-            // `scores_all` (the full `[tq, tk]` softmax weights) is ONLY consumed
-            // when recording DTW word-timestamp attention (`record`). In the
-            // steady-state decode path (`record == false`, the default) the caller
-            // takes `(_, out_h)` and drops the scores, so accumulating them is pure
-            // waste — at tq=1 a tk≈1500-float alloc + memcpy per head, i.e. per
-            // token 32 layers × 20 heads = 640 discarded ~6 KB vecs. Skip it when
-            // not recording; the numeric path (scale → gemv → softmax → gemv) is
-            // untouched, so `out_h` and the transcript are BIT-IDENTICAL.
-            let build_scores = retain_scores || force_scores;
-            let mut scores_all = if build_scores {
-                Vec::with_capacity(tq * tk)
-            } else {
-                Vec::new()
-            };
-            let mut out_all = Vec::with_capacity(tq * d_head);
-            let mut qh = vec![0.0f32; d_head];
-            for i in 0..tq {
-                let src = &q.row(i)[base..base + d_head];
-                for (d, &s) in qh.iter_mut().zip(src) {
-                    *d = s * q_scale;
-                }
-                let mut srow = nn::gemv_out_buf(tk);
-                if use_i8 {
-                    nn::gemv_i8(&cross_kh_i8[h], &qh, None, &mut srow);
+        let (keys_t, values) = match &heads[h] {
+            CrossHead::F32 { keys_t, values } => (keys_t, values),
+            CrossHead::Packed { keys, values_t } => {
+                // `scores_all` (the full `[tq, tk]` softmax weights) is ONLY consumed
+                // when recording DTW word-timestamp attention (`record`). In the
+                // steady-state decode path (`record == false`, the default) the caller
+                // takes `(_, out_h)` and drops the scores, so accumulating them is pure
+                // waste — at tq=1 a tk≈1500-float alloc + memcpy per head, i.e. per
+                // token 32 layers × 20 heads = 640 discarded ~6 KB vecs. Skip it when
+                // not recording; the numeric path (scale → gemv → softmax → gemv) is
+                // untouched, so `out_h` and the transcript are BIT-IDENTICAL.
+                let build_scores = retain_scores || force_scores;
+                let mut scores_all = if build_scores {
+                    Vec::with_capacity(tq * tk)
                 } else {
-                    nn::gemv_f16(&cross_kh_f16[h], tk, d_head, &qh, None, &mut srow);
+                    Vec::new()
+                };
+                let mut out_all = Vec::with_capacity(tq * d_head);
+                let mut qh = vec![0.0f32; d_head];
+                for i in 0..tq {
+                    let src = &q.row(i)[base..base + d_head];
+                    for (d, &s) in qh.iter_mut().zip(src) {
+                        *d = s * q_scale;
+                    }
+                    let mut srow = nn::gemv_out_buf(tk);
+                    match keys {
+                        PackedKeys::F16(k) => nn::gemv_f16(k, tk, d_head, &qh, None, &mut srow),
+                        PackedKeys::I8(k) => nn::gemv_i8(k, &qh, None, &mut srow),
+                    }
+                    let mut sm = Mat::from_vec(1, tk, srow);
+                    nn::softmax_rows(&mut sm);
+                    let mut oh = nn::gemv_out_buf(d_head);
+                    match values_t {
+                        PackedValues::F16(v) => {
+                            nn::gemv_f16(v, d_head, tk, &sm.data, None, &mut oh)
+                        }
+                        PackedValues::I8(v) => nn::gemv_i8(v, &sm.data, None, &mut oh),
+                        PackedValues::Blocked(v) => {
+                            nn::gemv_i8w_f32a_blocked(v, &sm.data, None, &mut oh)
+                        }
+                    }
+                    if build_scores {
+                        scores_all.extend_from_slice(&sm.data);
+                    }
+                    out_all.extend_from_slice(&oh);
                 }
-                let mut sm = Mat::from_vec(1, tk, srow);
-                nn::softmax_rows(&mut sm);
-                let mut oh = nn::gemv_out_buf(d_head);
-                if !cross_vh_i8_block.is_empty() {
-                    // Block-int8 V weight × f32 softmax weights (FW_CROSS_V_BLOCK):
-                    // finer enc-frames scales + no activation quant. K stays int8.
-                    nn::gemv_i8w_f32a_blocked(&cross_vh_i8_block[h], &sm.data, None, &mut oh);
-                } else if use_i8 {
-                    nn::gemv_i8(&cross_vh_i8[h], &sm.data, None, &mut oh);
-                } else {
-                    nn::gemv_f16(&cross_vh_f16[h], d_head, tk, &sm.data, None, &mut oh);
-                }
-                if build_scores {
-                    scores_all.extend_from_slice(&sm.data);
-                }
-                out_all.extend_from_slice(&oh);
+                return Ok((
+                    if retain_scores {
+                        Mat::from_vec(tq, tk, scores_all)
+                    } else {
+                        Mat::zeros(0, 0)
+                    },
+                    Mat::from_vec(tq, d_head, out_all),
+                ));
             }
-            return Ok((
-                if retain_scores {
-                    Mat::from_vec(tq, tk, scores_all)
-                } else {
-                    Mat::zeros(0, 0)
-                },
-                Mat::from_vec(tq, d_head, out_all),
-            ));
-        }
+        };
 
         // f32 path (escape hatch FW_CROSS_F16=0). Scaled query head [tq, d_head].
         let mut qh = vec![0.0f32; tq * d_head];
@@ -1673,11 +1508,11 @@ fn cross_attention(
         let qh = Mat::from_vec(tq, d_head, qh);
 
         // scores = qh @ kh^T -> [tq, tk], softmax per query row (no mask).
-        let mut scores = nn::matmul(&qh, &cross_kh_t[h])?;
+        let mut scores = nn::matmul(&qh, keys_t)?;
         nn::softmax_rows(&mut scores);
 
         // out_h = scores @ vh  ([tk, d_head] precomputed).
-        let out_h = nn::matmul(&scores, &cross_vh[h])?; // [tq, d_head]
+        let out_h = nn::matmul(&scores, values)?; // [tq, d_head]
         Ok((if retain_scores { scores } else { Mat::zeros(0, 0) }, out_h))
     };
 
@@ -1886,13 +1721,7 @@ fn forward_hidden_rows(
             Sub::CrossAttn,
             cross_attention(
                 &qc,
-                &st.cross_kh_t[h0..h0 + w.n_head],
-                &st.cross_vh[h0..h0 + w.n_head],
-                &st.cross_kh_f16[h0..h0 + w.n_head],
-                &st.cross_vh_f16[h0..h0 + w.n_head],
-                cross_kv_i8_slice(&st.cross_kh_i8, h0, w.n_head),
-                cross_kv_i8_slice(&st.cross_vh_i8, h0, w.n_head),
-                cross_vblock_slice(&st.cross_vh_i8_block, h0, w.n_head),
+                &st.cross[li],
                 st.enc_frames,
                 w.n_head,
                 st.record_cross_attn,
@@ -2044,13 +1873,7 @@ pub fn forward_step_batch(
                 let h0 = li * w.n_head;
                 let cross = cross_attention(
                     &q_row,
-                    &st.cross_kh_t[h0..h0 + w.n_head],
-                    &st.cross_vh[h0..h0 + w.n_head],
-                    &st.cross_kh_f16[h0..h0 + w.n_head],
-                    &st.cross_vh_f16[h0..h0 + w.n_head],
-                    cross_kv_i8_slice(&st.cross_kh_i8, h0, w.n_head),
-                    cross_kv_i8_slice(&st.cross_vh_i8, h0, w.n_head),
-                    cross_vblock_slice(&st.cross_vh_i8_block, h0, w.n_head),
+                    &st.cross[li],
                     st.enc_frames,
                     w.n_head,
                     st.record_cross_attn,
@@ -3056,6 +2879,27 @@ pub(super) mod tests {
                 assert!(m.row(r).iter().all(|&v| v >= 0.0));
             }
         }
+    }
+
+    #[test]
+    fn cross_cache_preparation_propagates_cancellation_between_projections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let weights = synthetic_weights(5);
+        let enc = Lcg::new(17).mat(12, N_STATE);
+        let calls = AtomicUsize::new(0);
+        let result = DecoderState::new_with_checkpoint(&weights, &enc, &|| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                Err(FwError::InvalidRequest(
+                    "cancel cross-cache construction".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(
+            matches!(result, Err(FwError::InvalidRequest(reason)) if reason == "cancel cross-cache construction")
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]
