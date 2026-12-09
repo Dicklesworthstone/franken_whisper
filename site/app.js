@@ -3,7 +3,7 @@
 import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
 import { recordingBatch } from "./batch-recordings.js?v=@SITEV@";
 import { readAudioInput } from "./audio-input.js?v=@SITEV@";
-import { captionFile } from "./captions.js?v=@SITEV@";
+import { captionFile, transcriptGapNotice } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
 import { transcriptEditor } from "./transcript-editor.js?v=@SITEV@";
 import { editSavedText, savedTranscriptControls, renameSavedSpeaker } from "./saved-transcripts.js?v=@SITEV@";
@@ -617,6 +617,7 @@ function downloadBatch(items) {
       audio_sec: result.audio_sec, wall_ms: wallMs, language: result.language ?? null,
       skipped_leading_sec: result.skipped_leading_sec ?? 0,
       dropped_windows: result.dropped_windows ?? null, diarization_error: result.diarization_error ?? null,
+      dropped_window_details: result.dropped_window_details ?? null,
       segments, speaker_turns: result.turns,
     } };
   });
@@ -912,8 +913,9 @@ function renderResult(refreshReview = true) {
   if (refreshReview) renderSpeakerReview(r.speaker_segments, attributed);
   const notice = $("result-notice");
   const speakerWarning = r.diarization_error ? `Speaker identification failed: ${r.diarization_error}` : "";
-  notice.hidden = context.complete && !speakerWarning;
-  notice.textContent = context.complete ? speakerWarning :
+  const completedNotice = [speakerWarning, transcriptGapNotice(r)].filter(Boolean).join(" ");
+  notice.hidden = context.complete && !completedNotice;
+  notice.textContent = context.complete ? completedNotice :
     `Incomplete transcript. ${context.reason} Only received transcript windows are included; ` +
     "the recording was not fully processed and speaker attribution is unavailable.";
   $("result-meta").textContent = context.complete
@@ -951,7 +953,7 @@ function renderResult(refreshReview = true) {
     row.appendChild(txt);
     box.appendChild(row);
   }
-  if (!transcriptRows(r).length) box.textContent = "(no speech detected)";
+  if (!transcriptRows(r).length) box.textContent = r.dropped_windows > 0 ? "(no transcript recovered)" : "(no speech detected)";
   $("download-md").hidden = false;
   $("download-html").hidden = false;
   $("download-srt").hidden = false;
@@ -981,7 +983,7 @@ function exportMd() {
       : null,
     r.diarization_error ? `- Speaker identification failed: ${r.diarization_error}` : null,
     r.dropped_windows > 0
-      ? `- **Warning: ${r.dropped_windows} window(s) dropped without output**`
+      ? `- **Warning: ${transcriptGapNotice(r)}**`
       : null,
     "",
   ].filter((l) => l !== null);
@@ -1035,7 +1037,7 @@ function exportHtml() {
     : `franken_whisper wasm · received transcript windows · ${(state.wallMs / 1000).toFixed(1)} s elapsed`}</div>
 ${context.complete ? "" : `  <p class="notice"><strong>Incomplete transcript.</strong> ${esc(context.reason)} Only received text is included. The recording was not fully processed and speaker attribution is unavailable.</p>`}
 ${r.diarization_error ? `  <p class="notice">Speaker identification failed: ${esc(r.diarization_error)}</p>` : ""}
-${r.dropped_windows > 0 ? `  <p class="notice">${Number(r.dropped_windows)} window(s) dropped without output.</p>` : ""}
+${r.dropped_windows > 0 ? `  <p class="notice">${esc(transcriptGapNotice(r))}</p>` : ""}
 ${rows}
 </main></body></html>
 `;

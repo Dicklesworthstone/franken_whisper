@@ -174,6 +174,8 @@ int32_t fw_stage_pcm(FwEngine *engine,
  *     "overlap_suspected_segment_indices": [...],
  *     "words": [[{text, start_sec, end_sec}, …], …] | null,       // per segment
  *     "dropped_windows": 0,
+ *     "dropped_window_details": [{start_sec, end_sec, reason,
+ *                                 no_speech_prob, avg_logprob, retried}, …],
  *     "audio_sec": 12.3,
  *     "skipped_leading_sec": 0.0,
  *     "diarization_error": "…" | null
@@ -219,6 +221,7 @@ int32_t fw_run_prepared(FwEngine *engine,
  *   {language, commit_text, commit_through_sec, partial_tail, commit_tokens,
  *    commit_confidence, holdback, continuation_separator, end_of_utterance,
  *    dropped_windows}
+ * dropped_window_details gives their times relative to the supplied PCM slice.
  * dropped_windows counts omitted windows in THIS decode. Subsequent previews
  * can recover them. A nonzero endpoint count means commit_text contains only
  * the surviving words and can be empty.

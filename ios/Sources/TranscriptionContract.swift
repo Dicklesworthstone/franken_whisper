@@ -35,6 +35,9 @@ struct Transcription: Codable {
     var speakerSegments: [SpeakerRun]
     var words: [[WordTiming]]?
     var droppedWindows: Int
+    /// Decoder evidence in source audio time, including any leading silence.
+    /// Older saved transcripts carry only the count.
+    var droppedWindowDetails: [DroppedWindow]? = nil
     var audioSec: Double
     var skippedLeadingSec: Double
     /// Set when diarization was requested but failed after a successful
@@ -47,8 +50,18 @@ struct Transcription: Codable {
     var asrModel: String? = nil
     var asrModelSha256: String? = nil
     var translatedToEnglish: Bool? = nil
+    var sourceVideoAudioOffsetSec: Double? = nil
 
     var isPartial: Bool { interruptionReason != nil }
+
+    struct DroppedWindow: Codable, Hashable {
+        var startSec: Double
+        var endSec: Double
+        var reason: String
+        var noSpeechProb: Double?
+        var avgLogprob: Double?
+        var retried: Bool
+    }
 
     struct Turn: Codable, Hashable {
         var startMs: UInt64

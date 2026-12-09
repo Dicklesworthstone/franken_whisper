@@ -219,6 +219,32 @@ final class TranscriptRecoveryTests: XCTestCase {
         XCTAssertNil(object["interruption_reason"])
     }
 
+    func testDroppedWindowEvidenceUsesSourceTimeAndSurvivesStructuredExport() throws {
+        let data = Data("""
+            {"segments":[],"turns":[],"speaker_segments":[],"dropped_windows":2,
+             "audio_sec":36,"skipped_leading_sec":10,"dropped_window_details":[
+              {"start_sec":10,"end_sec":30,"reason":"window_emitted_no_text","retried":true},
+              {"start_sec":32,"end_sec":36,"reason":"window_closed_no_timestamp","retried":false}]}
+            """.utf8)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let result = try decoder.decode(Transcription.self, from: data)
+        let context = ExportContext(sourceName: "edited.mov", wallSeconds: 2, names: [:],
+                                    translatedToEnglish: false, audioTimelineOffset: -12, videoDuration: 22)
+        let ranges = "00:00:00.000–00:00:18.000, 00:00:20.000–00:00:22.000"
+        XCTAssertTrue(TranscriptExport.markdown(from: result, context: context).contains(ranges))
+        XCTAssertTrue(TranscriptExport.text(from: result, context: context).contains(ranges))
+        XCTAssertTrue(TranscriptExport.html(from: result, context: context).contains(ranges))
+        let json = TranscriptExport.json(from: result, context: context)
+        let restored = try decoder.decode(Transcription.self, from: Data(json.utf8))
+        XCTAssertEqual(restored.droppedWindowDetails, result.droppedWindowDetails)
+        XCTAssertEqual(restored.sourceVideoAudioOffsetSec, -12)
+        XCTAssertEqual(TranscriptExport.srt(from: result, context: context), "")
+        var legacy = result
+        legacy.droppedWindowDetails = nil
+        XCTAssertEqual(TranscriptExport.gapNotice(legacy, context: context), "2 windows produced no transcript.")
+    }
+
     func testRecoveredExportsCarryExplicitPartialOutcomeWithoutInventingSubtitleWords() throws {
         let recovery = BatchTranscriptRecovery()
         recovery.append([TranscriptSegment(startSec: 0, endSec: 2, text: "saved speech",

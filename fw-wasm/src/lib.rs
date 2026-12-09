@@ -468,6 +468,7 @@ mod wasm_api {
                 "language": out.language,
                 "segments": out.segments,
                 "dropped_windows": out.dropped_windows.len(),
+                "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, 0.0),
                 "audio_sec": samples.len() as f64 / 16_000.0,
             });
             Ok(result.to_string())
@@ -738,6 +739,7 @@ mod wasm_api {
             "diarized": false,
             "diarization_error": diarization_error,
             "dropped_windows": out.dropped_windows.len(),
+            "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, offset_sec),
             "audio_sec": processed_audio_sec + offset_sec,
             "processed_audio_sec": processed_audio_sec,
             "skipped_leading_sec": offset_sec,
@@ -846,6 +848,7 @@ mod wasm_api {
                 "word_aligned_safe": word_aligned,
             },
             "dropped_windows": out.dropped_windows.len(),
+            "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, offset_sec),
             "audio_sec": processed_audio_sec + offset_sec,
             "processed_audio_sec": processed_audio_sec,
             "skipped_leading_sec": offset_sec,

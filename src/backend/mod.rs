@@ -1682,19 +1682,7 @@ pub(crate) fn native_decode_recovery_fields(
     prompt_reset_retries: usize,
     temperature_fallback_retries: usize,
 ) -> serde_json::Map<String, Value> {
-    let dropped = dropped_windows
-        .iter()
-        .map(|window| {
-            serde_json::json!({
-                "start_sec": window.start_sec,
-                "end_sec": window.end_sec,
-                "reason": window.reason,
-                "no_speech_prob": window.no_speech_prob,
-                "avg_logprob": window.avg_logprob,
-                "retried": window.retried,
-            })
-        })
-        .collect::<Vec<_>>();
+    let dropped = native_engine::dropped_window_details(dropped_windows, 0.0);
     serde_json::Map::from_iter([
         ("dropped_windows".to_owned(), Value::Array(dropped)),
         (

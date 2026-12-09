@@ -143,6 +143,21 @@ function complete(worker, id, text) {
   } });
 }
 
+test("lightweight results expose omitted source intervals in review and human exports", async () => {
+  const ui = await application();
+  const worker = ui.boot();
+  const id = await ui.choose("source.wav", worker);
+  worker.emit({ type: "result", id, wall_ms: 100, result: {
+    audio_sec: 70, dropped_windows: 1, segments: [],
+    dropped_window_details: [{ start_sec: 60.125, end_sec: 62.5 }],
+  } });
+  const range = /00:01:00\.125–00:01:02\.500/;
+  assert.match(ui.element("completed-label").textContent, range);
+  assert.doesNotMatch(ui.element("demo-output").textContent, /no speech/i);
+  for (const format of ["md", "html"]) assert.match((await ui.download(format)).text, range);
+  assert.equal((await ui.download("srt")).text, "");
+});
+
 test("lightweight corrections stay with their recording and exports", async () => {
   const ui = await application();
   const worker = ui.boot();

@@ -2,7 +2,7 @@
 import { MicrophoneDraft } from "./live-draft.js?v=@SITEV@";
 import { readAudioInput } from "./audio-input.js?v=@SITEV@";
 import { MODELS } from "./model-manifest.js?v=@SITEV@";
-import { captionFile } from "./captions.js?v=@SITEV@";
+import { captionFile, transcriptGapNotice } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
 import { transcriptEditor } from "./transcript-editor.js?v=@SITEV@";
 import { editSavedText, savedTranscriptControls } from "./saved-transcripts.js?v=@SITEV@";
@@ -60,7 +60,7 @@ function renderSegments(result) {
   box.textContent = "";
   appendSegments(box, editor.rows(result.segments));
   if (!result.segments.length) {
-    box.textContent = "(no speech detected)";
+    box.textContent = result.dropped_windows > 0 ? "(no transcript recovered)" : "(no speech detected)";
   }
 }
 
@@ -96,9 +96,7 @@ function markdownExport() {
     "",
     `- Engine: franken_whisper wasm · ${MODELS[result.modelId].label}`,
     `- ${resultDescription()}`,
-    result.dropped_windows > 0
-      ? `- **Warning: ${result.dropped_windows} window(s) dropped without output**`
-      : null,
+    result.dropped_windows > 0 ? `- **Warning: ${transcriptGapNotice(result)}**` : null,
     "",
   ].filter((l) => l !== null);
   for (const seg of editor.rows(result.segments)) {
@@ -134,6 +132,7 @@ function htmlExport() {
 </style></head><body><main>
   <h1>${title}</h1>
   <div class="meta">franken_whisper wasm · ${esc(MODELS[result.modelId].label)} · ${esc(resultDescription())}</div>
+${result.dropped_windows > 0 ? `  <p>${esc(transcriptGapNotice(result))}</p>` : ""}
 ${rows}
 </main></body></html>
 `;
@@ -222,7 +221,7 @@ function showResult(fileName, result, wallMs, modelId, requestedLanguage, task =
   state.wallMs = wallMs;
   $("draft-wrap").hidden = true;
   const label = task === "translate" ? resultLabel(state.result) : `${result.incomplete ? "Incomplete" : "Completed"} transcript`;
-  $("completed-label").textContent = `${label} · ${fileName}`;
+  $("completed-label").textContent = [`${label} · ${fileName}`, transcriptGapNotice(result)].filter(Boolean).join(" · ");
   $("completed-label").hidden = false;
   editor.open(result.incomplete ? [] : result.segments, edits, persist);
   renderSegments(result);

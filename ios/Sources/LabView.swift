@@ -1261,7 +1261,8 @@ struct LabView: View {
             if result.segments.isEmpty {
                 StatusLine(
                     kind: .warn,
-                    text: "No speech was detected. Try a louder recording or import a clearer clip."
+                    text: result.droppedWindows > 0 ? "No transcript was recovered." :
+                        "No speech was detected. Try a louder recording or import a clearer clip."
                 )
             } else if !result.speakerSegments.isEmpty {
                 ForEach(Array(result.speakerSegments.enumerated()), id: \.offset) { _, run in
@@ -1283,11 +1284,8 @@ struct LabView: View {
                     text: "speakers unavailable for this run — \(reason)")
             }
 
-            if result.droppedWindows > 0 {
-                StatusLine(
-                    kind: .warn,
-                    text: "\(result.droppedWindows) window(s) dropped without transcript — "
-                        + "a real content gap, not silence")
+            if let notice = TranscriptExport.gapNotice(result, context: model.exportContext) {
+                StatusLine(kind: .warn, text: notice)
             }
 
             resultMeta(result)

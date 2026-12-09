@@ -49,6 +49,27 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{FwError, FwResult};
 
+/// Decoder omissions in the caller's audio timeline. Staged mobile and browser
+/// audio can start after a trimmed prefix; CLI outputs are already rebased.
+pub(crate) fn dropped_window_details(
+    windows: &[decode::DroppedWindow],
+    offset_sec: f64,
+) -> Vec<serde_json::Value> {
+    windows
+        .iter()
+        .map(|window| {
+            serde_json::json!({
+                "start_sec": window.start_sec + offset_sec,
+                "end_sec": window.end_sec + offset_sec,
+                "reason": window.reason,
+                "no_speech_prob": window.no_speech_prob,
+                "avg_logprob": window.avg_logprob,
+                "retried": window.retried,
+            })
+        })
+        .collect()
+}
+
 /// Whisper model hyper-parameters, in the exact order they appear in the
 /// ggml `.bin` header (11 consecutive little-endian `i32` values following
 /// the `0x67676d6c` magic).
@@ -2844,6 +2865,25 @@ fn file_sha256_prefix_with_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_window_details_restore_trimmed_time_and_preserve_evidence() {
+        let gap = decode::DroppedWindow {
+            start_sec: 0.25,
+            end_sec: 6.5,
+            reason: "window_emitted_no_text",
+            no_speech_prob: 0.125,
+            avg_logprob: -1.5,
+            retried: true,
+        };
+        let details = dropped_window_details(std::slice::from_ref(&gap), 30.0);
+        assert_eq!(details, [serde_json::json!({
+            "start_sec": 30.25, "end_sec": 36.5, "reason": "window_emitted_no_text",
+            "no_speech_prob": 0.125, "avg_logprob": -1.5, "retried": true,
+        })]);
+        assert_eq!(dropped_window_details(&[gap], 0.0)[0]["start_sec"], 0.25);
+        assert!(dropped_window_details(&[], 4.0).is_empty());
+    }
 
     #[test]
     fn multilingual_threshold_matches_whisper_cpp() {

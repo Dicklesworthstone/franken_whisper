@@ -519,6 +519,19 @@ test("stop preserves received words as incomplete MD and HTML without assigning 
   assert.match(html.text, /Actual &lt;words&gt; &amp; nothing invented\./);
 });
 
+test("a dropped decoder interval is reviewable without turning it into a caption", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  const transcript = { ...result(), segments: [], speaker_segments: [], dropped_windows: 1,
+    skipped_leading_sec: 12, dropped_window_details: [{ start_sec: 30.25, end_sec: 36.5 }] };
+  ui.reply(worker, request, { type: "result", result: transcript, wall_ms: 2000 });
+  const range = /00:00:30\.250–00:00:36\.500/;
+  assert.match(ui.element("result-notice").textContent, range);
+  assert.doesNotMatch(ui.element("output").textContent, /no speech/i);
+  for (const format of ["md", "html"]) assert.match((await ui.exported(format)).text, range);
+  assert.equal((await ui.exported("srt")).text, "");
+});
+
 test("caption downloads preserve source time, speaker names, and text boundaries", async () => {
   const ui = await application();
   ui.element("speaker-names").value = "Alice";

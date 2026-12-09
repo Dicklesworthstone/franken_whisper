@@ -1214,6 +1214,7 @@ fn run_live_decode(
         "continuation_separator": decision.continuation_separator,
         "end_of_utterance": opts.end_of_utterance,
         "dropped_windows": out.dropped_windows.len(),
+        "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, 0.0),
     })
     .to_string())
 }
@@ -1483,6 +1484,7 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
         "overlap_suspected_segment_indices": overlap_indices,
         "words": words_json,
         "dropped_windows": out.dropped_windows.len(),
+        "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, offset_sec),
         "audio_sec": audio_sec,
         "skipped_leading_sec": offset_sec,
         "diarization_error": diarization_error,

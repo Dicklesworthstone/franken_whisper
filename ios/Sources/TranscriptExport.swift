@@ -112,8 +112,9 @@ enum TranscriptExport {
         } else {
             body = result.transcript
         }
-        guard let reason = result.interruptionReason else { return body }
-        return "Partial transcript — \(reason)\n\n\(body)"
+        let notices = [result.interruptionReason.map { "Partial transcript — \($0)" },
+                       gapNotice(result, context: context)].compactMap { $0 }
+        return (notices + [body]).filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
     // ── GitHub-flavored Markdown (mirrors site/app.js exportMd) ────────────
@@ -141,8 +142,8 @@ enum TranscriptExport {
                 "- Speaker names were assigned to detected voices in order of first appearance (\(assigned))"
             )
         }
-        if result.droppedWindows > 0 {
-            lines.append("- **Warning: \(result.droppedWindows) window(s) dropped without output**")
+        if let notice = gapNotice(result, context: context) {
+            lines.append("- **Warning: \(notice)**")
         }
         if let reason = result.diarizationError {
             lines.append("- **Warning: diarization unavailable — \(reason)**")
@@ -189,10 +190,9 @@ enum TranscriptExport {
             }
             .joined(separator: "\n")
         }
-        let warning =
-            result.droppedWindows > 0
-            ? "<div class=\"warn\">⚠ \(result.droppedWindows) window(s) dropped without output — a real content gap</div>"
-            : ""
+        let warning = gapNotice(result, context: context).map {
+            "<div class=\"warn\">⚠ \(escape($0))</div>"
+        } ?? ""
         let partialWarning = result.interruptionReason.map {
             "<div class=\"warn\">Partial transcript — \(escape($0))</div>"
         } ?? ""
@@ -241,20 +241,11 @@ enum TranscriptExport {
         // recovered segments. Only shift from extracted audio to source video.
         var cues: [CaptionCue] = []
         func append(start: Double?, end: Double?, text: String, speaker: String?) {
-            guard let start, let end, start.isFinite, end.isFinite,
-                  start >= 0, end > start, context.audioTimelineOffset.isFinite else { return }
-            let shiftedStart = max(0, start + context.audioTimelineOffset)
-            let shiftedEnd = min(end + context.audioTimelineOffset, context.videoDuration ?? .infinity)
-            guard shiftedEnd > shiftedStart,
-                  let from = Int64(exactly: (shiftedStart * 1000).rounded()),
-                  let to = Int64(exactly: (shiftedEnd * 1000).rounded()), from < Int64.max else { return }
-            // Preserve short cues at millisecond precision without adding a
-            // cue just beyond the end of the original video.
-            if let duration = context.videoDuration, Double(from) >= (duration * 1000).rounded() { return }
+            guard let (from, to) = mediaRange(start, end, context: context) else { return }
             let body = captionText(text)
             guard !body.isEmpty else { return }
             let label = speaker.map { "[" + captionText(context.display($0)) + "] " } ?? ""
-            cues.append(CaptionCue(start: from, end: max(from + 1, to), text: label + body))
+            cues.append(CaptionCue(start: from, end: to, text: label + body))
         }
 
         if result.speakerSegments.isEmpty {
@@ -318,6 +309,9 @@ enum TranscriptExport {
             result.asrModel = context.asrModel.label
             result.asrModelSha256 = context.asrModel.sha256
             result.translatedToEnglish = context.translatedToEnglish
+            if context.videoDuration != nil || context.audioTimelineOffset != 0 {
+                result.sourceVideoAudioOffsetSec = context.audioTimelineOffset
+            }
         }
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -332,6 +326,32 @@ enum TranscriptExport {
         text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    /// Native ranges already include leading silence. Apply the audio track's
+    /// presentation offset once and clip to the source video's visible span.
+    private static func mediaRange(
+        _ start: Double?, _ end: Double?, context: ExportContext
+    ) -> (Int64, Int64)? {
+        guard let start, let end, start.isFinite, end.isFinite,
+              start >= 0, end > start, context.audioTimelineOffset.isFinite else { return nil }
+        let lower = max(0, start + context.audioTimelineOffset)
+        let upper = min(end + context.audioTimelineOffset, context.videoDuration ?? .infinity)
+        guard upper > lower, let from = Int64(exactly: (lower * 1000).rounded()),
+              let to = Int64(exactly: (upper * 1000).rounded()), from < Int64.max else { return nil }
+        if let duration = context.videoDuration, Double(from) >= (duration * 1000).rounded() { return nil }
+        return (from, max(from + 1, to))
+    }
+
+    static func gapNotice(_ result: Transcription, context: ExportContext) -> String? {
+        guard result.droppedWindows > 0 else { return nil }
+        let summary = result.droppedWindows == 1 ? "1 window produced no transcript." :
+            "\(result.droppedWindows) windows produced no transcript."
+        let ranges = (result.droppedWindowDetails ?? []).compactMap { gap -> String? in
+            guard let (from, to) = mediaRange(gap.startSec, gap.endSec, context: context) else { return nil }
+            return timestamp(from, ".") + "–" + timestamp(to, ".")
+        }
+        return ranges.isEmpty ? summary : summary + " Review " + ranges.joined(separator: ", ") + "."
     }
 
     private static func clock(_ seconds: Double?) -> String {
