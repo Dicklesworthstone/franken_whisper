@@ -7891,9 +7891,7 @@ fn project_native_sortformer_output(
 ) -> FwResult<(DiarizationReport, diarization::DiarizationProjection)> {
     checkpoint()?;
     const LANES: usize = crate::sortformer_inference::SORTFORMER_SPEAKER_LANES;
-    // Turn mapping relocated VERBATIM to the portable projection module
-    // (bd-m2jm) so the wasm pipeline runs the exact same code; `labels` and
-    // the active-lane set feed the report machinery below unchanged.
+    // Use the same frame-local overlap intervals as the Apple and wasm targets.
     let (mut turns, labels) =
         crate::diarization_projection::sortformer_output_to_diarization_turns(output, checkpoint)?;
     // The authoritative report-layer duration, computed exactly once. Turn
@@ -7942,12 +7940,8 @@ fn project_native_sortformer_output(
             .iter()
             .filter(|frame| frame.get(lane).is_some_and(|value| *value != 0))
             .count() as u64;
-        let mean_assignment_confidence = lane_turns
-            .iter()
-            .filter_map(|turn| turn.speaker_confidence)
-            .sum::<f64>()
-            / lane_turns.len().max(1) as f64;
-        let assigned_tracklet_count = lane_turns.len() as u64;
+        let (assigned_tracklet_count, mean_assignment_confidence) =
+            crate::diarization_projection::sortformer_lane_episodes(&lane_turns);
         speaker_evidence.push(SpeakerEvidenceSummary {
             speaker_ref: speaker_ref.clone(),
             assigned_tracklet_count,

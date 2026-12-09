@@ -603,6 +603,35 @@ pub fn project_diarization_onto_segments(
     turns: &[DiarizationTurn],
     word_aligned: bool,
 ) -> FwResult<DiarizationProjection> {
+    let episode_starts = overlap_episode_starts(turns);
+    project_with_episode_starts(segments, turns, word_aligned, &episode_starts)
+}
+
+// Preserve the original tie-break (earliest lane onset, then label) through
+// a subdivision at an overlap boundary. Only continuations need an entry.
+fn overlap_episode_starts(turns: &[DiarizationTurn]) -> BTreeMap<(&str, u64), u64> {
+    let mut previous = BTreeMap::new();
+    let mut starts = BTreeMap::new();
+    for turn in turns {
+        let Some(label) = turn.speaker_ref.as_deref() else { continue };
+        let mut start = turn.start_ms;
+        if let Some(&(end, overlap, hard, onset)) = previous.get(label)
+            && end == start && overlap != turn.overlap_suspected && hard == turn.hard_hint_attributed
+        {
+            starts.insert((label, start), onset);
+            start = onset;
+        }
+        previous.insert(label, (turn.end_ms, turn.overlap_suspected, turn.hard_hint_attributed, start));
+    }
+    starts
+}
+
+fn project_with_episode_starts(
+    segments: &[TranscriptionSegment],
+    turns: &[DiarizationTurn],
+    word_aligned: bool,
+    episode_starts: &BTreeMap<(&str, u64), u64>,
+) -> FwResult<DiarizationProjection> {
     validate_diarization_turns(turns)?;
     let canonical_segments =
         canonicalize_zero_duration_projection_segments(segments, word_aligned)?;
@@ -630,7 +659,7 @@ pub fn project_diarization_onto_segments(
             overlaps.push(index);
         }
         if word_aligned {
-            output.speaker = choose_word_speaker(&overlapping);
+            output.speaker = choose_word_speaker(&overlapping, episode_starts);
             if overlapping
                 .iter()
                 .any(|(_, turn)| turn.hard_hint_attributed)
@@ -665,7 +694,7 @@ pub fn project_diarization_onto_segments(
     //       within `NEIGHBOR_FALLBACK_MAX_GAP_SEC`.
     // Text, timing, ASR confidence, and the report's turn timeline are never
     // modified; only the projected per-segment speaker field is filled.
-    fill_unlabeled_segments_from_turns(&mut projected, &canonical_segments, turns);
+    fill_unlabeled_segments_from_turns(&mut projected, &canonical_segments, turns, episode_starts);
 
     // Boundary snapping (bd-d4py): at word granularity, speaker changes that
     // fall mid-clause are re-anchored to the nearest sentence-final
@@ -705,6 +734,7 @@ fn fill_unlabeled_segments_from_turns(
     projected: &mut [TranscriptionSegment],
     canonical_segments: &[TranscriptionSegment],
     turns: &[DiarizationTurn],
+    episode_starts: &BTreeMap<(&str, u64), u64>,
 ) {
     let mut nearby = TurnWindow { remaining: turns };
     for (index, output) in projected.iter_mut().enumerate() {
@@ -721,18 +751,8 @@ fn fill_unlabeled_segments_from_turns(
         // confidence/dominance gates.
         let turns = nearby.around(start_sec, end_sec, NEIGHBOR_FALLBACK_MAX_GAP_SEC);
         let overlapping = overlapping_turns(start_sec, end_sec, turns);
-        let mut ranked = overlapping
-            .iter()
-            .filter(|(_, turn)| turn.speaker_ref.is_some())
-            .collect::<Vec<_>>();
-        ranked.sort_by(|(left_overlap, left), (right_overlap, right)| {
-            right_overlap
-                .total_cmp(left_overlap)
-                .then(left.start_ms.cmp(&right.start_ms))
-                .then(left.speaker_ref.cmp(&right.speaker_ref))
-        });
-        if let Some((_, best)) = ranked.first() {
-            output.speaker = best.speaker_ref.clone();
+        if let Some((speaker, _)) = best_overlap_speaker(&overlapping, episode_starts) {
+            output.speaker = Some(speaker.to_owned());
             continue;
         }
         // An explicitly unattributed acoustic turn grounds an
@@ -1127,24 +1147,46 @@ fn covering_hard_speaker<'a>(
     }
 }
 
-fn choose_word_speaker(overlapping: &[(f64, &DiarizationTurn)]) -> Option<String> {
-    const MIN_SPEAKER_CONFIDENCE: f64 = 0.30;
-    let mut ranked = overlapping
-        .iter()
-        .filter(|(_, turn)| turn.speaker_ref.is_some())
-        .collect::<Vec<_>>();
-    ranked.sort_by(|(left_overlap, left), (right_overlap, right)| {
-        right_overlap
-            .total_cmp(left_overlap)
-            .then(left.start_ms.cmp(&right.start_ms))
-            .then(left.speaker_ref.cmp(&right.speaker_ref))
-    });
-    let (_, best) = ranked.first().copied()?;
-    let confidence = best.speaker_confidence.unwrap_or(0.0);
-    if confidence < MIN_SPEAKER_CONFIDENCE {
-        return None;
+/// Compare total speaker time so subdivisions of one lane (for example at
+/// an overlap or hard-hint boundary) do not dilute its support for a word.
+fn best_overlap_speaker<'a>(
+    overlapping: &[(f64, &'a DiarizationTurn)],
+    episode_starts: &BTreeMap<(&str, u64), u64>,
+) -> Option<(&'a str, f64)> {
+    if let [(_, turn)] = overlapping {
+        return Some((turn.speaker_ref.as_deref()?, turn.speaker_confidence.unwrap_or(0.0)));
     }
-    best.speaker_ref.clone()
+    struct Support {
+        duration: f64,
+        first_ms: u64,
+        weighted_confidence: f64,
+    }
+    let mut totals = BTreeMap::new();
+    for &(duration, turn) in overlapping {
+        if let Some(label) = turn.speaker_ref.as_deref() {
+            let entry = totals.entry(label).or_insert(Support {
+                duration: 0.0,
+                first_ms: episode_starts.get(&(label, turn.start_ms)).copied().unwrap_or(turn.start_ms),
+                weighted_confidence: 0.0,
+            });
+            entry.duration += duration;
+            entry.weighted_confidence += duration * turn.speaker_confidence.unwrap_or(0.0);
+        }
+    }
+    totals
+        .into_iter()
+        .min_by(|(label_a, a), (label_b, b)| {
+            b.duration.total_cmp(&a.duration)
+                .then(a.first_ms.cmp(&b.first_ms))
+                .then(label_a.cmp(label_b))
+        })
+        .map(|(label, support)| (label, support.weighted_confidence / support.duration))
+}
+
+fn choose_word_speaker(overlapping: &[(f64, &DiarizationTurn)], episode_starts: &BTreeMap<(&str, u64), u64>) -> Option<String> {
+    const MIN_SPEAKER_CONFIDENCE: f64 = 0.30;
+    let (speaker, confidence) = best_overlap_speaker(overlapping, episode_starts)?;
+    (confidence >= MIN_SPEAKER_CONFIDENCE).then(|| speaker.to_owned())
 }
 
 fn choose_dominant_segment_speaker(
@@ -1264,19 +1306,17 @@ fn distinct_known_speakers(turns: &[DiarizationTurn]) -> usize {
 
 /// Map a native Sortformer diarization output onto the report-shape
 /// [`DiarizationTurn`] timeline: `SPEAKER_NN` labels per active lane, mean
-/// per-turn lane probability as the speaker confidence, overlap suspicion
-/// from the activity overlap channel, and the canonical
-/// `(start_ms, end_ms, speaker_ref)` sort. Relocated VERBATIM from
-/// `orchestrator::run_native_sortformer_diarization` (which now calls this)
-/// so the wasm pipeline (bd-m2jm) runs the same mapping the CLI ships.
+/// lane probability over each interval, and overlap suspicion confined to
+/// frames where the model found simultaneous activity. One continuous L8
+/// lane can produce several adjacent report intervals.
 ///
 /// Returns the sorted turns plus the lane→label map the caller's report
 /// machinery keys on.
 ///
 /// # Errors
 ///
-/// `ContractViolation` on non-finite/empty turns or probability index
-/// overflow; propagates `checkpoint` cancellation.
+/// Returns a contract error for invalid turn geometry or inconsistent frame
+/// dimensions and propagates `checkpoint` cancellation.
 pub fn sortformer_output_to_diarization_turns(
     output: &crate::sortformer_inference::SortformerDiarizationOutput,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
@@ -1284,8 +1324,15 @@ pub fn sortformer_output_to_diarization_turns(
     Vec<DiarizationTurn>,
     std::collections::BTreeMap<usize, String>,
 )> {
-    const FRAME_MS: u64 = 80;
     const LANES: usize = crate::sortformer_inference::SORTFORMER_SPEAKER_LANES;
+    if output.activity.frames != output.frames
+        || output.activity.overlap.len() != output.frames
+        || output.frames.checked_mul(LANES) != Some(output.probabilities.len())
+    {
+        return Err(FwError::ContractViolation(
+            "native Sortformer turn evidence has inconsistent frame dimensions".to_owned(),
+        ));
+    }
     let mut active_lanes = std::collections::BTreeSet::new();
     for turn in &output.turns {
         active_lanes.insert(turn.speaker);
@@ -1309,46 +1356,42 @@ pub fn sortformer_output_to_diarization_turns(
                 "native Sortformer emitted a non-finite or empty speaker turn".to_owned(),
             )
         })?;
-        let start_frame = usize::try_from(start_ms / FRAME_MS).unwrap_or(usize::MAX);
-        let end_frame = usize::try_from(end_ms.div_ceil(FRAME_MS)).unwrap_or(usize::MAX);
-        let frame_end = end_frame.min(output.frames);
-        let frame_start = start_frame.min(frame_end);
-        let mut probability_sum = 0.0_f64;
-        let mut probability_count = 0_u64;
-        let mut overlap_suspected = false;
-        for frame in frame_start..frame_end {
-            let offset = frame
-                .checked_mul(LANES)
-                .and_then(|base| base.checked_add(turn.speaker))
-                .ok_or_else(|| {
-                    FwError::ContractViolation(
-                        "native Sortformer probability index overflowed".to_owned(),
-                    )
-                })?;
-            if let Some(probability) = output.probabilities.get(offset) {
-                probability_sum += f64::from(*probability);
-                probability_count = probability_count.saturating_add(1);
-            }
-            overlap_suspected |= output
-                .activity
-                .overlap
-                .get(frame)
-                .is_some_and(|value| *value != 0);
+        let frame_start = usize::try_from(start_ms / SORTFORMER_FRAME_MS).unwrap_or(usize::MAX);
+        let frame_end = usize::try_from(end_ms.div_ceil(SORTFORMER_FRAME_MS)).unwrap_or(usize::MAX);
+        if turn.speaker >= LANES || frame_end > output.frames {
+            return Err(FwError::ContractViolation(
+                "native Sortformer turn lies outside its lane or frame range".to_owned(),
+            ));
         }
-        let speaker_confidence = if probability_count == 0 {
-            0.5
-        } else {
-            (probability_sum / probability_count as f64).clamp(0.0, 1.0)
-        };
-        turns.push(DiarizationTurn {
-            start_ms,
-            end_ms,
-            speaker_ref: labels.get(&turn.speaker).cloned(),
-            speaker_confidence: Some(speaker_confidence),
-            change_confidence: None,
-            overlap_suspected,
-            hard_hint_attributed: false,
-        });
+        let mut first = frame_start;
+        while first < frame_end {
+            let overlap = output.activity.overlap[first] != 0;
+            let mut next = first;
+            let mut sum = 0.0;
+            while next < frame_end && (output.activity.overlap[next] != 0) == overlap {
+                if next.is_multiple_of(1024) {
+                    checkpoint()?;
+                }
+                let probability = output.probabilities[next * LANES + turn.speaker];
+                if !(0.0..=1.0).contains(&probability) {
+                    return Err(FwError::ContractViolation(
+                        "native Sortformer turn contains an invalid lane probability".to_owned()
+                    ));
+                }
+                sum += f64::from(probability);
+                next += 1;
+            }
+            turns.push(DiarizationTurn {
+                start_ms: start_ms.max(first as u64 * SORTFORMER_FRAME_MS),
+                end_ms: end_ms.min(next as u64 * SORTFORMER_FRAME_MS),
+                speaker_ref: labels.get(&turn.speaker).cloned(),
+                speaker_confidence: Some(sum / (next - first) as f64),
+                change_confidence: None,
+                overlap_suspected: overlap,
+                hard_hint_attributed: false,
+            });
+            first = next;
+        }
     }
     turns.sort_by(|left, right| {
         (left.start_ms, left.end_ms, left.speaker_ref.as_deref()).cmp(&(
@@ -1358,6 +1401,83 @@ pub fn sortformer_output_to_diarization_turns(
         ))
     });
     Ok((turns, labels))
+}
+
+const SORTFORMER_FRAME_MS: u64 = 80;
+
+/// Count continuous L8 episodes for one sorted lane. An overlap transition
+/// supplies no new recurrence or independent enrollment example. Recover
+/// the mean for each original episode from its constituent model frames.
+pub(crate) fn sortformer_lane_episodes(turns: &[&DiarizationTurn]) -> (u64, f64) {
+    let mut count = 0_u64;
+    let mut total = 0.0;
+    for episode in turns.chunk_by(|left, right| left.end_ms == right.start_ms) {
+        let mut weighted = 0.0;
+        let mut frames = 0;
+        for turn in episode {
+            let count = turn.end_ms.div_ceil(SORTFORMER_FRAME_MS) - turn.start_ms / SORTFORMER_FRAME_MS;
+            weighted += count as f64 * turn.speaker_confidence.unwrap_or(0.0);
+            frames += count;
+        }
+        total += weighted / frames as f64;
+        count += 1;
+    }
+    (count, total / count.max(1) as f64)
+}
+
+#[cfg(test)]
+mod sortformer_overlap_tests {
+    use super::*;
+    use crate::sortformer_inference::{
+        SortformerDiarizationOutput, sortformer_activity_output, sortformer_speaker_turns,
+    };
+
+    #[test]
+    fn interruption_is_local_and_does_not_create_independent_speaker_episodes() {
+        // Lane one holds the floor; lane zero joins for just four frames.
+        // Lane one later returns after silence for a second independent turn.
+        let primary = [0.8_f32, 0.8, 0.55, 0.6, 0.65, 0.7, 0.9, 0.9, 0.1, 0.7];
+        let probabilities = primary
+            .iter()
+            .enumerate()
+            .flat_map(|(frame, &p)| [if (2..6).contains(&frame) { 0.75 } else { 0.1 }, p, 0.1, 0.1])
+            .collect::<Vec<_>>();
+        let frames = primary.len();
+        let output = SortformerDiarizationOutput {
+            frames,
+            activity: sortformer_activity_output(&probabilities, frames).unwrap(),
+            turns: sortformer_speaker_turns(&probabilities, frames).unwrap(),
+            probabilities,
+        };
+        let (turns, labels) = sortformer_output_to_diarization_turns(&output, &|| Ok(())).unwrap();
+        validate_diarization_turns(&turns).unwrap();
+        let lane = &labels[&1];
+        let lane_turns: Vec<_> = turns.iter().filter(|t| t.speaker_ref.as_ref() == Some(lane)).collect();
+        assert_eq!(
+            lane_turns.iter().map(|t| (t.start_ms, t.end_ms, t.overlap_suspected)).collect::<Vec<_>>(),
+            [(0, 160, false), (160, 480, true), (480, 640, false), (720, 790, false)]
+        );
+        for (turn, samples) in lane_turns.iter().zip([&primary[..2], &primary[2..6], &primary[6..8], &primary[9..]]) {
+            let expected = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / samples.len() as f64;
+            assert_eq!(turn.speaker_confidence, Some(expected));
+        }
+        let expected = (primary[..8].iter().map(|&x| f64::from(x)).sum::<f64>() / 8.0 + f64::from(primary[9])) / 2.0;
+        assert_eq!(sortformer_lane_episodes(&lane_turns), (2, expected));
+
+        let word = |start, end| TranscriptionSegment {
+            start_sec: Some(start), end_sec: Some(end), text: "word".into(),
+            speaker: None, confidence: None,
+        };
+        let words = [word(0.0, 0.16), word(0.16, 0.48), word(0.48, 0.64)];
+        let projection = project_diarization_onto_segments(&words, &turns, true).unwrap();
+        assert_eq!(projection.overlap_suspected_segment_indices, [1]);
+        assert_eq!(projection.segments[1].speaker.as_ref(), Some(lane));
+        // The overlapping lane has the earlier label and ties the largest
+        // single fragment. The primary lane still covers twice as much of
+        // this longer word when all of its fragments are counted.
+        let wide = project_diarization_onto_segments(&[word(0.0, 0.64)], &turns, true).unwrap();
+        assert_eq!(wide.segments[0].speaker.as_ref(), Some(lane));
+    }
 }
 
 /// Finite `(start_sec, end_sec)` → validated `(start_ms, end_ms)` interval.
