@@ -909,6 +909,20 @@ struct ListenCaptureDrain {
 }
 
 impl ListenCaptureDrain {
+    fn stop(
+        &mut self,
+        source: &mut dyn crate::capture::CaptureSource,
+        endpoint_budget_ms: impl FnOnce() -> u64,
+    ) -> FwResult<()> {
+        if self.deadline.is_none() {
+            self.deadline = Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(endpoint_budget_ms()),
+            );
+            source.stop()?;
+        }
+        Ok(())
+    }
+
     fn read(
         &mut self,
         source: &mut dyn crate::capture::CaptureSource,
@@ -918,9 +932,8 @@ impl ListenCaptureDrain {
         endpoint_budget_ms: impl FnOnce() -> u64,
     ) -> FwResult<crate::capture::CaptureRead> {
         use std::time::{Duration, Instant};
-        if request_stop && self.deadline.is_none() {
-            self.deadline = Some(Instant::now() + Duration::from_millis(endpoint_budget_ms()));
-            source.stop()?;
+        if request_stop {
+            self.stop(source, endpoint_budget_ms)?;
         }
         let wait = self.deadline.map_or(wait, |deadline| {
             deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10))
@@ -4403,13 +4416,6 @@ fn run_prepared_listen_session(
     let run_id = uuid::Uuid::new_v4().to_string();
     let mut seq: u64 = 0;
     let now_ts = || chrono::Utc::now().to_rfc3339();
-    let checkpoint = || -> FwResult<()> {
-        if is_cancelled() {
-            Err(FwError::Cancelled("listen session interrupted".to_owned()))
-        } else {
-            Ok(())
-        }
-    };
     let mut step_ctrl = config
         .adaptive_controllers
         .then(|| AdaptiveStepController::new(config.step_ms));
@@ -4642,8 +4648,18 @@ fn run_prepared_listen_session(
         // turbo fast-lane fallback) cannot consume the whole budget and end the
         // session before a single frame is read.
         let capture_started = std::time::Instant::now();
-        let out_of_time = || config.max_seconds > 0.0
-            && capture_started.elapsed().as_secs_f64() >= config.max_seconds;
+        let capture_limit = std::time::Duration::try_from_secs_f64(config.max_seconds)
+            .ok()
+            .filter(|_| config.max_seconds > 0.0);
+        let remaining = || capture_limit.map(|limit| limit.saturating_sub(capture_started.elapsed()));
+        let out_of_time = || remaining().is_some_and(|left| left.is_zero());
+        let capture_checkpoint = || {
+            if is_cancelled() || out_of_time() {
+                Err(FwError::Cancelled("listen capture stopped".to_owned()))
+            } else {
+                Ok(())
+            }
+        };
         let step_time = |buffer: &SessionBuffer| {
             config
                 .source
@@ -4801,32 +4817,36 @@ fn run_prepared_listen_session(
         // All three close paths share the same deadline, loss report, and
         // language/finalization policy. The caller always emits utterance_end.
         macro_rules! finalize_tail {
-        ($through:expr, $phase:expr, $session:lifetime) => {{
+        ($through:expr, $phase:expr) => {{
             let from = committed_end_sec;
             let phase = $phase;
             // Unpaced replay is an accuracy/evaluation path: host speed must
             // not decide which words make it into a clean replay transcript.
-            let started = std::time::Instant::now();
-            // Multiple utterances can be queued behind an expensive live step.
-            // They share the shutdown budget once capture has been frozen.
-            let budget_ms = match capture_drain.deadline {
-                Some(deadline) => Some(deadline.saturating_duration_since(started).as_millis() as u64),
-                None => (phase == ListenDecodePhase::CaptureGap || !config.source.is_unpaced_replay() || cancelled || source_error.is_some() || config.max_seconds > 0.0)
-                    .then(|| step_latencies_ms.endpoint_budget_ms()),
-            };
-            let stop_check = || {
-                // Once interrupted, give the open utterance one bounded
-                // attempt. A fresh interrupt during an ordinary decode is
-                // still observed immediately by the existing session loop.
-                if (capture_drain.deadline.is_some() || matches!(phase, ListenDecodePhase::SessionEnd | ListenDecodePhase::CaptureGap)) && cancelled {
-                    Ok(())
-                } else {
-                    checkpoint()
+            let (result, started, budget_ms) = loop {
+                cancelled |= is_cancelled();
+                if cancelled || out_of_time() {
+                    capture_drain.stop(capture.as_mut(), || step_latencies_ms.endpoint_budget_ms())?;
                 }
+                let started = std::time::Instant::now();
+                let budget_ms = match capture_drain.deadline {
+                    Some(deadline) => Some(deadline.saturating_duration_since(started).as_millis() as u64),
+                    None => (phase == ListenDecodePhase::CaptureGap || !config.source.is_unpaced_replay() || source_error.is_some() || config.max_seconds > 0.0)
+                        .then(|| step_latencies_ms.endpoint_budget_ms()),
+                };
+                let draining = capture_drain.deadline.is_some();
+                let check = || if draining { Ok(()) } else { capture_checkpoint() };
+                let result = decode_endpoint_with_budget(budget_ms, || started.elapsed(), &check, |check| {
+                    decode_utterance(&buffer, from, $through, &pinned_language, phase, check)
+                });
+                if !draining && matches!(result, Err(FwError::Cancelled(_))) {
+                    // The VAD already consumed the entire read. Finish this
+                    // boundary before processing the remaining edges in it.
+                    cancelled |= is_cancelled() || !out_of_time();
+                    capture_drain.stop(capture.as_mut(), || step_latencies_ms.endpoint_budget_ms())?;
+                    continue;
+                }
+                break (result, started, budget_ms);
             };
-            let result = decode_endpoint_with_budget(budget_ms, || started.elapsed(), &stop_check, |check| {
-                decode_utterance(&buffer, from, $through, &pinned_language, phase, check)
-            });
             match result {
                 Ok(Some(decoded)) => {
                     report_decode_gaps!(&decoded, true);
@@ -4849,14 +4869,6 @@ fn run_prepared_listen_session(
                         }),
                     ));
                     (from, PolicyDecision::default())
-                }
-                Err(FwError::Cancelled(_)) if phase == ListenDecodePhase::CaptureGap => {
-                    cancelled = true;
-                    (from, PolicyDecision::default())
-                }
-                Err(FwError::Cancelled(_)) if !cancelled => {
-                    cancelled = true;
-                    continue $session;
                 }
                 Err(error) if source_error.is_some() || phase == ListenDecodePhase::CaptureGap => {
                     emit_seq!(robot::listen_warning_value(
@@ -4931,7 +4943,7 @@ fn run_prepared_listen_session(
                 if in_speech {
                     let t1 = buffer.session_duration_sec();
                     let (delta_start, decision) =
-                        finalize_tail!(t1, ListenDecodePhase::SessionEnd, 'session);
+                        finalize_tail!(t1, ListenDecodePhase::SessionEnd);
                     if !decision.commit_text.is_empty() {
                         let delta_text = append_live_commit(
                             &mut committed_text,
@@ -4973,6 +4985,7 @@ fn run_prepared_listen_session(
 
             // -- pull audio up to the next step deadline ----------------------
             let wait = step_schedule.capture_wait(step_time(&buffer), buffer.end_sample());
+            let wait = remaining().map_or(wait, |left| wait.min(left));
             let read = capture_drain.read(capture.as_mut(), &mut raw, wait, cancelled || out_of_time(), || step_latencies_ms.endpoint_budget_ms()).and_then(|read| {
                 native_capture_cursor = capture_read_end(
                     &read,
@@ -5070,8 +5083,7 @@ fn run_prepared_listen_session(
                 if in_speech {
                     let (delta_start, decision) = finalize_tail!(
                         retained_through_sec,
-                        ListenDecodePhase::CaptureGap,
-                        'session
+                        ListenDecodePhase::CaptureGap
                     );
                     if !decision.commit_text.is_empty() {
                         let delta_text = append_live_commit(
@@ -5227,7 +5239,7 @@ fn run_prepared_listen_session(
                                 let t_sec = t_sec.max(committed_end_sec);
                                 let flush_started = std::time::Instant::now();
                                 let (delta_start, decision) =
-                                    finalize_tail!(t_sec, ListenDecodePhase::Endpoint, 'session);
+                                    finalize_tail!(t_sec, ListenDecodePhase::Endpoint);
                                 if !decision.commit_text.is_empty() {
                                     let delta_text = append_live_commit(
                                         &mut committed_text,
@@ -5299,7 +5311,7 @@ fn run_prepared_listen_session(
             {
                 let t1 = buffer.session_duration_sec();
                 let (delta_start, decision) =
-                    finalize_tail!(t1, ListenDecodePhase::Endpoint, 'session);
+                    finalize_tail!(t1, ListenDecodePhase::Endpoint);
                 if !decision.commit_text.is_empty() {
                     let delta_text = append_live_commit(
                         &mut committed_text,
@@ -5388,10 +5400,11 @@ fn run_prepared_listen_session(
                     buffer.session_duration_sec(),
                     &pinned_language,
                     ListenDecodePhase::Step,
-                    &checkpoint,
+                    &capture_checkpoint,
                 ) {
                     Err(FwError::Cancelled(_)) => {
-                        cancelled = true;
+                        cancelled |= is_cancelled() || !out_of_time();
+                        capture_drain.stop(capture.as_mut(), || step_latencies_ms.endpoint_budget_ms())?;
                         continue 'session;
                     }
                     Err(error) => fail_open_decode!(error, buffer.session_duration_sec()),
@@ -6125,6 +6138,134 @@ mod tests {
             fast_lane_threads: 1,
             session_started: Instant::now(),
         }
+    }
+
+    #[test]
+    fn interrupt_in_capture_gap_decode_preserves_the_pre_gap_tail() {
+        use crate::capture::{CaptureDiscontinuity, MockStep};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let prepared = prepared_capture_fixture(16_000, vec![
+            MockStep::Deliver(vec![0.1; 1_600]),
+            MockStep::Discontinuity(CaptureDiscontinuity { start_frame: 1_600, end_frame: 3_200 }),
+            MockStep::End,
+        ]);
+        let signal = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let mut calls = 0;
+        let cancelled = run_prepared_listen_session(
+            &capture_gap_config(),
+            &mut |event| { events.push(event); Ok(()) },
+            &|| signal.load(Ordering::SeqCst),
+            prepared,
+            &mut |pcm, _, check| {
+                calls += 1;
+                if calls == 2 {
+                    // A provisional step preceded this first gap close.
+                    signal.store(true, Ordering::SeqCst);
+                    check()?;
+                    panic!("gap decode should yield to the interrupt");
+                }
+                check()?;
+                assert_eq!(pcm.len(), 1_600);
+                Ok(live_decode_output(&[(0.0, 0.1, "last words")], &[]))
+            },
+        ).expect("bounded gap finalization");
+        assert!(cancelled);
+        assert_eq!(calls, 3);
+        let ends: Vec<_> = events.iter().filter(|event| event["event"] == "utterance_end").collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0]["reason"], "capture_gap");
+        assert_eq!(ends[0]["text"], "last words");
+        assert_eq!(ends[0]["t1_sec"], 0.1);
+    }
+
+    #[test]
+    fn interrupted_endpoint_preserves_both_utterances_in_the_current_read() {
+        use crate::capture::MockStep;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let config = ListenConfig {
+            vad_enabled: true,
+            vad: StreamingVadConfig {
+                min_speech_ms: 40,
+                endpoint_ms: 40,
+                pre_pad_ms: 0,
+                ..StreamingVadConfig::default()
+            },
+            ..capture_gap_config()
+        };
+        // Two speech/silence pairs in ONE capture read. At the first
+        // endpoint the VAD has already consumed the second pair as well.
+        let mut pcm = Vec::new();
+        for level in [0.1, 0.0, 0.2, 0.0] {
+            pcm.extend(std::iter::repeat_n(level, 640));
+        }
+        let prepared = prepared_capture_fixture(16_000, vec![MockStep::Deliver(pcm), MockStep::End]);
+        let signal = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let mut calls = 0;
+        let cancelled = run_prepared_listen_session(
+            &config,
+            &mut |event| { events.push(event); Ok(()) },
+            &|| signal.load(Ordering::SeqCst),
+            prepared,
+            &mut |pcm, _, check| {
+                calls += 1;
+                if calls == 1 {
+                    signal.store(true, Ordering::SeqCst);
+                    check()?;
+                    panic!("first endpoint should yield to the interrupt");
+                }
+                check()?;
+                assert_eq!(pcm.len(), 640);
+                let label = if pcm[0] == 0.1 { "first" } else { "second" };
+                Ok(live_decode_output(&[(0.0, 0.04, label)], &[]))
+            },
+        ).expect("interrupted VAD block");
+        assert!(cancelled);
+        assert_eq!(calls, 3);
+        let ends: Vec<_> = events.iter().filter(|event| event["event"] == "utterance_end").collect();
+        assert_eq!(ends.len(), 2);
+        for (end, (text, from, through)) in ends.iter().zip([("first", 0.0, 0.04), ("second", 0.08, 0.12)]) {
+            assert_eq!(end["text"], text);
+            assert_eq!(end["reason"], "endpoint");
+            assert_eq!(end["t0_sec"], from);
+            assert_eq!(end["t1_sec"], through);
+        }
+    }
+
+    #[test]
+    fn wall_time_limit_cancels_a_provisional_decode_and_finishes_accepted_audio() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig { max_seconds: 0.25, ..capture_gap_config() };
+        let prepared = prepared_capture_fixture(16_000, vec![
+            MockStep::Deliver(vec![0.1; 1_600]),
+            MockStep::End,
+        ]);
+        let mut calls = 0;
+        let mut events = Vec::new();
+        let interrupted = run_prepared_listen_session(
+            &config,
+            &mut |event| { events.push(event); Ok(()) },
+            &|| false,
+            prepared,
+            &mut |_, _, check| {
+                calls += 1;
+                if calls == 1 {
+                    std::thread::sleep(Duration::from_millis(260));
+                    check()?;
+                    panic!("expired capture must stop the provisional pass");
+                }
+                check()?;
+                Ok(live_decode_output(&[(0.0, 0.1, "saved")], &[]))
+            },
+        ).expect("bounded listening");
+        assert!(!interrupted, "wall-time expiry is a normal completion");
+        assert_eq!(calls, 2);
+        assert!(events.iter().any(|event| event["event"] == "utterance_end" && event["text"] == "saved"));
+        assert!(!events.iter().any(|event| event["event"] == "transcript.partial"));
     }
 
     #[test]

@@ -247,7 +247,10 @@ so far. The quality lane can still review the complete buffered utterance.
 Uninterrupted, unpaced file replay uses the full final decode unless a
 wall-time limit was explicitly set with `--max-seconds`.
 
-On Ctrl-C or expiry of `--max-seconds`, the session stops capture first.
+Ctrl-C and `--max-seconds` interrupt an active provisional decode at its
+next native checkpoint. The session then stops capture. If the signal arrives
+during an endpoint decode, the session finishes that same utterance under the
+shutdown budget before processing the remaining boundaries from its capture read.
 It drains microphone or stdin audio already accepted by the capture ring,
 including any queued loss markers, and flushes the resampler. File replay
 stops at its current read position. During shutdown, queued utterances
