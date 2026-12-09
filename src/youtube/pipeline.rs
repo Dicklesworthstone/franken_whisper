@@ -2234,7 +2234,11 @@ fn transcribe_and_render(
     };
 
     let t_render = std::time::Instant::now();
-    let (mut markdown, mut json) = render::render_transcript(&input, &report.result.transcript);
+    let (mut markdown, mut json) = render::render_transcript_with_gaps(
+        &input,
+        &report.result.transcript,
+        report.result.raw_output.get("dropped_windows"),
+    )?;
     if let Some(hash) = report
         .result
         .diarization

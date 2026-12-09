@@ -1076,6 +1076,8 @@ URLs or ids. Run each subcommand with `--help` for its focused flags.
 
 Each video produces a markdown transcript and a JSON sidecar. The default slug style is `{upload_date}_{title}_{id}` with lowercase ASCII title text and an intact, case-preserved YouTube id; `--naming-style pretty` selects the historical `{upload_date} - {title} [{id}]` layout. The downloaded audio is kept under `audio/<id>.<ext>` (delete it automatically with `--no-keep-audio`), and a `.fw_youtube_manifest.json` state file tracks per-video progress.
 
+When the decoder skips an audio interval, new Markdown transcripts link to its start in the source video and show its time range. The JSON sidecar retains the interval bounds, reason, and retry evidence in `dropped_windows`.
+
 ```
 youtube_transcripts/
 ├── 20050424_me_at_the_zoo_jNQXAC9IVRw.md

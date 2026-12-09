@@ -567,7 +567,7 @@ fn push_paragraph_text(out: &mut String, p: &Paragraph<'_>) -> bool {
 /// note instead of paragraphs.
 #[must_use]
 pub fn render_markdown(input: &RenderInput<'_>) -> String {
-    render_markdown_body(input, None)
+    render_markdown_body(input, None, "")
 }
 
 /// Render both artifacts from an engine result. JSON preserves the canonical
@@ -575,19 +575,69 @@ pub fn render_markdown(input: &RenderInput<'_>) -> String {
 /// text, and leaves those paragraphs untimed.
 #[must_use]
 pub fn render_transcript(input: &RenderInput<'_>, transcript: &str) -> (String, Value) {
+    render_transcript_body(input, transcript, "")
+}
+
+/// Preserve the decoder's source-time omission evidence alongside the words.
+pub(crate) fn render_transcript_with_gaps(
+    input: &RenderInput<'_>,
+    transcript: &str,
+    dropped: Option<&Value>,
+) -> FwResult<(String, Value)> {
+    use crate::error::FwError;
+    use std::fmt::Write as _;
+
+    let Some(dropped) = dropped else {
+        return Ok(render_transcript(input, transcript));
+    };
+    let gaps = dropped
+        .as_array()
+        .ok_or_else(|| FwError::ContractViolation("dropped_windows must be an array".to_owned()))?;
+    if gaps.is_empty() {
+        return Ok(render_transcript(input, transcript));
+    }
+    let mut review = String::from("## Audio missing from this transcript\n\n");
+    for (index, gap) in gaps.iter().enumerate() {
+        let bounds = gap["start_sec"].as_f64().zip(gap["end_sec"].as_f64());
+        let (start, end) = bounds
+            .filter(|(s, e)| s.is_finite() && e.is_finite() && *s >= 0.0 && e > s)
+            .ok_or_else(|| {
+                FwError::ContractViolation(format!(
+                    "invalid source interval for dropped window {index}"
+                ))
+            })?;
+        review.push_str("- ");
+        push_timestamp_link(&mut review, &input.video.id, start);
+        writeln!(review, " ({start:.3}–{end:.3} s)").expect("writing to a String cannot fail");
+    }
+    review.push('\n');
+    let (markdown, mut json) = render_transcript_body(input, transcript, &review);
+    json["dropped_windows"] = dropped.clone();
+    Ok((markdown, json))
+}
+
+fn render_transcript_body(
+    input: &RenderInput<'_>,
+    transcript: &str,
+    review: &str,
+) -> (String, Value) {
     let untimed_text = (!transcript.trim().is_empty()
         && input
             .segments
             .iter()
             .all(|segment| segment.text.trim().is_empty()))
     .then_some(transcript.trim());
-    let markdown = render_markdown_body(input, untimed_text);
+    let markdown = render_markdown_body(input, untimed_text, review);
     let mut json = render_json(input);
     json["transcript"] = json!(transcript);
     (markdown, json)
 }
 
-fn render_markdown_body(input: &RenderInput<'_>, untimed_text: Option<&str>) -> String {
+fn render_markdown_body(
+    input: &RenderInput<'_>,
+    untimed_text: Option<&str>,
+    review: &str,
+) -> String {
     let v = &input.video;
     let r = &input.run;
     let mut out = String::new();
@@ -611,6 +661,13 @@ fn render_markdown_body(input: &RenderInput<'_>, untimed_text: Option<&str>) -> 
         );
     }
 
+    out.push_str(review);
+    let empty_text = if review.is_empty() {
+        "_No speech detected in this video._"
+    } else {
+        "_No transcript text was recovered._"
+    };
+
     // Optional description intro.
     if let Some(intro) = description_intro(v.description.as_deref()) {
         out.push_str("> ");
@@ -627,7 +684,8 @@ fn render_markdown_body(input: &RenderInput<'_>, untimed_text: Option<&str>) -> 
             out.push_str("\n\n");
         }
     } else if input.segments.is_empty() {
-        out.push_str("_No speech detected in this video._\n");
+        out.push_str(empty_text);
+        out.push('\n');
     } else {
         let paragraphs = group_paragraphs(input.segments);
         let mut wrote_any = false;
@@ -648,7 +706,8 @@ fn render_markdown_body(input: &RenderInput<'_>, untimed_text: Option<&str>) -> 
             wrote_any = true;
         }
         if !wrote_any {
-            out.push_str("_No speech detected in this video._\n\n");
+            out.push_str(empty_text);
+            out.push_str("\n\n");
         }
     }
 
@@ -1365,6 +1424,37 @@ mod tests {
             wall_ms: 4200,
             rtf: Some(0.04),
         }
+    }
+
+    #[test]
+    fn youtube_exports_link_missing_audio_and_preserve_decoder_evidence() {
+        let input = RenderInput {
+            video: sample_video(),
+            run: sample_run(),
+            segments: &[],
+            windows: &[],
+        };
+        let gaps = json!([{ "start_sec": 61.25, "end_sec": 67.5, "reason": "window_emitted_no_text", "retried": true }]);
+        for text in ["", "Recovered words"] {
+            let (md, json) = render_transcript_with_gaps(&input, text, Some(&gaps)).unwrap();
+            assert!(md.contains("https://youtu.be/dQw4w9WgXcQ?t=61"));
+            assert!(md.contains("61.250–67.500 s"));
+            assert!(!md.contains("No speech detected"));
+            assert_eq!(json["dropped_windows"], gaps);
+            assert_eq!(json["transcript"], text);
+        }
+        assert_eq!(
+            render_transcript_with_gaps(&input, "", Some(&json!([]))).unwrap(),
+            render_transcript(&input, "")
+        );
+        assert!(
+            render_transcript_with_gaps(
+                &input,
+                "",
+                Some(&json!([{ "start_sec": 2, "end_sec": 1 }]))
+            )
+            .is_err()
+        );
     }
 
     fn fixture_dir() -> PathBuf {
