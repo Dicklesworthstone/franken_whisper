@@ -901,6 +901,40 @@ fn capture_read_end(
         .ok_or_else(|| FwError::ContractViolation("capture native-frame clock overflow".to_owned()))
 }
 
+/// Stop new input once, then continue pulling the producer's accepted frames
+/// and loss markers. File readers stop at their current position.
+#[derive(Default)]
+struct ListenCaptureDrain {
+    deadline: Option<std::time::Instant>,
+}
+
+impl ListenCaptureDrain {
+    fn read(
+        &mut self,
+        source: &mut dyn crate::capture::CaptureSource,
+        raw: &mut [f32],
+        wait: std::time::Duration,
+        request_stop: bool,
+        endpoint_budget_ms: impl FnOnce() -> u64,
+    ) -> FwResult<crate::capture::CaptureRead> {
+        use std::time::{Duration, Instant};
+        if request_stop && self.deadline.is_none() {
+            self.deadline = Some(Instant::now() + Duration::from_millis(endpoint_budget_ms()));
+            source.stop()?;
+        }
+        let wait = self.deadline.map_or(wait, |deadline| {
+            deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10))
+        });
+        let read = source.read(raw, wait)?;
+        if read.frames == 0 && !read.ended && read.discontinuity.is_none()
+            && self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(FwError::ContractViolation("stopped capture failed to reach end of stream".to_owned()));
+        }
+        Ok(read)
+    }
+}
+
 /// Full session configuration (CLI flags marshal into this).
 #[derive(Debug, Clone)]
 pub struct ListenConfig {
@@ -1718,7 +1752,7 @@ fn decode_endpoint_with_budget<T>(
         }
         Ok(())
     };
-    match decode(&check) {
+    match check().and_then(|()| decode(&check)) {
         Err(FwError::StageTimeout { stage, .. }) if stage == "listen.endpoint" => Ok(None),
         other => other.map(Some),
     }
@@ -4593,6 +4627,9 @@ fn run_prepared_listen_session(
         let mut resampled: Vec<f32> = Vec::new();
         let mut source_ended = false;
         let mut source_error = None;
+        // Stopping a producer freezes its ring. PCM and ordered gap markers
+        // already admitted to that ring still belong to this session.
+        let mut capture_drain = ListenCaptureDrain::default();
         let mut native_capture_cursor = 0u64;
         let mut admitted_capture_drops = 0u64;
         let mut overrun_notice_pending = false;
@@ -4605,6 +4642,8 @@ fn run_prepared_listen_session(
         // turbo fast-lane fallback) cannot consume the whole budget and end the
         // session before a single frame is read.
         let capture_started = std::time::Instant::now();
+        let out_of_time = || config.max_seconds > 0.0
+            && capture_started.elapsed().as_secs_f64() >= config.max_seconds;
         let step_time = |buffer: &SessionBuffer| {
             config
                 .source
@@ -4767,14 +4806,19 @@ fn run_prepared_listen_session(
             let phase = $phase;
             // Unpaced replay is an accuracy/evaluation path: host speed must
             // not decide which words make it into a clean replay transcript.
-            let budget_ms = (phase == ListenDecodePhase::CaptureGap || !config.source.is_unpaced_replay() || cancelled || source_error.is_some() || config.max_seconds > 0.0)
-                .then(|| step_latencies_ms.endpoint_budget_ms());
             let started = std::time::Instant::now();
+            // Multiple utterances can be queued behind an expensive live step.
+            // They share the shutdown budget once capture has been frozen.
+            let budget_ms = match capture_drain.deadline {
+                Some(deadline) => Some(deadline.saturating_duration_since(started).as_millis() as u64),
+                None => (phase == ListenDecodePhase::CaptureGap || !config.source.is_unpaced_replay() || cancelled || source_error.is_some() || config.max_seconds > 0.0)
+                    .then(|| step_latencies_ms.endpoint_budget_ms()),
+            };
             let stop_check = || {
                 // Once interrupted, give the open utterance one bounded
                 // attempt. A fresh interrupt during an ordinary decode is
                 // still observed immediately by the existing session loop.
-                if matches!(phase, ListenDecodePhase::SessionEnd | ListenDecodePhase::CaptureGap) && cancelled {
+                if (capture_drain.deadline.is_some() || matches!(phase, ListenDecodePhase::SessionEnd | ListenDecodePhase::CaptureGap)) && cancelled {
                     Ok(())
                 } else {
                     checkpoint()
@@ -4882,9 +4926,7 @@ fn run_prepared_listen_session(
             if is_cancelled() {
                 cancelled = true;
             }
-            let out_of_time = config.max_seconds > 0.0
-                && capture_started.elapsed().as_secs_f64() >= config.max_seconds;
-            if cancelled || out_of_time || source_ended {
+            if source_ended {
                 // Final flush when speech is open.
                 if in_speech {
                     let t1 = buffer.session_duration_sec();
@@ -4931,7 +4973,7 @@ fn run_prepared_listen_session(
 
             // -- pull audio up to the next step deadline ----------------------
             let wait = step_schedule.capture_wait(step_time(&buffer), buffer.end_sample());
-            let read = capture.read(&mut raw, wait).and_then(|read| {
+            let read = capture_drain.read(capture.as_mut(), &mut raw, wait, cancelled || out_of_time(), || step_latencies_ms.endpoint_budget_ms()).and_then(|read| {
                 native_capture_cursor = capture_read_end(
                     &read,
                     native_capture_cursor,
@@ -5247,7 +5289,7 @@ fn run_prepared_listen_session(
 
             // EOF owns the last flush. Preserve the final block until that flush
             // and avoid opening an empty successor at a coincident length limit.
-            if source_ended {
+            if source_ended || (capture_drain.deadline.is_none() && (is_cancelled() || out_of_time())) {
                 continue 'session;
             }
 
@@ -5334,7 +5376,7 @@ fn run_prepared_listen_session(
             }
 
             // -- step decode (mid-utterance partials) ---------------------------
-            if in_speech && step_schedule.due(step_time(&buffer), buffer.end_sample()) {
+            if capture_drain.deadline.is_none() && in_speech && step_schedule.due(step_time(&buffer), buffer.end_sample()) {
                 let step_started = std::time::Instant::now();
                 if let Some(controller) = step_ctrl.as_mut() {
                     controller.begin_step();
@@ -6082,6 +6124,80 @@ mod tests {
             diarization_mode: crate::listen_diarization::ListenDiarizationMode::Replay,
             fast_lane_threads: 1,
             session_started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn interrupted_and_timed_capture_preserve_buffered_speech_across_ordered_loss() {
+        use crate::capture::{CaptureDiscontinuity, CaptureRead, CaptureSource, MockCaptureSource, MockStep};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        struct BufferedMic {
+            ring: MockCaptureSource,
+            first_read: Arc<AtomicBool>,
+            stopped: Arc<AtomicBool>,
+        }
+        impl CaptureSource for BufferedMic {
+            fn sample_rate(&self) -> u32 { self.ring.sample_rate() }
+            fn channels(&self) -> u16 { self.ring.channels() }
+            fn read(&mut self, raw: &mut [f32], wait: Duration) -> FwResult<CaptureRead> {
+                if self.first_read.swap(true, Ordering::SeqCst) {
+                    assert!(self.stopped.load(Ordering::SeqCst), "freeze the microphone before draining");
+                }
+                self.ring.read(raw, wait)
+            }
+            fn stop(&mut self) -> FwResult<()> {
+                // A stopped microphone retains the frames accepted by its callback.
+                self.stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        for interrupt in [true, false] {
+            let config = ListenConfig {
+                source: ListenSource::Mic { device: None, backend: CaptureBackend::Cpal },
+                max_seconds: if interrupt { 0.0 } else { f64::MIN_POSITIVE },
+                ..capture_gap_config()
+            };
+            let first_read = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut prepared = prepared_capture_fixture(16_000, vec![]);
+            prepared.capture.0 = Box::new(BufferedMic {
+                ring: MockCaptureSource::new(16_000, 1, vec![
+                    MockStep::Deliver(vec![0.1; 1_600]),
+                    MockStep::Discontinuity(CaptureDiscontinuity { start_frame: 1_600, end_frame: 3_200 }),
+                    MockStep::Deliver(vec![0.2; 1_600]),
+                    MockStep::End,
+                ]),
+                first_read: Arc::clone(&first_read),
+                stopped: Arc::clone(&stopped),
+            });
+            let mut events = Vec::new();
+            let cancelled = run_prepared_listen_session(
+                &config,
+                &mut |event| { events.push(event); Ok(()) },
+                &|| interrupt && first_read.load(Ordering::SeqCst),
+                prepared,
+                &mut |pcm, _, check| {
+                    check()?;
+                    assert!(stopped.load(Ordering::SeqCst));
+                    assert_eq!(pcm.len(), 1_600);
+                    let label = if pcm[0] == 0.1 { "before" } else { "after" };
+                    assert!(pcm.iter().all(|&sample| sample == pcm[0]));
+                    Ok(live_decode_output(&[(0.0, 0.1, label)], &[]))
+                },
+            ).expect("drain queued microphone data");
+            assert_eq!(cancelled, interrupt);
+            let ends: Vec<_> = events.iter().filter(|event| event["event"] == "utterance_end").collect();
+            assert_eq!(ends.len(), 2);
+            assert_eq!(ends[0]["reason"], "capture_gap");
+            assert_eq!(ends[0]["text"], "before");
+            assert_eq!(ends[1]["reason"], "session_end");
+            assert_eq!(ends[1]["text"], "after");
+            assert_eq!(ends[1]["t0_sec"], 0.2);
+            assert_eq!(ends[1]["t1_sec"], 0.3);
+            assert_eq!(events.last().unwrap()["audio_sec"], 0.2);
+            assert_eq!(events.last().unwrap()["capture_overruns"], 1_600);
         }
     }
 
@@ -10700,12 +10816,13 @@ mod tests {
                 _out: &mut [f32],
                 _max_wait: Duration,
             ) -> FwResult<crate::capture::CaptureRead> {
-                if !self.eof {
+                let ended = self.eof || self.stopped.load(Ordering::Acquire);
+                if !ended {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(crate::capture::CaptureRead {
                     frames: 0,
-                    ended: self.eof,
+                    ended,
                     overrun_frames_dropped: 0,
                     discontinuity: None,
                 })

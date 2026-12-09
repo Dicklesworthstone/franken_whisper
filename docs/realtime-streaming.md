@@ -247,6 +247,12 @@ so far. The quality lane can still review the complete buffered utterance.
 Uninterrupted, unpaced file replay uses the full final decode unless a
 wall-time limit was explicitly set with `--max-seconds`.
 
+On Ctrl-C or expiry of `--max-seconds`, the session stops capture first.
+It drains microphone or stdin audio already accepted by the capture ring,
+including any queued loss markers, and flushes the resampler. File replay
+stops at its current read position. During shutdown, queued utterances
+share the remaining endpoint budget and the fast lane skips partial updates.
+
 Capture, persistence, or output errors also shut down the quality queue:
 queued audio is released, an idle worker wakes and exits, and in-flight
 inference receives cancellation at its next checkpoint. If a worker cannot
