@@ -673,100 +673,90 @@ fn export_full_snapshot(
     Ok((manifest, compressed))
 }
 
-fn export_table_runs(connection: &Connection, path: &Path) -> FwResult<(u64, String)> {
-    let rows = connection
-        .query(
-            "SELECT id, started_at, finished_at, backend, input_path, \
-             normalized_wav_path, request_json, result_json, warnings_json, transcript, replay_json, acceleration_json \
-             FROM runs ORDER BY started_at ASC",
-        )
-        .map_err(|error| FwError::Storage(error.to_string()))?;
+const RUN_FIELDS: &[&str] = &[
+    "id",
+    "started_at",
+    "finished_at",
+    "backend",
+    "input_path",
+    "normalized_wav_path",
+    "request_json",
+    "result_json",
+    "warnings_json",
+    "transcript",
+    "replay_json",
+    "acceleration_json",
+];
+const SEGMENT_FIELDS: &[&str] = &[
+    "run_id",
+    "idx",
+    "start_sec",
+    "end_sec",
+    "speaker",
+    "text",
+    "confidence",
+];
+const EVENT_FIELDS: &[&str] = &[
+    "run_id",
+    "seq",
+    "ts_rfc3339",
+    "stage",
+    "code",
+    "message",
+    "payload_json",
+];
 
-    let file = fs::File::create(path)?;
-    let mut writer = HashingWriter::new(BufWriter::new(file));
-    let mut count = 0u64;
+fn export_row_json(row: &fsqlite::Row, fields: &[&str]) -> serde_json::Value {
+    serde_json::Value::Object(
+        fields
+            .iter()
+            .enumerate()
+            .map(|(index, &name)| (name.to_owned(), value_to_json(row.get(index))))
+            .collect(),
+    )
+}
 
-    for row in rows {
-        let obj = serde_json::json!({
-            "id": value_to_json(row.get(0)),
-            "started_at": value_to_json(row.get(1)),
-            "finished_at": value_to_json(row.get(2)),
-            "backend": value_to_json(row.get(3)),
-            "input_path": value_to_json(row.get(4)),
-            "normalized_wav_path": value_to_json(row.get(5)),
-            "request_json": value_to_json(row.get(6)),
-            "result_json": value_to_json(row.get(7)),
-            "warnings_json": value_to_json(row.get(8)),
-            "transcript": value_to_json(row.get(9)),
-            "replay_json": value_to_json(row.get(10)),
-            "acceleration_json": value_to_json(row.get(11)),
-        });
-        writeln!(writer, "{}", serde_json::to_string(&obj)?)?;
+fn export_full_table(
+    connection: &Connection,
+    path: &Path,
+    table: &str,
+    fields: &[&str],
+    order: &str,
+) -> FwResult<(u64, String)> {
+    let sql = format!("SELECT {} FROM {table} ORDER BY {order}", fields.join(", "));
+    let mut writer = HashingWriter::new(BufWriter::new(fs::File::create(path)?));
+    let mut count = 0;
+    connection.visit_rows(&sql, &[], |row| {
+        writeln!(writer, "{}", serde_json::to_string(&export_row_json(row, fields))?)?;
         count += 1;
-    }
+        Ok(())
+    })?;
     writer.flush()?;
-
     Ok((count, writer.finalize_hex()))
+}
+
+fn export_table_runs(connection: &Connection, path: &Path) -> FwResult<(u64, String)> {
+    export_full_table(connection, path, "runs", RUN_FIELDS, "started_at ASC")
 }
 
 fn export_table_segments(connection: &Connection, path: &Path) -> FwResult<(u64, String)> {
-    let rows = connection
-        .query(
-            "SELECT run_id, idx, start_sec, end_sec, speaker, text, confidence \
-             FROM segments ORDER BY run_id ASC, idx ASC",
-        )
-        .map_err(|error| FwError::Storage(error.to_string()))?;
-
-    let file = fs::File::create(path)?;
-    let mut writer = HashingWriter::new(BufWriter::new(file));
-    let mut count = 0u64;
-
-    for row in rows {
-        let obj = serde_json::json!({
-            "run_id": value_to_json(row.get(0)),
-            "idx": value_to_json(row.get(1)),
-            "start_sec": value_to_json(row.get(2)),
-            "end_sec": value_to_json(row.get(3)),
-            "speaker": value_to_json(row.get(4)),
-            "text": value_to_json(row.get(5)),
-            "confidence": value_to_json(row.get(6)),
-        });
-        writeln!(writer, "{}", serde_json::to_string(&obj)?)?;
-        count += 1;
-    }
-    writer.flush()?;
-
-    Ok((count, writer.finalize_hex()))
+    export_full_table(
+        connection,
+        path,
+        "segments",
+        SEGMENT_FIELDS,
+        "run_id ASC, idx ASC",
+    )
 }
 
 fn export_table_events(connection: &Connection, path: &Path) -> FwResult<(u64, String)> {
-    let rows = connection
-        .query(
-            "SELECT run_id, seq, ts_rfc3339, stage, code, message, payload_json \
-             FROM events ORDER BY run_id ASC, seq ASC",
-        )
-        .map_err(|error| FwError::Storage(error.to_string()))?;
-
-    let file = fs::File::create(path)?;
-    let mut writer = HashingWriter::new(BufWriter::new(file));
-    let mut count = 0u64;
-
-    for row in rows {
-        let obj = serde_json::json!({
-            "run_id": value_to_json(row.get(0)),
-            "seq": value_to_json(row.get(1)),
-            "ts_rfc3339": value_to_json(row.get(2)),
-            "stage": value_to_json(row.get(3)),
-            "code": value_to_json(row.get(4)),
-            "message": value_to_json(row.get(5)),
-            "payload_json": value_to_json(row.get(6)),
-        });
-        writeln!(writer, "{}", serde_json::to_string(&obj)?)?;
-        count += 1;
-    }
-    writer.flush()?;
-
-    Ok((count, writer.finalize_hex()))
+    export_full_table(
+        connection,
+        path,
+        "events",
+        EVENT_FIELDS,
+        "run_id ASC, seq ASC",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,18 +1304,17 @@ fn export_deleted_runs_snapshot(
     let cursor_mutation_seq = validated_cursor_mutation_seq(cursor, &authority)?;
     let base = "SELECT m.run_id, m.mutation_seq FROM sync_run_mutations AS m \
                 WHERE NOT EXISTS (SELECT 1 FROM runs AS r WHERE r.id = m.run_id)";
-    let rows = match cursor_mutation_seq {
-        Some(last_mutation_seq) => connection.query_with_params(
-            &format!("{base} AND m.mutation_seq > ?1 ORDER BY m.mutation_seq ASC, m.run_id ASC"),
-            &[SqliteValue::Integer(last_mutation_seq)],
+    let (sql, params) = match cursor_mutation_seq {
+        Some(sequence) => (
+            format!("{base} AND m.mutation_seq > ?1 ORDER BY m.mutation_seq ASC, m.run_id ASC"),
+            vec![SqliteValue::Integer(sequence)],
         ),
-        None => connection.query(&format!("{base} ORDER BY m.mutation_seq ASC, m.run_id ASC")),
-    }
-    .map_err(|error| FwError::Storage(error.to_string()))?;
+        None => (format!("{base} ORDER BY m.mutation_seq ASC, m.run_id ASC"), vec![]),
+    };
 
     let mut file = HashingWriter::new(BufWriter::new(fs::File::create(path)?));
     let mut count = 0u64;
-    for row in rows {
+    connection.visit_rows(&sql, &params, |row| {
         let mutation_seq = match row.get(1) {
             Some(SqliteValue::Integer(value)) => *value,
             _ => {
@@ -1340,7 +1329,8 @@ fn export_deleted_runs_snapshot(
         };
         writeln!(file, "{}", serde_json::to_string(&record)?)?;
         count += 1;
-    }
+        Ok(())
+    })?;
     file.flush()?;
     file.get_ref().get_ref().sync_all()?;
     Ok((count, file.finalize_hex()))
@@ -1376,42 +1366,15 @@ fn export_table_runs_incremental_snapshot(
         ),
     };
 
-    let rows = if params.is_empty() {
-        connection
-            .query(&sql)
-            .map_err(|error| FwError::Storage(error.to_string()))?
-    } else {
-        connection
-            .query_with_params(&sql, &params)
-            .map_err(|error| FwError::Storage(error.to_string()))?
-    };
-
-    // BufWriter batches the per-row `writeln!` into ~8 KiB write() syscalls instead
-    // of one syscall per JSONL line (the full-export writers above are already
-    // buffered; these incremental ones were not). Byte-identical output.
     let mut file = HashingWriter::new(BufWriter::new(fs::File::create(path)?));
     let mut count = 0u64;
-    let mut run_ids = Vec::with_capacity(rows.len());
+    let mut run_ids = Vec::new();
     let mut last_position = None;
 
-    for row in rows {
+    connection.visit_rows(&sql, &params, |row| {
         let run_id = value_to_string_sqlite(row.get(0));
         let finished_at = value_to_string_sqlite(row.get(2));
-        let obj = serde_json::json!({
-            "id": value_to_json(row.get(0)),
-            "started_at": value_to_json(row.get(1)),
-            "finished_at": value_to_json(row.get(2)),
-            "backend": value_to_json(row.get(3)),
-            "input_path": value_to_json(row.get(4)),
-            "normalized_wav_path": value_to_json(row.get(5)),
-            "request_json": value_to_json(row.get(6)),
-            "result_json": value_to_json(row.get(7)),
-            "warnings_json": value_to_json(row.get(8)),
-            "transcript": value_to_json(row.get(9)),
-            "replay_json": value_to_json(row.get(10)),
-            "acceleration_json": value_to_json(row.get(11)),
-        });
-        writeln!(file, "{}", serde_json::to_string(&obj)?)?;
+        writeln!(file, "{}", serde_json::to_string(&export_row_json(row, RUN_FIELDS))?)?;
         let replaces_last = last_position.as_ref().is_none_or(|(last_ts, last_id)| {
             finished_at > *last_ts || (finished_at == *last_ts && run_id > *last_id)
         });
@@ -1420,7 +1383,8 @@ fn export_table_runs_incremental_snapshot(
         }
         run_ids.push(run_id);
         count += 1;
-    }
+        Ok(())
+    })?;
     file.flush()?;
     file.get_ref().get_ref().sync_all()?;
 
@@ -1493,63 +1457,7 @@ fn export_table_segments_for_runs(
     path: &Path,
     run_ids: &[String],
 ) -> FwResult<(u64, String)> {
-    // BufWriter batches the per-row `writeln!` into ~8 KiB write() syscalls instead
-    // of one syscall per JSONL line (the full-export writers above are already
-    // buffered; these incremental ones were not). Byte-identical output.
-    let mut file = HashingWriter::new(BufWriter::new(fs::File::create(path)?));
-    // Batch the per-run N+1 `SELECT` into one `WHERE run_id IN (…)` query per chunk,
-    // grouping rows by run_id and emitting in `run_ids` order (idx-ascending within
-    // each run) ⇒ byte-identical JSONL to the legacy per-run path. Chunk size 1
-    // (`FW_SYNC_BATCH_QUERY=0`) reproduces the legacy one-query-per-run behavior.
-    let mut by_run: HashMap<String, Vec<String>> = HashMap::new();
-    for chunk in run_ids.chunks(sync_query_batch_size()) {
-        let placeholders = (1..=chunk.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT run_id, idx, start_sec, end_sec, speaker, text, confidence \
-             FROM segments WHERE run_id IN ({placeholders}) ORDER BY run_id ASC, idx ASC"
-        );
-        let params: Vec<SqliteValue> = chunk
-            .iter()
-            .map(|run_id| SqliteValue::Text(run_id.clone().into()))
-            .collect();
-        let rows = connection
-            .query_with_params(&sql, &params)
-            .map_err(|error| FwError::Storage(error.to_string()))?;
-
-        for row in rows {
-            let run_id = value_to_string_sqlite(row.get(0));
-            let obj = serde_json::json!({
-                "run_id": value_to_json(row.get(0)),
-                "idx": value_to_json(row.get(1)),
-                "start_sec": value_to_json(row.get(2)),
-                "end_sec": value_to_json(row.get(3)),
-                "speaker": value_to_json(row.get(4)),
-                "text": value_to_json(row.get(5)),
-                "confidence": value_to_json(row.get(6)),
-            });
-            by_run
-                .entry(run_id)
-                .or_default()
-                .push(serde_json::to_string(&obj)?);
-        }
-    }
-
-    let mut count = 0u64;
-    for run_id in run_ids {
-        if let Some(lines) = by_run.get(run_id) {
-            for line in lines {
-                writeln!(file, "{line}")?;
-                count += 1;
-            }
-        }
-    }
-    file.flush()?;
-    file.get_ref().get_ref().sync_all()?;
-
-    Ok((count, file.finalize_hex()))
+    export_children_for_runs(connection, path, run_ids, "segments", SEGMENT_FIELDS, "idx")
 }
 
 /// Export events belonging to a specific set of run_ids.
@@ -1558,61 +1466,61 @@ fn export_table_events_for_runs(
     path: &Path,
     run_ids: &[String],
 ) -> FwResult<(u64, String)> {
-    // BufWriter batches the per-row `writeln!` into ~8 KiB write() syscalls instead
-    // of one syscall per JSONL line (the full-export writers above are already
-    // buffered; these incremental ones were not). Byte-identical output.
+    export_children_for_runs(connection, path, run_ids, "events", EVENT_FIELDS, "seq")
+}
+
+fn export_children_for_runs(
+    connection: &Connection,
+    path: &Path,
+    run_ids: &[String],
+    table: &str,
+    fields: &[&str],
+    ordinal: &str,
+) -> FwResult<(u64, String)> {
     let mut file = HashingWriter::new(BufWriter::new(fs::File::create(path)?));
-    // Batch the per-run N+1 `SELECT` into one `WHERE run_id IN (…)` query per chunk;
-    // group by run_id and emit in `run_ids` order (seq-ascending within each run) ⇒
-    // byte-identical JSONL. `FW_SYNC_BATCH_QUERY=0` (chunk 1) = legacy per-run path.
-    let mut by_run: HashMap<String, Vec<String>> = HashMap::new();
+    let mut count = 0;
     for chunk in run_ids.chunks(sync_query_batch_size()) {
         let placeholders = (1..=chunk.len())
-            .map(|i| format!("?{i}"))
+            .map(|index| format!("?{index}"))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT run_id, seq, ts_rfc3339, stage, code, message, payload_json \
-             FROM events WHERE run_id IN ({placeholders}) ORDER BY run_id ASC, seq ASC"
+            "SELECT {} FROM {table} WHERE run_id IN ({placeholders}) ORDER BY run_id ASC, {ordinal} ASC",
+            fields.join(", ")
         );
-        let params: Vec<SqliteValue> = chunk
+        let params: Vec<_> = chunk
             .iter()
-            .map(|run_id| SqliteValue::Text(run_id.clone().into()))
+            .map(|id| SqliteValue::Text(id.clone().into()))
             .collect();
-        let rows = connection
-            .query_with_params(&sql, &params)
-            .map_err(|error| FwError::Storage(error.to_string()))?;
-
-        for row in rows {
-            let run_id = value_to_string_sqlite(row.get(0));
-            let obj = serde_json::json!({
-                "run_id": value_to_json(row.get(0)),
-                "seq": value_to_json(row.get(1)),
-                "ts_rfc3339": value_to_json(row.get(2)),
-                "stage": value_to_json(row.get(3)),
-                "code": value_to_json(row.get(4)),
-                "message": value_to_json(row.get(5)),
-                "payload_json": value_to_json(row.get(6)),
-            });
-            by_run
-                .entry(run_id)
-                .or_default()
-                .push(serde_json::to_string(&obj)?);
-        }
-    }
-
-    let mut count = 0u64;
-    for run_id in run_ids {
-        if let Some(lines) = by_run.get(run_id) {
-            for line in lines {
-                writeln!(file, "{line}")?;
+        // The DB sorts by run ID, but deltas follow the parent channel's
+        // (finished_at, id) order. Stream an already ordered batch directly.
+        if chunk.windows(2).all(|ids| ids[0] < ids[1]) {
+            connection.visit_rows(&sql, &params, |row| {
+                writeln!(file, "{}", serde_json::to_string(&export_row_json(row, fields))?)?;
                 count += 1;
+                Ok(())
+            })?;
+        } else {
+            let mut by_run: HashMap<String, Vec<String>> = HashMap::new();
+            connection.visit_rows(&sql, &params, |row| {
+                by_run
+                    .entry(value_to_string_sqlite(row.get(0)))
+                    .or_default()
+                    .push(serde_json::to_string(&export_row_json(row, fields))?);
+                Ok(())
+            })?;
+            for id in chunk {
+                if let Some(lines) = by_run.get(id) {
+                    for line in lines {
+                        writeln!(file, "{line}")?;
+                        count += 1;
+                    }
+                }
             }
         }
     }
     file.flush()?;
     file.get_ref().get_ref().sync_all()?;
-
     Ok((count, file.finalize_hex()))
 }
 
@@ -12439,6 +12347,88 @@ mod tests {
         );
         assert!(msg.contains("ghost-run-id"), "should mention run_id: {msg}");
         assert!(msg.contains("segments"), "should mention table name: {msg}");
+    }
+
+    #[test]
+    fn failed_export_visitor_stops_and_preserves_the_destination_error() {
+        let db = Connection::open(":memory:").unwrap();
+        let mut visited = 0;
+        let error = db
+            .visit_rows("SELECT 1 UNION ALL SELECT 2", &[], |_| {
+                visited += 1;
+                Err(FwError::Io(std::io::Error::other("archive write failed")))
+            })
+            .expect_err("visitor failed");
+        assert!(
+            matches!(error, FwError::Io(ref cause) if cause.to_string() == "archive write failed")
+        );
+        assert_eq!(visited, 1);
+        assert_eq!(
+            db.query("SELECT 3").unwrap()[0]
+                .get(0)
+                .and_then(SqliteValue::as_integer),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn incremental_children_keep_parent_and_child_order_across_batches() {
+        let dir = tempdir().unwrap();
+        let db = Connection::open(":memory:").unwrap();
+        db.execute("CREATE TABLE segments (run_id TEXT, idx INTEGER, start_sec REAL, end_sec REAL, speaker TEXT, text TEXT, confidence REAL)").unwrap();
+        db.execute("CREATE TABLE events (run_id TEXT, seq INTEGER, ts_rfc3339 TEXT, stage TEXT, code TEXT, message TEXT, payload_json TEXT)").unwrap();
+        let ids: Vec<_> = (2..514)
+            .rev()
+            .chain([0, 1])
+            .map(|i| format!("run-{i:03}"))
+            .collect();
+        // Two groups straddle the 512-id batch boundary. Insert each pair
+        // of child rows backwards to exercise both levels of ordering.
+        for i in [0, 1, 512, 513] {
+            for ordinal in [1, 0] {
+                let params = [
+                    SqliteValue::Text(format!("run-{i:03}").into()),
+                    SqliteValue::Integer(ordinal),
+                ];
+                db.execute_with_params(
+                    "INSERT INTO segments(run_id,idx,text) VALUES (?1,?2,'transcript')",
+                    &params,
+                )
+                .unwrap();
+                db.execute_with_params(
+                    "INSERT INTO events(run_id,seq,message) VALUES (?1,?2,'event')",
+                    &params,
+                )
+                .unwrap();
+            }
+        }
+        let expected: Vec<_> = [513, 512, 0, 1]
+            .into_iter()
+            .flat_map(|i| [0, 1].map(|ordinal| (format!("run-{i:03}"), ordinal)))
+            .collect();
+        let path = dir.path().join("rows.jsonl");
+        for (ordinal, is_event) in [("idx", false), ("seq", true)] {
+            let (count, digest) = if is_event {
+                export_table_events_for_runs(&db, &path, &ids)
+            } else {
+                export_table_segments_for_runs(&db, &path, &ids)
+            }
+            .unwrap();
+            assert_eq!(count, 8);
+            assert_eq!(digest, sha256_file(&path).unwrap());
+            let rows: Vec<_> = fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    (
+                        row["run_id"].as_str().unwrap().to_owned(),
+                        row[ordinal].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(rows, expected);
+        }
     }
 
     #[test]

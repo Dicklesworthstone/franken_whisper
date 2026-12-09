@@ -136,6 +136,28 @@ impl BlockingConnection {
         block_on(self.inner.query_with_params(sql, params))?
     }
 
+    /// Consume rows on the caller's thread. Keep the visitor's original error
+    /// (for example, a full output disk) when it stops the database stream.
+    pub(crate) fn visit_rows(
+        &self,
+        sql: &str,
+        params: &[SqliteValue],
+        mut visit: impl FnMut(&Row) -> FwResult<()>,
+    ) -> FwResult<()> {
+        let mut visitor_error = None;
+        let result = block_on(self.inner.query_with_params_for_each(sql, params, |row| {
+            visit(row).map_err(|error| {
+                visitor_error = Some(error);
+                FrankenError::Abort
+            })
+        }))
+        .and_then(|result| result);
+        match visitor_error {
+            Some(error) => Err(error),
+            None => result.map_err(|error| FwError::Storage(error.to_string())),
+        }
+    }
+
     pub fn execute(&self, sql: &str) -> Result<usize, FrankenError> {
         block_on(self.inner.execute(sql))?
     }
