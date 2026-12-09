@@ -3859,8 +3859,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // Per-segment DTW word timings, accumulated 1:1 with `segments` when
     // `params.word_timestamps` is set (bd-rjsx).
     let mut word_timings: Vec<Vec<WordTiming>> = Vec::new();
-    // Alignment heads for this model, resolved once (DTW word timestamps only).
-    let align_heads = if params.word_timestamps {
+    // DTW word times and streaming taps use the same model-specific head set.
+    let align_heads = if params.word_timestamps || params.record_token_attn {
         dtw::alignment_heads(&m.hparams, params.model_hint.as_deref())
     } else {
         Vec::new()
@@ -3891,7 +3891,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     };
     let attention_recorder = params.record_token_attn.then(|| TokenAttentionRecorder {
         tokenizer: tk,
-        heads: dtw::alignment_heads(&m.hparams, params.model_hint.as_deref()),
+        heads: align_heads.clone(),
         include_text: params.record_token_attn_text,
     });
 
@@ -4131,7 +4131,10 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 }
                 super::perf_span("encoder_window", t_enc.elapsed().as_secs_f64() * 1e3, "");
                 let t_xkv = crate::native_engine::plat::Instant::now();
-                let state = DecoderState::new(&m.decoder, &enc)?;
+                let mut state = DecoderState::new(&m.decoder, &enc)?;
+                if params.word_timestamps || params.record_token_attn {
+                    state.select_recording_heads(&align_heads);
+                }
                 super::perf_span("cross_kv", t_xkv.elapsed().as_secs_f64() * 1e3, "");
                 (state, None)
             };

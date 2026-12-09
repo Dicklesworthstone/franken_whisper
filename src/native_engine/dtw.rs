@@ -639,11 +639,19 @@ pub fn token_timestamps(
     if attn.is_empty() || n_head == 0 || n_text_tokens == 0 {
         return Vec::new();
     }
-    let all_rows = attn[0].rows;
-    let enc_frames = attn[0].cols;
-    if all_rows == 0 || enc_frames == 0 {
+    // Head (0, 0) need not occur in the preset, so its slot can be empty.
+    let selected_head = |&(layer, head): &(usize, usize)| {
+        if head >= n_head {
+            return None;
+        }
+        let index = layer.checked_mul(n_head)?.checked_add(head)?;
+        attn.get(index).filter(|mat| mat.rows > 0 && mat.cols > 0)
+    };
+    let Some(first) = heads.iter().find_map(selected_head) else {
         return Vec::new();
-    }
+    };
+    let all_rows = first.rows;
+    let enc_frames = first.cols;
     // DTW rows: `not` plus one row per text token; they must fit inside the
     // recorded matrix.
     let first_row = sot_sequence_len;
@@ -657,10 +665,7 @@ pub fn token_timestamps(
     // Gather the selected head matrices that actually exist in `attn`.
     let selected: Vec<&Mat> = heads
         .iter()
-        .filter_map(|&(l, h)| {
-            let idx = l * n_head + h;
-            attn.get(idx)
-        })
+        .filter_map(selected_head)
         .filter(|m| m.rows == all_rows && m.cols == enc_frames)
         .collect();
     if selected.is_empty() {

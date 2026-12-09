@@ -1028,6 +1028,9 @@ pub struct DecoderState {
     /// When set, [`forward_step`] records the softmaxed cross-attention
     /// weights of the most recent call into [`Self::cross_attn_weights`].
     pub record_cross_attn: bool,
+    /// Optional alignment-head selection, indexed like `cross_attn_weights`.
+    /// New states record every head when recording is explicitly enabled.
+    recording_heads: Option<Arc<[bool]>>,
     /// Recorded cross-attention weights from the last [`forward_step`], one
     /// `[tokens, enc_frames]` matrix per `(layer, head)` in
     /// `layer * n_head + head` order. Empty unless [`Self::record_cross_attn`]
@@ -1287,6 +1290,7 @@ impl DecoderState {
             n_state: w.n_state,
             n_head: w.n_head,
             record_cross_attn: false,
+            recording_heads: None,
             cross_attn_weights: Vec::new(),
         })
     }
@@ -1331,6 +1335,18 @@ impl DecoderState {
     #[must_use]
     pub fn cross_attn_weights(&self) -> &[Mat] {
         &self.cross_attn_weights
+    }
+
+    /// Limit retained softmax matrices to the heads used by this request.
+    /// Other slots stay empty so consumers keep their model layer/head indices.
+    pub(crate) fn select_recording_heads(&mut self, heads: &[(usize, usize)]) {
+        let mut mask = vec![false; self.kv.len() * self.n_head];
+        for &(layer, head) in heads {
+            if layer < self.kv.len() && head < self.n_head {
+                mask[layer * self.n_head + head] = true;
+            }
+        }
+        self.recording_heads = Some(mask.into());
     }
 }
 
@@ -1549,6 +1565,7 @@ fn cross_attention(
     tk: usize,
     n_head: usize,
     record: bool,
+    recording_heads: Option<&[bool]>,
     recorded: &mut Vec<Mat>,
 ) -> FwResult<Mat> {
     let n_state = q.cols;
@@ -1563,7 +1580,7 @@ fn cross_attention(
     let use_f16 = cross_f16_enabled();
     // Build the full softmax-scores matrix only when a consumer exists: DTW
     // recording (`record`), or the A/B kill-switch. Otherwise it is discarded.
-    let build_scores = record || cross_scores_keep_enabled();
+    let force_scores = cross_scores_keep_enabled();
 
     // Compute one head's scores [tq, tk] and output [tq, d_head]. Per-head
     // math (scaled q·k^T → softmax → @v) is byte-for-byte the serial path;
@@ -1575,6 +1592,7 @@ fn cross_attention(
     // the query and runs the two matmuls + softmax.
     let compute_head = |h: usize| -> FwResult<(Mat, Mat)> {
         let base = h * d_head;
+        let retain_scores = record && recording_heads.is_none_or(|mask| mask[h]);
 
         if use_f16 {
             // f16 path (bd-b4hp): both matmuls via the existing f16c `gemv_f16`
@@ -1597,6 +1615,7 @@ fn cross_attention(
             // token 32 layers × 20 heads = 640 discarded ~6 KB vecs. Skip it when
             // not recording; the numeric path (scale → gemv → softmax → gemv) is
             // untouched, so `out_h` and the transcript are BIT-IDENTICAL.
+            let build_scores = retain_scores || force_scores;
             let mut scores_all = if build_scores {
                 Vec::with_capacity(tq * tk)
             } else {
@@ -1633,7 +1652,11 @@ fn cross_attention(
                 out_all.extend_from_slice(&oh);
             }
             return Ok((
-                Mat::from_vec(tq, if build_scores { tk } else { 0 }, scores_all),
+                if retain_scores {
+                    Mat::from_vec(tq, tk, scores_all)
+                } else {
+                    Mat::zeros(0, 0)
+                },
                 Mat::from_vec(tq, d_head, out_all),
             ));
         }
@@ -1655,7 +1678,7 @@ fn cross_attention(
 
         // out_h = scores @ vh  ([tk, d_head] precomputed).
         let out_h = nn::matmul(&scores, &cross_vh[h])?; // [tq, d_head]
-        Ok((scores, out_h))
+        Ok((if retain_scores { scores } else { Mat::zeros(0, 0) }, out_h))
     };
 
     let scatter = |out: &mut [f32], h: usize, out_h: &Mat| {
@@ -1873,6 +1896,7 @@ fn forward_hidden_rows(
                 st.enc_frames,
                 w.n_head,
                 st.record_cross_attn,
+                st.recording_heads.as_ref().map(|mask| &mask[h0..h0 + w.n_head]),
                 &mut st.cross_attn_weights,
             )?
         );
@@ -2030,6 +2054,7 @@ pub fn forward_step_batch(
                     st.enc_frames,
                     w.n_head,
                     st.record_cross_attn,
+                    st.recording_heads.as_ref().map(|mask| &mask[h0..h0 + w.n_head]),
                     &mut st.cross_attn_weights,
                 )?;
                 Ok(cross.data)
@@ -3031,6 +3056,42 @@ pub(super) mod tests {
                 assert!(m.row(r).iter().all(|&v| v >= 0.0));
             }
         }
+    }
+
+    #[test]
+    fn selected_heads_preserve_decoder_logits_and_dtw_without_retaining_other_scores() {
+        let weights = synthetic_weights(5);
+        let enc = Lcg::new(17).mat(12, N_STATE);
+        let mut dense = DecoderState::new(&weights, &enc).unwrap();
+        dense.record_cross_attn = true;
+        let mut sparse = dense.clone();
+        let heads = [(1, 1)];
+        sparse.select_recording_heads(&heads);
+        let tokens = [1, 2, 3, 4, 5];
+        let reference = forward_step(&weights, &mut dense, &tokens, &noop_checkpoint).unwrap();
+        let actual = forward_step(&weights, &mut sparse, &tokens, &noop_checkpoint).unwrap();
+        assert_eq!(actual, reference);
+        let recorded = sparse.cross_attn_weights();
+        assert_eq!(recorded.len(), N_LAYER * N_HEAD);
+        assert_eq!(
+            recorded.iter().map(|head| head.data.len()).sum::<usize>(),
+            heads.len() * tokens.len() * enc.rows,
+        );
+        for (slot, head) in recorded.iter().enumerate() {
+            if heads.contains(&(slot / N_HEAD, slot % N_HEAD)) {
+                assert_eq!(head.data, dense.cross_attn_weights()[slot].data);
+            } else {
+                assert!(head.data.is_empty());
+            }
+        }
+        let align = |state: &DecoderState| {
+            super::super::dtw::token_timestamps(
+                state.cross_attn_weights(), N_HEAD, &heads, 1, 2, enc.rows, 7,
+            )
+        };
+        let expected = align(&dense);
+        assert_eq!(expected.len(), 2);
+        assert_eq!(align(&sparse), expected);
     }
 
     #[test]
