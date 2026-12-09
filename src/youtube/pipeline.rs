@@ -257,6 +257,57 @@ impl Manifest {
         entry.request_fingerprint = Some(fingerprint.to_owned());
     }
 
+    /// A change in retention alone requires only a media transfer or cleanup.
+    /// Compare the original v1 fingerprint under the opposite setting, so
+    /// existing manifests can make this transition without trusting stale ASR.
+    fn bind_video_request(
+        &mut self,
+        video: &VideoRef,
+        audio_dir: &Path,
+        fingerprint: &str,
+        keep_audio: bool,
+        opposite_fingerprint: impl FnOnce() -> String,
+    ) {
+        let Some(entry) = self.entries.get_mut(&video.id) else { return };
+        if entry.request_fingerprint.as_deref() == Some(fingerprint) {
+            return;
+        }
+        let completed = match entry.state.as_ref() {
+            Some(VideoState::Done { audio_path, markdown_path, json_path }) =>
+                Some((audio_path.clone(), markdown_path, json_path)),
+            Some(VideoState::CleanupPending { audio_path, markdown_path, json_path, .. }) =>
+                Some((Some(audio_path.clone()), markdown_path, json_path)),
+            Some(VideoState::AudioRepairPending { markdown_path, json_path, .. }) =>
+                Some((None, markdown_path, json_path)),
+            _ => None,
+        };
+        if let Some((audio, markdown, json)) = completed
+            && entry.request_fingerprint.as_ref().is_some_and(|old| *old == opposite_fingerprint())
+        {
+            let markdown_path = markdown.clone();
+            let json_path = json.clone();
+            entry.state = Some(if keep_audio {
+                // check_retained_audio verifies the path or schedules a repair.
+                VideoState::Done { audio_path: audio, markdown_path, json_path }
+            } else if let Some(audio_path) = audio.filter(|path| {
+                ytdlp::is_reusable_download_path(Path::new(path), audio_dir, &video.id)
+            }).or_else(|| ytdlp::find_downloaded_by_id(audio_dir, &video.id)
+                .map(|path| path.display().to_string()))
+            {
+                VideoState::CleanupPending {
+                    title: video.title.clone(), audio_path, markdown_path, json_path,
+                    // No ASR took place in this retention-only run.
+                    wall_ms: 0, rtf: None, attempts: 0, last_error: None,
+                }
+            } else {
+                VideoState::Done { audio_path: None, markdown_path, json_path }
+            });
+            entry.request_fingerprint = Some(fingerprint.to_owned());
+            return;
+        }
+        self.bind_request(&video.id, fingerprint);
+    }
+
     /// Requeue a completed render if either published output has disappeared
     /// before resume. The discovery pass persists all repairs in one save.
     fn recover_missing_outputs(&mut self, video: &VideoRef, manifest_path: &Path) -> FwResult<()> {
@@ -534,6 +585,10 @@ impl YoutubeRunOptions {
     }
 
     fn request_fingerprint_with_params(&self, params: &BackendParams) -> String {
+        self.fingerprint_for_retention(params, self.keep_audio)
+    }
+
+    fn fingerprint_for_retention(&self, params: &BackendParams, keep_audio: bool) -> String {
         use sha2::Digest as _;
 
         let mut request = serde_json::json!({
@@ -552,7 +607,7 @@ impl YoutubeRunOptions {
                 naming::NamingStyle::Pretty => "pretty",
                 naming::NamingStyle::Ascii => "ascii",
             },
-            "keep_audio": self.keep_audio,
+            "keep_audio": keep_audio,
         });
         // A dependency can unify serde_json's preserve_order feature into the
         // build. Object insertion order must not change a persisted identity.
@@ -1031,7 +1086,11 @@ fn run_with_info_body(
     for v in &videos {
         manifest.upsert_discovered(v);
         if !stop_after_discovery && eligible(&v.id) {
-            manifest.bind_request(&v.id, fingerprint_for(&v.id));
+            manifest.bind_video_request(v, &audio_dir, fingerprint_for(&v.id), opts.keep_audio, || {
+                let default = BackendParams::default();
+                let params = supervised.get(v.id.as_str()).map_or(&default, |(params, _)| params);
+                opts.fingerprint_for_retention(params, !opts.keep_audio)
+            });
             manifest.recover_missing_outputs(v, &manifest_path)?;
             if opts.keep_audio {
                 manifest.check_retained_audio(v, &audio_dir);
@@ -2491,6 +2550,55 @@ mod tests {
                 assert_eq!(std::fs::read(&paths.json).expect("kept JSON"), b"{}");
             }
         }
+    }
+
+    #[test]
+    fn retention_changes_reuse_completed_transcripts_through_offline_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = opts_with_urls(vec![]);
+        opts.output_dir = dir.path().to_owned();
+        opts.offline = true;
+        opts.keep_audio = true;
+        let video = vr("retention01");
+        let paths = naming::output_paths(dir.path(), "completed");
+        std::fs::create_dir_all(&paths.audio_dir).unwrap();
+        seed_transcript_outputs(&paths);
+        let audio = paths.audio_dir.join("retention01.wav");
+        std::fs::write(&audio, b"cached").unwrap();
+        let manifest_path = dir.path().join(MANIFEST_NAME);
+        let mut manifest = Manifest::default();
+        manifest.upsert_discovered(&video);
+        manifest.bind_request(&video.id, &opts.request_fingerprint());
+        manifest.set_state(&video.id, VideoState::Done {
+            audio_path: Some(audio.display().to_string()),
+            markdown_path: paths.md.display().to_string(),
+            json_path: paths.json.display().to_string(),
+        });
+        manifest.save(&manifest_path).unwrap();
+
+        opts.keep_audio = false;
+        let removed = run_with_source(&opts, None).unwrap();
+        assert_eq!(removed.done, [video.id.clone()]);
+        assert!(!audio.exists());
+        opts.keep_audio = true;
+        let missing = run_with_source(&opts, None).unwrap();
+        assert_eq!(missing.failed.len(), 1);
+        let pending = Manifest::load(&manifest_path).unwrap();
+        assert!(matches!(pending.entries[&video.id].state, Some(VideoState::AudioRepairPending { .. })));
+        std::fs::write(&audio, b"restored").unwrap();
+        let restored = run_with_source(&opts, None).unwrap();
+        assert_eq!(restored.skipped, [video.id.clone()]);
+        assert_eq!(std::fs::read(&paths.md).unwrap(), b"# transcript");
+        assert_eq!(std::fs::read(&paths.json).unwrap(), b"{}");
+
+        // A simultaneous language change must still invalidate both outputs.
+        opts.keep_audio = false;
+        opts.language = Some("fr".to_owned());
+        let mut changed = Manifest::load(&manifest_path).unwrap();
+        changed.bind_video_request(&video, &paths.audio_dir, &opts.request_fingerprint(), false, || {
+            opts.fingerprint_for_retention(&BackendParams::default(), true)
+        });
+        assert!(matches!(changed.entries[&video.id].state, Some(VideoState::Downloaded { .. })));
     }
 
     #[test]
