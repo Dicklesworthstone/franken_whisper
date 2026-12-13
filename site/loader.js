@@ -65,16 +65,152 @@ function yieldToEventLoop() {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-async function digestFileRange(file, start, end) {
+async function digestFileRange(file, start, end, onRead) {
   const hasher = new Sha256();
   let pos = start;
   while (pos < end) {
     const next = Math.min(pos + CHUNK_BYTES, end);
-    hasher.update(new Uint8Array(await file.slice(pos, next).arrayBuffer()));
+    const bytes = new Uint8Array(await file.slice(pos, next).arrayBuffer());
+    if (bytes.length !== next - pos) throw new Error("Incomplete model file read.");
+    hasher.update(bytes);
     pos = next;
+    onRead?.(pos);
     await yieldToEventLoop();
   }
   return hasher.hex();
+}
+
+function selectedFile(spec, files) {
+  const matches = files.filter((file) => file.name === spec.name);
+  if (matches.length !== 1 || matches[0].size !== spec.bytes) {
+    throw new Error(`Choose one copy of ${spec.name} (${spec.bytes.toLocaleString("en-US")} bytes).`);
+  }
+  return matches[0];
+}
+
+// A File supplied to a worker is a snapshot. Verify the snapshot used by
+// the tensor reader, keeping only a verification chunk or one tensor in JS.
+export async function openLocalWhisper(files, onProgress) {
+  const spec = MODELS.whisper.weights;
+  const file = selectedFile(spec, files);
+  if (typeof FileReaderSync !== "function") {
+    throw new Error("This browser cannot read model tensors directly. Select the option to keep a browser copy and choose the files again.");
+  }
+  const digest = await digestFileRange(file, 0, spec.bytes, (loaded) =>
+    onProgress({ file: spec.name, loaded, total: spec.bytes, phase: "verifying" }));
+  if (digest !== spec.sha256) throw new Error(`${spec.name} does not match the pinned SHA-256.`);
+  return positionedFileReader(file);
+}
+
+function positionedFileReader(file) {
+  const reader = new FileReaderSync();
+  return (offset, len) => {
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) ||
+        offset < 0 || len < 0 || offset > file.size - len) throw new Error("Read outside the selected file.");
+    const bytes = new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + len)));
+    if (bytes.length !== len) throw new Error(`Incomplete read from ${file.name}.`);
+    return bytes;
+  };
+}
+
+// The ggml directory scanner reads individual token lengths, token strings
+// and tensor headers. Batch adjacent requests before crossing the browser's
+// file boundary. Tensor payloads remain direct reads at their original size.
+export function bufferedModelReader(readAt, size) {
+  const blockBytes = 8192;
+  let block = new Uint8Array(0);
+  let start = 0;
+  return (offset, len) => {
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) ||
+        offset < 0 || len < 0 || offset > size - len) throw new Error("Read outside the model file.");
+    if (!len) return new Uint8Array(0);
+    if (len >= blockBytes) return readAt(offset, len);
+    if (offset < start || offset + len > start + block.length) {
+      const count = Math.min(blockBytes, size - offset);
+      const next = readAt(offset, count);
+      if (next.length !== count) throw new Error("Incomplete model directory read.");
+      block = next;
+      start = offset;
+    }
+    return block.subarray(offset - start, offset - start + len);
+  };
+}
+
+// Both WASM entry points complete synchronously. Release the File even if
+// the source changes on disk, the decoder rejects a packet, or WASM traps.
+export function decodeRecording(message, fromBytes, fromFile, ...args) {
+  const ext = message.ext ?? "";
+  if (!message.file) return fromBytes(new Uint8Array(message.audio), ext, ...args);
+  globalThis.__fwAudioReadAt = positionedFileReader(message.file);
+  try {
+    return fromFile(message.file.size, ext, ...args);
+  } finally {
+    delete globalThis.__fwAudioReadAt;
+  }
+}
+
+// The engine authenticates the entire assembled package against the pinned
+// receipt before building the graph. Each temporary JS buffer is one chunk.
+export async function loadStreamedSortformer(wasm, { directFiles, localFiles }, progress) {
+  const model = MODELS.sortformer;
+  const spec = model.weights;
+  let receipt;
+  let weights;
+  if (directFiles) {
+    weights = selectedFile(spec, directFiles);
+    receipt = await readLocalAsset(model.sidecars[0], directFiles, progress);
+  } else {
+    const dir = await ensureModel("sortformer", progress, localFiles);
+    weights = await (await dir.getFileHandle(spec.name)).getFile();
+    const file = await (await dir.getFileHandle(model.sidecars[0].name)).getFile();
+    receipt = new Uint8Array(await file.arrayBuffer());
+  }
+  const read = positionedFileReader(weights);
+  globalThis.__fwSortformerReadAt = (offset, len) => {
+    const bytes = read(offset, len);
+    progress({ file: spec.name, loaded: offset + len, total: spec.bytes, phase: "reading" });
+    return bytes;
+  };
+  try {
+    return wasm.load_sortformer_streamed(receipt, weights.size);
+  } finally {
+    delete globalThis.__fwSortformerReadAt;
+  }
+}
+
+// Sortformer and FastEnhancer accept contiguous bytes. Hash those same
+// bytes in slices so verification does not allocate a second model buffer.
+export async function readLocalAsset(spec, files, onProgress) {
+  const file = selectedFile(spec, files);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length !== spec.bytes) throw new Error(`Incomplete read of ${spec.name}.`);
+  const hash = new Sha256();
+  for (let start = 0; start < bytes.length; start += CHUNK_BYTES) {
+    const end = Math.min(start + CHUNK_BYTES, bytes.length);
+    hash.update(bytes.subarray(start, end));
+    onProgress({ file: spec.name, loaded: end, total: spec.bytes, phase: "verifying" });
+    await yieldToEventLoop();
+  }
+  if (hash.hex() !== spec.sha256) throw new Error(`${spec.name} does not match the pinned SHA-256.`);
+  return bytes;
+}
+
+// The tiny variants fit in load_model as a single byte array.
+// Verify that very array so a selected file never needs a second read or OPFS.
+export async function readLocalTinyModel(file, spec) {
+  if (file?.size !== spec.bytes) {
+    throw new Error(`Choose ${spec.name} (${spec.bytes.toLocaleString("en-US")} bytes). The selected file has the wrong size.`);
+  }
+  let bytes;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    throw new Error(`Could not read the selected file. Choose a readable copy of ${spec.name}.`);
+  }
+  if (bytes.length !== spec.bytes || new Sha256().update(bytes).hex() !== spec.sha256) {
+    throw new Error(`This file does not match the selected model. Choose an unmodified copy of ${spec.name}.`);
+  }
+  return bytes;
 }
 
 /** Cheap warm-start proof: exact size + head/tail digests recorded by a past
@@ -253,6 +389,34 @@ async function downloadVerified(dir, modelId, spec, onProgress) {
   await writeMarker(dir, spec.name, marker);
 }
 
+// The user's file is copied in bounded chunks. Publish the OPFS transaction
+// only after verifying the bytes that were actually written. A wrong local
+// file must leave any resumable download intact.
+async function importVerified(dir, spec, files, onProgress) {
+  const file = selectedFile(spec, files);
+  const handle = await dir.getFileHandle(spec.name, { create: true });
+  const writable = await handle.createWritable();
+  try {
+    const hasher = new Sha256();
+    for (let start = 0; start < spec.bytes; start += CHUNK_BYTES) {
+      const end = Math.min(start + CHUNK_BYTES, spec.bytes);
+      const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+      if (bytes.length !== end - start) throw new Error(`Incomplete read of ${spec.name}.`);
+      hasher.update(bytes);
+      await writable.write(bytes);
+      onProgress?.({ file: spec.name, loaded: end, total: spec.bytes, phase: "import" });
+    }
+    if (hasher.hex() !== spec.sha256) throw new Error(`${spec.name} does not match the pinned SHA-256.`);
+    await writable.close();
+  } catch (error) {
+    try { await writable.abort(); } catch { /* already closed or errored */ }
+    throw error;
+  }
+  // Large browser models have manifest-pinned endpoints. For other assets
+  // cachedFileValid falls back to the full digest on their next load.
+  await writeMarker(dir, spec.name, { sha256: spec.sha256, bytes: spec.bytes });
+}
+
 /** Ensure every file of `modelId` is present and verified in OPFS.
  * Returns the OPFS directory handle holding the files.
  *
@@ -261,7 +425,7 @@ async function downloadVerified(dir, modelId, spec, onProgress) {
  * file retries with backoff. Retries are cheap: the partial file survives in
  * OPFS and the next attempt resumes from its last byte. A digest mismatch is
  * NOT retried — that is a wrong-bytes signal, not a flaky network. */
-export async function ensureModel(modelId, onProgress) {
+export async function ensureModel(modelId, onProgress, localFiles) {
   const model = MODELS[modelId];
   if (!model) throw new Error(`unknown model: ${modelId}`);
   const dir = await opfsRoot();
@@ -270,6 +434,11 @@ export async function ensureModel(modelId, onProgress) {
   for (const spec of files) {
     if (await cachedFileValid(dir, spec)) {
       onProgress?.({ file: spec.name, loaded: spec.bytes, total: spec.bytes, phase: "cached" });
+      continue;
+    }
+    if (localFiles !== undefined) {
+      await importVerified(dir, spec, localFiles, onProgress);
+      onProgress?.({ file: spec.name, loaded: spec.bytes, total: spec.bytes, phase: "verified" });
       continue;
     }
     for (let attempt = 0; ; attempt++) {

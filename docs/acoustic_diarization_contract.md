@@ -955,8 +955,10 @@ Native Sortformer asks for optional confirmation where exactly two labeled
 lanes are active together. Each query spans the continuous intersection of
 those lanes. A third active lane, silence, or a different pair ends that
 query. The first 32 intervals appear in time order, with soft enrollment as
-the suggested policy. These reports use `sortformer-diarization-v2`.
-Recordings without a two-speaker query retain `sortformer-diarization-v1`.
+the suggested policy. Without known intervals, a report uses
+`sortformer-diarization-v2` when it contains a query and
+`sortformer-diarization-v1` otherwise. A report grounded in hard intervals
+uses `sortformer-diarization-v3` and omits questions on caller-attributed spans.
 
 Export the stored run's questions into a recording-bound review document.
 
@@ -999,7 +1001,17 @@ results and JSONL imports to verify the recording and supervision together.
 The standalone `sortformer-diarize --speaker-hints` command accepts the same
 document and checks its recording binding before inference.
 
-The default acoustic fallback processes supervised transcription reruns.
+For hard-only supervision, the native Sortformer transcription route can bind
+caller references to active lanes using the standalone command's unique
+maximum-overlap assignment. Every asserted millisecond must be covered by
+its assigned lane. The `sortformer-diarization-v3` report marks only those
+intervals as caller-attributed. Other turns from the same lane carry the name
+and their original model confidence. The ordered hint audit records the
+observed model turns without claiming profile training. Anonymous labels are
+disambiguated if a caller uses another lane's default label.
+
+Ambiguous assignments, uncovered hard intervals, and soft enrollment use
+the configured acoustic fallback or return an error when it is disabled.
 Soft answers retain acoustic acceptance and rejection behavior. Lane names
 and caller references remain local to the recording. The exported
 `known_intervals` retain supervision from the original run. Plain `speaker-hints-v1`

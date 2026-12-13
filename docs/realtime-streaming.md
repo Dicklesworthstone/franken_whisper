@@ -51,10 +51,14 @@ Published SOTA for incremental Whisper-style decoding:
   LocalAgreement-based whisper_streaming.
 - **WhisperLiveKit** made AlignAtt its default policy.
 
-We own the decoder and already capture alignment-head cross-attention for DTW
-word timestamps (`src/native_engine/dtw.rs`), so the marginal cost of the
-attention tap is small (`DecodeParams::record_token_attn`, greedy-only;
-requests with effective beam > 1 fail with `FW-UNSUPPORTED`).
+The decoder exposes the alignment-head attention used by AlignAtt through
+`DecodeParams::record_token_attn`. Greedy and sampled decodes record focus
+as tokens are generated. With beam search (for example,
+`FW_BEAM_SIZE=4 fw robot listen`), the decoder first selects a transcript,
+then replays its accepted tokens against the same audio and prompt to recover
+their focus. This adds decoder work on the live step. Rejected hypotheses
+cannot move the commit boundary. The final sampled token is held back when
+its attention was not observed.
 
 The default applies the attention rule at SEGMENT grain: the token-prefix rule yields a
 safe time boundary, and whole segments ending before that boundary commit.
@@ -206,6 +210,21 @@ unconfirmed jobs drops the OLDEST with a `confirm_lag` warning; session end
 waits at most `--confirm-drain-sec` (default 10 s) before abandoning in-flight
 jobs with a `confirm_drain_timeout` warning.
 
+Confidence comparison retains the measured confidence of source segments
+backing the fast lane's committed text, including incremental and word-grain
+commits. Mutable previews do not contribute. The utterance mean gives each
+contributing source segment one vote, matching the quality lane's segment
+mean; grouping several segments into one delta does not change their weight.
+For valid quality output, when either lane lacks complete confidence evidence
+in `[0, 1]`, only the confidence-difference criterion is skipped. Text WER and
+edit-distance tolerances still confirm matching text, correct disagreements,
+and recover speech missing from the fast transcript. Live verdicts expose
+`drift.confidence_delta: null` in that case; a measured match remains numeric
+zero. Missing metadata therefore cannot manufacture a confidence correction
+or increase adaptive holdback by itself. Non-finite quality confidence remains
+a malformed decoder result and emits `confirm_job_failed`, preserving the fast
+transcript and previous trusted prompt.
+
 Unlimited unpaced `--source file-replay` (no `--realtime-pace`,
 `--max-seconds 0`) is the deterministic evaluation mode: a full queue makes
 the fast lane wait instead of dropping the oldest job, and normal EOF drains
@@ -227,6 +246,15 @@ When inference reaches a checkpoint after the deadline, the stream emits
 so far. The quality lane can still review the complete buffered utterance.
 Uninterrupted, unpaced file replay uses the full final decode unless a
 wall-time limit was explicitly set with `--max-seconds`.
+
+Ctrl-C and `--max-seconds` interrupt an active provisional decode at its
+next native checkpoint. The session then stops capture. If the signal arrives
+during an endpoint decode, the session finishes that same utterance under the
+shutdown budget before processing the remaining boundaries from its capture read.
+It drains microphone or stdin audio already accepted by the capture ring,
+including any queued loss markers, and flushes the resampler. File replay
+stops at its current read position. During shutdown, queued utterances
+share the remaining endpoint budget and the fast lane skips partial updates.
 
 Capture, persistence, or output errors also shut down the quality queue:
 queued audio is released, an idle worker wakes and exits, and in-flight

@@ -1868,7 +1868,8 @@ impl FrankenWhisperEngine {
 
     /// [`Self::transcribe_with_stream`], stopped at its next checkpoint once
     /// `cancel` is cancelled: see [`RunCancel`]. The run then fails
-    /// with a [`FwError::Cancelled`] root cause and persists nothing. If ASR
+    /// with a [`FwError::Cancelled`] root cause and creates no history entry. Explicitly requested file exports
+    /// can retain reviewed text under per-run partial filenames. If ASR
     /// already completed, [`FwError::recovery`] retains the incomplete text;
     /// inspect [`FwError::root_cause`] when classifying the cancellation.
     pub fn transcribe_with_stream_cancellable(
@@ -2390,9 +2391,10 @@ fn export_requested_artifacts(
     formats: &[crate::model::OutputFormat],
     result: &crate::model::TranscriptionResult,
     prefix: &Path,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<crate::model::OutputFormat>) {
     let mut paths = Vec::new();
     let mut warnings = Vec::new();
+    let mut missing = Vec::new();
     let mut attempted = Vec::new();
     for format in formats {
         if *format == crate::model::OutputFormat::JsonFull || attempted.contains(format) {
@@ -2403,7 +2405,10 @@ fn export_requested_artifacts(
             Ok(published) => {
                 paths.extend(published.into_iter().map(|path| path.display().to_string()))
             }
-            Err(error) => warnings.push(format!("Failed to export {format:?} artifact: {error}")),
+            Err(error) => {
+                missing.push(*format);
+                warnings.push(format!("Failed to export {format:?} artifact: {error}"));
+            }
         }
     }
     if formats.contains(&crate::model::OutputFormat::JsonFull) {
@@ -2416,10 +2421,13 @@ fn export_requested_artifacts(
             Ok(published) => {
                 paths.extend(published.into_iter().map(|path| path.display().to_string()))
             }
-            Err(error) => warnings.push(format!("Failed to export JsonFull artifact: {error}")),
+            Err(error) => {
+                missing.push(crate::model::OutputFormat::JsonFull);
+                warnings.push(format!("Failed to export JsonFull artifact: {error}"));
+            }
         }
     }
-    (paths, warnings)
+    (paths, warnings, missing)
 }
 
 /// Where a run's `--output-*` files go: `cwd/<input file stem>` (the batch
@@ -2432,6 +2440,37 @@ pub(crate) fn artifact_output_prefix(input: &crate::model::InputSource, cwd: &Pa
         _ => std::ffi::OsStr::new("transcript"),
     };
     cwd.join(base_name)
+}
+
+/// Before the normal export stage, retain the caller's requested file formats
+/// from the same source-timed snapshot returned in the error.
+fn export_incomplete_file_run(
+    mut error: FwError,
+    request: &TranscribeRequest,
+    run_id: &str,
+    missing_formats: &[crate::model::OutputFormat],
+) -> FwError {
+    if let FwError::RunIncomplete {
+        recovery,
+        artifacts,
+        ..
+    } = &mut error
+        && matches!(&request.input, crate::model::InputSource::File { .. })
+        && !missing_formats.is_empty()
+        && !recovery.transcript.trim().is_empty()
+    {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut prefix = artifact_output_prefix(&request.input, &cwd).into_os_string();
+        // Use the engine-generated UUID, independent of any backend metadata.
+        prefix.push(format!(".{run_id}.partial"));
+        *artifacts = Some(Box::new(crate::export::write_recovery_artifacts(
+            missing_formats,
+            Path::new(&prefix),
+            recovery,
+            &crate::export::ProtectedInputPaths::for_request(request),
+        )));
+    }
+    error
 }
 
 /// Inner body of [`run_pipeline`], factored out so that [`run_pipeline`] can
@@ -2561,7 +2600,14 @@ async fn run_pipeline_body(
                 Ok(())
             }
         };
-        retain_completed_transcript(outcome, recovery)?;
+        retain_completed_transcript(outcome, recovery).map_err(|error| {
+            export_incomplete_file_run(
+                error,
+                request,
+                run_id,
+                &request.backend_params.output_formats,
+            )
+        })?;
         if inter.result.is_some()
             && matches!(
                 stage,
@@ -2618,7 +2664,15 @@ async fn run_pipeline_body(
                 run_id,
                 "persist",
             ),
-        );
+        )
+        .map_err(|error| {
+            export_incomplete_file_run(
+                error,
+                request,
+                run_id,
+                &request.backend_params.output_formats,
+            )
+        });
     }
 
     let finished_at = Utc::now().to_rfc3339();
@@ -2642,9 +2696,10 @@ async fn run_pipeline_body(
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let output_prefix = artifact_output_prefix(&request.input, &cwd);
 
-        let (paths, warnings) = export_requested_artifacts(output_formats, &result, &output_prefix);
+        let (paths, warnings, missing) =
+            export_requested_artifacts(output_formats, &result, &output_prefix);
         if !warnings.is_empty() {
-            artifact_export_failure = Some(warnings.join("; "));
+            artifact_export_failure = Some((warnings.join("; "), missing));
             log.push(
                 "export",
                 "export.error",
@@ -2733,7 +2788,13 @@ async fn run_pipeline_body(
                     run_id,
                     "persist",
                 ),
-            );
+            )
+            .map_err(|error| {
+                let missing = artifact_export_failure
+                    .as_ref()
+                    .map_or(&[][..], |(_, formats)| formats.as_slice());
+                export_incomplete_file_run(error, request, run_id, missing)
+            });
         }
 
         tracing::debug!(stage = "persist", "Pipeline stage complete");
@@ -2754,7 +2815,7 @@ async fn run_pipeline_body(
         report.events = log.events.clone();
     }
 
-    if let Some(failure) = artifact_export_failure {
+    if let Some((failure, missing)) = artifact_export_failure {
         // Persistence errors have already returned above. Only advertise
         // history recovery once the configured persistence stage succeeded.
         let recovery = if has_persist && request.persist {
@@ -2777,7 +2838,8 @@ async fn run_pipeline_body(
                 run_id,
                 "export",
             ),
-        );
+        )
+        .map_err(|error| export_incomplete_file_run(error, request, run_id, &missing));
     }
 
     Ok(report)
@@ -3081,15 +3143,26 @@ async fn execute_backend(
     let backend_budget_ms = stage_budgets.backend_ms;
     let cancel_token = pcx.named_stage_token("backend", backend_budget_ms); // ubs:ignore — token is not a secret
     let stream_segments = log.event_tx.is_some();
+    // A private observer preserves accepted source-timed windows on interruption.
+    // Untimed batch jobs keep their independent-window parallel decode path.
+    let observe_windows = stream_segments || !backend_request.backend_params.no_timestamps;
+    let mut native_prefix = NativeWindowPrefix::default();
     let mut stream_attempt = 0;
     let execution_result = run_stage_with_token_budget_streaming(
         "backend",
         backend_budget_ms,
         cancel_token,
-        &mut |event| log.push_backend_progress(event, &mut stream_attempt),
+        &mut |event: backend::BackendStreamEvent| {
+            if stream_segments {
+                log.push_backend_progress(event.clone(), &mut stream_attempt);
+            }
+            native_prefix.observe(event);
+        },
         move |publish| {
-            let observer: Option<&(dyn Fn(backend::BackendStreamEvent) + Sync)> =
-                stream_segments.then_some(publish.as_ref());
+            let observer = observe_windows.then_some(backend::BackendObserver {
+                publish: publish.as_ref(),
+                live: stream_segments,
+            });
             if let Some(regions) = native_vad_regions.as_deref() {
                 backend::execute_native_speech_regions(backend::NativeSpeechRegions {
                     request: &backend_request,
@@ -3128,7 +3201,10 @@ async fn execute_backend(
     }
 
     let execution = match execution_result {
-        Ok(result) => result,
+        Ok(result) => {
+            drop(native_prefix);
+            result
+        }
         Err(error) => {
             let code = stage_failure_code("backend", &error);
             log.push(
@@ -3137,7 +3213,7 @@ async fn execute_backend(
                 stage_failure_message(&error, "backend execution failed"),
                 json!({"error": error.to_string(), "budget_ms": stage_budgets.backend_ms}),
             );
-            return Err(error);
+            return Err(native_prefix.on_interruption(error, &log.run_id));
         }
     };
 
@@ -3457,25 +3533,24 @@ async fn execute_backend_speculative(
     let run_id = log.run_id.clone();
     let per_invocation_timeout = budget_duration(backend_budget_ms);
 
-    /// Internal carry value: the speculation pipeline's inner result is
-    /// reified as a `Result` so the wrapping stage-supervisor closure
-    /// can always succeed with the stats / merged segments / lane telemetry,
-    /// regardless of whether the pipeline itself errored mid-run.
-    type SpecOutcome = (
-        FwResult<crate::model::TranscriptionResult>,
-        crate::speculation::SpeculationStats,
-        Vec<crate::model::TranscriptionSegment>,
-        SpeculativeLaneTelemetry,
-    );
+    enum SpeculativeProgress {
+        Event(RunEvent),
+        Reviewed(Vec<crate::model::TranscriptionSegment>),
+    }
 
-    // Speculation events are forwarded into the run's event log the moment the
-    // pipeline produces them, so fast-lane partials reach NDJSON consumers
-    // while the quality lane of the same window is still decoding (bd-r4dy).
-    let outcome: FwResult<SpecOutcome> = run_stage_with_token_budget_streaming(
+    // The supervisor drains progress even if its final checkpoint rejects
+    // the worker's result. Keep the reviewed prefix available on that path.
+    let mut merged = Vec::new();
+    let outcome = run_stage_with_token_budget_streaming(
         "backend",
         backend_budget_ms,
         cancel_token,
-        &mut |event: RunEvent| log.push(&event.stage, &event.code, &event.message, event.payload),
+        &mut |progress| match progress {
+            SpeculativeProgress::Event(event) => {
+                log.push(&event.stage, &event.code, &event.message, event.payload);
+            }
+            SpeculativeProgress::Reviewed(segments) => merged = segments,
+        },
         move |publish| {
             let tok = cancel_token;
             tok.checkpoint()?;
@@ -3491,9 +3566,13 @@ async fn execute_backend_speculative(
             })?;
             let source_range =
                 speculative_source_range((duration_sec * 1000.0).round() as u64, audio_window);
+            let publish: Arc<dyn Fn(SpeculativeProgress) + Send + Sync> = publish.into();
+            let publish_event = Arc::clone(&publish);
             let mut pipeline =
                 crate::streaming::SpeculativeStreamingPipeline::new(spec_config.clone(), run_id)
-                    .with_event_sink(Box::new(move |event| publish(event.clone())));
+                    .with_event_sink(Box::new(move |event| {
+                        publish_event(SpeculativeProgress::Event(event.clone()));
+                    }));
 
             // Per-lane requests override the model name AND force the backend
             // kind to the resolved sticky value.
@@ -3532,6 +3611,8 @@ async fn execute_backend_speculative(
                     per_invocation_timeout,
                     Some(&tok),
                 )?;
+                // A lane finishing after cancellation cannot authorize new text.
+                tok.checkpoint()?;
                 telemetry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3559,42 +3640,41 @@ async fn execute_backend_speculative(
                 Ok(segments)
             };
 
-            let inner_result = pipeline.process_duration_with_lanes(
-                source_range.end - source_range.start,
-                &normalized_wav.display().to_string(),
-                || tok.checkpoint(),
-                |window| {
-                    crate::audio::slice_pcm_wav_to_temp_path(
-                        &normalized_wav,
-                        &backend_dir,
-                        source_range.start.saturating_add(window.start_ms),
-                        source_range.start.saturating_add(window.end_ms),
+            let inner_result = process_reviewed_speculative_windows(
+                &mut pipeline,
+                |pipeline| {
+                    pipeline.process_duration_with_lanes(
+                        source_range.end - source_range.start,
+                        &normalized_wav.display().to_string(),
+                        || tok.checkpoint(),
+                        |window| {
+                            crate::audio::slice_pcm_wav_to_temp_path(
+                                &normalized_wav,
+                                &backend_dir,
+                                source_range.start.saturating_add(window.start_ms),
+                                source_range.start.saturating_add(window.end_ms),
+                            )
+                            .map(|path| SpeculativeWindowSlice { path, window })
+                        },
+                        |slice| run_lane(SpeculativeLane::Fast, &fast_req, slice),
+                        |slice| run_lane(SpeculativeLane::Quality, &quality_req, slice),
                     )
-                    .map(|path| SpeculativeWindowSlice { path, window })
                 },
-                |slice| run_lane(SpeculativeLane::Fast, &fast_req, slice),
-                |slice| run_lane(SpeculativeLane::Quality, &quality_req, slice),
+                |segments| publish(SpeculativeProgress::Reviewed(segments)),
             );
-
-            // Always carry stats + merged segments out, so the outer handler
-            // can report progress regardless of whether the pipeline failed.
             let stats = pipeline.stats();
-            let mut merged = pipeline.merged_transcript();
-            crate::streaming::dedupe_seam_repeats(&mut merged);
-            crate::streaming::repair_seam_overlaps(&mut merged);
             let telemetry = telemetry
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok((inner_result, stats, merged, telemetry))
+            Ok((inner_result, stats, telemetry))
         },
     );
 
-    let (inner_result, stats, merged, telemetry) = match outcome {
+    let (inner_result, stats, telemetry) = match outcome {
         Ok(value) => value,
         Err(error) => {
-            // The stage supervisor itself failed (stage-budget timeout, panic,
-            // …). Speculation events published before the failure were already
-            // forwarded; just emit the terminal backend.* event.
+            // The supervisor has joined the worker and delivered its progress,
+            // including any prefix recovered during worker unwinding.
             let code = stage_failure_code("backend", &error);
             log.push(
                 "backend",
@@ -3607,13 +3687,18 @@ async fn execute_backend_speculative(
                     "resolved_backend": resolved_backend.as_str(),
                 }),
             );
-            return Err(error);
+            return Err(with_backend_window_prefix(
+                error,
+                &log.run_id,
+                resolved_backend,
+                "speculative_quality_windows",
+                merged,
+            ));
         }
     };
 
-    let inner_result = inner_result.and_then(|spec_result| {
-        conformance::validate_segment_invariants(&merged).map(|()| spec_result)
-    });
+    let inner_result =
+        inner_result.and_then(|()| conformance::validate_segment_invariants(&merged));
 
     surface_dropped_window_diagnostics(pcx, log, &telemetry.quality_dropped_windows, inter);
 
@@ -3706,9 +3791,129 @@ async fn execute_backend_speculative(
                     "windows_processed_before_failure": stats.windows_processed,
                 }),
             );
-            Err(error)
+            Err(with_backend_window_prefix(
+                error,
+                &log.run_id,
+                resolved_backend,
+                "speculative_quality_windows",
+                merged,
+            ))
         }
     }
+}
+
+/// Publish only resolved windows. The pipeline withdraws an unreviewed preview
+/// when its quality lane fails. If a later lane panics, the supervisor receives
+/// the previously reviewed prefix before its usual worker-panic handling runs.
+fn process_reviewed_speculative_windows(
+    pipeline: &mut crate::streaming::SpeculativeStreamingPipeline,
+    run: impl FnOnce(
+        &mut crate::streaming::SpeculativeStreamingPipeline,
+    ) -> FwResult<crate::model::TranscriptionResult>,
+    publish: impl FnOnce(Vec<crate::model::TranscriptionSegment>),
+) -> FwResult<()> {
+    let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(pipeline)));
+    let mut merged = match &mut outcome {
+        Ok(Ok(result)) => std::mem::take(&mut result.segments),
+        _ => pipeline.merged_transcript(),
+    };
+    crate::streaming::dedupe_seam_repeats(&mut merged);
+    crate::streaming::repair_seam_overlaps(&mut merged);
+    publish(merged);
+    outcome
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        .map(drop)
+}
+
+/// Only accepted segments belonging to one native attempt can be recovered.
+#[derive(Default)]
+struct NativeWindowPrefix {
+    backend: Option<crate::model::BackendKind>,
+    segments: Vec<crate::model::TranscriptionSegment>,
+}
+
+impl NativeWindowPrefix {
+    fn observe(&mut self, event: backend::BackendStreamEvent) {
+        use backend::{BackendImplementation, BackendStreamEvent};
+        match event {
+            BackendStreamEvent::Segment {
+                backend,
+                implementation: BackendImplementation::Native,
+                segment_index,
+                segment,
+            } => {
+                if segment_index == 0 {
+                    self.segments.clear();
+                    self.backend = Some(backend);
+                }
+                if self.backend == Some(backend) && segment_index == self.segments.len() {
+                    self.segments.push(segment);
+                } else {
+                    // Never fill a gap with later words from this or another runner.
+                    *self = Self::default();
+                }
+            }
+            BackendStreamEvent::Reset {
+                implementation: BackendImplementation::Native,
+                reason: "FW-CANCELLED" | "FW-STAGE-TIMEOUT",
+                backend,
+                discarded_segments,
+            } if self.backend == Some(backend) && self.segments.len() == discarded_segments => {
+                // The live stream still retracts its previews. These causes stop
+                // routing, so the accepted prefix is available as a separate snapshot.
+            }
+            _ => *self = Self::default(),
+        }
+    }
+
+    fn on_interruption(self, error: FwError, run_id: &str) -> FwError {
+        if let Some(backend) = self.backend
+            && matches!(&error, FwError::Cancelled(_) | FwError::StageTimeout { .. })
+        {
+            with_backend_window_prefix(
+                error,
+                run_id,
+                backend,
+                "native_decode_windows",
+                self.segments,
+            )
+        } else {
+            error
+        }
+    }
+}
+
+fn with_backend_window_prefix(
+    error: FwError,
+    run_id: &str,
+    backend: crate::model::BackendKind,
+    completed_stage: &str,
+    segments: Vec<crate::model::TranscriptionSegment>,
+) -> FwError {
+    if !segments
+        .iter()
+        .any(|segment| !segment.text.trim().is_empty())
+        || conformance::validate_segment_invariants(&segments).is_err()
+    {
+        return error;
+    }
+    let transcript = segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    error.with_recovery(crate::model::RecoverableTranscript {
+        schema_version: "franken-whisper-recoverable-transcript-v1",
+        status: crate::model::RecoveryStatus::Incomplete,
+        run_id: run_id.to_owned(),
+        failed_stage: "backend".to_owned(),
+        completed_stage: completed_stage.to_owned(),
+        backend: backend.as_str().to_owned(),
+        // A partial attempt does not establish the final detected language.
+        language: None,
+        transcript,
+        segments,
+    })
 }
 
 /// Clamp one requested source interval before scheduling speculative windows.
@@ -5499,20 +5704,6 @@ fn source_separate_with_analysis(
     })
 }
 
-fn waveform_rms(samples: &[f32]) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let square_sum = samples
-        .iter()
-        .map(|&sample| {
-            let sample = f64::from(sample);
-            sample * sample
-        })
-        .sum::<f64>();
-    (square_sum / samples.len() as f64).sqrt()
-}
-
 fn source_separate_stage(
     normalized_wav: &Path,
     cached_analysis: Option<&backend::native_audio::NativeAudioAnalysis>,
@@ -5532,15 +5723,16 @@ fn source_separate_stage(
     };
 
     let checkpoint = || token.checkpoint();
-    let samples =
-        audio::read_normalized_wav_16k_mono_raw_with_checkpoint(normalized_wav, &checkpoint)?;
-    if samples.len() < crate::separate::BLOCK_LEN {
+    let mut input =
+        audio::NativeTranscriptionInput::open_for_transform(normalized_wav, &checkpoint)?;
+    let sample_count = input.n_samples();
+    if sample_count < crate::separate::BLOCK_LEN {
         report.vocal_isolated = false;
         report.mode = SeparationMode::UnavailablePassthrough;
         report.notes.push(format!(
             "DTLN requires at least {} samples; {}-sample input passed through without an isolation claim",
             crate::separate::BLOCK_LEN,
-            samples.len()
+            sample_count
         ));
         return Ok(report);
     }
@@ -5551,22 +5743,31 @@ fn source_separate_stage(
         &checkpoint,
     )?;
     checkpoint()?;
-    let separated = separator.separate_with_checkpoint(&samples, &checkpoint)?;
-    let input_rms = waveform_rms(&samples);
-    let output_rms = waveform_rms(&separated);
-    audio::write_normalized_wav_16k_mono_with_checkpoint(output_wav, &separated, &checkpoint)?;
+    let stats = audio::write_normalized_pcm_stream(output_wav, &checkpoint, |emit| {
+        let stats = separator.separate_stream(
+            sample_count,
+            |start, chunk| input.read_samples_with_checkpoint(start, chunk, &checkpoint),
+            emit,
+            &checkpoint,
+        )?;
+        // Recheck the input descriptor after inference on its final chunk.
+        input.read_samples_with_checkpoint(sample_count, &mut [], &checkpoint)?;
+        Ok(stats)
+    })?;
+    let input_rms = stats.input_rms;
+    let output_rms = stats.output_rms;
     let output_sha256 = sha256_file_with_checkpoint(output_wav, &checkpoint)?;
 
     report.vocal_isolated = true;
     report.mode = SeparationMode::Dtln;
     report.avg_rms = input_rms;
     report.output_rms = Some(output_rms);
-    report.output_samples = Some(separated.len());
+    report.output_samples = Some(stats.output_samples);
     report.output_wav = Some(output_wav.to_path_buf());
     report.output_sha256 = Some(output_sha256);
     report.notes.push(format!(
         "DTLN transform applied: input_rms={input_rms:.6}, output_rms={output_rms:.6}, output_samples={}",
-        separated.len()
+        stats.output_samples
     ));
     Ok(report)
 }
@@ -6861,7 +7062,10 @@ async fn execute_diarize(
                         word_boundaries_ms,
                         tiny_diarize_boundaries_ms,
                     };
-                    let sortformer_attempt = if acoustic_request.known_intervals.is_empty()
+                    let sortformer_attempt = if acoustic_request
+                        .known_intervals
+                        .iter()
+                        .all(|hint| hint.policy == KnownSpeakerPolicy::HardMustLink)
                         && sortformer_count_request_is_capacity_eligible(
                             &acoustic_request.speaker_count,
                         ) {
@@ -6875,7 +7079,7 @@ async fn execute_diarize(
                         )
                     } else {
                         Err(FwError::InvalidRequest(
-                            "native Sortformer cannot authoritatively apply this hint or greater-than-four-speaker request"
+                            "native Sortformer cannot perform soft speaker enrollment or apply this speaker-count request"
                                 .to_owned(),
                         ))
                     };
@@ -7655,25 +7859,41 @@ fn run_native_sortformer_diarization(
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<(DiarizationReport, diarization::DiarizationProjection)> {
     checkpoint()?;
-    if !request.known_intervals.is_empty() {
-        return Err(FwError::InvalidRequest(
-            "native Sortformer report construction requires the acoustic hint-preserving fallback"
-                .to_owned(),
-        ));
-    }
+    let audio_duration_ms = normalized_pcm_duration_ms(samples.len())?;
+    crate::sortformer_identity::validate_sortformer_hints(
+        &request.known_intervals,
+        audio_duration_ms,
+    )?;
     let session = resident_sortformer_session(checkpoint)?;
     let output = session.diarize_with_checkpoint(
         crate::sortformer_inference::SortformerPcm::mono_16khz(samples),
         checkpoint,
     )?;
-    checkpoint()?;
+    project_native_sortformer_output(
+        &output,
+        audio_duration_ms,
+        normalized_input_sha256,
+        segments,
+        word_aligned,
+        request,
+        checkpoint,
+    )
+}
 
+fn project_native_sortformer_output(
+    output: &crate::sortformer_inference::SortformerDiarizationOutput,
+    audio_duration_ms: u64,
+    normalized_input_sha256: &str,
+    segments: &[crate::model::TranscriptionSegment],
+    word_aligned: bool,
+    request: &DiarizationRequest,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<(DiarizationReport, diarization::DiarizationProjection)> {
+    checkpoint()?;
     const LANES: usize = crate::sortformer_inference::SORTFORMER_SPEAKER_LANES;
-    // Turn mapping relocated VERBATIM to the portable projection module
-    // (bd-m2jm) so the wasm pipeline runs the exact same code; `labels` and
-    // the active-lane set feed the report machinery below unchanged.
+    // Use the same frame-local overlap intervals as the Apple and wasm targets.
     let (mut turns, labels) =
-        crate::diarization_projection::sortformer_output_to_diarization_turns(&output, checkpoint)?;
+        crate::diarization_projection::sortformer_output_to_diarization_turns(output, checkpoint)?;
     // The authoritative report-layer duration, computed exactly once. Turn
     // boundaries arrive as f32 seconds and are converted to milliseconds with
     // round-to-nearest, while this bound floor-truncates from the sample
@@ -7682,7 +7902,6 @@ fn run_native_sortformer_diarization(
     // 1 ms past the floored bound and `validate_against_request` rejects the
     // report. Clamp every turn to the same value the validator receives and
     // drop turns the clamp empties.
-    let audio_duration_ms = normalized_pcm_duration_ms(samples.len())?;
     clamp_diarization_turns_to_duration_ms(&mut turns, audio_duration_ms);
     let active_lanes: BTreeSet<usize> = labels
         .iter()
@@ -7721,12 +7940,8 @@ fn run_native_sortformer_diarization(
             .iter()
             .filter(|frame| frame.get(lane).is_some_and(|value| *value != 0))
             .count() as u64;
-        let mean_assignment_confidence = lane_turns
-            .iter()
-            .filter_map(|turn| turn.speaker_confidence)
-            .sum::<f64>()
-            / lane_turns.len().max(1) as f64;
-        let assigned_tracklet_count = lane_turns.len() as u64;
+        let (assigned_tracklet_count, mean_assignment_confidence) =
+            crate::diarization_projection::sortformer_lane_episodes(&lane_turns);
         speaker_evidence.push(SpeakerEvidenceSummary {
             speaker_ref: speaker_ref.clone(),
             assigned_tracklet_count,
@@ -7805,19 +8020,9 @@ fn run_native_sortformer_diarization(
     )?;
     let (dominant_speaker_share, unknown_voiced_share) =
         sortformer_activity_shares(&turns, timed_speech_ms)?;
-    let speaker_queries = crate::model::sortformer_queries::overlap_queries(
-        &turns,
-        normalized_input_sha256,
-        checkpoint,
-    )?;
-    let contract_version = if speaker_queries.is_empty() {
-        diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION
-    } else {
-        crate::model::SORTFORMER_QUERY_CONTRACT_VERSION
-    };
-    let report = DiarizationReport {
+    let mut report = DiarizationReport {
         implementation: "native-sortformer-v1".to_owned(),
-        contract_version: contract_version.to_owned(),
+        contract_version: diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION.to_owned(),
         feature_schema: "sortformer-activity-80ms-v1".to_owned(),
         speaker_evidence_mode: DiarizationSpeakerEvidenceMode::SortformerActivity,
         normalized_input_sha256: normalized_input_sha256.to_owned(),
@@ -7825,7 +8030,7 @@ fn run_native_sortformer_diarization(
         turns,
         profiles,
         hint_evidence: Vec::new(),
-        speaker_queries,
+        speaker_queries: Vec::new(),
         speaker_count: SpeakerCountOutcome {
             request: request.speaker_count.clone(),
             estimate: None,
@@ -7843,6 +8048,30 @@ fn run_native_sortformer_diarization(
         speaker_segments: Vec::new(),
         diagnostics: Vec::new(),
     };
+    if !request.known_intervals.is_empty() {
+        let mapping = crate::sortformer_identity::map_sortformer_lanes_with_checkpoint(
+            &output.turns,
+            &request.known_intervals,
+            audio_duration_ms,
+            checkpoint,
+        )?;
+        crate::sortformer_identity::apply_hard_intervals(
+            &mut report,
+            &labels,
+            &mapping,
+            request,
+            checkpoint,
+        )?;
+        report.contract_version = crate::model::SORTFORMER_SUPERVISED_CONTRACT_VERSION.to_owned();
+    }
+    report.speaker_queries = crate::model::sortformer_queries::overlap_queries(
+        &report.turns,
+        normalized_input_sha256,
+        checkpoint,
+    )?;
+    if request.known_intervals.is_empty() && !report.speaker_queries.is_empty() {
+        report.contract_version = crate::model::SORTFORMER_QUERY_CONTRACT_VERSION.to_owned();
+    }
     report
         .validate_against_request(request, Some(audio_duration_ms))
         .map_err(FwError::ContractViolation)?;
@@ -9110,6 +9339,74 @@ mod tests {
     }
 
     #[test]
+    fn speculative_worker_failure_retains_reviewed_windows_and_the_original_error() {
+        for panic_in_quality in [false, true] {
+            let mut reviewed = Vec::new();
+            let outcome = run_stage_with_timeout_streaming(
+                "backend",
+                std::time::Duration::from_secs(5),
+                || FwError::StageTimeout {
+                    stage: "backend".to_owned(),
+                    budget_ms: 5_000,
+                },
+                &mut |segments| reviewed = segments,
+                move |publish| {
+                    let config = crate::streaming::SpeculativeConfig {
+                        window_size_ms: 1_000,
+                        overlap_ms: 0,
+                        adaptive: false,
+                        ..Default::default()
+                    };
+                    let mut pipeline = crate::streaming::SpeculativeStreamingPipeline::new(
+                        config,
+                        "prefix".to_owned(),
+                    );
+                    super::process_reviewed_speculative_windows(
+                        &mut pipeline,
+                        |pipeline| {
+                            pipeline.process_duration_with_lanes(
+                                2_500,
+                                "fixture",
+                                || Ok(()),
+                                |window| Ok(window.window_id),
+                                |_| Ok(recovery_transcript_fixture("fast preview").segments),
+                                |&id| {
+                                    if id == 0 {
+                                        return Ok(
+                                            recovery_transcript_fixture("reviewed words").segments
+                                        );
+                                    }
+                                    assert!(!panic_in_quality, "injected quality worker panic");
+                                    Err(FwError::Cancelled("stopped during review".to_owned()))
+                                },
+                            )
+                        },
+                        publish,
+                    )
+                },
+            );
+            let error = super::with_backend_window_prefix(
+                outcome.unwrap_err(),
+                "prefix",
+                BackendKind::WhisperCpp,
+                "speculative_quality_windows",
+                reviewed,
+            );
+            let expected = if panic_in_quality {
+                "FW-BACKEND-UNAVAILABLE"
+            } else {
+                "FW-CANCELLED"
+            };
+            assert_eq!(error.error_code(), expected);
+            let snapshot = error.recovery().unwrap();
+            assert_eq!(snapshot.transcript, "reviewed words");
+            assert_eq!(snapshot.segments.len(), 1);
+            assert_eq!(snapshot.segments[0].speaker.as_deref(), Some("SPEAKER_01"));
+            assert_eq!(snapshot.completed_stage, "speculative_quality_windows");
+        }
+    }
+
+    #[test]
     fn transcript_recovery_snapshot_survives_consumed_and_mutated_stage_input() {
         let text = "Retain λ 世界. ".repeat(20_000);
         let original = recovery_transcript_fixture(&text);
@@ -9323,11 +9620,12 @@ mod tests {
             raw_output: json!({}),
             artifact_paths: Vec::new(),
         };
-        let (paths, warnings) = super::export_requested_artifacts(
+        let (paths, warnings, missing) = super::export_requested_artifacts(
             &[OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
             &result,
             &prefix,
         );
+        assert_eq!(missing, [OutputFormat::Srt]);
         assert_eq!(
             paths,
             vec![
@@ -12055,6 +12353,104 @@ mod tests {
     }
 
     #[test]
+    fn native_window_recovery_preserves_only_the_interrupted_attempt() {
+        use crate::backend::{BackendImplementation, BackendStreamEvent};
+        use crate::model::{BackendKind, TranscriptionSegment};
+
+        fn segment(text: &str, start: f64, index: usize) -> BackendStreamEvent {
+            BackendStreamEvent::Segment {
+                backend: BackendKind::WhisperCpp,
+                implementation: BackendImplementation::Native,
+                segment_index: index,
+                segment: TranscriptionSegment {
+                    text: text.to_owned(),
+                    start_sec: Some(start),
+                    end_sec: Some(start + 1.0),
+                    speaker: None,
+                    confidence: None,
+                },
+            }
+        }
+        fn reset(reason: &'static str, count: usize) -> BackendStreamEvent {
+            BackendStreamEvent::Reset {
+                backend: BackendKind::WhisperCpp,
+                implementation: BackendImplementation::Native,
+                discarded_segments: count,
+                reason,
+            }
+        }
+
+        for timeout in [false, true] {
+            let mut prefix = super::NativeWindowPrefix::default();
+            let result = super::run_stage_with_timeout_streaming::<(), _, _, _>(
+                "backend",
+                std::time::Duration::from_secs(30),
+                || unreachable!("fixture is not time based"),
+                &mut |event| prefix.observe(event),
+                move |publish| {
+                    publish(segment("withdrawn", 0.0, 0));
+                    publish(reset("FW-BACKEND-UNAVAILABLE", 1));
+                    publish(segment("first", 62.0, 0));
+                    publish(segment("second", 71.0, 1));
+                    let cause = if timeout {
+                        FwError::StageTimeout {
+                            stage: "backend".to_owned(),
+                            budget_ms: 500,
+                        }
+                    } else {
+                        FwError::Cancelled("stopped after two windows".to_owned())
+                    };
+                    publish(reset(cause.error_code(), 2));
+                    Err(cause)
+                },
+            );
+            let cause = result.unwrap_err();
+            let code = cause.error_code();
+            let error = prefix.on_interruption(cause, "run-17");
+            assert_eq!(error.error_code(), code);
+            let recovery = error.recovery().expect("accepted native windows survive");
+            assert_eq!(recovery.completed_stage, "native_decode_windows");
+            assert_eq!(recovery.failed_stage, "backend");
+            assert_eq!(recovery.run_id, "run-17");
+            assert_eq!(recovery.backend, BackendKind::WhisperCpp.as_str());
+            assert_eq!(recovery.transcript, "first second");
+            assert_eq!(recovery.segments[1].start_sec, Some(71.0));
+        }
+
+        // A supervisor can time out after receiving the last segment, before
+        // any reset is issued. Invalid timelines, gaps and failed attempts
+        // must still produce no recovery; valid prefix times stay untouched.
+        for next in [
+            segment("overlaps", 42.0, 1),
+            segment("gap", 99.0, 2),
+            reset("FW-CONTRACT-VIOLATION", 1),
+            reset("FW-CANCELLED", 3),
+            BackendStreamEvent::Segment {
+                backend: BackendKind::WhisperCpp,
+                implementation: BackendImplementation::Bridge,
+                segment_index: 0,
+                segment: TranscriptionSegment {
+                    text: "replayed bridge output".to_owned(),
+                    start_sec: None,
+                    end_sec: None,
+                    speaker: None,
+                    confidence: None,
+                },
+            },
+        ] {
+            let mut prefix = super::NativeWindowPrefix::default();
+            prefix.observe(segment("accepted", 42.0, 0));
+            prefix.observe(next);
+            let error = prefix.on_interruption(FwError::Cancelled("stop".to_owned()), "r");
+            assert!(error.recovery().is_none());
+        }
+        let mut prefix = super::NativeWindowPrefix::default();
+        prefix.observe(segment("accepted", 42.0, 0));
+        let failure = FwError::ContractViolation("invalid producer".to_owned());
+        assert!(prefix.on_interruption(failure, "r").recovery().is_none());
+    }
+
+    #[test]
     fn backend_stream_events_share_run_identity_and_reset_attempts() {
         use crate::backend::{BackendImplementation, BackendStreamEvent};
         let (tx, rx) = mpsc::channel();
@@ -14463,6 +14859,176 @@ mod tests {
         assert!(!sortformer_count_request_is_capacity_eligible(
             &SpeakerCountRequest::Prior { bins: Vec::new() }
         ));
+    }
+
+    #[test]
+    fn sortformer_hard_intervals_name_active_lanes_and_bind_exact_caller_spans() {
+        use crate::sortformer_inference::{
+            SortformerActivityOutput, SortformerDiarizationOutput, SortformerSpeakerTurn,
+        };
+        let frames = 50;
+        let mut activity = vec![0; frames * 4];
+        for frame in 0..frames {
+            activity[frame * 4] = i64::from(frame < 25);
+            activity[frame * 4 + 1] = i64::from(frame >= 20);
+        }
+        let output = SortformerDiarizationOutput {
+            frames,
+            probabilities: activity
+                .iter()
+                .map(|v| if *v == 1 { 0.8 } else { 0.1 })
+                .collect(),
+            activity: SortformerActivityOutput {
+                frames,
+                activity,
+                speech: vec![1; frames],
+                overlap: (0..frames)
+                    .map(|i| i64::from((20..25).contains(&i)))
+                    .collect(),
+                change_indices: vec![],
+            },
+            turns: vec![
+                SortformerSpeakerTurn {
+                    start_seconds: 0.0,
+                    end_seconds: 2.0,
+                    speaker: 0,
+                },
+                SortformerSpeakerTurn {
+                    start_seconds: 1.6,
+                    end_seconds: 4.0,
+                    speaker: 1,
+                },
+            ],
+        };
+        let hint = |start_ms, end_ms| KnownSpeakerInterval {
+            speaker_ref: "SPEAKER_01".into(),
+            start_ms,
+            end_ms,
+            confidence: 1.0,
+            policy: KnownSpeakerPolicy::HardMustLink,
+            provenance: None,
+        };
+        let segments = [
+            (0.1, 0.3, "before"),
+            (0.45, 0.6, "inside"),
+            (2.2, 3.0, "other"),
+        ]
+        .map(|(start, end, text)| TranscriptionSegment {
+            start_sec: Some(start),
+            end_sec: Some(end),
+            text: text.into(),
+            speaker: None,
+            confidence: Some(0.75),
+        });
+        let digest = "b".repeat(64);
+        let project = |request: &DiarizationRequest| {
+            super::project_native_sortformer_output(
+                &output,
+                4000,
+                &digest,
+                &segments,
+                false,
+                request,
+                &|| Ok(()),
+            )
+        };
+        let mut request = DiarizationRequest {
+            engine: DiarizationEngine::Sortformer,
+            speaker_count: SpeakerCountRequest::HardConstraint { count: 2 },
+            ..Default::default()
+        };
+        let (anonymous, _) = project(&request).unwrap();
+        assert_eq!(
+            anonymous.contract_version,
+            crate::model::SORTFORMER_QUERY_CONTRACT_VERSION
+        );
+        request.known_intervals = vec![hint(700, 1000), hint(400, 800)];
+        let (report, projection) = project(&request).unwrap();
+        assert_eq!(
+            report.contract_version,
+            crate::model::SORTFORMER_SUPERVISED_CONTRACT_VERSION
+        );
+        assert_eq!(
+            report.hint_document_sha256,
+            Some(crate::model::speaker_hint_document_sha256(&request))
+        );
+        assert_eq!(report.hint_evidence.len(), 2);
+        assert!(
+            report
+                .hint_evidence
+                .iter()
+                .all(|h| h.accepted_tracklet_count == 1 && h.profile_accepted_tracklet_count == 0)
+        );
+        let turns: Vec<_> = report
+            .turns
+            .iter()
+            .map(|turn| {
+                (
+                    turn.start_ms,
+                    turn.end_ms,
+                    turn.speaker_ref.as_deref().unwrap(),
+                    turn.hard_hint_attributed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            turns,
+            [
+                (0, 400, "SPEAKER_01", false),
+                (400, 1000, "SPEAKER_01", true),
+                (1000, 2000, "SPEAKER_01", false),
+                (1600, 4000, "SPEAKER_04", false)
+            ]
+        );
+        assert_eq!(report.turns[1].speaker_confidence, Some(1.0));
+        assert_eq!(
+            report.turns[0].speaker_confidence,
+            anonymous.turns[0].speaker_confidence
+        );
+        assert!(report.profiles[0].anchored && !report.profiles[1].anchored);
+        assert_eq!(
+            report.speaker_count.speaker_evidence[0].assigned_tracklet_count,
+            1
+        );
+        assert_eq!(
+            report.speaker_queries[0].candidate_speaker_refs,
+            ["SPEAKER_01", "SPEAKER_04"]
+        );
+        assert_ne!(
+            report.speaker_queries[0].query_id_sha256,
+            anonymous.speaker_queries[0].query_id_sha256
+        );
+        for ((actual, original), speaker) in projection.segments.iter().zip(segments.iter()).zip([
+            "SPEAKER_01",
+            "SPEAKER_01",
+            "SPEAKER_04",
+        ]) {
+            assert_eq!(actual.text, original.text);
+            assert_eq!(actual.start_sec, original.start_sec);
+            assert_eq!(actual.speaker.as_deref(), Some(speaker));
+        }
+        let mut restored: DiarizationReport =
+            serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        restored
+            .validate_against_request(&request, Some(4000))
+            .unwrap();
+        restored.turns[0].hard_hint_attributed = true;
+        restored.turns[0].speaker_confidence = Some(1.0);
+        assert!(
+            restored
+                .validate_against_request(&request, Some(4000))
+                .is_err()
+        );
+        // The total overlap still favors lane zero, but this extra hint has
+        // no activity from that lane and cannot borrow its other assertions.
+        request.known_intervals.push(hint(3100, 3170));
+        let error = project(&request).unwrap_err();
+        assert!(super::sortformer_acoustic_fallback_eligible(&error));
+        request.known_intervals = vec![hint(1680, 1920)];
+        assert!(
+            project(&request).is_err(),
+            "equally active lanes cannot establish identity"
+        );
     }
 
     #[test]

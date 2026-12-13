@@ -534,6 +534,135 @@
   cross-window delivery, and source-preserving speaker changes. Real-model
   alignment-quality qualification remains open.
 - The units describe decoder-token alignment and may cover part of a lexical
-  word. Live word-grain commits use the existing segment fallback when their
-  whitespace-boundary proof cannot certify contiguous-script units.
+  word. Live emission of these groups is described in DISC-021.
 - Reviewed on 2026-12-06.
+
+## DISC-021 Live word commits preserve Unicode adjacency across host boundaries
+
+- The previous live word policy required whitespace between every DTW unit.
+  Valid Chinese, Japanese, Thai, Lao, Myanmar, and Cantonese alignments could
+  therefore fall back to whole-segment commits. CLI and Apple append helpers
+  also inserted a space between every committed chunk.
+- Opt-in AlignAtt and library LocalAgreement word grain now accept native
+  Unicode-complete units for those six languages. Every cut retains the exact
+  text/DTW geometry checks, final-unit holdback, confidence and missing-audio
+  gates. AlignAtt also requires safe contiguous BPE attention taps, including
+  every byte fragment of a complete UTF-8 group and its attached punctuation.
+- Decisions carry the verified source separator before the held continuation.
+  Hosts retain it across empty held steps and consume it only on the next
+  nonempty commit in that utterance. An empty separator preserves adjacency;
+  tabs and multiple spaces remain exact. CLI robot deltas and prompt history
+  use identical bytes. Stored uncorrected histories and export tails already
+  concatenate those deltas verbatim.
+- Apple queues preserve each utterance's separator with its endpoint PCM.
+  Keyboard receipts also retain UTF-8 byte offsets so a later combining scalar
+  or joined emoji is delivered even when Swift's grapheme count does not grow.
+  Existing character offsets continue to identify complete utterances for
+  quality review.
+- Model-free tests cover all six languages, unsafe split UTF-8 taps, attached
+  punctuation, mixed Latin/CJK source separators, successive audio-origin cuts,
+  LocalAgreement, empty held decisions, endpoint flushes, prompt and NDJSON
+  reconstruction. Apple tests cover queued boundaries and byte-offset receipts.
+  Segment grain remains the default; this is not a latency or model-quality
+  qualification.
+
+## DISC-022: Native silence decisions use the start-of-transcript posterior
+
+- **Previous behavior:** Native silence gates and reported `no_speech_prob`
+  used the final prompt row, after any language, task, or no-timestamps tokens.
+  Custom vocabulary separately requested the SOT row for admission, so the
+  two decisions could disagree about the same window.
+- **Corrected behavior:** Both sequential and independent-window decoding
+  always request the unfiltered SOT posterior and use it for silence decisions,
+  reported no-speech probability, and vocabulary admission. The internal
+  prefill API requires the SOT position, including after carried prompt text.
+  Only the SOT and final rows are projected; the final row still supplies
+  next-token logits. Their shared transformer pass and KV continuation are
+  unchanged, and logits profiling includes both projected rows.
+- **Oracle:** OpenAI Whisper captures `logits[:, self.sot_index]` before
+  selecting the final row for generation:
+  [pinned decoding.py](https://github.com/openai/whisper/blob/86098128c0b4f24f0e2aa2994de830614b474227/whisper/decoding.py#L680-L706).
+- **Intentional transcript change:** A high SOT no-speech probability can now
+  suppress a low-confidence window whose final prompt row predicts text.
+  Conversely, a later prompt row predicting silence cannot hide speech at
+  SOT. Confident speech still overrides the no-speech gate, and the request
+  thresholds are unchanged. Prompts whose SOT is already the final token,
+  including English-only timestamp prompts, retain their previous posterior.
+- **Evidence scope:** Model-free regressions exercise conflicting SOT/final
+  predictions, confidence overrides, vocabulary admission, carried prompts,
+  f32 and f16/int8-output projections, unchanged generation logits and KV
+  continuation, and invalid SOT positions without state mutation. They do not
+  establish corpus WER, a measured hallucination reduction, or a performance
+  improvement; real-model qualification remains separate.
+- **Review date:** 2026-12-06
+
+## DISC-023: Explicit native history limits retain decoder generation capacity
+
+- **Previous behavior:** A nonnegative `--max-context` could exceed half the
+  model's text context. A long initial prompt or rolling history could then
+  exhaust positional capacity during prefill or partway through generation,
+  failing the transcription request.
+- **Corrected behavior:** Explicit nonnegative limits are capped at
+  `n_text_ctx/2`, matching whisper.cpp's
+  [history-budget calculation](https://github.com/ggml-org/whisper.cpp/blob/197887742188b0ca0368e350b6815e57a80e1375/src/whisper.cpp#L7100-L7102).
+  That history budget already includes `sot_prev`. The remaining positions
+  accommodate the longest four-token SOT/language/task/no-timestamps suffix
+  and the existing `n_text_ctx/2 - 4` generation budget, including the last
+  forwarded token in greedy and beam decoding.
+- **Compatibility:** Unset and negative requests retain the model limit and
+  existing tiny.en policy; zero still disables carry. Smaller explicit limits
+  retain their behavior. Truncation preserves the existing static-prompt and
+  rolling-tail ordering. Generation length and request token budgets do not
+  change. Oversized limits may now use less history than a previously
+  successful short decode, so transcript equivalence is not claimed for them.
+- **Evidence scope:** Model-free tests cover request-limit semantics and use
+  the actual synthetic decoder, multilingual prompt builder, and carried-prompt
+  helpers to fill a 32-position context through the complete continuation.
+  Cases include limits just above half, at full capacity, and `i32::MAX`,
+  with and without a static initial prompt. The next token still reaches the
+  decoder's real context-limit error. These tests do not measure speech
+  accuracy, long-form WER, or performance.
+- **Review date:** 2026-12-07
+
+## DISC-024: DTLN uses the recurrent activation serialized by the 500h model
+
+The converted normalized 500h HDF5 checkpoint contains weights only. The
+corresponding upstream TensorFlow 2.2.0 SavedModel explicitly records
+`recurrent_activation="sigmoid"` on `lstm`, `lstm_1`, `lstm_2` and
+`lstm_3`. Earlier conversion receipts inferred hard sigmoid from a historical
+Keras default. Both native separator stages now use logistic sigmoid for the
+input, forget and output gates. Existing converted tensor bytes remain valid.
+New receipts use version 2 to distinguish the corrected model contract.
+This changes audio produced by model-enabled DTLN separation.
+
+The model regression compares every output sample to an independent serving
+graph evaluation with an absolute tolerance of `1e-4`. Its synthetic input
+covers 13 consecutive overlapping frames and exercises carried state in
+all four layers. The reference came from TensorFlow CPU 2.18.1 running the
+[`DTLN_norm_500h_saved_model` at the pinned upstream revision](https://github.com/breizhn/DTLN/tree/1de1f15a8b5b7e1c44905618ff2ef70ca8277fbc/pretrained_model/DTLN_norm_500h_saved_model).
+The serialized graph SHA-256 is
+`9dad8f2a52cfd174150cbb73b23afbc34bceb3628a5096024848dfdbec1fbef3`.
+The HDF5 checkpoint and tensor payload pins are separate from the graph.
+
+To reproduce the reference with NumPy and TensorFlow on CPU, load one fresh
+copy of the upstream SavedModel and preserve its state between calls:
+
+```python
+infer = tf.saved_model.load("pretrained_model/DTLN_norm_500h_saved_model").signatures["serving_default"]
+x = np.array([((7*i % 128) - 64)/256 + ((3*i % 29) - 14)/128
+              for i in range(2048)], dtype="<f4")
+y = np.zeros_like(x)
+for i in range(0, len(x) - 511, 128):
+    block = tf.constant(x[None, i:i+512])
+    y[i:i+512] += infer(input_1=block)["conv1d_1"].numpy().reshape(512)
+```
+
+The committed little-endian f32 output has SHA-256
+`cb75673cae7f4d70f3e564dadfca3976b17fdddbcf27e871a124b9167ae9b9fe`.
+With the converted weights in `FRANKEN_WHISPER_DTLN_WEIGHTS`, run
+`cargo test --lib real_weights_match_normalized_500h_tensorflow_saved_model -- --ignored`.
+This measures numerical fidelity on a synthetic input. Perceptual speech
+quality and downstream transcription accuracy require separate evaluations.
+
+- **Tracked by:** GitHub issue #12.
+- **Review date:** 2026-12-08

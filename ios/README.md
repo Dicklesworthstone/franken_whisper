@@ -5,6 +5,11 @@ record or import audio or video and get a speaker-attributed transcript entirely
 on device — the same pure-Rust engine (`src/native_engine`) the CLI and the
 website run, compiled for the phone through the `fw-ios` boundary crate.
 
+In Shortcuts, pass a recording or file to **Transcribe Audio File** and use
+its text output in the next action. Download or import Whisper large-v3-turbo
+once in the app first. The action opens FrankenWhisper, transcribes in the
+recording's original language and leaves the current project and history intact.
+
 Videos from Photos, Files, and the Share sheet keep their pixels on the device.
 AVFoundation extracts a local audio track for the Rust engine; the original
 video is retained only in the app's purgeable cache. Decoder-provided DTW word
@@ -14,11 +19,20 @@ karaoke glow/pop animation. The burned H.264/QuickTime export can be shared or
 saved to Photos. FrankenWhisper refuses to fabricate karaoke timing when a
 decoder result does not contain real alignment data.
 
-Finished batch transcripts also enter a private, bounded recent-results library:
-the newest 20 Markdown transcripts are retained for up to 14 days and can be
-copied, shared, or deleted individually. Source audio/video, prompts, and
-word-level timing are never copied into that history, and its files are excluded
-from device backups.
+From another app’s Share sheet, choose **Transcribe with FrankenWhisper**.
+**Send for later** keeps one audio or video file ready for the next time
+FrankenWhisper can import it. **Send and open FrankenWhisper** also requests an
+immediate app switch. If the host declines the switch, open FrankenWhisper
+manually. If a file is already waiting, import it before sending another.
+
+With history enabled, file, video, and recording transcriptions save the first
+completed speech window to Recent transcripts. Further windows refresh that
+partial transcript at most once every 15 seconds. If the app closes early,
+reopen Recent transcripts to read or export the last saved progress. Finishing
+the run replaces the partial with the final transcript. Turning history off
+during a run discards its checkpoint and stops saving that run. The library
+retains the newest 20 Markdown transcripts for up to 14 days. Source media,
+prompts, and word-level timing stay out of history. Device backups exclude it.
 
 ## Building
 
@@ -102,13 +116,21 @@ sandbox only for this local command/transcript handoff: the extension contains
 no network client and never receives audio or model bytes. Background audio
 mode exists solely to keep that explicit recording session alive across apps.
 
+If microphone updates stop arriving, the keyboard pauses automatic insertion
+and offers **Check dictation**. Open it to inspect the committed words. A fresh
+microphone update resumes delivery, including during silence. Once the mic
+stops, only the field that observed capture can receive final words automatically.
+
 If you switch fields or the host app gives the keyboard insufficient context
 to confirm an insertion, open the **Recover dictation** (•••) menu. You can
 insert the remaining text into the current field, mark the last insertion as
 received if you see it in the document, or copy the full current dictation.
 The keyboard remembers its position across restarts. Its private receipt
 stores the session, document identifier and character offsets. The transcript
-remains in the app's existing handoff until you clear it or start a new one.
+remains in the local handoff across a containing-app restart. If capture was
+interrupted, reopen FrankenWhisper to recover the committed prefix and review
+any missing speech. Starting another dictation keeps the previous one available
+for manual recovery. **Clear dictation text** removes both and their reviews.
 
 Open **Phrase review** in Live Dictation or **Review phrases** in the keyboard
 menu to compare each original phrase with the local large model's result. The
@@ -119,13 +141,16 @@ queue or an interrupted pass leaves the original available and shows the
 review status. If the fast decoder fails, capture stops and any already closed
 phrases with retained audio can still be recovered from the quality pass.
 
-You can copy either version. To replace an inserted phrase, select its exact
+You can copy either version. After dictation ends, expand **Transcript with
+available suggestions** to preview and copy the complete dictation with the
+retained corrections in capture order. Unreviewed text stays in the copy.
+To replace an inserted phrase, select its exact
 original in the host field, tap **Refresh** in the review panel and choose
 **Replace selected original**. Undo works by selecting the replacement. These
 actions require the keyboard to verify the document, delivery receipt and
 surrounding dictation. When a host supplies insufficient context, use Copy.
-The current and previous dictations retain bounded review history during the
-app session. Starting the app again clears the shared text and reviews.
+The current and previous dictations retain bounded review history for manual
+recovery across app launches. Use **Clear dictation text** to erase them.
 
 ## How it hangs together
 
@@ -175,9 +200,14 @@ app session. Starting the app again clears the shared text and reviews.
   and is labeled in the result and human-readable exports.
 - **Advanced decoding without clutter**: a compact disclosure exposes the
   native engine's byte-identical greedy default, its real beam-5 careful mode,
-  and a bounded in-memory vocabulary/context prompt. Speaker-name prompting is
-  preserved and composed with that context; live keyboard dictation keeps its
-  separate low-latency policy.
+  and a batch context prompt that can include speaker names. Domain vocabulary
+  is separate: enter one phrase per line under Advanced decoding or Live →
+  Domain vocabulary. A comma belongs to the phrase. The decoder biases an
+  already-matched phrase continuation without using prompt tokens. Bias defaults
+  to 2 (range 0–5). Each batch or armed keyboard service snapshots the list;
+  fast previews, endpoints and queued quality reviews use that service's terms.
+  The list stays in the containing workspace's memory. End the keyboard service
+  to edit it. Shortcuts transcriptions use their own default options.
 - **Exports**: a styled self-contained HTML page and GitHub-flavored Markdown
   (both matching the browser demo's exports), plus plain text; SRT and JSON
   live behind the "More" menu. Video results additionally offer an entirely

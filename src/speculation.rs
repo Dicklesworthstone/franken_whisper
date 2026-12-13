@@ -78,7 +78,7 @@ pub enum PartialStatus {
     Pending,
     /// The quality model agreed (within tolerance).
     Confirmed,
-    /// The quality model disagreed; a correction has been emitted.
+    /// Withdrawn after quality disagreement or an unavailable quality verdict.
     Retracted,
 }
 
@@ -139,7 +139,7 @@ impl PartialTranscript {
         self.status = PartialStatus::Confirmed;
     }
 
-    /// Mark this partial as retracted (a correction has been issued).
+    /// Withdraw this partial, with or without a replacement transcript.
     pub fn retract(&mut self) {
         self.status = PartialStatus::Retracted;
     }
@@ -892,6 +892,27 @@ impl CorrectionTracker {
         quality_segments: Vec<TranscriptionSegment>,
         quality_latency_ms: u64,
     ) -> FwResult<CorrectionDecision> {
+        self.submit_quality_result_with_confidence_comparison(
+            window_id,
+            quality_model_id,
+            quality_segments,
+            quality_latency_ms,
+            true,
+        )
+    }
+
+    /// Compare complete text when a live decoder may lack confidence evidence.
+    /// Disabling confidence comparison leaves WER, edit distance, and the
+    /// always-correct policy intact. The legacy numeric confidence drift is
+    /// unavailable evidence in that case; callers must omit it or emit null.
+    pub(crate) fn submit_quality_result_with_confidence_comparison(
+        &mut self,
+        window_id: u64,
+        quality_model_id: &str,
+        quality_segments: Vec<TranscriptionSegment>,
+        quality_latency_ms: u64,
+        compare_confidence: bool,
+    ) -> FwResult<CorrectionDecision> {
         self.tolerance.validate()?;
 
         let seq = *self.window_to_seq.get(&window_id).ok_or_else(|| {
@@ -917,7 +938,8 @@ impl CorrectionTracker {
 
         let needs_correction = self.tolerance.always_correct
             || drift.wer_approx > self.tolerance.max_wer
-            || drift.confidence_delta > self.tolerance.max_confidence_delta
+            || (compare_confidence
+                && drift.confidence_delta > self.tolerance.max_confidence_delta)
             || drift.text_edit_distance > self.tolerance.max_edit_distance;
 
         let decision = if needs_correction {
@@ -972,6 +994,27 @@ impl CorrectionTracker {
             self.partials.remove(&seq);
         }
         Ok(decision)
+    }
+
+    /// Retire an abandoned window without treating failure as a quality verdict.
+    ///
+    /// Returns the withdrawn sequence exactly once. A retained history keeps
+    /// its retracted partial for inspection; pending-only history releases it.
+    /// No quality latency, drift, confirmation, or correction sample is added.
+    pub(crate) fn retract_pending_window(&mut self, window_id: u64) -> Option<u64> {
+        let seq = *self.window_to_seq.get(&window_id)?;
+        let partial = self.partials.get_mut(&seq)?;
+        // A caller can reuse sequence numbers. A stale window mapping must
+        // never withdraw the newer window's text.
+        if partial.window_id != window_id || partial.status != PartialStatus::Pending {
+            return None;
+        }
+        partial.retract();
+        self.window_to_seq.remove(&window_id);
+        if self.history == CorrectionHistory::PendingOnly {
+            self.partials.remove(&seq);
+        }
+        Some(seq)
     }
 
     /// Reference to aggregate statistics.
@@ -1624,6 +1667,60 @@ mod tests {
             end_sec: None,
             confidence,
             speaker: None,
+        }
+    }
+
+    #[test]
+    fn optional_confidence_comparison_preserves_text_and_default_tracker_rules() {
+        let tracker_with_partial = |always_correct| {
+            let mut tracker = CorrectionTracker::with_history(
+                CorrectionTolerance {
+                    always_correct,
+                    ..CorrectionTolerance::default()
+                },
+                CorrectionHistory::PendingOnly,
+            );
+            tracker.register_partial(PartialTranscript::new(
+                1,
+                1,
+                "fast".to_owned(),
+                vec![seg("same words", None)],
+                0,
+                "2026-12-07T00:00:00Z".to_owned(),
+            ));
+            tracker
+        };
+
+        // Existing callers retain their original confidence comparison.
+        let mut legacy = tracker_with_partial(false);
+        assert!(matches!(
+            legacy
+                .submit_quality_result(1, "quality", vec![seg("same words", Some(0.9))], 0)
+                .unwrap(),
+            CorrectionDecision::Correct { .. }
+        ));
+
+        for (text, always_correct, expect_correct) in [
+            ("same words", false, false),
+            ("different speech", false, true),
+            ("same words", true, true),
+        ] {
+            let mut tracker = tracker_with_partial(always_correct);
+            let decision = tracker
+                .submit_quality_result_with_confidence_comparison(
+                    1,
+                    "quality",
+                    vec![seg(text, Some(0.9))],
+                    0,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                matches!(decision, CorrectionDecision::Correct { .. }),
+                expect_correct
+            );
+            assert!(tracker.get_partial(1).is_none());
+            assert_eq!(tracker.stats().windows_processed, 1);
         }
     }
 
@@ -3325,6 +3422,74 @@ mod tests {
         let is_confirm = matches!(decision, CorrectionDecision::Confirm { .. });
         assert!(is_confirm, "expected Confirm decision");
         assert!(tracker.all_resolved());
+    }
+
+    #[test]
+    fn correction_tracker_retracts_abandoned_windows_without_quality_samples() {
+        for history in [CorrectionHistory::Full, CorrectionHistory::PendingOnly] {
+            let mut tracker =
+                CorrectionTracker::with_history(CorrectionTolerance::default(), history);
+            tracker.register_partial(PartialTranscript::new(
+                7,
+                11,
+                "fast".to_owned(),
+                vec![seg("unreviewed words", Some(0.9))],
+                40,
+                "2026-01-01T00:00:00Z".to_owned(),
+            ));
+
+            assert_eq!(tracker.retract_pending_window(11), Some(7));
+            assert_eq!(tracker.retract_pending_window(11), None);
+            assert_eq!(tracker.retract_pending_window(999), None);
+            assert!(tracker.all_resolved());
+            assert!(tracker.window_to_seq.is_empty());
+            match history {
+                CorrectionHistory::Full => assert_eq!(
+                    tracker.get_partial(7).unwrap().status,
+                    PartialStatus::Retracted
+                ),
+                CorrectionHistory::PendingOnly => assert!(tracker.get_partial(7).is_none()),
+            }
+            let stats = tracker.stats();
+            assert_eq!(stats.total_fast_latency_ms, 40);
+            assert_eq!(stats.windows_processed, 0);
+            assert_eq!(stats.confirmations_emitted, 0);
+            assert_eq!(stats.corrections_emitted, 0);
+            assert_eq!(stats.total_quality_latency_ms, 0);
+            assert_eq!(stats.cumulative_wer, 0.0);
+            assert!(tracker.corrections().is_empty());
+            assert!(
+                tracker
+                    .submit_quality_result(11, "late quality", vec![seg("too late", None)], 70)
+                    .is_err(),
+                "withdrawn work must not receive a later quality verdict"
+            );
+        }
+    }
+
+    #[test]
+    fn correction_tracker_failed_window_cannot_retract_reused_sequence() {
+        let mut tracker = CorrectionTracker::new(CorrectionTolerance::default());
+        for window_id in [11, 12] {
+            tracker.register_partial(PartialTranscript::new(
+                7,
+                window_id,
+                "fast".to_owned(),
+                vec![seg("current window", Some(0.9))],
+                40,
+                "2026-01-01T00:00:00Z".to_owned(),
+            ));
+        }
+        assert_eq!(tracker.retract_pending_window(11), None);
+        assert_eq!(tracker.get_partial(7).unwrap().status, PartialStatus::Pending);
+        tracker
+            .submit_quality_result(12, "quality", vec![seg("current window", Some(0.9))], 70)
+            .unwrap();
+        assert_eq!(tracker.retract_pending_window(12), None);
+        assert_eq!(
+            tracker.get_partial(7).unwrap().status,
+            PartialStatus::Confirmed
+        );
     }
 
     #[test]

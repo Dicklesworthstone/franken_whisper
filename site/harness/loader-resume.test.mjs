@@ -133,13 +133,16 @@ function remaining(start, options = {}) {
   });
 }
 
-async function loader(responses, store = storage(), spec = SPEC) {
+async function loader(responses, store = storage(), spec = SPEC, sidecar = SPEC) {
   assert.equal(typeof vm.SourceTextModule, "function", "enable --experimental-vm-modules");
   const requests = [];
   const delays = [];
   const progress = [];
   const context = vm.createContext({
     Uint8Array,
+    FileReaderSync: class {
+      readAsArrayBuffer(slice) { return slice.syncBytes.buffer; }
+    },
     Uint32Array,
     DataView,
     TextEncoder,
@@ -158,7 +161,8 @@ async function loader(responses, store = storage(), spec = SPEC) {
     readFileSync(new URL("../sha256.js", import.meta.url), "utf8"), { context },
   );
   const manifest = new vm.SyntheticModule(["MODELS", "CHUNK_BYTES", "ENDPOINT_BYTES"], function () {
-    this.setExport("MODELS", { whisper: { weights: spec, sidecars: [] } });
+    this.setExport("MODELS", { whisper: { weights: spec, sidecars: [] },
+      sortformer: { weights: spec, sidecars: [sidecar] } });
     this.setExport("CHUNK_BYTES", 5);
     this.setExport("ENDPOINT_BYTES", 4);
   }, { context });
@@ -174,9 +178,132 @@ async function loader(responses, store = storage(), spec = SPEC) {
   return {
     store, requests, delays, progress,
     clear: () => production.namespace.clearModels(),
-    ensure: () => production.namespace.ensureModel("whisper", (event) => progress.push(event)),
+    ensure: (files) => production.namespace.ensureModel("whisper", (event) => progress.push(event), files),
+    openDirect: (files) => production.namespace.openLocalWhisper(files, (event) => progress.push(event)),
+    readAsset: (files) => production.namespace.readLocalAsset(spec, files, (event) => progress.push(event)),
+    readPackage: (files, load) => production.namespace.loadStreamedSortformer(
+      { load_sortformer_streamed: load }, { directFiles: files }, (event) => progress.push(event)),
+    packageReader: () => context.__fwSortformerReadAt,
   };
 }
+
+test("direct tensor loading verifies bounded slices before serving random reads with storage unavailable", async () => {
+  const store = storage();
+  Object.defineProperty(store, "root", { get() { throw new Error("OPFS unavailable"); } });
+  const app = await loader([], store);
+  const ranges = [];
+  const source = {
+    name: NAME, size: MODEL.length,
+    slice(start, end) {
+      const syncBytes = MODEL.slice(start, end);
+      ranges.push([start, end]);
+      return { syncBytes, arrayBuffer: async () => syncBytes.buffer };
+    },
+  };
+  const read = await app.openDirect([source]);
+  assert.ok(ranges.every(([start, end]) => end - start <= 5));
+  assert.equal(ranges.at(-1)[1], MODEL.length);
+  for (const [offset, length] of [[34, 7], [2, 8], [47, 0]]) {
+    assert.deepEqual(read(offset, length), MODEL.subarray(offset, offset + length));
+  }
+  for (const range of [[-1, 3], [0, -1], [46, 2], [0.5, 1]]) {
+    assert.throws(() => read(...range), /outside the selected file/);
+  }
+  assert.equal(app.requests.length, 0);
+  assert.equal(store.operations.length, 0);
+});
+
+test("file-backed Sortformer verifies the receipt, feeds exact package ranges and releases the reader on failure", async () => {
+  const receipt = new File(["approved receipt"], "receipt.json");
+  const spec = { name: receipt.name, bytes: receipt.size, sha256: sha256(await receipt.text()) };
+  const app = await loader([], storage(), SPEC, spec);
+  const weights = { name: NAME, size: MODEL.length, slice(start, end) {
+    return { syncBytes: MODEL.slice(start, end) };
+  }};
+  let checks = 0;
+  const verify = (bytes, size) => {
+    checks++;
+    assert.equal(new TextDecoder().decode(bytes), "approved receipt");
+    assert.equal(size, MODEL.length);
+    assert.deepEqual(app.packageReader()(17, 13), MODEL.slice(17, 30));
+    throw new Error("engine rejected package");
+  };
+  await assert.rejects(app.readPackage([weights, receipt], verify), /engine rejected package/);
+  assert.equal(app.packageReader(), undefined);
+  await assert.rejects(app.readPackage([weights, new File(["tampered receipt"], receipt.name)], verify), /pinned SHA-256/);
+  assert.equal(checks, 1);
+  assert.equal(app.requests.length, 0);
+  assert.equal(app.store.operations.length, 0);
+});
+
+test("direct asset loads use pinned bytes and reject corrupt, ambiguous, or missing model files", async () => {
+  const app = await loader([]);
+  const correct = new File([MODEL], NAME);
+  assert.deepEqual(await app.readAsset([correct]), MODEL);
+  const wrongBytes = MODEL.slice();
+  wrongBytes[10] ^= 1;
+  const corrupt = new File([wrongBytes], NAME);
+  for (const load of [app.openDirect, app.readAsset]) {
+    await assert.rejects(load([corrupt]), /pinned SHA-256/);
+    await assert.rejects(load([correct, correct]), /Choose one copy/);
+    await assert.rejects(load([]), /Choose one copy/);
+  }
+  assert.equal(app.store.operations.length, 0);
+  assert.equal(app.requests.length, 0);
+});
+
+test("the ggml directory reader batches sequential metadata and preserves random tensor reads", async () => {
+  const { bufferedModelReader } = await import("../loader.js");
+  const bytes = Uint8Array.from({ length: 30001 }, (_, index) => index % 247);
+  const calls = [];
+  const read = bufferedModelReader((offset, len) => {
+    calls.push([offset, len]);
+    return bytes.slice(offset, offset + len);
+  }, bytes.length);
+  for (let i = 0; i < 8000; i += 4) assert.deepEqual(read(i, 4), bytes.slice(i, i + 4));
+  assert.equal(calls.length, 1);
+  for (const [offset, len] of [[8188, 12], [20000, 9000], [30000, 1], [5, 7], [30001, 0]]) {
+    assert.deepEqual(read(offset, len), bytes.slice(offset, offset + len));
+  }
+  assert.ok(calls.some(([off, size]) => off === 20000 && size === 9000));
+  assert.throws(() => read(30001, 1), /outside/);
+});
+
+test("local import hashes bounded slices and reuses its verified cache without HTTP", async () => {
+  const app = await loader([]);
+  const file = new File([MODEL], NAME);
+  const ranges = [];
+  const source = {
+    name: file.name, size: file.size,
+    slice(start, end) {
+      ranges.push([start, end]);
+      return file.slice(start, end);
+    },
+  };
+  await app.ensure([source]);
+  assert.deepEqual(app.store.files.get(NAME), MODEL);
+  assert.equal(app.store.marker().sha256, SPEC.sha256);
+  assert.equal(ranges.length, Math.ceil(MODEL.length / 5));
+  assert.ok(ranges.every(([start, end]) => end > start && end - start <= 5));
+  await app.ensure([]);
+  assert.equal(app.progress.at(-1).phase, "cached");
+  assert.equal(app.requests.length, 0);
+});
+
+test("missing or invalid user files leave resumable bytes intact and never download", async () => {
+  const prefix = MODEL.slice(0, 9);
+  const app = await loader([], storage([[NAME, prefix]]));
+  await assert.rejects(app.ensure([]), /Choose one copy/);
+  await assert.rejects(app.ensure([new File([prefix], NAME)]), /Choose one copy/);
+  const corrupt = MODEL.slice();
+  corrupt[8] ^= 1;
+  await assert.rejects(app.ensure([new File([corrupt], NAME)]), /pinned SHA-256/);
+  assert.deepEqual(app.store.files.get(NAME), prefix);
+  assert.equal(app.store.files.has(MARKER), false);
+  assert.equal(app.requests.length, 0);
+  await app.ensure([new File([MODEL], NAME)]);
+  assert.deepEqual(app.store.files.get(NAME), MODEL);
+});
 
 test("clearing an absent model cache succeeds and storage failures reach the caller", async () => {
   const store = storage();
@@ -404,15 +531,18 @@ test("full verification rejects middle-byte cache damage even with matching endp
   assert.equal(warm.requests.length, 0);
 });
 
-test("the English playground pins the same tiny.en file as the native distribution", async () => {
+test("the lightweight playground pins both tiny weights to the native distributions", async () => {
   const { MODELS } = await import("../model-manifest.js");
-  const [native] = JSON.parse(readFileSync(
-    new URL("../../models/whisper-tiny-en-manifest-v1.json", import.meta.url), "utf8",
-  )).files;
-  const { weights, sidecars } = MODELS["tiny-en"];
-  assert.equal(weights.name, native.filename);
-  assert.equal(weights.bytes, native.size);
-  assert.equal(weights.sha256, native.sha256);
-  assert.equal(weights.verifyFullOnLoad, true);
-  assert.deepEqual(sidecars, []);
+  for (const id of ["tiny-en", "tiny"]) {
+    const [native] = JSON.parse(readFileSync(
+      new URL(`../../models/whisper-${id}-manifest-v1.json`, import.meta.url), "utf8",
+    )).files;
+    const { weights, sidecars, downloadUrl } = MODELS[id];
+    assert.equal(weights.name, native.filename);
+    assert.equal(weights.bytes, native.size);
+    assert.equal(weights.sha256, native.sha256);
+    assert.equal(downloadUrl, native.url);
+    assert.equal(weights.verifyFullOnLoad, true);
+    assert.deepEqual(sidecars, []);
+  }
 });

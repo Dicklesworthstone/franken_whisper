@@ -32,6 +32,7 @@ struct TranscriptHistoryLibrary: View {
     @Bindable var history: TranscriptHistoryStore
     @State private var confirmClear = false
     @State private var copiedID: UUID?
+    @State private var entryToRead: TranscriptHistoryEntry?
     @State private var entryToRedact: TranscriptHistoryEntry?
 
     var body: some View {
@@ -47,7 +48,7 @@ struct TranscriptHistoryLibrary: View {
                 }
                 Toggle("Save new transcripts to history", isOn: $history.automaticallySavesTranscripts)
                     .tint(Lab.emerald)
-                    .accessibilityHint("Turning this off keeps future results out of the library. Existing entries are kept.")
+                    .accessibilityHint("Turning this off removes the active run’s saved progress and stops saving new runs.")
                 privacyNote
                 if history.hasPendingRemoval {
                     StatusLine(kind: .warn, text: "Some removed transcript files still need to be erased from this device.")
@@ -84,6 +85,19 @@ struct TranscriptHistoryLibrary: View {
         .sheet(item: $entryToRedact) { entry in
             HistoryRedactionSheet(entry: entry, history: history)
         }
+        .sheet(item: $entryToRead) { entry in
+            if let text = history.text(for: entry) {
+                TranscriptReader(title: entry.sourceName, text: text)
+            }
+        }
+        .onChange(of: history.entries) { _, entries in
+            if let entry = entryToRead, !entries.contains(where: { $0.id == entry.id }) {
+                entryToRead = nil
+            }
+            if let entry = entryToRedact, !entries.contains(where: { $0.id == entry.id }) {
+                entryToRedact = nil
+            }
+        }
         .accessibilityIdentifier("transcript-history-library")
     }
 
@@ -94,6 +108,7 @@ struct TranscriptHistoryLibrary: View {
                 Text(
                     "Only the Markdown transcript and minimal run facts are saved. Source audio, "
                         + "video, model prompts, and word-level timing are never copied into history. "
+                        + "During batch transcription, completed windows are saved here as a partial transcript. "
                         + "The newest 20 transcripts are kept for up to 14 days."
                 )
                 .font(.system(size: Lab.typeSize(11), weight: .medium))
@@ -164,8 +179,12 @@ struct TranscriptHistoryLibrary: View {
     }
 
     @ViewBuilder private func historyActions(_ entry: TranscriptHistoryEntry, text: String?) -> some View {
-        if let text {
-            TranscriptReaderButton(title: entry.sourceName) { text }
+        if text != nil {
+            Button { entryToRead = entry } label: {
+                Label("Read and find", systemImage: "doc.text.magnifyingglass")
+            }
+            .buttonStyle(GhostButtonStyle())
+            .accessibilityLabel("Read and search transcript")
             Button {
                 entryToRedact = entry
             } label: {
@@ -179,7 +198,7 @@ struct TranscriptHistoryLibrary: View {
                     .buttonStyle(GhostButtonStyle())
             }
             Button {
-                guard let text else { return }
+                guard let text = history.text(for: entry) else { return }
                 UIPasteboard.general.string = text
                 copiedID = entry.id
             } label: {

@@ -9,6 +9,8 @@ import UniformTypeIdentifiers
 private enum LabTextEntry: Hashable {
     case speakerNames
     case vocabulary
+    case liveDomainPhrases
+    case batchDomainPhrases
     case speakerLane(String)
 }
 
@@ -53,6 +55,8 @@ struct LabView: View {
     @State private var showDownloadConsent = false
     @State private var showClearConfirmation = false
     @State private var showFileImporter = false
+    @State private var choosingModelFiles = false
+    @State private var modelPickerError: String?
     @State private var pickedVideoItem: PhotosPickerItem?
     @State private var showSubtitleStudio = false
     @State private var showHistory = false
@@ -194,6 +198,9 @@ struct LabView: View {
         .sheet(isPresented: $showHistory) {
             TranscriptHistorySheet(history: model.history)
         }
+        .onChange(of: showHistory) { _, isPresented in
+            if isPresented { refreshHistoryRetention() }
+        }
         .onChange(of: showSubtitleStudio) { _, isPresented in
             // The studio's AVPlayer/exporter still owns the current movie.
             // A queued share can safely replace it only after the sheet closes.
@@ -237,13 +244,20 @@ struct LabView: View {
         }
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.audio, .movie, .mpeg4Audio, .mp3, .wav],
-            allowsMultipleSelection: false
+            allowedContentTypes: choosingModelFiles ? [.data] : [.audio, .movie, .mpeg4Audio, .mp3, .wav],
+            allowsMultipleSelection: choosingModelFiles
         ) { result in
             switch result {
+            case .success(let urls) where choosingModelFiles:
+                model.store.importFiles(urls)
             case .success(let urls):
                 guard let url = urls.first else { return }
                 model.acceptFile(url: url)
+            case .failure(let error) where choosingModelFiles:
+                let nsError = error as NSError
+                if nsError.domain != NSCocoaErrorDomain || nsError.code != NSUserCancelledError {
+                    modelPickerError = error.localizedDescription
+                }
             case .failure(let error):
                 model.reportFileImportError(error)
             }
@@ -288,6 +302,7 @@ struct LabView: View {
         }
         .onAppear {
             if !profilingRequested {
+                ShortcutWorkspace.shared.activate(model)
                 model.prepareEngines()
                 consumeRequestedAction()
                 consumeStagedMedia()
@@ -314,6 +329,12 @@ struct LabView: View {
             {
                 destination = .transcribe
                 consumeStagedMedia()
+                return
+            }
+            if url.scheme?.lowercased() == "frankenwhisper",
+               url.host?.lowercased() == "dictation-recovery"
+            {
+                destination = .live
                 return
             }
             if url.scheme?.lowercased() == "frankenwhisper",
@@ -355,6 +376,8 @@ struct LabView: View {
             // switch. Unloading here made every keyboard handoff pay the full
             // hydration cost. Real memory warnings still unload it above.
             if phase == .active, !profilingRequested {
+                ShortcutWorkspace.shared.activate(model)
+                refreshHistoryRetention()
                 model.prepareEngines()
                 consumeRequestedAction()
                 consumeStagedMedia()
@@ -385,7 +408,7 @@ struct LabView: View {
         .focusedSceneValue(
             \.whisperCommands,
             WhisperCommandActions(
-                importFile: { showFileImporter = true },
+                importFile: { choosingModelFiles = false; showFileImporter = true },
                 saveTranscript: { if let result = model.result { saveTranscript(result) } },
                 canSaveTranscript: model.result?.segments.isEmpty == false,
                 toggleRecording: { model.toggleRecording() },
@@ -451,13 +474,20 @@ struct LabView: View {
         }
     }
 
+    private func refreshHistoryRetention() {
+        do { try model.history.refreshRetention() }
+        catch { model.lastError = "Could not update transcript history retention: \(error.localizedDescription)" }
+    }
+
     private func consumeStagedMedia() {
         guard model.canAcceptInput, !showSubtitleStudio else { return }
         guard let staged = FrankenWhisperSharedStore.consumeStagedMediaURL() else { return }
         // The share extension copied this into the App Group solely for the
         // handoff. LabModel owns the asynchronous read/copy lifecycle and must
         // remove that private staging file afterward, including on failure.
-        model.acceptFile(url: staged, removeSourceAfterImport: true)
+        if model.acceptFile(url: staged, removeSourceAfterImport: true) {
+            destination = .transcribe
+        }
     }
 
     private func consumeRequestedAction() {
@@ -590,6 +620,9 @@ struct LabView: View {
                         .font(.footnote)
                         .foregroundStyle(Lab.textSecondary)
                 }
+                DisclosureGroup("Domain vocabulary") {
+                    domainVocabularyEditor(.liveDomainPhrases)
+                }
 
                 switch model.liveDictationState {
                 case .idle:
@@ -644,8 +677,10 @@ struct LabView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if !model.liveDictationText.isEmpty {
                             Text(
-                                "COMMITTED DICTATION · \(model.liveCommittedDeltaCount) "
-                                    + (model.liveCommittedDeltaCount == 1 ? "DELTA" : "DELTAS")
+                                model.liveCommittedDeltaCount > 0
+                                    ? "COMMITTED DICTATION · \(model.liveCommittedDeltaCount) "
+                                        + (model.liveCommittedDeltaCount == 1 ? "DELTA" : "DELTAS")
+                                    : "COMMITTED DICTATION"
                             )
                             .font(.system(size: Lab.typeSize(9), weight: .bold, design: .monospaced))
                             .tracking(0.8)
@@ -681,7 +716,9 @@ struct LabView: View {
 
                 if let history = model.liveQualityHistory, !history.reviews.isEmpty || history.omittedCount > 0 {
                     DisclosureGroup("Phrase review") {
-                        DictationQualityReviewList(history: history)
+                        DictationQualityReviewList(
+                            history: history,
+                            completedTranscript: model.isLiveDictationActive ? nil : (model.liveSessionID, model.liveDictationText))
                     }
                 }
 
@@ -694,7 +731,7 @@ struct LabView: View {
                             Text(previous.text)
                                 .textSelection(.enabled)
                             if let history = model.previousQualityHistory, !history.reviews.isEmpty || history.omittedCount > 0 {
-                                DictationQualityReviewList(history: history)
+                                DictationQualityReviewList(history: history, completedTranscript: (previous.sessionID, previous.text))
                             }
                             Button {
                                 UIPasteboard.general.setItems(
@@ -708,7 +745,8 @@ struct LabView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                if model.liveTranscriptIncomplete || !model.liveDictationText.isEmpty || model.previousLiveDictation != nil {
+                if model.liveTranscriptIncomplete || !model.liveDictationText.isEmpty || model.previousLiveDictation != nil
+                    || model.liveQualityHistory?.reviews.isEmpty == false {
                     Button("Clear dictation text") { model.clearLiveDictationText() }
                         .buttonStyle(GhostButtonStyle(tint: Lab.danger))
                         .disabled(model.isLiveDictationActive)
@@ -817,8 +855,8 @@ struct LabView: View {
                 switch model.store.phase {
                 case .idle:
                     Text(model.store.realtimeModelVerified
-                        ? "Live and Keyboard weights are verified. Download the remaining models for full transcription."
-                        : "Download verified model weights for on-device transcription.")
+                        ? "Live and Keyboard weights are verified. Add the remaining models for full transcription."
+                        : "Download the models or import your own copies of the pinned files.")
                     .font(.system(size: Lab.typeSize(13), design: .monospaced))
                     .foregroundStyle(Lab.textSecondary)
                     Button("Fetch the models") { showDownloadConsent = true }
@@ -837,6 +875,8 @@ struct LabView: View {
                 case .verifying(let label):
                     LabProgressBar(fraction: 1)
                     StatusLine(kind: .neutral, text: "verifying \(label) (SHA-256)…")
+                    Button("Cancel verification") { model.store.cancelDownload() }
+                        .buttonStyle(GhostButtonStyle())
 
                 case .failed(let reason):
                     StatusLine(kind: .err, text: reason)
@@ -846,12 +886,34 @@ struct LabView: View {
                 case .ready:
                     engineRows
                 }
+                switch model.store.phase {
+                case .idle, .failed:
+                    Button("Import local model files…") {
+                        modelPickerError = nil
+                        choosingModelFiles = true
+                        showFileImporter = true
+                    }
+                    .buttonStyle(GhostButtonStyle())
+                default:
+                    EmptyView()
+                }
+                if let modelPickerError {
+                    StatusLine(kind: .err, text: modelPickerError)
+                } else if let outcome = model.store.importOutcome {
+                    switch outcome {
+                    case .verified(let count):
+                        StatusLine(kind: .ok, text: "Verified \(count) local model file\(count == 1 ? "" : "s").")
+                    case .failed(let message):
+                        StatusLine(kind: .err, text: message)
+                    }
+                }
                 if model.store.phase == .idle, model.store.cachedBytes > 0, !model.isBusy {
                     Button("Clear downloaded models") { showClearConfirmation = true }
                         .buttonStyle(GhostButtonStyle(tint: Lab.danger))
                 }
             }
         }
+
     }
 
     @ViewBuilder private var engineRows: some View {
@@ -946,7 +1008,8 @@ struct LabView: View {
                 if model.isImporting {
                     HStack(spacing: 8) {
                         ProgressView().tint(Lab.emerald)
-                        StatusLine(kind: .neutral, text: "preparing private local media…")
+                        StatusLine(kind: .neutral, text: model.transcribingShortcut
+                            ? "transcribing audio for Shortcuts…" : "preparing private local media…")
                     }
                 }
 
@@ -964,7 +1027,7 @@ struct LabView: View {
                         cancel: model.cancelRun
                     )
                 default:
-                    Button("Transcribe") { model.transcribe() }
+                    Button(model.translateToEnglish ? "Translate to English" : "Transcribe") { model.transcribe() }
                         .buttonStyle(PrimaryButtonStyle())
                         .accessibilityIdentifier("fw.transcribe")
                         .disabled(
@@ -1011,8 +1074,8 @@ struct LabView: View {
                 .accessibilityIdentifier("fw.translationTask")
                 Text(
                     model.translateToEnglish
-                        ? "Use the selected or auto-detected source language and produce English text on device."
-                        : "Keep the transcript in the language that was spoken."
+                        ? "Whisper tiny multilingual translates the selected or detected language into English on device."
+                        : "Whisper large-v3-turbo transcribes in the language that was spoken."
                 )
                 .font(.system(size: Lab.typeSize(10), design: .monospaced))
                 .foregroundStyle(Lab.textSecondary.opacity(0.8))
@@ -1070,7 +1133,7 @@ struct LabView: View {
                     .foregroundStyle(Lab.textSecondary.opacity(0.8))
 
                     TextField(
-                        "Vocabulary or context — names, jargon, topic…",
+                        "Batch context — topic, names or previous speech…",
                         text: $model.vocabularyPrompt,
                         axis: .vertical
                     )
@@ -1089,9 +1152,10 @@ struct LabView: View {
                         }
                     }
 
-                    Text("This biases spelling locally and is never saved in transcript history.")
+                    Text("This context is included in the batch model’s initial prompt.")
                         .font(.system(size: Lab.typeSize(10), design: .monospaced))
                         .foregroundStyle(Lab.textSecondary.opacity(0.8))
+                    domainVocabularyEditor(.batchDomainPhrases)
                 }
                 .padding(.top, 6)
             } label: {
@@ -1109,6 +1173,27 @@ struct LabView: View {
         Text(text)
             .font(.system(size: Lab.typeSize(12), design: .monospaced))
             .foregroundStyle(Lab.textSecondary)
+    }
+
+    private func domainVocabularyEditor(_ entry: LabTextEntry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Domain phrases, one per line", text: $model.domainPhrases, axis: .vertical)
+                .lineLimit(2...6)
+                .focused($focusedTextEntry, equals: entry)
+                .labTextField()
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .reportLabTextEntryFrame(entry)
+            if !model.domainPhrases.isEmpty {
+                Stepper(value: $model.domainPhraseBias, in: 0...5, step: 0.5) {
+                    Text("Phrase bias: \(model.domainPhraseBias.formatted())")
+                }
+            }
+            Text("These phrases guide word completions during transcription, dictation, and phrase review. The list stays in this workspace until you close it.")
+                .font(.footnote)
+                .foregroundStyle(Lab.textSecondary)
+        }
+        .disabled(model.isLiveDictationActive || model.hasArmedDictationSession)
     }
 
     private var languagePicker: some View {
@@ -1176,7 +1261,8 @@ struct LabView: View {
             if result.segments.isEmpty {
                 StatusLine(
                     kind: .warn,
-                    text: "No speech was detected. Try a louder recording or import a clearer clip."
+                    text: result.droppedWindows > 0 ? "No transcript was recovered." :
+                        "No speech was detected. Try a louder recording or import a clearer clip."
                 )
             } else if !result.speakerSegments.isEmpty {
                 ForEach(Array(result.speakerSegments.enumerated()), id: \.offset) { _, run in
@@ -1198,11 +1284,8 @@ struct LabView: View {
                     text: "speakers unavailable for this run — \(reason)")
             }
 
-            if result.droppedWindows > 0 {
-                StatusLine(
-                    kind: .warn,
-                    text: "\(result.droppedWindows) window(s) dropped without transcript — "
-                        + "a real content gap, not silence")
+            if let notice = TranscriptExport.gapNotice(result, context: model.exportContext) {
+                StatusLine(kind: .warn, text: notice)
             }
 
             resultMeta(result)
@@ -1415,6 +1498,7 @@ struct LabView: View {
         }
 
         Button {
+            choosingModelFiles = false
             showFileImporter = true
         } label: {
             Label("Import audio", systemImage: "waveform.badge.plus")

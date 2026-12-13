@@ -3,7 +3,12 @@ import UIKit
 
 @main
 struct FrankenWhisperApp: App {
+    // Scene creation, including another Catalyst window, must never interrupt
+    // a dictation that belongs to this running process.
+    private static let recoverPreviousDictation: Void = DictationBridge.recoverAfterRelaunch()
+
     init() {
+        _ = Self.recoverPreviousDictation
         // Engine levers are process-wide OnceLock reads on the Rust side, so they
         // must be set before the FIRST engine call (fw-ios/include/fw_ios.h).
         //
@@ -32,12 +37,6 @@ struct FrankenWhisperApp: App {
             setenv("FW_TRANSCRIPT_CACHE", "0", 1)
         }
 
-        // A finished transcript remains available to the keyboard only for the
-        // lifetime of this app session. Do not resurrect dictated text from a
-        // prior launch merely because the App Group defaults are persistent.
-        DictationBridge.writePrevious(nil)
-        DictationBridge.write(.empty)
-        DictationQualityStore.clear()
     }
 
     var body: some Scene {

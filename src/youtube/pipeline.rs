@@ -5,6 +5,10 @@
 //! download best-audio for each via [`super::ytdlp`], transcribe with the
 //! engine, and render markdown + JSON via [`super::render`]. A per-video
 //! manifest makes the whole run idempotent and resumable.
+//! A matching completed request checks its transcript pair and, when the
+//! recording was requested, its retained media. Online resume restores missing
+//! media without running ASR again. Offline resume reports missing media and
+//! can recognize a recording restored locally under `audio/<id>.<ext>`.
 //!
 //! ## Concurrency & the asupersync boundary
 //!
@@ -37,7 +41,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{FwError, FwResult};
 use crate::model::{
-    BackendKind, BackendParams, InputSource, TranscribeRequest, TranscriptionSegment,
+    BackendKind, BackendParams, DiarizationRequest, InputSource, TranscribeRequest,
+    TranscriptionSegment,
 };
 use crate::orchestrator::{CancellationToken, FrankenWhisperEngine, RunCancel};
 
@@ -84,6 +89,17 @@ pub enum VideoState {
         #[serde(default)]
         last_error: Option<String>,
     },
+    /// Both rendered outputs are complete for this request. Only the
+    /// retained recording needs recovery; an offline attempt or failed
+    /// download must never invalidate these transcript paths.
+    AudioRepairPending {
+        markdown_path: String,
+        json_path: String,
+        #[serde(default)]
+        attempts: u32,
+        #[serde(default)]
+        last_error: Option<String>,
+    },
     /// Fully processed; markdown + JSON written.
     Done {
         audio_path: Option<String>,
@@ -98,6 +114,7 @@ pub enum VideoState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestEntry {
     pub id: String,
+    #[serde(default)]
     pub title: String,
     pub url: String,
     /// Versioned identity of the transcription, rendering, and audio-retention
@@ -151,6 +168,33 @@ impl Manifest {
         Ok(())
     }
 
+    fn offline_videos(&self, token: &CancellationToken) -> FwResult<Vec<VideoRef>> {
+        if self.entries.is_empty() {
+            return Err(FwError::InvalidRequest(
+                "no videos in the output manifest to resume offline".to_owned(),
+            ));
+        }
+        let mut videos = Vec::with_capacity(self.entries.len());
+        let mut seen = std::collections::HashSet::new();
+        // Older manifests may omit order; append their remaining entries in
+        // deterministic id order after all explicitly ordered videos.
+        for id in self.order.iter().chain(self.entries.keys()) {
+            token.checkpoint()?;
+            let entry = self.entries.get(id).filter(|e| &e.id == id).ok_or_else(|| {
+                FwError::InvalidRequest("inconsistent video identity in output manifest".to_owned())
+            })?;
+            if seen.insert(id) {
+                videos.push(VideoRef {
+                    id: ytdlp::validate_video_id(id.clone())?,
+                    title: entry.title.clone(),
+                    url: format!("https://www.youtube.com/watch?v={id}"),
+                    duration_sec: None,
+                });
+            }
+        }
+        Ok(videos)
+    }
+
     fn upsert_discovered(&mut self, video: &VideoRef) {
         if !self.entries.contains_key(&video.id) {
             self.order.push(video.id.clone());
@@ -178,6 +222,7 @@ impl Manifest {
             Some(
                 VideoState::Downloaded { attempts, .. }
                 | VideoState::CleanupPending { attempts, .. }
+                | VideoState::AudioRepairPending { attempts, .. }
                 | VideoState::Failed { attempts, .. },
             ) => *attempts,
             _ => 0,
@@ -212,6 +257,57 @@ impl Manifest {
         entry.request_fingerprint = Some(fingerprint.to_owned());
     }
 
+    /// A change in retention alone requires only a media transfer or cleanup.
+    /// Compare the original v1 fingerprint under the opposite setting, so
+    /// existing manifests can make this transition without trusting stale ASR.
+    fn bind_video_request(
+        &mut self,
+        video: &VideoRef,
+        audio_dir: &Path,
+        fingerprint: &str,
+        keep_audio: bool,
+        opposite_fingerprint: impl FnOnce() -> String,
+    ) {
+        let Some(entry) = self.entries.get_mut(&video.id) else { return };
+        if entry.request_fingerprint.as_deref() == Some(fingerprint) {
+            return;
+        }
+        let completed = match entry.state.as_ref() {
+            Some(VideoState::Done { audio_path, markdown_path, json_path }) =>
+                Some((audio_path.clone(), markdown_path, json_path)),
+            Some(VideoState::CleanupPending { audio_path, markdown_path, json_path, .. }) =>
+                Some((Some(audio_path.clone()), markdown_path, json_path)),
+            Some(VideoState::AudioRepairPending { markdown_path, json_path, .. }) =>
+                Some((None, markdown_path, json_path)),
+            _ => None,
+        };
+        if let Some((audio, markdown, json)) = completed
+            && entry.request_fingerprint.as_ref().is_some_and(|old| *old == opposite_fingerprint())
+        {
+            let markdown_path = markdown.clone();
+            let json_path = json.clone();
+            entry.state = Some(if keep_audio {
+                // check_retained_audio verifies the path or schedules a repair.
+                VideoState::Done { audio_path: audio, markdown_path, json_path }
+            } else if let Some(audio_path) = audio.filter(|path| {
+                ytdlp::is_reusable_download_path(Path::new(path), audio_dir, &video.id)
+            }).or_else(|| ytdlp::find_downloaded_by_id(audio_dir, &video.id)
+                .map(|path| path.display().to_string()))
+            {
+                VideoState::CleanupPending {
+                    title: video.title.clone(), audio_path, markdown_path, json_path,
+                    // No ASR took place in this retention-only run.
+                    wall_ms: 0, rtf: None, attempts: 0, last_error: None,
+                }
+            } else {
+                VideoState::Done { audio_path: None, markdown_path, json_path }
+            });
+            entry.request_fingerprint = Some(fingerprint.to_owned());
+            return;
+        }
+        self.bind_request(&video.id, fingerprint);
+    }
+
     /// Requeue a completed render if either published output has disappeared
     /// before resume. The discovery pass persists all repairs in one save.
     fn recover_missing_outputs(&mut self, video: &VideoRef, manifest_path: &Path) -> FwResult<()> {
@@ -231,6 +327,9 @@ impl Manifest {
                 json_path,
                 ..
             }) => (Some(audio_path), markdown_path, json_path),
+            Some(VideoState::AudioRepairPending {
+                markdown_path, json_path, ..
+            }) => (None, markdown_path, json_path),
             _ => return Ok(()),
         };
         if rendered_outputs_present(manifest_path, markdown_path, json_path)? {
@@ -249,6 +348,42 @@ impl Manifest {
         };
         self.set_state(&video.id, state);
         Ok(())
+    }
+
+    /// Reconcile the kept recording independently of its completed transcripts.
+    /// Run after checking the output pair and binding the request fingerprint.
+    fn check_retained_audio(&mut self, video: &VideoRef, audio_dir: &Path) {
+        let Some(state) = self.entries.get_mut(&video.id).and_then(|e| e.state.as_mut()) else {
+            return;
+        };
+        let (markdown_path, json_path, was_done) = match state {
+            VideoState::Done { audio_path, markdown_path, json_path } => {
+                if audio_path.as_ref().is_some_and(|p| {
+                    ytdlp::is_reusable_download_path(Path::new(p), audio_dir, &video.id)
+                }) {
+                    return;
+                }
+                (markdown_path, json_path, true)
+            }
+            VideoState::AudioRepairPending { markdown_path, json_path, .. } => (markdown_path, json_path, false),
+            _ => return,
+        };
+        // A completed download may survive cancellation or be restored by
+        // the operator under a different supported media extension.
+        if let Some(audio) = ytdlp::find_downloaded_by_id(audio_dir, &video.id) {
+            *state = VideoState::Done {
+                audio_path: Some(audio.display().to_string()),
+                markdown_path: markdown_path.clone(),
+                json_path: json_path.clone(),
+            };
+        } else if was_done {
+            *state = VideoState::AudioRepairPending {
+                markdown_path: std::mem::take(markdown_path),
+                json_path: std::mem::take(json_path),
+                attempts: 0,
+                last_error: None,
+            };
+        }
     }
 }
 
@@ -390,9 +525,15 @@ impl YoutubeEventEmitter {
     }
 }
 
+/// Each video ID owns its parsed supervision or a diagnostic for that document.
+pub type YoutubeSpeakerHints = BTreeMap<String, Result<DiarizationRequest, String>>;
+
 /// Options controlling a YouTube ingestion run.
 #[derive(Debug, Clone)]
 pub struct YoutubeRunOptions {
+    /// Resume all videos previously discovered in the output directory
+    /// without contacting YouTube or requiring yt-dlp.
+    pub offline: bool,
     /// Explicit video / playlist URLs.
     pub urls: Vec<String>,
     /// Optional batch file (one URL per line; `#`/`;`/`]` comments, blanks ok).
@@ -413,6 +554,9 @@ pub struct YoutubeRunOptions {
     pub backend: BackendKind,
     /// Enable diarization.
     pub diarize: bool,
+    /// Supervision bound to an exact video ID. A document error blocks only
+    /// that video in a keep-going run. Source filenames are never retained.
+    pub speaker_hints: YoutubeSpeakerHints,
     /// Max concurrent downloads.
     pub concurrency: usize,
     /// Keep the downloaded audio files after transcription.
@@ -437,13 +581,21 @@ impl YoutubeRunOptions {
     /// version also invalidates results when shipped defaults are upgraded.
     /// Model specs identify selections, not bytes of a replaced custom file.
     fn request_fingerprint(&self) -> String {
+        self.request_fingerprint_with_params(&BackendParams::default())
+    }
+
+    fn request_fingerprint_with_params(&self, params: &BackendParams) -> String {
+        self.fingerprint_for_retention(params, self.keep_audio)
+    }
+
+    fn fingerprint_for_retention(&self, params: &BackendParams, keep_audio: bool) -> String {
         use sha2::Digest as _;
 
         let mut request = serde_json::json!({
             "schema": "youtube-request-v1",
             "version": env!("CARGO_PKG_VERSION"),
             "backend": self.backend,
-            "backend_params": BackendParams::default(),
+            "backend_params": params,
             "model": self.model,
             "native_default_model": self.model.as_deref().filter(|model| !model.is_empty())
                 .is_none().then(crate::native_engine::configured_or_release_model_spec),
@@ -455,7 +607,7 @@ impl YoutubeRunOptions {
                 naming::NamingStyle::Pretty => "pretty",
                 naming::NamingStyle::Ascii => "ascii",
             },
-            "keep_audio": self.keep_audio,
+            "keep_audio": keep_audio,
         });
         // A dependency can unify serde_json's preserve_order feature into the
         // build. Object insertion order must not change a persisted identity.
@@ -473,6 +625,9 @@ pub struct YoutubeRunSummary {
     pub done: Vec<String>,
     pub skipped: Vec<String>,
     pub failed: Vec<FailedVideo>,
+    /// Inputs that failed before a video identity could be established.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_sources: Vec<FailedSource>,
     pub cancelled: bool,
     /// Publication results for videos whose ASR succeeded before a later failure.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -495,6 +650,66 @@ pub struct FailedVideo {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FailedSource {
+    pub kind: &'static str,
+    pub input: String,
+    pub code: &'static str,
+    pub error: String,
+}
+
+/// Only matched, successfully loaded documents may contribute backend params
+/// or a resume identity. Leave rejected recordings' previous state intact.
+fn prepare_speaker_hints<'a>(
+    opts: &'a YoutubeRunOptions,
+    videos: &[VideoRef],
+    summary: &mut YoutubeRunSummary,
+) -> FwResult<BTreeMap<&'a str, (BackendParams, String)>> {
+    let mut supervised = BTreeMap::new();
+    if opts.speaker_hints.is_empty() {
+        return Ok(supervised);
+    }
+    if !opts.diarize {
+        return Err(FwError::InvalidRequest(
+            "YouTube speaker hints require diarization".to_owned(),
+        ));
+    }
+    let discovered: std::collections::HashSet<_> =
+        videos.iter().map(|video| video.id.as_str()).collect();
+    for (id, hints) in &opts.speaker_hints {
+        if summary.cancelled || (opts.abort_on_error && !summary.failed_sources.is_empty()) {
+            break;
+        }
+        let (code, error) = match hints {
+            _ if !discovered.contains(id.as_str()) => (
+                "FW-INVALID-REQUEST",
+                "no discovered video matches this speaker-hints binding".to_owned(),
+            ),
+            Err(error) => ("FW-INVALID-REQUEST", error.clone()),
+            Ok(hints) => match hints.validate(u64::MAX) {
+                Err(error) => (error.code.as_str(), error.to_string()),
+                Ok(()) => {
+                    let params = BackendParams {
+                        acoustic_diarization: (hints != &DiarizationRequest::default())
+                            .then(|| hints.clone()),
+                        ..BackendParams::default()
+                    };
+                    let fingerprint = opts.request_fingerprint_with_params(&params);
+                    supervised.insert(id.as_str(), (params, fingerprint));
+                    continue;
+                }
+            },
+        };
+        summary.failed_sources.push(FailedSource {
+            kind: "speaker_hints",
+            input: id.clone(),
+            code,
+            error,
+        });
+    }
+    Ok(supervised)
+}
+
 /// Parse a batch file: one URL per line, ignoring blank lines and comments
 /// (`#`, `;`, or `]` leading char — matching yt-dlp's own batch semantics).
 pub fn parse_batch_file(contents: &str) -> Vec<String> {
@@ -506,85 +721,129 @@ pub fn parse_batch_file(contents: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default)]
+struct Discovery {
+    videos: Vec<VideoRef>,
+    failed_sources: Vec<FailedSource>,
+    cancelled: bool,
+}
+
 /// Resolve all inputs into a deduplicated, order-preserving list of videos.
 fn resolve_videos(
     info: &YtdlpInfo,
     opts: &YoutubeRunOptions,
     token: &CancellationToken,
-) -> FwResult<Vec<VideoRef>> {
+) -> FwResult<Discovery> {
+    let mut discovery = Discovery::default();
     let mut raw_urls: Vec<String> = opts.urls.clone();
-    if let Some(path) = &opts.batch_file {
-        let contents = std::fs::read_to_string(path).map_err(|e| {
-            FwError::InvalidRequest(format!("read batch file {}: {e}", path.display()))
-        })?;
-        raw_urls.extend(parse_batch_file(&contents));
-    }
-    if raw_urls.is_empty() {
+    let batch_error =
+        opts.batch_file
+            .as_ref()
+            .and_then(|path| match std::fs::read_to_string(path) {
+                Ok(contents) => {
+                    raw_urls.extend(parse_batch_file(&contents));
+                    None
+                }
+                Err(error) => {
+                    let error = FwError::Io(error);
+                    Some(FailedSource {
+                        kind: "batch_file",
+                        input: path.display().to_string(),
+                        code: error.error_code(),
+                        error: error.to_string(),
+                    })
+                }
+            });
+    if raw_urls.is_empty() && batch_error.is_none() {
         return Err(FwError::InvalidRequest(
             "no inputs: pass URLs, --url, or --batch-file".to_owned(),
         ));
     }
 
-    let mut videos: Vec<VideoRef> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for url in raw_urls {
-        token.checkpoint()?;
-        match ytdlp::classify_url(&url)? {
-            UrlKind::Playlist => {
-                for v in ytdlp::expand_playlist(info, &url, token)? {
-                    if seen.insert(v.id.clone()) {
-                        videos.push(v);
-                    }
-                }
-            }
-            UrlKind::Video | UrlKind::Ambiguous => {
-                // Resolve the id by PARSING the URL (no network round-trip):
-                // this is the #1 hotspot fix — dedup/naming get a stable id for
-                // short/youtu.be/shorts/Ambiguous forms without a `yt-dlp -j`
-                // call. The authoritative metadata fetch happens exactly once,
-                // later, inside the download worker. Title/duration are filled
-                // there (from the carried `VideoMeta`); we leave them empty/None
-                // here.
-                let video = match ytdlp::extract_video_id(&url) {
-                    Some(id) => VideoRef {
-                        id,
-                        title: String::new(),
-                        url: url.clone(),
-                        duration_sec: None,
-                    },
-                    None => {
-                        // classify_url accepted this as a Video/Ambiguous URL but
-                        // the id is unrecoverable by parsing (should not happen —
-                        // the two share the same URL grammar). Fall back to a
-                        // single metadata fetch for THIS url only, preserving
-                        // correctness at the cost of one round-trip.
-                        let meta = ytdlp::fetch_metadata(info, &url, token)?;
-                        VideoRef {
-                            id: meta.id,
-                            title: meta.title,
-                            url: meta.webpage_url,
-                            duration_sec: meta.duration_sec,
-                        }
-                    }
-                };
+        let result = token.checkpoint().and_then(|()| {
+            resolve_source(info, &url, token, |video| {
                 if seen.insert(video.id.clone()) {
-                    videos.push(video);
+                    discovery.videos.push(video);
                 }
+            })
+        });
+        if let Err(error) = result {
+            if matches!(error.root_cause(), FwError::Cancelled(_)) || token.checkpoint().is_err() {
+                discovery.cancelled = true;
+                return Ok(discovery);
+            }
+            discovery.failed_sources.push(FailedSource {
+                kind: "url",
+                input: url,
+                code: error.error_code(),
+                error: error.to_string(),
+            });
+            if opts.abort_on_error {
+                return Ok(discovery);
             }
         }
     }
-    Ok(videos)
+    discovery.failed_sources.extend(batch_error);
+    Ok(discovery)
+}
+
+fn resolve_source(
+    info: &YtdlpInfo,
+    url: &str,
+    token: &CancellationToken,
+    mut accept: impl FnMut(VideoRef),
+) -> FwResult<()> {
+    match ytdlp::classify_url(url)? {
+        UrlKind::Playlist => {
+            for video in ytdlp::expand_playlist(info, url, token)? {
+                accept(video);
+            }
+        }
+        UrlKind::Video | UrlKind::Ambiguous => {
+            // Resolve the common case locally. The download worker fetches the
+            // authoritative title and duration after cross-source deduplication.
+            let video = match ytdlp::extract_video_id(url) {
+                Some(id) => VideoRef {
+                    id,
+                    title: String::new(),
+                    url: url.to_owned(),
+                    duration_sec: None,
+                },
+                None => {
+                    let meta = ytdlp::fetch_metadata(info, url, token)?;
+                    VideoRef {
+                        id: meta.id,
+                        title: meta.title,
+                        url: meta.webpage_url,
+                        duration_sec: meta.duration_sec,
+                    }
+                }
+            };
+            accept(video);
+        }
+    }
+    Ok(())
 }
 
 /// A unit of work handed from the download pool to the transcription consumer.
 struct DownloadResult {
     video: VideoRef,
-    /// `Ok((audio_path, meta))` on success, `Err(message)` on download failure.
+    elapsed: std::time::Duration,
+    /// The retained recording and source metadata, or a download diagnostic.
     ///
     /// The worker fetches metadata exactly once (the single authoritative
     /// `yt-dlp -j` per video) and carries the resulting [`VideoMeta`] forward so
     /// the renderer never re-fetches it.
-    outcome: Result<(PathBuf, VideoMeta), String>,
+    outcome: Result<DownloadedVideo, String>,
+}
+
+struct DownloadedVideo {
+    audio_path: PathBuf,
+    meta: VideoMeta,
+    /// Only stable manifest identity was available for this legacy recording.
+    manifest_metadata: bool,
 }
 
 /// Stop subprocesses and retry sleeps before the thread scope joins on early
@@ -604,11 +863,12 @@ impl Drop for DownloadWaveGuard {
 }
 
 /// Download-stage work selected from manifest state plus on-disk evidence.
-/// A reusable audio artifact still needs one metadata fetch for rendering, but
-/// it must not invoke yt-dlp's download path again.
+/// Retained recordings reuse their original metadata. Older downloads acquire
+/// that metadata on their first online resume.
 #[derive(Debug, Clone)]
 enum DownloadWork {
     Fetch(VideoRef),
+    RestoreAudio(VideoRef),
     Reuse {
         video: VideoRef,
         audio_path: PathBuf,
@@ -618,7 +878,7 @@ enum DownloadWork {
 impl DownloadWork {
     fn video(&self) -> &VideoRef {
         match self {
-            Self::Fetch(video) | Self::Reuse { video, .. } => video,
+            Self::Fetch(video) | Self::RestoreAudio(video) | Self::Reuse { video, .. } => video,
         }
     }
 
@@ -632,6 +892,9 @@ fn select_download_work(
     state: Option<&VideoState>,
     audio_dir: &Path,
 ) -> DownloadWork {
+    if matches!(state, Some(VideoState::AudioRepairPending { .. })) {
+        return DownloadWork::RestoreAudio(video.clone());
+    }
     let recorded = match state {
         Some(VideoState::Downloaded { audio_path, .. }) => Some(PathBuf::from(audio_path)),
         _ => None,
@@ -655,6 +918,9 @@ fn select_download_work(
 /// to [`run_with_info`], which is hermetic given a [`YtdlpInfo`] and therefore
 /// unit-testable against the stub fixture without network access.
 pub fn run(opts: &YoutubeRunOptions) -> FwResult<YoutubeRunSummary> {
+    if opts.offline {
+        return run_with_source(opts, None);
+    }
     let info = ytdlp::probe()?;
     if info.stale {
         tracing::warn!(
@@ -673,6 +939,13 @@ pub(crate) fn run_with_info(
     opts: &YoutubeRunOptions,
     info: &YtdlpInfo,
 ) -> FwResult<YoutubeRunSummary> {
+    run_with_source(opts, Some(info))
+}
+
+fn run_with_source(
+    opts: &YoutubeRunOptions,
+    info: Option<&YtdlpInfo>,
+) -> FwResult<YoutubeRunSummary> {
     let token = CancellationToken::unbounded();
     let events = std::sync::Arc::new(YoutubeEventEmitter::new(opts.robot_events.clone()));
     // First event of every robot run: echoes the fully resolved request so an
@@ -681,6 +954,7 @@ pub(crate) fn run_with_info(
         "run_start",
         serde_json::json!({
             "output_dir": opts.output_dir.display().to_string(),
+            "offline": info.is_none(),
             "n_urls": opts.urls.len(),
             "batch_file": opts.batch_file.as_ref().map(|p| p.display().to_string()),
             "concurrency": opts.concurrency.max(1),
@@ -689,6 +963,7 @@ pub(crate) fn run_with_info(
             "model": opts.model,
             "language": opts.language,
             "diarize": opts.diarize,
+            "speaker_hint_video_count": opts.speaker_hints.len(),
             "keep_audio": opts.keep_audio,
             "retry_failed": opts.retry_failed,
             "abort_on_error": opts.abort_on_error,
@@ -762,7 +1037,7 @@ fn lock_output_directory(output_dir: &Path) -> FwResult<std::fs::File> {
 
 fn run_with_info_body(
     opts: &YoutubeRunOptions,
-    info: &YtdlpInfo,
+    info: Option<&YtdlpInfo>,
     token: &CancellationToken,
     events: &std::sync::Arc<YoutubeEventEmitter>,
 ) -> FwResult<YoutubeRunSummary> {
@@ -773,12 +1048,54 @@ fn run_with_info_body(
     let manifest_path = opts.output_dir.join(MANIFEST_NAME);
 
     let mut manifest = Manifest::load(&manifest_path)?;
-    let videos = resolve_videos(info, opts, token)?;
-    let request_fingerprint = opts.request_fingerprint();
+    let discovery = match info {
+        Some(info) => resolve_videos(info, opts, token)?,
+        None => {
+            if !opts.urls.is_empty() || opts.batch_file.is_some() {
+                return Err(FwError::InvalidRequest(
+                    "--offline reads the output manifest; omit URL and batch inputs".to_owned(),
+                ));
+            }
+            Discovery {
+                videos: manifest.offline_videos(token)?,
+                ..Discovery::default()
+            }
+        }
+    };
+    let videos = discovery.videos;
+    let mut summary = YoutubeRunSummary {
+        failed_sources: discovery.failed_sources,
+        cancelled: discovery.cancelled,
+        ..YoutubeRunSummary::default()
+    };
+    let supervised = prepare_speaker_hints(opts, &videos, &mut summary)?;
+    for source in &summary.failed_sources {
+        events.emit("source_failed", serde_json::to_value(source)?)?;
+    }
+    let default_fingerprint = opts.request_fingerprint();
+    let fingerprint_for = |id: &str| {
+        supervised
+            .get(id)
+            .map_or(default_fingerprint.as_str(), |(_, fingerprint)| {
+                fingerprint.as_str()
+            })
+    };
+    let eligible = |id: &str| !opts.speaker_hints.contains_key(id) || supervised.contains_key(id);
+    let stop_after_discovery =
+        summary.cancelled || (opts.abort_on_error && !summary.failed_sources.is_empty());
     for v in &videos {
         manifest.upsert_discovered(v);
-        manifest.bind_request(&v.id, &request_fingerprint);
-        manifest.recover_missing_outputs(v, &manifest_path)?;
+        if !stop_after_discovery && eligible(&v.id) {
+            manifest.bind_video_request(v, &audio_dir, fingerprint_for(&v.id), opts.keep_audio, || {
+                let default = BackendParams::default();
+                let params = supervised.get(v.id.as_str()).map_or(&default, |(params, _)| params);
+                opts.fingerprint_for_retention(params, !opts.keep_audio)
+            });
+            manifest.recover_missing_outputs(v, &manifest_path)?;
+            if opts.keep_audio {
+                manifest.check_retained_audio(v, &audio_dir);
+            }
+        }
     }
     manifest.save(&manifest_path)?;
     for v in &videos {
@@ -789,10 +1106,15 @@ fn run_with_info_body(
     }
 
     // Partition into work-to-do vs already-satisfied (idempotent resume).
-    let mut summary = YoutubeRunSummary::default();
+    if stop_after_discovery {
+        return Ok(summary);
+    }
     let mut to_process: Vec<DownloadWork> = Vec::new();
     let mut abort_before_work = false;
     for v in &videos {
+        if !eligible(&v.id) {
+            continue;
+        }
         let state = manifest
             .entries
             .get(&v.id)
@@ -849,7 +1171,7 @@ fn run_with_info_body(
         return Ok(summary);
     }
 
-    let engine = FrankenWhisperEngine::new()?;
+    let mut engine = None;
 
     // ── bd-lun9 batch waves ─────────────────────────────────────────────
     // batch_size > 0 partitions work into waves so downloaded-but-untranscribed
@@ -866,7 +1188,6 @@ fn run_with_info_body(
         let (tx, rx) = sync_channel::<DownloadResult>(concurrency);
         let work = std::sync::Arc::new(std::sync::Mutex::new(batch.into_iter()));
         let audio_dir_arc = std::sync::Arc::new(audio_dir.clone());
-        let info_arc = std::sync::Arc::new(info.clone());
 
         std::thread::scope(|scope| -> FwResult<()> {
             let mut wave = DownloadWaveGuard {
@@ -877,7 +1198,6 @@ fn run_with_info_body(
                 let tx = tx.clone();
                 let work = std::sync::Arc::clone(&work);
                 let audio_dir = std::sync::Arc::clone(&audio_dir_arc);
-                let info = std::sync::Arc::clone(&info_arc);
                 let events = std::sync::Arc::clone(events);
                 scope.spawn(move || {
                     let dl_token = download_cancel.token();
@@ -887,31 +1207,37 @@ fn run_with_info_body(
                             guard.next()
                         };
                         let Some(work_item) = next else { break };
+                        let started = std::time::Instant::now();
                         let video = work_item.video().clone();
                         // Worker-side emission cannot propagate errors (this
                         // closure returns ()); a broken stdout pipe surfaces on
                         // the consumer side instead. Capture-mode serialization
                         // of plain values cannot fail in practice.
-                        if !work_item.reuses_audio() {
+                        if info.is_some() && !work_item.reuses_audio() {
                             let _ =
                                 events.emit("downloading", serde_json::json!({ "id": video.id }));
                         }
                         let reused = work_item.reuses_audio();
-                        let outcome =
-                            execute_download_work(&info, &work_item, &audio_dir, &dl_token);
-                        if let Ok((audio_path, _meta)) = &outcome {
-                            let bytes = std::fs::metadata(audio_path).ok().map(|m| m.len());
+                        let outcome = match info {
+                            Some(info) => execute_download_work(info, &work_item, &audio_dir, &dl_token)
+                                .map(|(audio_path, meta)| DownloadedVideo { audio_path, meta, manifest_metadata: false }),
+                            None => load_offline_work(&work_item, &audio_dir, &dl_token)
+                                .map_err(|error| error.to_string()),
+                        };
+                        if let Ok(download) = &outcome {
+                            let bytes = std::fs::metadata(&download.audio_path).ok().map(|m| m.len());
                             let _ = events.emit(
                                 "downloaded",
                                 serde_json::json!({
                                     "id": video.id,
-                                    "audio_path": audio_path.display().to_string(),
+                                    "audio_path": download.audio_path.display().to_string(),
                                     "bytes": bytes,
                                     "reused": reused,
+                                    "metadata_source": if download.manifest_metadata { "manifest_only" } else { "yt_dlp" },
                                 }),
                             );
                         }
-                        if tx.send(DownloadResult { video, outcome }).is_err() {
+                        if tx.send(DownloadResult { video, elapsed: started.elapsed(), outcome }).is_err() {
                             break; // consumer gone (cancel/abort)
                         }
                     }
@@ -921,33 +1247,35 @@ fn run_with_info_body(
 
             // ── Transcription consumer: sequential, on this thread. ──
             for result in rx {
-                let DownloadResult { video, outcome } = result;
+                let DownloadResult { video, elapsed, outcome } = result;
+                let repair = manifest.entries.get(&video.id).and_then(|entry| match entry.state.as_ref() {
+                    Some(VideoState::AudioRepairPending { markdown_path, json_path, .. }) =>
+                        Some((markdown_path.clone(), json_path.clone())),
+                    _ => None,
+                });
                 if token.checkpoint().is_err() {
                     // Cancelled while this download sat in the channel: persist its
                     // state so a resume reuses the audio rather than orphaning it.
-                    if let Ok((audio_path, _meta)) = &outcome {
+                    if repair.is_none() && let Ok(download) = &outcome {
                         persist_cancelled_download(
                             &mut manifest,
                             &manifest_path,
                             &video.id,
-                            audio_path,
+                            &download.audio_path,
                         )?;
                     }
                     summary.cancelled = true;
                     break;
                 }
-                let (audio_path, meta) = match outcome {
-                    Ok(pair) => pair,
+                let DownloadedVideo { audio_path, meta, manifest_metadata } = match outcome {
+                    Ok(download) => download,
                     Err(error) => {
-                        record_and_emit_failure(
-                            &mut manifest,
-                            &manifest_path,
-                            &video,
-                            &video.title,
-                            &error,
-                            events.as_ref(),
-                            &mut summary,
-                        )?;
+                        // Missing offline inputs do not consume the retry budget
+                        // for a later run that can actually download them.
+                        if info.is_some() {
+                            record_failure(&mut manifest, &manifest_path, &video, &error)?;
+                        }
+                        emit_failure(&manifest, &video, &video.title, &error, events, &mut summary)?;
                         if opts.abort_on_error {
                             abort_remaining = true;
                             break;
@@ -960,14 +1288,36 @@ fn run_with_info_body(
                 // output transition so a future work-path bypass cannot silently
                 // reintroduce split identities.
                 debug_assert_eq!(meta.id, video.id);
+                if let Some((markdown_path, json_path)) = repair {
+                    if rendered_outputs_present(&manifest_path, &markdown_path, &json_path)? {
+                        persist_rendered_done_with(
+                            &mut manifest, &manifest_path, &video, Some(audio_path.display().to_string()),
+                            &markdown_path, &json_path, elapsed.as_millis() as u64, None,
+                            events, &mut summary, &mut Manifest::save,
+                        )?;
+                        continue;
+                    }
+                    // The transcript was removed while the recording was being
+                    // restored. Resume ordinary transcription with the new file.
+                    manifest.set_state(&video.id, VideoState::Downloaded {
+                        audio_path: audio_path.display().to_string(),
+                        attempts: 0,
+                    });
+                    manifest.save(&manifest_path)?;
+                }
                 // We intentionally avoid a full-manifest `Downloaded` save on the
                 // hot path. A crash after download is recovered by scanning the
                 // controlled `<id>.*` audio directory on the next run; explicit
                 // `Downloaded` state written by the cancellation path is also
                 // honored. This keeps one terminal manifest rewrite per video
                 // without sacrificing artifact reuse.
+                let engine = match &mut engine {
+                    Some(engine) => engine,
+                    slot @ None => slot.insert(FrankenWhisperEngine::new()?),
+                };
                 events.emit("transcribing", serde_json::json!({ "id": video.id }))?;
-                let result = transcribe_and_render(&engine, opts, &video, &meta, &audio_path);
+                let params = supervised.get(video.id.as_str()).map(|(params, _)| params);
+                let result = transcribe_and_render(engine, opts, params, manifest_metadata, &meta, &audio_path);
                 if let Err(error) = &result
                     && let Some(recovery) = error.recovery()
                 {
@@ -975,7 +1325,7 @@ fn run_with_info_body(
                         opts,
                         &meta,
                         events.run_id(),
-                        &request_fingerprint,
+                        fingerprint_for(&video.id),
                         recovery,
                     ) {
                         Ok(path) => PartialTranscriptOutput::Saved {
@@ -1186,6 +1536,45 @@ fn partition_batches<T: Clone>(items: Vec<T>, size: usize) -> Vec<Vec<T>> {
     items.chunks(size).map(<[T]>::to_vec).collect()
 }
 
+fn load_offline_work(
+    work: &DownloadWork,
+    audio_dir: &Path,
+    token: &CancellationToken,
+) -> FwResult<DownloadedVideo> {
+    token.checkpoint()?;
+    let DownloadWork::Reuse { video, audio_path } = work else {
+        return Err(FwError::InvalidRequest(format!(
+            "no retained audio for video {}; resume online to download it", work.video().id
+        )));
+    };
+    match cached_metadata(audio_dir, video)? {
+        MetadataRecord::Ready(meta) => Ok(DownloadedVideo { audio_path: audio_path.clone(), meta: *meta, manifest_metadata: false }),
+        MetadataRecord::Invalid => Err(FwError::InvalidRequest(format!(
+            "no valid retained metadata for video {}; resume online to repair it", video.id
+        ))),
+        MetadataRecord::Missing => {
+            tracing::warn!(id = %video.id, "using local manifest identity for offline transcription; original source metadata unavailable");
+            let meta = VideoMeta {
+                id: video.id.clone(),
+                title: if video.title.trim().is_empty() {
+                    video.id.clone()
+                } else {
+                    video.title.clone()
+                },
+                webpage_url: format!("https://www.youtube.com/watch?v={}", video.id),
+                channel: None,
+                uploader: None,
+                upload_date: None,
+                duration_sec: None,
+                description: None,
+                availability: None,
+                live_status: None,
+            };
+            Ok(DownloadedVideo { audio_path: audio_path.clone(), meta, manifest_metadata: true })
+        }
+    }
+}
+
 fn execute_download_work(
     info: &YtdlpInfo,
     work: &DownloadWork,
@@ -1209,12 +1598,53 @@ where
         DownloadWork::Fetch(video) => retry_download_stage(&video.id, token, || {
             download_one_attempt(info, video, audio_dir, token)
         }),
-        DownloadWork::Reuse { video, audio_path } => retry_download_stage(&video.id, token, || {
+        DownloadWork::RestoreAudio(video) => retry_download_stage(&video.id, token, || {
             let meta = fetch_metadata(info, &video.url, token)?;
-            validate_metadata_identity(video, &meta)?;
+            let path = restore_retained_audio(info, video, &meta, audio_dir, token)?;
+            Ok((path, meta))
+        }),
+        DownloadWork::Reuse { video, audio_path } => retry_download_stage(&video.id, token, || {
+            token.checkpoint()?;
+            let meta = match cached_metadata(audio_dir, video)? {
+                MetadataRecord::Ready(meta) => *meta,
+                MetadataRecord::Invalid | MetadataRecord::Missing => {
+                    let meta = fetch_metadata(info, &video.url, token)?;
+                    save_metadata(audio_dir, video, &meta)?;
+                    meta
+                }
+            };
             Ok((audio_path.clone(), meta))
         }),
     }
+}
+
+/// Stage the transfer privately so a failed repair leaves existing files
+/// untouched, including a directory or symlink at the expected media path.
+fn restore_retained_audio(
+    info: &YtdlpInfo,
+    video: &VideoRef,
+    meta: &VideoMeta,
+    audio_dir: &Path,
+    token: &CancellationToken,
+) -> FwResult<PathBuf> {
+    validate_metadata_identity(video, meta)?;
+    let staging = tempfile::Builder::new().prefix(".fw-audio-repair-").tempdir_in(audio_dir)?;
+    let staged = ytdlp::download_audio(info, meta, staging.path(), token)?;
+    let name = staged.file_name().ok_or_else(|| FwError::MissingArtifact(staged.clone()))?;
+    let destination = audio_dir.join(name);
+    token.checkpoint()?;
+    std::fs::OpenOptions::new().write(true).open(&staged)?.sync_all()?;
+    tempfile::TempPath::try_from_path(staged)?
+        .persist_noclobber(&destination)
+        .map_err(|error| FwError::Storage(format!(
+            "cannot restore audio to {}: {}", destination.display(), error.error
+        )))?;
+    #[cfg(unix)]
+    std::fs::File::open(audio_dir)?.sync_all()?;
+    if !matches!(cached_metadata(audio_dir, video)?, MetadataRecord::Ready(_)) {
+        save_metadata(audio_dir, video, meta)?;
+    }
+    Ok(destination)
 }
 
 /// Execute one download-stage operation with the same bounded transient retry
@@ -1259,11 +1689,53 @@ fn download_one_attempt(
     let t_meta = std::time::Instant::now();
     let meta = ytdlp::fetch_metadata(info, &video.url, token)?;
     crate::native_engine::perf_span("yt.dl_metadata", t_meta.elapsed().as_secs_f64() * 1e3, "");
-    validate_metadata_identity(video, &meta)?;
+    // Checkpoint the source metadata before downloading. Even a process exit
+    // immediately after yt-dlp publishes the recording leaves a usable pair.
+    save_metadata(audio_dir, video, &meta)?;
     let t_dl = std::time::Instant::now();
     let path = ytdlp::download_audio(info, &meta, audio_dir, token)?;
     crate::native_engine::perf_span("yt.download", t_dl.elapsed().as_secs_f64() * 1e3, "");
     Ok((path, meta))
+}
+
+fn metadata_path(audio_dir: &Path, id: &str) -> FwResult<PathBuf> {
+    let id = ytdlp::validate_video_id(id.to_owned())?;
+    Ok(audio_dir.join(format!(".{id}.fw-metadata-v1.json")))
+}
+
+fn save_metadata(audio_dir: &Path, video: &VideoRef, meta: &VideoMeta) -> FwResult<()> {
+    validate_metadata_identity(video, meta)?;
+    render::write_atomic(metadata_path(audio_dir, &video.id)?, &serde_json::to_string(meta)?)
+}
+
+enum MetadataRecord {
+    Missing,
+    Invalid,
+    Ready(Box<VideoMeta>),
+}
+
+/// Only read the small projected record produced by save_metadata. A legacy
+/// download or an unusable record can be repaired by the next online attempt.
+fn cached_metadata(audio_dir: &Path, video: &VideoRef) -> FwResult<MetadataRecord> {
+    use std::io::Read as _;
+
+    let path = metadata_path(audio_dir, &video.id)?;
+    let limit = crate::process::MAX_CAPTURED_OUTPUT_BYTES as u64 + 4096;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= limit => {}
+        Ok(_) => return Ok(MetadataRecord::Invalid),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(MetadataRecord::Missing),
+        Err(error) => return Err(error.into()),
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Ok(MetadataRecord::Invalid);
+    }
+    Ok(match serde_json::from_slice::<VideoMeta>(&bytes) {
+        Ok(meta) if meta.id == video.id && !matches!(meta.live_status.as_deref(), Some("is_live" | "is_upcoming")) => MetadataRecord::Ready(Box::new(meta)),
+        _ => MetadataRecord::Invalid,
+    })
 }
 
 /// The URL-derived id is the durable deduplication and manifest authority,
@@ -1288,13 +1760,17 @@ fn record_failure(
     error: &str,
 ) -> FwResult<()> {
     let attempts = manifest.attempts(&video.id) + 1;
-    manifest.set_state(
-        &video.id,
-        VideoState::Failed {
+    if let Some(VideoState::AudioRepairPending { attempts: previous, last_error, .. }) =
+        manifest.entries.get_mut(&video.id).and_then(|entry| entry.state.as_mut())
+    {
+        *previous = attempts;
+        *last_error = Some(error.to_owned());
+    } else {
+        manifest.set_state(&video.id, VideoState::Failed {
             error: error.to_owned(),
             attempts,
-        },
-    );
+        });
+    }
     manifest.save(manifest_path)?;
     tracing::warn!(id = %video.id, attempts, error, "video failed");
     Ok(())
@@ -1327,6 +1803,17 @@ fn record_and_emit_failure(
     summary: &mut YoutubeRunSummary,
 ) -> FwResult<()> {
     record_failure(manifest, manifest_path, video, error)?;
+    emit_failure(manifest, video, title, error, events, summary)
+}
+
+fn emit_failure(
+    manifest: &Manifest,
+    video: &VideoRef,
+    title: &str,
+    error: &str,
+    events: &YoutubeEventEmitter,
+    summary: &mut YoutubeRunSummary,
+) -> FwResult<()> {
     let failure = FailedVideo {
         id: video.id.clone(),
         title: title.to_owned(),
@@ -1672,7 +2159,8 @@ fn write_partial_transcript(
 fn transcribe_and_render(
     engine: &FrankenWhisperEngine,
     opts: &YoutubeRunOptions,
-    _video: &VideoRef,
+    params: Option<&BackendParams>,
+    manifest_metadata: bool,
     meta: &VideoMeta,
     audio_path: &Path,
 ) -> FwResult<(OutputPaths, u64, Option<f64>)> {
@@ -1694,7 +2182,7 @@ fn transcribe_and_render(
             .join(".franken_whisper")
             .join("storage.sqlite3"),
         timeout_ms: None,
-        backend_params: BackendParams::default(),
+        backend_params: params.cloned().unwrap_or_default(),
     };
 
     let report = engine.transcribe(request)?;
@@ -1746,8 +2234,24 @@ fn transcribe_and_render(
     };
 
     let t_render = std::time::Instant::now();
-    render::write_atomic(&paths.md, &render::render_markdown(&input))?;
-    let json = render::render_json(&input);
+    let (mut markdown, mut json) = render::render_transcript_with_gaps(
+        &input,
+        &report.result.transcript,
+        report.result.raw_output.get("dropped_windows"),
+    )?;
+    if let Some(hash) = report
+        .result
+        .diarization
+        .as_ref()
+        .and_then(|diarization| diarization.hint_document_sha256.as_deref())
+    {
+        json["run"]["speaker_hint_document_sha256"] = serde_json::json!(hash);
+    }
+    if manifest_metadata {
+        markdown.push_str("\nSource metadata was recovered from the local ingestion manifest. Channel, date, and duration were unavailable offline.\n");
+        json["video"]["metadata_source"] = serde_json::json!("manifest_only");
+    }
+    render::write_atomic(&paths.md, &markdown)?;
     let mut json_document = serde_json::to_string_pretty(&json).map_err(FwError::Json)?;
     json_document.push('\n');
     render::write_atomic(&paths.json, &json_document)?;
@@ -1872,6 +2376,7 @@ mod tests {
 
     fn opts_with_urls(urls: Vec<String>) -> YoutubeRunOptions {
         YoutubeRunOptions {
+            offline: false,
             urls,
             batch_file: None,
             output_dir: PathBuf::from("/tmp/unused"),
@@ -1879,6 +2384,7 @@ mod tests {
             language: None,
             backend: BackendKind::Auto,
             diarize: false,
+            speaker_hints: BTreeMap::new(),
             concurrency: 1,
             keep_audio: false,
             retry_failed: false,
@@ -1887,6 +2393,57 @@ mod tests {
             naming_style: naming::NamingStyle::Slug,
             robot_events: YoutubeRobotEvents::Off,
         }
+    }
+
+    #[test]
+    fn video_supervision_retains_review_binding_for_the_diarization_engine() {
+        use crate::model::{
+            KnownSpeakerPolicy, SpeakerAttributionQuery, SpeakerAttributionQueryReason,
+            SpeakerQueryAnswer, SpeakerReviewDocument, speaker_attribution_query_sha256,
+        };
+
+        let input_hash = "a".repeat(64);
+        let mut query = SpeakerAttributionQuery {
+            query_id_sha256: String::new(),
+            start_ms: 100,
+            end_ms: 500,
+            reason: SpeakerAttributionQueryReason::UnknownAttribution,
+            candidate_speaker_refs: Vec::new(),
+            suggested_policy: KnownSpeakerPolicy::SoftEnrollment,
+        };
+        query.query_id_sha256 = speaker_attribution_query_sha256(&input_hash, &query);
+        let answer = SpeakerQueryAnswer {
+            query_id_sha256: query.query_id_sha256.clone(),
+            speaker_ref: "participant".to_owned(),
+            confidence: 0.9,
+            policy: KnownSpeakerPolicy::HardMustLink,
+        };
+        let review = SpeakerReviewDocument {
+            schema_version: "speaker-review-v1".to_owned(),
+            normalized_input_sha256: input_hash.clone(),
+            queries: vec![query],
+            answers: vec![answer],
+            known_intervals: Vec::new(),
+        };
+        let request = DiarizationRequest {
+            known_intervals: review.compile_intervals().unwrap(),
+            speaker_review: Some(review),
+            ..DiarizationRequest::default()
+        };
+        let mut opts = opts_with_urls(Vec::new());
+        opts.diarize = true;
+        opts.speaker_hints
+            .insert("reviewed".to_owned(), Ok(request));
+        let mut summary = YoutubeRunSummary::default();
+        let prepared =
+            prepare_speaker_hints(&opts, &[vr("reviewed"), vr("other")], &mut summary).unwrap();
+        assert!(summary.failed_sources.is_empty());
+        assert!(!prepared.contains_key("other"));
+        let (params, key) = &prepared["reviewed"];
+        assert_ne!(key, &opts.request_fingerprint());
+        let hints = params.acoustic_diarization.as_ref().unwrap();
+        hints.validate_recording_input(&input_hash).unwrap();
+        assert!(hints.validate_recording_input(&"b".repeat(64)).is_err());
     }
 
     #[test]
@@ -1918,6 +2475,7 @@ mod tests {
         operational.output_dir = PathBuf::from("another-output-dir");
         operational.batch_size = 32;
         operational.concurrency = 8;
+        operational.offline = true;
         operational.retry_failed = true;
         operational.abort_on_error = true;
         operational.robot_events = YoutubeRobotEvents::Stdout;
@@ -1996,6 +2554,55 @@ mod tests {
                 assert_eq!(std::fs::read(&paths.json).expect("kept JSON"), b"{}");
             }
         }
+    }
+
+    #[test]
+    fn retention_changes_reuse_completed_transcripts_through_offline_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = opts_with_urls(vec![]);
+        opts.output_dir = dir.path().to_owned();
+        opts.offline = true;
+        opts.keep_audio = true;
+        let video = vr("retention01");
+        let paths = naming::output_paths(dir.path(), "completed");
+        std::fs::create_dir_all(&paths.audio_dir).unwrap();
+        seed_transcript_outputs(&paths);
+        let audio = paths.audio_dir.join("retention01.wav");
+        std::fs::write(&audio, b"cached").unwrap();
+        let manifest_path = dir.path().join(MANIFEST_NAME);
+        let mut manifest = Manifest::default();
+        manifest.upsert_discovered(&video);
+        manifest.bind_request(&video.id, &opts.request_fingerprint());
+        manifest.set_state(&video.id, VideoState::Done {
+            audio_path: Some(audio.display().to_string()),
+            markdown_path: paths.md.display().to_string(),
+            json_path: paths.json.display().to_string(),
+        });
+        manifest.save(&manifest_path).unwrap();
+
+        opts.keep_audio = false;
+        let removed = run_with_source(&opts, None).unwrap();
+        assert_eq!(removed.done, [video.id.clone()]);
+        assert!(!audio.exists());
+        opts.keep_audio = true;
+        let missing = run_with_source(&opts, None).unwrap();
+        assert_eq!(missing.failed.len(), 1);
+        let pending = Manifest::load(&manifest_path).unwrap();
+        assert!(matches!(pending.entries[&video.id].state, Some(VideoState::AudioRepairPending { .. })));
+        std::fs::write(&audio, b"restored").unwrap();
+        let restored = run_with_source(&opts, None).unwrap();
+        assert_eq!(restored.skipped, [video.id.clone()]);
+        assert_eq!(std::fs::read(&paths.md).unwrap(), b"# transcript");
+        assert_eq!(std::fs::read(&paths.json).unwrap(), b"{}");
+
+        // A simultaneous language change must still invalidate both outputs.
+        opts.keep_audio = false;
+        opts.language = Some("fr".to_owned());
+        let mut changed = Manifest::load(&manifest_path).unwrap();
+        changed.bind_video_request(&video, &paths.audio_dir, &opts.request_fingerprint(), false, || {
+            opts.fingerprint_for_retention(&BackendParams::default(), true)
+        });
+        assert!(matches!(changed.entries[&video.id].state, Some(VideoState::Downloaded { .. })));
     }
 
     #[test]
@@ -2398,7 +3005,9 @@ mod tests {
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLx".to_owned(), // ambiguous, same id
             "https://youtu.be/SECOND00001".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         let ids: Vec<&str> = videos.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, vec!["dQw4w9WgXcQ", "SECOND00001"], "deduped by id");
     }
@@ -2411,7 +3020,9 @@ mod tests {
             "https://www.youtube.com/watch?v=abc%2D123%5fXYZ".to_owned(),
             "https://youtu.be/%61bc-123_XYZ".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
 
         assert_eq!(
             videos.len(),
@@ -2437,7 +3048,9 @@ mod tests {
         let opts = opts_with_urls(vec![
             "https://www.youtube.com/playlist?list=PL123".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         assert_eq!(videos.len(), 2);
         assert_eq!(videos[0].id, "vid000000001");
         assert_eq!(videos[1].id, "vid000000002");
@@ -2454,7 +3067,9 @@ mod tests {
             "https://youtu.be/vid000000002".to_owned(), // dup of a playlist entry
             "https://www.youtube.com/watch?v=FRESHvideo1".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         let ids: Vec<&str> = videos.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, vec!["vid000000001", "vid000000002", "FRESHvideo1"]);
     }
@@ -2467,7 +3082,9 @@ mod tests {
             "https://www.youtube.com/playlist?list=PL123".to_owned(),
             "https://www.youtube.com/playlist?list=PL123".to_owned(),
         ]);
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         assert_eq!(videos.len(), 2, "duplicate playlist expansion deduped");
     }
 
@@ -2488,7 +3105,9 @@ mod tests {
         let opts = opts_with_urls(urls);
 
         let t_resolve = std::time::Instant::now();
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         let resolve_elapsed = t_resolve.elapsed();
         assert_eq!(videos.len(), K, "dedup collapses the duplicate pass");
 
@@ -2537,7 +3156,9 @@ mod tests {
         let opts = opts_with_urls(urls.clone());
 
         // First "run": resolve + upsert.
-        let videos = resolve_videos(&stub_info(), &opts, &token).expect("resolve");
+        let videos = resolve_videos(&stub_info(), &opts, &token)
+            .expect("resolve")
+            .videos;
         let mut manifest = Manifest::default();
         for v in &videos {
             // Each VideoRef.id is exactly the URL-derived id (no network).
@@ -2575,7 +3196,9 @@ mod tests {
                 },
             );
         }
-        let videos2 = resolve_videos(&stub_info(), &opts, &token).expect("re-resolve");
+        let videos2 = resolve_videos(&stub_info(), &opts, &token)
+            .expect("re-resolve")
+            .videos;
         for v in &videos2 {
             manifest.upsert_discovered(v); // idempotent: no new keys
         }
@@ -3556,15 +4179,24 @@ https://youtu.be/ccccccccccc
         let dir = tempfile::tempdir().expect("tempdir");
         let (opts, buffer) = capturing_opts(vec!["not-a-youtube-url".to_owned()], dir.path());
 
-        let error = run_with_info(&opts, &stub_info()).expect_err("invalid URL must fail");
-        assert!(matches!(error, FwError::InvalidRequest(_)));
+        let summary = run_with_info(&opts, &stub_info()).expect("source failure summarized");
+        assert_eq!(summary.failed_sources.len(), 1);
+        assert_eq!(summary.failed_sources[0].input, "not-a-youtube-url");
         let parsed = parse_events(&buffer);
         let names: Vec<_> = parsed
             .iter()
             .map(|event| event["event"].as_str().expect("event"))
             .collect();
-        assert_eq!(names, ["youtube.run_start", "youtube.run_complete"]);
-        assert_eq!(parsed[1]["cancelled"], false);
+        assert_eq!(
+            names,
+            [
+                "youtube.run_start",
+                "youtube.source_failed",
+                "youtube.run_complete"
+            ]
+        );
+        assert_eq!(parsed[2]["cancelled"], false);
+        assert_eq!(parsed[2]["failed_sources"][0]["error"], parsed[1]["error"]);
     }
 
     #[test]
@@ -3575,6 +4207,7 @@ https://youtu.be/ccccccccccc
         let events =
             YoutubeEventEmitter::new(YoutubeRobotEvents::Capture(std::sync::Arc::clone(&buffer)));
         let error = FwError::RunIncomplete {
+            artifacts: None,
             cause: Box::new(FwError::Cancelled("stopped after ASR".to_owned())),
             recovery: Box::new(RecoverableTranscript {
                 schema_version: "franken-whisper-recoverable-transcript-v1",

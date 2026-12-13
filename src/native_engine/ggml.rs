@@ -840,36 +840,40 @@ impl std::io::Seek for PreadStream<'_> {
     }
 }
 
-/// `Read + Seek` adapter over a [`HostReader`] for the directory scan.
-struct HostStream<'a> {
-    reader: &'a HostReader,
+/// Seekable cursor over a borrowed model reader or an owned media reader.
+pub(crate) struct HostStream<R> {
+    reader: R,
     pos: u64,
 }
 
-impl<'a> HostStream<'a> {
-    fn new(reader: &'a HostReader) -> Self {
+impl<R: std::borrow::Borrow<HostReader>> HostStream<R> {
+    pub(crate) fn new(reader: R) -> Self {
         Self { reader, pos: 0 }
+    }
+
+    pub(crate) fn byte_length(&self) -> u64 {
+        self.reader.borrow().len
     }
 }
 
-impl std::io::Read for HostStream<'_> {
+impl<R: std::borrow::Borrow<HostReader>> std::io::Read for HostStream<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let remaining = self.reader.len.saturating_sub(self.pos);
+        let remaining = self.byte_length().saturating_sub(self.pos);
         let n = (buf.len() as u64).min(remaining) as usize;
         if n == 0 {
             return Ok(0);
         }
-        self.reader.read_exact_at(self.pos, &mut buf[..n])?;
+        self.reader.borrow().read_exact_at(self.pos, &mut buf[..n])?;
         self.pos += n as u64;
         Ok(n)
     }
 }
 
-impl std::io::Seek for HostStream<'_> {
+impl<R: std::borrow::Borrow<HostReader>> std::io::Seek for HostStream<R> {
     fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
         let target = match from {
             std::io::SeekFrom::Start(offset) => Some(offset),
-            std::io::SeekFrom::End(delta) => self.reader.len.checked_add_signed(delta),
+            std::io::SeekFrom::End(delta) => self.byte_length().checked_add_signed(delta),
             std::io::SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
         };
         match target {

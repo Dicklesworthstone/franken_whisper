@@ -420,6 +420,7 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertEqual(result.partialTail, " changing edge")
         XCTAssertEqual(result.commitTokens, 2)
         XCTAssertEqual(result.commitConfidence, 0.91)
+        XCTAssertNil(result.continuationSeparator)
         XCTAssertTrue(result.holdback)
         XCTAssertFalse(result.endOfUtterance)
         XCTAssertFalse(result.hasFinalGap)
@@ -428,6 +429,68 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertTrue(endpoint.hasFinalGap)
         endpoint.droppedWindows = 0
         XCTAssertFalse(endpoint.hasFinalGap)
+    }
+
+    func testUnicodeLiveCommitsCarryExactSeparatorsThroughHoldbackAndQueuedEndpoint() throws {
+        let json = Data(#"""
+        {
+          "language": "zh", "commit_text": "你好", "commit_through_sec": 0.5,
+          "partial_tail": "Rust世界", "commit_tokens": 2, "commit_confidence": 0.91,
+          "holdback": false, "end_of_utterance": false, "dropped_windows": 0,
+          "continuation_separator": "\t "
+        }
+        """#.utf8)
+        let first = try Engine.decoder().decode(LiveDecodeResult.self, from: json)
+        var text = "earlier phrase"
+        var separator: String?
+        XCTAssertTrue(first.appendCommit(to: &text, continuationSeparator: &separator))
+        XCTAssertEqual(text, "earlier phrase 你好")
+        XCTAssertEqual(separator, "\t ")
+
+        var held = first
+        held.commitText = ""
+        held.holdback = true
+        held.continuationSeparator = nil
+        XCTAssertFalse(held.appendCommit(to: &text, continuationSeparator: &separator))
+        XCTAssertEqual(separator, "\t ")
+
+        var next = first
+        next.commitText = "Rust"
+        next.continuationSeparator = ""
+        XCTAssertTrue(next.appendCommit(to: &text, continuationSeparator: &separator))
+        XCTAssertEqual(text, "earlier phrase 你好\t Rust")
+        var queue = LiveEndpointQueue()
+        XCTAssertTrue(queue.admit(
+            [0, 1], committedSamples: 1, utteranceID: 7,
+            firstCommittedCharacter: "earlier phrase ".count, continuationSeparator: separator))
+        // A new utterance resets its own boundary while this endpoint waits.
+        separator = nil
+        let entry = try XCTUnwrap(queue.popFirst())
+        XCTAssertEqual(entry.pcm, [1])
+        XCTAssertEqual(entry.firstCommittedCharacter, "earlier phrase ".count)
+        var endpointSeparator = entry.continuationSeparator
+        var endpoint = first
+        endpoint.commitText = "世界"
+        endpoint.endOfUtterance = true
+        endpoint.continuationSeparator = nil
+        XCTAssertTrue(endpoint.appendCommit(to: &text, continuationSeparator: &endpointSeparator))
+        XCTAssertTrue(text.utf8.elementsEqual("earlier phrase 你好\t Rust世界".utf8))
+        XCTAssertNil(separator)
+
+        endpoint.commitText = "next"
+        XCTAssertTrue(endpoint.appendCommit(to: &text, continuationSeparator: &separator))
+        XCTAssertEqual(text, "earlier phrase 你好\t Rust世界 next")
+    }
+
+    func testEndpointFailureDrainRetainsEachUtterancesSourceSeparator() throws {
+        var queue = LiveEndpointQueue()
+        XCTAssertTrue(queue.admit([1], committedSamples: 0, utteranceID: 1, continuationSeparator: ""))
+        XCTAssertTrue(queue.admit([2], committedSamples: 0, utteranceID: 2, continuationSeparator: "  "))
+        let current = try XCTUnwrap(queue.popFirst())
+        let drained = queue.drainAfterFailure(of: current)
+        XCTAssertEqual(drained.map(\.utteranceID), [1, 2])
+        XCTAssertEqual(drained.map(\.continuationSeparator), ["", "  "])
+        XCTAssertTrue(queue.isEmpty)
     }
 
     func testLinkedLiveDecodeABIFailsClosedForNullEngine() {

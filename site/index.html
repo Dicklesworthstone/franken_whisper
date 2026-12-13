@@ -121,15 +121,21 @@
               <button id="load-models" class="btn primary" disabled><span>Load selected models</span></button>
               <button id="clear-cache" class="btn danger" title="Remove the downloaded models from this browser's cache">Clear cache</button>
             </div>
-            <p><a href="./demo.html">English transcription with tiny.en (78 MB)</a></p>
+            <p><a href="./demo.html">Lightweight English or multilingual transcription (78 MB)</a></p>
             <div id="consent" class="consent" hidden>
               <p id="consent-text">The selected models total <strong id="selection-size"></strong>. Cached files are verified and reused;
                 missing files download from this site's own origin and are checked against
                 SHA-256 pins. Desktop recommended: the full pipeline needs roughly 1.5 GB of tab memory.</p>
               <div class="row">
-                <button id="consent-yes" class="btn primary">Load models</button>
+                <button id="consent-yes" class="btn primary">Load from cache or download</button>
+                <button id="choose-local-models" class="btn">Choose local model files</button>
+                <input id="local-model-files" type="file" multiple hidden>
                 <button id="consent-no" class="btn">Not now</button>
               </div>
+              <p>To run from disk, select <span id="local-model-names"></span>.
+                Files are verified and used for this session.</p>
+              <label><input type="checkbox" id="cache-local-models">
+                Keep a browser copy for future sessions. With this option, you can select just the missing files.</label>
             </div>
             <div id="progress-wrap" hidden>
               <div class="progress"><div id="progress-bar"></div></div>
@@ -141,11 +147,12 @@
           <div class="pg-step">
             <p class="label">02 · The recording</p>
             <div id="drop" class="drop" role="button" tabindex="0"
-              aria-label="Drop an audio file here or click to pick one">
-              <span id="drop-hint">Drop an audio file here (mp3, m4a, wav), or click to pick one.
+              aria-label="Drop recordings here or click to choose files">
+              <span id="drop-hint">Drop one or more recordings here, or click to choose.
                 A meeting, an interview, a voice memo: anything with people talking.</span>
             </div>
-            <input type="file" id="file-input" accept=".mp3,.m4a,.mp4,.aac,.wav,audio/*" hidden>
+            <p class="micro">MP3, M4A/AAC, WAV, FLAC, and Ogg/Vorbis are supported. WebM and Opus depend on this browser’s audio support.</p>
+            <input type="file" id="file-input" multiple accept=".mp3,.m4a,.mp4,.aac,.wav,.webm,.weba,.ogg,.oga,.opus,.flac,audio/*" hidden>
             <div class="row">
               <button id="sample" class="btn subtle">Use a sample clip (JFK, 11 s)</button>
             </div>
@@ -192,6 +199,10 @@
             <p class="micro">Auto-detection listens to the first 30 seconds; if a recording
               opens with music or noise it can guess wrong (and then transcribe the whole file
               in the wrong language). If you know the language, pin it.</p>
+            <label for="custom-vocabulary">Custom vocabulary (optional)</label>
+            <textarea id="custom-vocabulary" class="text-input" rows="3" maxlength="65536"
+              aria-describedby="vocabulary-help" placeholder="One name or phrase per line"></textarea>
+            <p class="micro" id="vocabulary-help">Add up to 512 names, technical terms, or part numbers. When Whisper starts hearing one of them, it favors the supplied spelling.</p>
             <input id="speaker-names" class="text-input" type="text" maxlength="300"
               placeholder="e.g. Jeff Emanuel (host), Dr. Sarah Chen (guest)"
               aria-label="Speaker names and titles, comma-separated, in speaking order if known">
@@ -206,9 +217,23 @@
 
           <div class="pg-step">
             <p class="label">04 · Run</p>
+            <label><input type="checkbox" id="keep-transcript"> Save this run’s transcript on this device</label>
+            <p class="micro">Save each decoded window so you can recover the words after closing this tab. Audio is never saved with the transcript.</p>
             <div class="row">
               <button id="run" class="btn primary" disabled>Transcribe + diarize</button>
               <button id="stop" class="btn danger" hidden disabled>Stop</button>
+            </div>
+            <div id="batch-panel" hidden>
+              <label for="batch-list">Batch recordings</label>
+              <select class="btn" id="batch-list"></select>
+              <div class="row">
+                <button id="batch-open" class="btn" disabled>Open transcript</button>
+                <button id="batch-retry" class="btn" disabled>Queue again</button>
+                <button id="download-batch" class="btn" disabled>Download batch JSON</button>
+                <button id="batch-clear" class="btn">Clear batch list</button>
+              </div>
+              <p class="micro">Recordings run one at a time with the settings you chose at start.
+                Open a finished transcript to review or download it. Unsaved results stay in this tab.</p>
             </div>
             <p class="kv" id="stage-line" hidden></p>
             <p class="micro">Stop keeps any text already received as an incomplete transcript
@@ -220,6 +245,14 @@
         <!-- Right column: the transcript -->
         <div class="pg-col">
           <p class="label">The transcript</p>
+          <button type="button" id="saved-browse" class="btn">Browse saved transcripts</button>
+          <div id="saved-panel" hidden>
+            <label for="saved-list">Saved on this device</label>
+            <select id="saved-list" class="btn"></select>
+            <button type="button" id="saved-open" class="btn">Open</button>
+            <button type="button" id="saved-remove" class="btn">Remove saved copy</button>
+          </div>
+          <p id="saved-status" class="micro" role="status"></p>
           <p class="note" id="result-placeholder">
             Results land here: every line timestamped and speaker-attributed, with the same
             <code>SPEAKER_00…03</code> labels and fusion rules the CLI emits. The measured
@@ -245,6 +278,28 @@
               <div id="result-meta" class="kv"></div>
             </div>
             <div id="output" class="output transcript" aria-live="polite"></div>
+            <details id="transcript-editor" hidden>
+              <summary>Correct transcript text</summary>
+              <label for="edit-segment">Segment</label>
+              <select id="edit-segment" class="text-input"></select>
+              <label for="edit-words">Transcript text</label>
+              <textarea id="edit-words" class="text-input" rows="3"></textarea>
+              <div class="row">
+                <button type="button" id="edit-apply" class="btn">Apply correction</button>
+                <button type="button" id="edit-undo" class="btn" disabled>Restore original words</button>
+              </div>
+              <p id="edit-status" class="micro" role="status"></p>
+            </details>
+            <details id="speaker-review" hidden>
+              <summary>Review speaker names</summary>
+              <p class="micro">Listen to a sample and edit a name to update every line and export for that speaker.</p>
+              <label id="review-attach" hidden>Choose the original recording to hear samples
+                <input id="review-file" type="file" accept="audio/*,video/*,.ogg,.opus,.flac,.weba,.webm,.m4a">
+              </label>
+              <div id="review-speakers"></div>
+              <audio id="review-player" controls hidden></audio>
+              <p class="micro" id="review-status" role="status"></p>
+            </details>
             <div class="row">
               <button id="download-md" class="btn" hidden>Download .md</button>
               <button id="download-html" class="btn" hidden>Styled HTML (.html)</button>

@@ -93,6 +93,9 @@ struct TranscriptHistoryResult {
 
 @Observable
 final class TranscriptHistoryStore {
+    /// Every app window edits the same manifest and observes the same privacy
+    /// preference. Multiple independent snapshots could overwrite each other.
+    @MainActor static let shared = TranscriptHistoryStore()
     static let maximumEntries = 20
     static let maximumAge: TimeInterval = 14 * 24 * 60 * 60
     static let maximumStoredBytes = 8 * 1_024 * 1_024
@@ -100,8 +103,23 @@ final class TranscriptHistoryStore {
     private static let automaticSavingKey = "fw.history.save-automatically"
     private let preferences: UserDefaults
     var automaticallySavesTranscripts: Bool {
-        didSet { preferences.set(automaticallySavesTranscripts, forKey: Self.automaticSavingKey) }
+        didSet {
+            preferences.set(automaticallySavesTranscripts, forKey: Self.automaticSavingKey)
+            if !automaticallySavesTranscripts {
+                let partials = activeBatches.values.compactMap(\.entry)
+                activeBatches.removeAll()
+                for partial in partials { delete(partial) }
+            }
+        }
     }
+
+    /// A run publishes one ordinary history entry. Relaunch needs no journal
+    /// replay, and deleting or redacting the entry revokes future replacements.
+    private struct Batch {
+        var entry: TranscriptHistoryEntry?
+        var lastAttempt: Date?
+    }
+    @ObservationIgnored private var activeBatches: [UUID: Batch] = [:]
 
     private static let manifestSchema = "frankenwhisper.transcript-history.v1"
     private static let manifestName = "history.json"
@@ -129,6 +147,38 @@ final class TranscriptHistoryStore {
         try record(result())
     }
 
+    func beginBatch() -> UUID? {
+        guard automaticallySavesTranscripts else { return nil }
+        let token = UUID()
+        activeBatches[token] = Batch()
+        return token
+    }
+
+    func endBatch(_ token: UUID?) {
+        if let token { activeBatches.removeValue(forKey: token) }
+    }
+
+    /// Save the first nonempty window immediately. Rate-limit subsequent
+    /// Markdown renders and always let the finished result replace the partial.
+    func publishBatch(_ token: UUID?, finished: Bool, now: Date = .now,
+                      result: () -> TranscriptHistoryResult?) throws {
+        guard let token, let batch = activeBatches[token] else { return }
+        defer { if finished { endBatch(token) } }
+        if !finished, let last = batch.lastAttempt, now.timeIntervalSince(last) >= 0,
+           now.timeIntervalSince(last) < 15 { return }
+        let index = batch.entry.flatMap { entries.firstIndex(of: $0) }
+        if batch.entry != nil && index == nil {
+            endBatch(token)
+            return
+        }
+        guard let result = result() else {
+            if finished, let entry = batch.entry { delete(entry) }
+            return
+        }
+        activeBatches[token]?.lastAttempt = now
+        activeBatches[token]?.entry = try save(result, createdAt: now, replacing: index)
+    }
+
     @discardableResult
     func record(_ result: TranscriptHistoryResult,
                 createdAt: Date = .now) throws -> TranscriptHistoryEntry {
@@ -152,16 +202,16 @@ final class TranscriptHistoryStore {
             audioSeconds: entry.audioSeconds, processingSeconds: entry.processingSeconds,
             translatedToEnglish: entry.translatedToEnglish
         )
-        _ = try save(replacement, createdAt: entry.createdAt, replacing: index)
+        _ = try save(replacement, createdAt: entry.createdAt, replacing: index, redacting: true)
         if pendingRemoval.contains(where: { $0.id == entry.id }) {
             throw TranscriptHistoryError.cleanupPending
         }
     }
 
     private func save(_ result: TranscriptHistoryResult, createdAt: Date,
-                      replacing index: Int?) throws -> TranscriptHistoryEntry {
+                      replacing index: Int?, redacting: Bool = false) throws -> TranscriptHistoryEntry {
         let data = Data(result.markdown.utf8)
-        if let index, data.count > Self.maximumStoredBytes - (storageBytes - entries[index].byteCount) {
+        if redacting, let index, data.count > Self.maximumStoredBytes - (storageBytes - entries[index].byteCount) {
             throw TranscriptHistoryError.redactionTooLarge
         }
         guard let stableCreatedAt = TranscriptHistoryEntry.normalized(createdAt),
@@ -174,6 +224,12 @@ final class TranscriptHistoryStore {
         let id = UUID()
         let fileName = "\(id.uuidString.lowercased()).md"
         let url = directory.appendingPathComponent(fileName, isDirectory: false)
+        // A phone can terminate the app between these two atomic file writes.
+        // Record ownership first so reload can discard an unpublished private
+        // document while preserving the last successfully published window.
+        let candidate = RetiredFile(id: id, fileName: fileName)
+        try writeManifest(with: pendingRemoval + [candidate])
+        pendingRemoval.append(candidate)
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         excludeFromBackup(url)
         let entry = TranscriptHistoryEntry(
@@ -188,9 +244,14 @@ final class TranscriptHistoryStore {
         let previousEntries = entries
         let removed: [TranscriptHistoryEntry]
         if let index {
-            removed = [entries[index]]
+            let old = entries[index]
             entries[index] = entry
-            recalculateStorage()
+            if redacting {
+                removed = [old]
+                recalculateStorage()
+            } else {
+                removed = [old] + prune(now: stableCreatedAt)
+            }
         } else {
             entries.insert(entry, at: 0)
             removed = prune(now: stableCreatedAt)
@@ -199,7 +260,7 @@ final class TranscriptHistoryStore {
             try persistManifest(retiring: removed)
         } catch {
             entries = previousEntries
-            try? fileManager.removeItem(at: url)
+            pendingRemoval = remainingFiles(pendingRemoval, protecting: Set(entries.map(\.id)))
             recalculateStorage()
             throw error
         }
@@ -233,6 +294,7 @@ final class TranscriptHistoryStore {
     }
 
     func deleteAll() {
+        activeBatches.removeAll()
         let removed = entries
         entries.removeAll(keepingCapacity: false)
         recalculateStorage()
@@ -315,22 +377,47 @@ final class TranscriptHistoryStore {
     }
 
     private func persistManifest(retiring removed: [TranscriptHistoryEntry]) throws {
-        let retired = pendingRemoval + removed.map { RetiredFile(id: $0.id, fileName: $0.fileName) }
+        let activeIDs = Set(entries.map(\.id))
+        let retired = pendingRemoval.filter { !activeIDs.contains($0.id) }
+            + removed.map { RetiredFile(id: $0.id, fileName: $0.fileName) }
+        try writeManifest(with: retired)
+
+        // Publish removals first. After interruption, reload only retries the
+        // explicitly retired files, protecting every entry in the manifest.
+        pendingRemoval = remainingFiles(retired, protecting: activeIDs)
+    }
+
+    private func writeManifest(with retired: [RetiredFile]) throws {
         let manifest = Manifest(schema: Self.manifestSchema, entries: entries,
                                 pendingRemoval: retired.isEmpty ? nil : retired)
         let data = try encoder.encode(manifest)
         try data.write(to: directory.appendingPathComponent(Self.manifestName),
                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-
-        // Publish removals first. After interruption, reload only retries the
-        // explicitly retired files, protecting every entry in the manifest.
-        pendingRemoval = remainingFiles(retired, protecting: Set(entries.map(\.id)))
     }
 
     var hasPendingRemoval: Bool { !pendingRemoval.isEmpty }
 
     func retryRemoval() {
         pendingRemoval = remainingFiles(pendingRemoval, protecting: Set(entries.map(\.id)))
+    }
+
+    /// A long-lived app can outlast the retention period without saving
+    /// another transcript. Retire expired entries when a scene becomes
+    /// active or the library opens, using the same durable deletion journal.
+    func refreshRetention(now: Date = .now) throws {
+        guard entries.contains(where: { now.timeIntervalSince($0.createdAt) > Self.maximumAge }) else {
+            if hasPendingRemoval { retryRemoval() }
+            return
+        }
+        let previous = entries
+        let removed = prune(now: now)
+        do {
+            try persistManifest(retiring: removed)
+        } catch {
+            entries = previous
+            recalculateStorage()
+            throw error
+        }
     }
 
     private func remainingFiles(_ retired: [RetiredFile], protecting activeIDs: Set<UUID>) -> [RetiredFile] {

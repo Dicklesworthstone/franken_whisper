@@ -35,6 +35,24 @@ try {
   pkg.set_now_micros(Math.trunc(performance.now() * 1000));
   pkg.load_whisper_streamed(turbo.byteLength);
 
+  // One staged recording must survive correctable errors without another
+  // audio decode or model invocation. The final retry uses the same samples.
+  const clip = new Uint8Array(await (await fetch("/local/clip.bin")).arrayBuffer());
+  const prepareStarted = performance.now();
+  pkg.decode_audio(clip, "mp3", true);
+  const prepareMs = performance.now() - prepareStarted;
+  const expectSetupError = (call, reason) => {
+    try { call(); } catch (error) {
+      if (reason.test(String(error?.message ?? error))) return;
+      throw error;
+    }
+    throw new Error("Expected setup failure: " + reason);
+  };
+  expectSetupError(() => pkg.run_prepared(), /no diarizer loaded/i);
+  expectSetupError(() => pkg.translate_prepared_to_english(), /non-turbo/i);
+  expectSetupError(() => pkg.run_prepared_transcript(undefined, "not-a-language"), /language/i);
+  expectSetupError(() => pkg.run_prepared_transcript(undefined, undefined, "x".repeat(66000)), /vocabulary/i);
+
   stage("fetch + load sortformer");
   const receipt = new Uint8Array(await (await fetch("/local/receipt.json")).arrayBuffer());
   const weights = new Uint8Array(
@@ -45,11 +63,10 @@ try {
   const threads = pkg.thread_count();
 
   stage(`transcribe+diarize (threads=${threads})`);
-  const clip = new Uint8Array(await (await fetch("/local/clip.bin")).arrayBuffer());
   pkg.set_now_micros(Math.trunc(performance.now() * 1000));
   const t0 = performance.now();
-  const result = JSON.parse(pkg.transcribe_and_diarize(clip, "mp3", undefined));
-  const wallSec = (performance.now() - t0) / 1000;
+  const result = JSON.parse(pkg.run_prepared());
+  const wallSec = (prepareMs + performance.now() - t0) / 1000;
 
   post({
     ok: threads > 1 && result.segments.length > 0,

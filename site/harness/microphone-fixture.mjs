@@ -31,7 +31,7 @@ export function microphoneFixture({
     }
   }
 
-  function processor(maxFrames, deliver) {
+  function processor(processorOptions, deliver) {
     let Processor;
     class Base {
       constructor() {
@@ -51,7 +51,7 @@ export function microphoneFixture({
         Processor = value;
       },
     });
-    return new Processor({ processorOptions: { maxFrames } });
+    return new Processor({ processorOptions });
   }
 
   class Context {
@@ -91,7 +91,7 @@ export function microphoneFixture({
         postMessage: (data) => queueMicrotask(() => this.processor.port.onmessage?.({ data })),
         close() { this.closed = true; },
       };
-      this.processor = processor(options.processorOptions.maxFrames, (data) => this.port.onmessage?.({ data }));
+      this.processor = processor(options.processorOptions, (data) => this.port.onmessage?.({ data }));
       nodes.push(this);
     }
     connect() {}

@@ -117,7 +117,7 @@ Agent workflows make the problem worse. Modern LLM agents need **structured**, *
 `franken_whisper` is a single Rust binary that wraps every major Whisper backend behind a unified, agent-first interface — and ships its own engine:
 
 - **A real in-process Whisper engine, in pure Rust.** ggml model parsing, log-mel frontend, encoder/decoder transformer inference on FrankenTorch CPU kernels, greedy decoding with whisper.cpp's full timestamp-rule suite, and cross-attention DTW word timestamps. No FFI, no Python, no subprocess — drop a ggml model file in place and transcribe.
-- **Rust-native Sortformer speaker diarization by default.** The in-process fused model emits anonymous activity lanes and overlapping turns for up to four speakers, then projects that independent timeline onto Whisper segments. It remains development-uncertified: four lanes are a hard capacity boundary, not proof that a recording has no additional speakers. Known intervals and requests beyond that capacity use the bounded acoustic path, which is an available but uncertified fallback. Explicit ECAPA modes remain available for experiments with pinned speaker embeddings. None of these modes claims gender or biometric identity.
+- **Rust-native Sortformer speaker diarization by default.** The in-process model projects up to four speaker lanes and overlapping turns onto Whisper segments. A caller can name a lane with a hard interval when the model supports a unique assignment across the full interval. The report preserves the distinction between the caller's assertion and other speech inferred on that lane. Soft enrollment, ambiguous or uncovered hard intervals, and requests beyond the four-lane capacity use the configured acoustic fallback. Sortformer remains development-uncertified. Explicit ECAPA modes are available for experiments with pinned speaker embeddings.
 - **Adaptive Bayesian backend routing.** Each `auto` request runs a formal decision contract with an explicit loss matrix, per-backend Beta posteriors, Brier-scored calibration, and deterministic fallback when the model is mis-calibrated.
 - **Real-time NDJSON streaming.** Every pipeline stage emits sequenced, timestamped events on stable schema `v1.1.0` (the 1.0.0 contract plus the additive listen-event family). No fragile regex; agents parse JSON.
 - **Durable run history.** Every transcription persists to SQLite with full event logs, replay envelopes, and JSONL export/import, even when the process crashes mid-run.
@@ -419,6 +419,7 @@ stripped symbols.
 - **Rust 1.95.0 or later** for the default source build. The checkout pins 1.95.0 for the CLI, Apple bindings, and serial WebAssembly builds. The optional `nightly-simd` backend and threaded WebAssembly build use the dated nightly in `scripts/nightly-toolchain`. The threaded build also needs that toolchain’s `rust-src` component.
 - **ALSA on Linux.** Version 0.10.0 adds native microphone capture through CPAL. Both Linux executables require the ALSA runtime library `libasound.so.2` at startup, including for file transcription. Install your distribution's ALSA runtime package before using a prebuilt release; source builds also require the ALSA development headers and `pkg-config`. The installer validates both executable names before replacing an existing installation and reports this prerequisite if executable validation fails.
 - **ffmpeg** (optional): needed for video files, exotic codecs `symphonia` cannot decode, batch `transcribe --mic`, and as the fallback live-capture backend when cpal cannot open the device. On Linux x86_64 it is auto-provisioned on first use unless `FRANKEN_WHISPER_AUTO_PROVISION_FFMPEG=0`.
+- **Translate speech into English.** Install the multilingual checkpoint with `fw pull tiny`, then run `fw transcribe --input recording.wav --translate`. Native translation selects the authenticated tiny package by default. An explicit `--model` or `FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL` takes precedence. English-only and large-v3-turbo checkpoints support transcription and are rejected for translation.
 - **The two native default model packages.** The installer provisions them, or run `fw pull all`. Native Whisper uses the pinned `whisper-large-v3-turbo-f16-v1` GGML f16 release; native diarization uses the pinned four-lane `sortformer-v2.1-f32-v1` package. Both are hash-checked against compiled trust roots. No external backend binary is required for the default pipeline. For an operator-selected `--model` path or short name, native discovery and loading also accept GGML f32, f16, Q4_0, Q4_1, Q8_0, Q5_0, Q5_1, and Q2_K–Q6_K `.bin` files, including versioned quantization headers such as `2007` for Q8_0. On desktop, quantized weights can expand to f32 for inference; file-format support is not a speed, memory, or transcript-quality guarantee. The authenticated default stays f16 (see [`docs/native_engine_contract.md`](docs/native_engine_contract.md#13-model-file-formats) for the format contract and [`docs/PERF_LEDGER.md`](docs/PERF_LEDGER.md) for measured performance).
 - **The pinned ECAPA package** (only for `ecapa` or `ecapa-fused`): `ecapa_tdnn_voxceleb.safetensors`, SHA-256 `9276a840c52cdd2e9afb73cd87a38e15749e12bf494d3ca47b5bc162f237cbcc`, under `$FRANKEN_WHISPER_MODEL_DIR/aux/` or `~/.cache/franken_whisper/models/aux/`. The converted artifact is not published, so `scripts/fetch_aux_models.sh` prints the pinned conversion instructions and expected digest instead of downloading it.
 - **Bridge backend binaries** (optional explicit alternates):
@@ -954,6 +955,55 @@ file on the default macOS and Windows file systems), on every OS, so a batch is
 accepted or rejected the same way everywhere; one file named twice (`a.wav`,
 `./a.wav`) is just a repeated input.
 
+To apply known speaker intervals or an answered review to selected recordings
+in a local batch, pass each recording and its hints file together:
+
+```bash
+fw robot run --inputs-from recordings.txt \
+  --speaker-hints-for day1/interview.wav day1/review.json \
+  --speaker-hints-for day2/interview.wav day2/hints.json \
+  --checkpoint batch-progress.json
+```
+
+Each recording must appear in the inputs and can have one binding. Existing
+path aliases resolve to the same recording. An unreadable or invalid document
+fails its recording and the batch continues. Answered reviews must match the
+normalized audio hash. On resume, changing the parsed hints retries that
+recording while other valid receipts remain reusable.
+
+For a long-running file batch, add an explicit checkpoint and rerun the same
+command after interruption:
+
+```bash
+fw transcribe --inputs-from recordings.txt --checkpoint batch-progress.json \
+  --db transcripts.sqlite3 --json --output-srt > batch-results.ndjson
+```
+
+`--checkpoint FILE` also selects batch mode for a single `--input`. It requires
+persistence. Successful inputs are reused only when their SHA-256 content,
+settings, working directory, and behavior overrides match, and their saved
+request, result, and history still match the checkpoint receipt. An explicitly
+selected or resolved local model file and known native auxiliary assets are
+hashed once per batch invocation. An external model identifier or directory
+whose contents cannot be identified disables reuse with a warning; its inputs
+still run normally. Failed or interrupted inputs retry, and a missing or changed
+saved result triggers fresh inference. Keep input recordings and models unchanged while a batch runs.
+
+On reuse, requested artifact formats are regenerated from the saved result,
+so missing files and files replaced by another run are repaired without
+inference. Existing requested exports are replaced, just as in an ordinary
+transcription. Original recordings, the input list, the database, and the
+checkpoint are protected against output collisions. One process at a time may
+hold a checkpoint; a second process gets an error instead of racing its state.
+
+Results stay in input order. Reused JSON records and robot `run_complete`
+events add `"reused":true` and retain the original run ID. Robot
+`batch.complete` adds a `reused` count; these inputs count as successful, not
+skipped. Reused reports contain the saved result, event history, and replay
+metadata. They explicitly note that transient in-memory evidence was not
+stored. The checkpoint contains run receipts and hashes, not transcript text;
+keep the referenced SQLite database available for resume.
+
 ---
 
 ### Custom vocabulary for domain phrases
@@ -1026,6 +1076,8 @@ URLs or ids. Run each subcommand with `--help` for its focused flags.
 
 Each video produces a markdown transcript and a JSON sidecar. The default slug style is `{upload_date}_{title}_{id}` with lowercase ASCII title text and an intact, case-preserved YouTube id; `--naming-style pretty` selects the historical `{upload_date} - {title} [{id}]` layout. The downloaded audio is kept under `audio/<id>.<ext>` (delete it automatically with `--no-keep-audio`), and a `.fw_youtube_manifest.json` state file tracks per-video progress.
 
+When the decoder skips an audio interval, new Markdown transcripts link to its start in the source video and show its time range. The JSON sidecar retains the interval bounds, reason, and retry evidence in `dropped_windows`.
+
 ```
 youtube_transcripts/
 ├── 20050424_me_at_the_zoo_jNQXAC9IVRw.md
@@ -1053,7 +1105,7 @@ The **markdown** leads with the title, a metadata line, a source link, and an ho
 _Transcribed by franken_whisper 0.2.0 (native, tiny.en, auto) in 0.48s — RTF 0.025_
 ```
 
-The **JSON** sidecar carries the structured form — `video` metadata, `run` metadata, native `windows` decode evidence, and a flat `utterances` array (one record per segment with `start_sec` / `end_sec` / `text` / `confidence`, plus `speaker` when diarized). External subprocess backends emit an empty `windows` array; an in-process `native-v2` result must provide the complete typed window contract or rendering fails closed:
+The **JSON** sidecar includes the engine's full `transcript`, `video` and `run` metadata, native `windows` decode evidence, and one `utterances` record per segment with its time interval, text, confidence, and speaker when available. If a backend returns text alone, Markdown shows the text as untimed paragraphs and the JSON keeps an empty `utterances` array. External subprocess backends emit an empty `windows` array. An in-process `native-v2` result must supply complete window evidence.
 
 ```json
 {
@@ -1063,6 +1115,7 @@ The **JSON** sidecar carries the structured form — `video` metadata, `run` met
   "run":   { "model": "tiny.en", "engine": "native", "backend": "auto",
              "version_tag": "0.2.0", "started": "2026-06-07T00:00:00Z",
              "wall_ms": 480, "rtf": 0.025 },
+  "transcript": "All right, so here we are in front of the elephants…",
   "windows": [
     { "window_offset_sec": 0.0, "tokens": 23,
       "avg_logprob": -0.31, "no_speech_prob": 0.02 }
@@ -1081,7 +1134,9 @@ The **JSON** sidecar carries the structured form — `video` metadata, `run` met
 |------|---------|-------------|
 | `[URL]...` / `--url <U>` | — | Video or playlist URLs (positional or repeated `--url`) |
 | `--batch-file <F>` | — | File with one URL per line (`#`/`;`/`]` comments and blanks ignored) |
+| `--speaker-hints-for VIDEO_ID=FILE` | — | Apply known-speaker intervals or an answered speaker review to one video. Supply each desired binding on every run, including offline runs. Reviews must match the normalized recording. Changing a document reprocesses its video. The JSON records the applied interval digest in `run.speaker_hint_document_sha256`. |
 | `--output-dir <DIR>` | `youtube_transcripts` | Destination for markdown, JSON, and `audio/` |
+| `--offline` | `false` | Resume every video in the output manifest using local files. Omit URLs and `--batch-file`. |
 | `--model <M>` | backend-specific | Model name or path forwarded to the engine |
 | `--language <L>` | auto-detect | Language hint (ISO 639-1) |
 | `--backend <B>` | `auto` | `auto`, `whisper-cpp`, `insanely-fast`, `whisper-diarization` |
@@ -1092,13 +1147,15 @@ The **JSON** sidecar carries the structured form — `video` metadata, `run` met
 | `--naming-style <S>` | `slug` | `slug`, `pretty`, or ASCII-lossy `ascii` artifact names |
 | `--no-keep-audio` | `false` | Delete each audio file after its transcript is written |
 | `--no-retry` | `false` | Do not retry videos previously marked failed in the manifest |
-| `--abort-on-error` | `false` | Stop scheduling later waves after a per-video failure |
+| `--abort-on-error` | `false` | Stop discovery at the first bad source, or stop later work after a video fails |
 | `--json-summary` | `false` | Emit the final run summary as JSON on stdout (for scripting) |
 | `--robot` | `false` | Stream per-video NDJSON robot events (`youtube.*`, schema 1.1.0) on stdout |
 
 ### Idempotent & Resumable
 
-The `.fw_youtube_manifest.json` makes terminal work idempotent: a re-run **skips videos already `done` for the same request** and **retries previously failed videos** (unless `--no-retry`). Each entry records a versioned request fingerprint covering the model selection (including `FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL` when no model is specified), language, backend, diarization, filename style, audio-retention setting, and product version. Changing these settings reprocesses the video with a fresh retry budget while reusing its validated retained audio; old manifests without fingerprints also reprocess because their settings are unknown. Invalidating a request preserves existing transcript files. Download concurrency, batch size, retry/abort controls, and robot output do not invalidate completed work. The fingerprint identifies requested settings, not the contents of a custom model file replaced at the same path. Incomplete intermediate work is recovered from either an explicit `downloaded` manifest state or a completed `audio/<id>.<ext>` artifact left between download and the terminal transition; partial files, symlinks, wrong ids, and paths outside the owned audio directory are rejected. **Ctrl+C cancels cleanly** — yt-dlp is killed, in-flight transcription aborts, and the manifest stays honest about what completed. By default a partial failure is recorded, emitted as `youtube.failed`, and the run continues; `--abort-on-error` stops scheduling work after a failure and cancels outstanding downloads. Every robot run that gets past `youtube.run_start` funnels through exactly one terminal `youtube.run_complete` emission attempt.
+The `.fw_youtube_manifest.json` makes terminal work idempotent: a re-run **skips videos already `done` for the same request** and **retries previously failed videos** (unless `--no-retry`). Each entry records a versioned request fingerprint covering the model selection (including `FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL` when no model is specified), language, backend, diarization, filename style, audio-retention setting, and product version. Changing only audio retention preserves completed transcripts. Switching to `--no-keep-audio` cleans up the owned recording. Switching back reuses or restores the recording. Changes to the other settings start a fresh transcription with a new retry budget, reusing validated audio where available. Entries without fingerprints also reprocess because their settings are unknown. Invalidating a request preserves existing transcript files. Download concurrency, batch size, retry/abort controls, and robot output do not invalidate completed work. The fingerprint identifies requested settings, not the contents of a custom model file replaced at the same path. Incomplete intermediate work is recovered from either an explicit `downloaded` manifest state or a completed `audio/<id>.<ext>` artifact left between download and the terminal transition; partial files, symlinks, wrong ids, and paths outside the owned audio directory are rejected. **Ctrl+C cancels cleanly** — yt-dlp is killed, in-flight transcription aborts, and the manifest stays honest about what completed. By default a partial failure is recorded, emitted as `youtube.failed`, and the run continues; `--abort-on-error` stops scheduling work after a failure and cancels outstanding downloads. Every robot run that gets past `youtube.run_start` funnels through exactly one terminal `youtube.run_complete` emission attempt.
+
+To transcribe retained recordings after losing network access or after a video is removed, run `fw youtube run --offline --output-dir ./talks` with the desired model, language, and diarization settings. The manifest supplies the original video list, including previously expanded playlists. The downloader checkpoints the source title, date, and other render metadata in `audio/.<id>.fw-metadata-v1.json` before saving each new recording. For older recordings without a metadata checkpoint, the manifest supplies the video ID, canonical URL, and any saved title. The resulting Markdown and JSON identify this limited source. Missing fields such as channel, date, and duration stay absent. Offline runs never invoke yt-dlp. A missing recording or invalid metadata produces a per-video failure and preserves the online retry budget. An online resume can populate missing metadata for an older retained recording.
 
 If ASR produced a transcript before a later stage failed or was cancelled, the run writes a separate `<base>.<ingestion-run-id>.partial.json`. It contains the last completed transcript and segments, video identity, request fingerprint, and the completed and failed stages. The human summary prints its location. JSON summaries and the terminal robot event include a `partial_transcripts` map keyed by video ID with either the saved path or the publication error. The video remains eligible for the usual retry policy. A successful retry publishes the final Markdown and JSON pair and retains the partial file.
 
@@ -1417,6 +1474,7 @@ franken_whisper transcribe [OPTIONS]
 | `--output-csv` | CSV |
 | `--output-json-full` | Extended JSON with metadata |
 | `--output-lrc` | LRC karaoke format |
+| `--output-rttm` | Labeled speaker turns from the finalized diarization report, including overlapping voices |
 
 **Storage:**
 
@@ -1522,8 +1580,8 @@ retains its existing energy detection and silence-skip behavior.
 | `--speaker-count-range <MIN..MAX>` | — | Soft bounded count preference; native evidence may disagree or remain unresolved |
 | `--speaker-count-prior <PRIOR>` | — | Soft point prior (`K`) or normalized distribution (`K=P,K=P`); never forces occupancy |
 | `--no-stem` | `false` | Disable external-backend vocal isolation |
-| `--suppress-numerals` | `false` | Spell out numbers for external alignment stability |
-| `--diarization-model <MODEL>` | — | Override the external diarization model |
+| `--suppress-numerals` | `false` | Suppress tokens containing digits, %, $ or £ during native ASR so the decoder can spell out numbers for alignment. The external whisper-diarization adapter forwards the same option. |
+| `--diarization-model <MODEL>` | — | Select the Whisper ASR checkpoint on the whisper-diarization backend. The native adapter uses this before the general model setting. Speculative runs use their fast and quality lane checkpoints. The external insanely-fast adapter uses this option for its speaker pipeline. |
 
 ECAPA fallback is deliberately asymmetric so a missing external result is not
 mistaken for successful fallback:
@@ -1775,6 +1833,7 @@ franken_whisper robot routing-history [--run-id <ID>] [--limit 20]
 | `youtube.downloading` / `youtube.downloaded` | Per-video download lifecycle and resulting local audio artifact metadata |
 | `youtube.transcribing` / `youtube.done` | Per-video native transcription start and written Markdown/JSON artifact summary |
 | `youtube.skipped` / `youtube.failed` | Explicit terminal disposition for an unprocessed or failed video |
+| `youtube.source_failed` | A URL, playlist, or batch file could not be resolved. Other sources continue by default. The terminal summary lists these inputs in `failed_sources` and the CLI exits nonzero. |
 
 **Stage Codes.** Each pipeline stage emits paired `*.start` / `*.ok` codes (or `*.error` on failure, `*.skip` when not needed, `*.cancelled` on token fire, `*.timeout` on budget overrun):
 
@@ -1838,6 +1897,11 @@ Query persisted run history.
 ```bash
 franken_whisper runs [--limit 20] [--format plain|json|ndjson] [--id <RUN_ID>]
 
+# Search complete saved transcripts and page matching calls:
+franken_whisper runs --search 'budget' --input 'team-call' \
+  --since 2026-01-01T00:00:00Z --until 2026-02-01T00:00:00Z \
+  --offset 20 --limit 20 --format json
+
 # Regenerate subtitles and transcripts from a saved run, without inference:
 franken_whisper runs --id <RUN_ID> \
   --export txt,srt,vtt,json-full --output-prefix ./exports/meeting --format json
@@ -1845,12 +1909,26 @@ franken_whisper runs --id <RUN_ID> \
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--limit <N>` | 20 | Max recent runs |
+| `--limit <N>` | 20 | Max matching runs after filtering and offset; `0` returns all remaining matches |
+| `--offset <N>` | 0 | Skip this many matching runs, newest first |
+| `--search <TEXT>` | — | Literal substring of the complete durable transcript, ASCII case-insensitive |
+| `--input <TEXT>` | — | Literal, case-sensitive substring of the recorded input path |
+| `--backend <BACKEND>` | — | Filter by the stored result backend, including `native-listen` |
+| `--since <RFC3339>` | — | Inclusive start time, with a timezone (`Z` or an explicit offset) |
+| `--until <RFC3339>` | — | Exclusive start-time upper bound, with a timezone |
 | `--format` | `plain` | List/details output or export receipt: `plain`, `json` (pretty), `ndjson` (compact) |
 | `--id <UUID>` | — | Fetch a specific run by ID |
-| `--export <FORMATS>` | — | Comma-separated `txt,vtt,srt,csv,json,json-full,lrc`; requires `--id` and `--output-prefix` |
+| `--export <FORMATS>` | — | Comma-separated `txt,vtt,srt,csv,json,json-full,lrc,rttm`; requires `--id` and `--output-prefix` |
 | `--output-prefix <PATH>` | — | Artifact destination prefix; parent directories are created |
+| `--live-speaker-labels` | off | Label exported segments from a saved `robot listen --diarize` session using finalized speaker activity |
 
+Filters combine with AND and cannot be combined with `--id`. Search examines
+the complete durable transcript, including text beyond the displayed preview;
+`%`, `_`, and quotes are literal text. Non-ASCII text matches exactly. Listing
+orders by the timestamp's actual instant, then by run ID descending for ties.
+Malformed imported timestamps remain visible without a date filter and are
+excluded by date filters. Each query uses one read snapshot; separate offset
+pages can shift if another process adds or changes runs between requests.
 
 Stored-result export does not need the original audio, models, or backend. It
 preserves the saved language, segment timing, materialized speaker labels, and
@@ -1858,8 +1936,15 @@ full backend metadata. For live sessions it reads the durable transcript and
 segments from one database snapshot, including committed text available before
 session close. Its text includes the still-open utterance's durable delta tail,
 with exact intra-utterance spacing and no duplication after the utterance closes.
-In-flight audio or text that has not reached the database is not included. Live speaker updates remain a separate event timeline and are not
-reconstructed into these exported segments.
+Export includes only data already persisted. To
+export speaker-attributed captions and the underlying timeline together, use
+`fw runs --id RUN_ID --export vtt,srt,rttm --live-speaker-labels --output-prefix meeting`.
+A timed segment receives a session-local label such as `SPEAKER_01` when its
+entire span is finalized, just one lane was active, and that lane covered at
+least 70% of the span. Speaker changes, crosstalk, sparse activity and pending
+coverage leave unlabeled segments unresolved. Original words, timing, confidence
+and existing labels are preserved. The option requires a finalized speaker update.
+Ordinary live transcript export continues to use the materialized segment labels.
 
 The example writes `meeting.txt`, `meeting.srt`, `meeting.vtt`, and
 `meeting.json_full`. Plain output lists the completed paths; JSON and NDJSON
@@ -1868,6 +1953,10 @@ the new export paths, while the saved run remains unchanged. Export cannot be
 combined with `--speaker-review`. All formats are staged before publication as
 described in [Output Format Reference](#output-format-reference); an export
 failure returns an error instead of a successful receipt.
+Before staging any format, saved-run export rejects destinations that would
+replace the active history database, the recorded source, or the normalized
+recording, including hard-link aliases. Choose another output prefix if one
+of these files would collide.
 
 When transcription completes but a requested artifact cannot be exported, the
 pipeline saves its result before returning an error. That error identifies the
@@ -1898,7 +1987,7 @@ franken_whisper sync import-jsonl --input ./snapshot \
 franken_whisper sync validate-jsonl --input ./snapshot [--db <PATH>]
 ```
 
-Full exports publish format-2 snapshots: the root `manifest.json` selects an immutable `snapshot-<id>/` directory containing `runs.jsonl`, `segments.jsonl`, and `events.jsonl`. All channels, checksums, and optional gzip compression finish before one atomic manifest replacement makes the new snapshot visible. A failed replacement preserves the previous complete backup. Each retained snapshot has its own standalone manifest and can be imported directly; earlier snapshots and incomplete staging directories are retained, so export history consumes additional disk space. Existing format-1 archives remain readable, and replacing one preserves its exact manifest and verified channel copies before publication. An incremental export keeps the format-1 root layout and also writes `deleted_runs.jsonl`, declared in the manifest; absence from a partial snapshot never implies deletion. Applying a listed deletion to an existing target run requires `--conflict-policy overwrite` or `overwrite-strict`. The default `reject` policy rolls back the import because a v1 tombstone cannot verify whether the target was changed or recreated; `skip` preserves that run and reports a conflict. An already-absent run is a no-op under every policy.
+Full and incremental exports publish format-2 snapshots. The root `manifest.json` selects an immutable `snapshot-<id>/` directory containing `runs.jsonl`, `segments.jsonl`, and `events.jsonl`. All channels, checksums, and optional gzip compression finish before one atomic manifest replacement makes the new snapshot visible. A failed replacement preserves the previous complete backup. Each retained snapshot has its own standalone manifest and can be imported directly; earlier snapshots and incomplete staging directories are retained, so export history consumes additional disk space. Existing format-1 archives remain readable, and replacing one preserves its exact manifest and verified channel copies before publication. An incremental snapshot also contains the declared `deleted_runs.jsonl` channel. Only listed runs are candidates for deletion. Applying a listed deletion to an existing target run requires `--conflict-policy overwrite` or `overwrite-strict`. The default `reject` policy rolls back the import because a v1 tombstone cannot verify whether the target was changed or recreated; `skip` preserves that run and reports a conflict. An already-absent run is a no-op under every policy.
 
 Import of a full snapshot automatically runs `validate_sync()` after the row inserts and reports `validation_ok` plus per-table count comparison; for an incremental archive it reports `archive_mode: "incremental"`, `runs_deleted`, and skips the full-snapshot comparison (`validation_ok: null`).
 
@@ -3008,7 +3097,7 @@ The sync module provides one-way JSONL snapshot export/import with distributed l
 
 The lock is **kept alive while the owning PID is still running** and **age-gated** when the PID is unknown; stale locks are archived with a reason suffix and a new lock is acquired. PID-liveness checks handle Windows (`tasklist` errors treated as unknown rather than dead), Linux EPERM on `kill -0` (treated as alive: the process exists but isn't ours), and missing `/proc` entries. The combined effect is that long sync jobs never get killed by spurious lock-stealing and crashed jobs never leave permanent locks.
 
-**Full Export Format.** The root manifest selects one immutable snapshot through its `channels_dir` field. Copy the complete export directory when moving a backup, or copy one retained snapshot directory as a standalone archive. Import and validation resolve the selected snapshot from the same captured manifest, so an export finishing concurrently cannot switch channels during a read.
+**Export Format.** The root manifest selects one immutable snapshot through its `channels_dir` field. Copy the complete export directory when moving a backup, or copy one retained snapshot directory as a standalone archive. Import and validation resolve the selected snapshot from the same captured manifest, so an export finishing concurrently cannot switch channels during a read.
 
 | Path within the export directory | Contents |
 |---|---|
@@ -3016,13 +3105,14 @@ The lock is **kept alive while the owning PID is still running** and **age-gated
 | `snapshot-<id>/runs.jsonl` | One JSON object per run |
 | `snapshot-<id>/segments.jsonl` | One JSON object per segment |
 | `snapshot-<id>/events.jsonl` | One JSON object per event |
+| `snapshot-<id>/deleted_runs.jsonl` | Runs explicitly deleted since the incremental cursor (incremental exports) |
 | `snapshot-<id>/manifest.json` | Standalone format-1 manifest for restoring this snapshot directly |
 
-With `--gzip`, the channel files use `.jsonl.gz`. A full export never rewrites a previously published snapshot's channels. Previous generations are retained without automatic pruning; the root manifest identifies the current one. Legacy full archives and incremental exports use the original root-channel layout and remain readable. Library callers can use `SyncManifest::channel_directory()` to locate the selected channels.
+With `--gzip`, the channel files use `.jsonl.gz`. Each published generation is retained and can be restored independently. The root manifest selects the current one. Existing format-1 full and incremental archives remain readable. Both manifest types expose `channel_directory()` to library callers.
 
 **Incremental Export (CLI and library).** `sync export-jsonl --incremental` and `sync::export_incremental()` export cursor-based deltas. Schema v6 maintains one bounded `sync_run_mutations` row per run aggregate; database triggers assign a monotonic sequence whenever a run, segment, or event is inserted, updated, or deleted. The database identity and snapshot sequence high-water mark in `sync_cursor.json` prevent backdated inserts and child-only updates from being skipped and reject cursors from unrelated databases. Each selected run is exported with its complete current segment and event set from one read snapshot. The cursor advances after manifest publication and, when requested, successful gzip compression. Use a fresh output directory for each successful delta; an earlier delta cannot be overwritten with a later starting cursor. Failed compression can be retried in place while the original cursor still applies. An empty no-op delta may be reused because it contains no intervening mutations. Legacy cursors without a database identity cause a safe full re-export. Child deletion marks its surviving parent, whose complete aggregate can be applied with `overwrite-strict`. Parent deletion travels in the explicit `deleted-runs-v1` channel; deleting an existing target aggregate requires an explicit overwrite policy.
 
-**JSONL Compression (CLI and library).** `sync export-jsonl --gzip` compresses full snapshots before publishing their root manifest; incremental exports compress under the same sync lock and save the cursor only after compression succeeds. `sync::export_with_compression()` and `sync::export_incremental_with_compression()` expose the same behavior to library callers and return compressed file paths relative to the export directory. The individual `sync::compress_jsonl()` / `sync::decompress_jsonl()` helpers are also available. Import transparently reads plain or gzip channels, including concatenated gzip members, and checksums always cover the uncompressed logical bytes. The manifest stays uncompressed so it can be inspected without decompression.
+**JSONL Compression (CLI and library).** `sync export-jsonl --gzip` compresses all declared channels before publishing the root manifest. Incremental exports then save the cursor while still holding the sync lock. `sync::export_with_compression()` and `sync::export_incremental_with_compression()` expose the same behavior to library callers and return compressed file paths relative to the export directory. The individual `sync::compress_jsonl()` / `sync::decompress_jsonl()` helpers are also available. Import transparently reads plain or gzip channels, including concatenated gzip members, and checksums always cover the uncompressed logical bytes. The manifest stays uncompressed so it can be inspected without decompression.
 
 **Sync Validation.** After import, `validate_sync()` compares the database state against the imported JSONL files, checking for row count mismatches and checksum mismatches. End-to-end integrity verification.
 
@@ -5460,6 +5550,10 @@ start,end,speaker,text
 
 **`--output-json-full`** is extended JSON with full segment + acceleration + replay metadata (a superset of `--json`'s default summary form).
 
+**`--output-rttm`** writes standard ten-field RTTM SPEAKER rows on channel 1, using each labeled turn's start and duration with millisecond precision. Overlapping voices produce separate rows. Unknown activity remains available in JSON. The recording ID is the output prefix's basename. Recording and speaker IDs percent-encode bytes outside ASCII letters, digits, `.`, `_`, and `-`, keeping names with spaces distinct from literal percent sequences.
+
+Use `fw runs --id RUN_ID --export rttm --output-prefix PREFIX` for saved batch runs or persisted live sessions recorded with speaker diarization. A live export contains the contiguous, finalized speaker coverage saved when export starts. A running or interrupted session can therefore yield a prefix of the recording. Times preserve the 16 kHz sample clock, including submillisecond turns. Separate rows preserve overlapping speakers and turns clipped at update boundaries. Finalized silence produces an empty file. A run without finalized speaker evidence returns an error.
+
 **`--output-lrc`** is LRC karaoke format keyed to milliseconds:
 
 ```
@@ -5779,14 +5873,15 @@ The router is doing nothing exotic: it blends priors with empirical data via Bet
 | Speaker identity evidence | Learned anonymous activity lanes; no biometric identity claim | Hand-authored waveform voice features | Pinned ECAPA embeddings; no acoustic channel evidence in pair scoring | Pinned ECAPA embeddings plus bounded acoustic channel evidence when a selected consensus merge joins a compatible usable pair; otherwise generic consensus provenance | Backend-defined, normalized only after provenance checks | Decoder turn tokens |
 | Dependencies | Built-in Rust + installer-provisioned, SHA-256-pinned Sortformer package | Built-in Rust + normalized PCM | Built-in Rust + user-installed, hash-pinned ECAPA safetensors | Same pinned local ECAPA package | Typically Python, model files, and possibly an HF token | whisper-cli |
 | Output | Independent overlapping turns plus conservative projection to ASR segments | Independent turns plus conservative projection to ASR segments | The common turn/report/projection contract | The common turn/report/projection contract | Timed backend labels normalized to the common report | Inline turn hints |
-| Known intervals | Identity enrollment routes to the acoustic fallback | Hard must-link and soft enrollment | Hard must-link and soft enrollment | Hard must-link and soft enrollment | Backend-specific | No |
+| Known intervals | Hard must-link on uniquely supported lanes. Soft enrollment uses the acoustic fallback | Hard must-link and soft enrollment | Hard must-link and soft enrollment | Hard must-link and soft enrollment | Backend-specific | No |
 | Speaker count | Inferred active lanes without a required count; hard capacity of four | Infer by default; optional soft range/prior or exact search constraint | Same bounded inference and constraint contract | Same bounded inference and constraint contract | Backend-specific | No |
 | Unknown/overlap | Explicit independent overlap; unmatched evidence remains unknown | Explicit unknown and overlap suspicion | Same common handling | Same common handling | Backend-specific | No calibrated assignment |
 | Accuracy authority | `DevelopmentUncertified`; selected by `auto` as the product default | Public-development evidence exists; rollout remains uncertified | `DevelopmentUncertified`; outside `auto` | `DevelopmentUncertified`; outside `auto` | Depends on the installed backend and corpus | No project accuracy certification |
 
-Native Sortformer is the default for anonymous calls with no more than four
-active speakers. Use acoustic diarization for dependency-light waveform evidence,
-recordings outside the four-lane capacity, and auditable known intervals. Use
+Native Sortformer is the default for recordings with up to four active speakers.
+It supports anonymous lanes and caller-confirmed hard intervals. Use acoustic
+diarization for dependency-light waveform evidence, recordings outside the
+four-lane capacity, or soft enrollment. Use
 explicit `ecapa` when the pinned model is installed and
 speaker identity should come only from ECAPA; use `ecapa-fused` when bounded
 channel evidence is also appropriate and may be available. The supported-profile

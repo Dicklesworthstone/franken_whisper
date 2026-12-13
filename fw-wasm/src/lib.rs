@@ -47,6 +47,52 @@ pub mod audio_decode;
 #[path = "../../src/denoise.rs"]
 pub mod denoise;
 
+/// Build the native decoder's prefix-conditioned vocabulary from one phrase
+/// per line. Commas and spaces inside a line belong to the phrase.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn browser_vocabulary(
+    text: Option<&str>,
+) -> error::FwResult<Option<native_engine::tokenizer::CustomVocabulary>> {
+    use native_engine::tokenizer::CustomVocabulary;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    if text.len() > CustomVocabulary::MAX_TOTAL_BYTES {
+        return Err(error::FwError::InvalidRequest(
+            "custom vocabulary input exceeds 64 KiB".to_owned(),
+        ));
+    }
+    let phrases: Vec<_> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(CustomVocabulary::MAX_PHRASES + 1)
+        .map(str::to_owned)
+        .collect();
+    if phrases.is_empty() {
+        return Ok(None);
+    }
+    CustomVocabulary::new(phrases, CustomVocabulary::DEFAULT_BIAS).map(Some)
+}
+
+#[cfg(test)]
+mod browser_vocabulary_tests {
+    use super::browser_vocabulary;
+
+    #[test]
+    fn multiline_vocabulary_uses_native_phrase_rules_and_bounds() {
+        let vocabulary = browser_vocabulary(Some(" Dr. Chen \r\n\nMTR-4482\nA, B\nDr. Chen"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(vocabulary.phrases(), &["A, B", "Dr. Chen", "MTR-4482"]);
+        assert!(browser_vocabulary(None).unwrap().is_none());
+        assert!(browser_vocabulary(Some("  \n ")).unwrap().is_none());
+        assert!(browser_vocabulary(Some("one\ttwo")).is_err());
+        assert!(browser_vocabulary(Some(&"a\n".repeat(513))).is_err());
+        assert!(browser_vocabulary(Some(&"語".repeat(86))).is_err());
+        assert!(browser_vocabulary(Some(&" ".repeat(65_537))).is_err());
+    }
+}
+
 /// `initThreadPool(n)` — the rayon worker-pool constructor, exported ONLY by
 /// the threaded lane. The host MUST await it before any engine call in that
 /// lane; the serial lane has no such export, which is how the page tells the
@@ -61,7 +107,7 @@ mod wasm_api {
     use wasm_bindgen::prelude::*;
 
     use crate::native_engine::decode::{self, DecodeParams, LoadedModel};
-    use crate::native_engine::ggml::{GgmlModel, HostReader};
+    use crate::native_engine::ggml::{GgmlModel, HostReader, HostStream};
     use crate::sortformer_inference::{SortformerPcm, SortformerSession};
 
     const WASM_DIARIZATION_PROJECTION_SCHEMA_VERSION: &str =
@@ -91,6 +137,12 @@ mod wasm_api {
         if (!f) throw new Error('host model reader not registered (globalThis.__fwModelReadAt)');
         return f(offset, len);
     }
+    export function fw_audio_read_at(offset, len) {
+        return globalThis.__fwAudioReadAt(offset, len);
+    }
+    export function fw_sortformer_read_at(offset, len) {
+        return globalThis.__fwSortformerReadAt(offset, len);
+    }
     export function fw_stage(name) {
         const f = globalThis.__fwStage;
         if (f) f(name);
@@ -106,6 +158,10 @@ mod wasm_api {
     extern "C" {
         #[wasm_bindgen(catch)]
         fn fw_model_read_at(offset: f64, len: f64) -> Result<js_sys::Uint8Array, JsValue>;
+        #[wasm_bindgen(catch)]
+        fn fw_audio_read_at(offset: f64, len: f64) -> Result<js_sys::Uint8Array, JsValue>;
+        #[wasm_bindgen(catch)]
+        fn fw_sortformer_read_at(offset: u32, len: u32) -> Result<js_sys::Uint8Array, JsValue>;
         /// Optional host progress hook: names the stage currently running.
         fn fw_stage(name: &str);
         /// Optional host span hook: one engine perf span (name, milliseconds).
@@ -116,6 +172,12 @@ mod wasm_api {
 
     fn js_err(e: impl std::fmt::Display) -> JsValue {
         JsValue::from_str(&e.to_string())
+    }
+
+    fn vocabulary_error(error: crate::error::FwError) -> JsValue {
+        let error = js_sys::Error::new(&error.to_string());
+        error.set_name("InvalidCustomVocabulary");
+        error.into()
     }
 
     /// Doctrine: a panic in a tab must never surface as an opaque
@@ -279,6 +341,36 @@ mod wasm_api {
         .to_string())
     }
 
+    /// Load and authenticate a file-backed Sortformer package without also
+    /// allocating the entire safetensors file in the host's JavaScript heap.
+    #[wasm_bindgen]
+    pub fn load_sortformer_streamed(
+        receipt: Vec<u8>,
+        package_bytes: u32,
+    ) -> Result<String, JsValue> {
+        if package_bytes == 0
+            || u64::from(package_bytes) > crate::sortformer_conformance::SORTFORMER_PACKAGE_BYTES
+        {
+            return Err(js_err("invalid Sortformer package length"));
+        }
+        let mut package = Vec::new();
+        package
+            .try_reserve_exact(package_bytes as usize)
+            .map_err(js_err)?;
+        package.resize(package_bytes as usize, 0);
+        let mut offset = 0;
+        for block in package.chunks_mut(4 * 1024 * 1024) {
+            let len = block.len() as u32;
+            let bytes = fw_sortformer_read_at(offset, len)?;
+            if bytes.length() != len {
+                return Err(js_err(format!("incomplete Sortformer package read at {offset}")));
+            }
+            bytes.copy_to(block);
+            offset += len;
+        }
+        load_sortformer(receipt, package)
+    }
+
     /// Decode `audio` (mp3/m4a/wav bytes; `ext` is a lowercase extension
     /// hint) and transcribe it with the loaded model. Returns JSON:
     /// `{language, segments: [{start_sec, end_sec, text, speaker, confidence}],
@@ -293,9 +385,71 @@ mod wasm_api {
         audio: Vec<u8>,
         ext: &str,
         timestamps: bool,
+        vocabulary: Option<String>,
     ) -> Result<String, JsValue> {
+        transcribe_untrimmed(timestamps, vocabulary, || {
+            fw_stage("audio:decode");
+            crate::audio_decode::decode_to_16k_mono(audio, ext).map_err(js_err)
+        })
+    }
+
+    impl symphonia::core::io::MediaSource for HostStream<HostReader> {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.byte_length())
+        }
+    }
+
+    fn decode_file_samples(byte_len: f64, ext: &str) -> Result<Vec<f32>, JsValue> {
+        if !byte_len.is_finite()
+            || byte_len.fract() != 0.0
+            || !(0.0..=9_007_199_254_740_991.0).contains(&byte_len)
+        {
+            return Err(js_err("invalid recording byte length"));
+        }
         fw_stage("audio:decode");
-        let samples = crate::audio_decode::decode_to_16k_mono(audio, ext).map_err(js_err)?;
+        let reader = HostReader::new(byte_len as u64, |offset, buf| {
+            let chunk = fw_audio_read_at(offset as f64, buf.len() as f64)
+                .map_err(|e| std::io::Error::other(format!("recording read at {offset}: {e:?}")))?;
+            if chunk.length() as usize != buf.len() {
+                return Err(std::io::Error::other(format!(
+                    "incomplete recording read at {offset}"
+                )));
+            }
+            chunk.copy_to(buf);
+            Ok(())
+        });
+        crate::audio_decode::decode_source_with_checkpoint(
+            Box::new(HostStream::new(reader)),
+            ext,
+            || Ok(()),
+        )
+        .map_err(js_err)
+    }
+
+    /// Transcribe the recording supplied by the worker's positioned reader.
+    #[wasm_bindgen]
+    pub fn transcribe_audio_file(
+        byte_len: f64,
+        ext: &str,
+        timestamps: bool,
+        vocabulary: Option<String>,
+    ) -> Result<String, JsValue> {
+        transcribe_untrimmed(timestamps, vocabulary, || {
+            decode_file_samples(byte_len, ext)
+        })
+    }
+
+    fn transcribe_untrimmed(
+        timestamps: bool,
+        vocabulary: Option<String>,
+        decode_samples: impl FnOnce() -> Result<Vec<f32>, JsValue>,
+    ) -> Result<String, JsValue> {
+        let custom_vocab =
+            super::browser_vocabulary(vocabulary.as_deref()).map_err(vocabulary_error)?;
+        let samples = decode_samples()?;
         MODEL.with(|slot| {
             let slot = slot.borrow();
             let model = slot
@@ -303,6 +457,7 @@ mod wasm_api {
                 .ok_or_else(|| js_err("no model loaded: call load_model first"))?;
             let params = DecodeParams {
                 timestamps,
+                custom_vocab,
                 n_threads: 1,
                 ..DecodeParams::default()
             };
@@ -313,6 +468,7 @@ mod wasm_api {
                 "language": out.language,
                 "segments": out.segments,
                 "dropped_windows": out.dropped_windows.len(),
+                "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, 0.0),
                 "audio_sec": samples.len() as f64 / 16_000.0,
             });
             Ok(result.to_string())
@@ -360,7 +516,17 @@ mod wasm_api {
     #[wasm_bindgen]
     pub fn decode_audio(audio: Vec<u8>, ext: &str, denoise: bool) -> Result<String, JsValue> {
         fw_stage("audio:decode");
-        let mut samples = crate::audio_decode::decode_to_16k_mono(audio, ext).map_err(js_err)?;
+        let samples = crate::audio_decode::decode_to_16k_mono(audio, ext).map_err(js_err)?;
+        prepare_pcm(samples, denoise)
+    }
+
+    /// Stage a seekable recording from disk using the same decode and denoise path.
+    #[wasm_bindgen]
+    pub fn decode_audio_file(byte_len: f64, ext: &str, denoise: bool) -> Result<String, JsValue> {
+        prepare_pcm(decode_file_samples(byte_len, ext)?, denoise)
+    }
+
+    fn prepare_pcm(mut samples: Vec<f32>, denoise: bool) -> Result<String, JsValue> {
         // Default neural denoise stage (bd-z6kz): before silence detection,
         // so the trim sees the cleaned signal. Length-preserving; timestamps
         // are untouched. The page's checkbox (default on) is the off switch.
@@ -395,7 +561,8 @@ mod wasm_api {
     }
 
     /// Stage two: run the fused whisper + Sortformer + fusion pipeline over
-    /// the PCM staged by [`decode_audio`] (consumed by this call).
+    /// the PCM staged by [`decode_audio`]. Setup errors leave the input available
+    /// for a corrected request. Starting inference consumes it.
     /// With `recover_diarization`, a returned speaker-stage error yields the
     /// finished ASR segments and `diarization_error`. Existing two-argument
     /// JavaScript callers retain strict fused-pipeline semantics.
@@ -409,13 +576,14 @@ mod wasm_api {
         initial_prompt: Option<String>,
         language: Option<String>,
         recover_diarization: Option<bool>,
+        vocabulary: Option<String>,
     ) -> Result<String, JsValue> {
         let speakers = if recover_diarization.unwrap_or(false) {
             SpeakerMode::RecoverTranscript
         } else {
             SpeakerMode::Required
         };
-        transcribe_staged(initial_prompt, language, speakers)
+        transcribe_staged(initial_prompt, language, speakers, vocabulary, false)
     }
 
     /// Transcribe the staged PCM with Whisper alone, retaining the original
@@ -429,8 +597,23 @@ mod wasm_api {
     pub fn run_prepared_transcript(
         initial_prompt: Option<String>,
         language: Option<String>,
+        vocabulary: Option<String>,
     ) -> Result<String, JsValue> {
-        transcribe_staged(initial_prompt, language, SpeakerMode::Off)
+        transcribe_staged(initial_prompt, language, SpeakerMode::Off, vocabulary, false)
+    }
+
+    /// Translate staged speech into timestamped English with multilingual Whisper.
+    /// `language` identifies the spoken language. Omit it for automatic detection.
+    ///
+    /// # Errors
+    ///
+    /// Missing staged audio, a checkpoint that cannot translate, or a decoder failure.
+    #[wasm_bindgen]
+    pub fn translate_prepared_to_english(
+        language: Option<String>,
+        vocabulary: Option<String>,
+    ) -> Result<String, JsValue> {
+        transcribe_staged(None, language, SpeakerMode::Off, vocabulary, true)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -444,11 +627,41 @@ mod wasm_api {
         initial_prompt: Option<String>,
         language: Option<String>,
         speakers: SpeakerMode,
+        vocabulary: Option<String>,
+        translate: bool,
     ) -> Result<String, JsValue> {
+        if PCM.with(|slot| slot.borrow().is_none()) {
+            return Err(js_err("no audio prepared: call decode_audio first"));
+        }
+        let params = DecodeParams {
+            timestamps: true,
+            translate,
+            n_threads: 1,
+            initial_prompt: initial_prompt.filter(|p| !p.trim().is_empty()),
+            language: language.filter(|l| !l.trim().is_empty() && l != "auto"),
+            custom_vocab: super::browser_vocabulary(vocabulary.as_deref())
+                .map_err(vocabulary_error)?,
+            ..DecodeParams::default()
+        };
+        // Validate caller-correctable setup while the source PCM still
+        // belongs to the worker. A retry can reuse both audio and offset.
+        MODEL.with(|slot| {
+            let slot = slot.borrow();
+            let model = slot.as_ref()
+                .ok_or_else(|| js_err("no model loaded: call load_whisper_streamed first"))?;
+            if params.translate {
+                model.hparams.require_translation().map_err(js_err)?;
+            }
+            model.tokenizer.resolve_decode_language(params.language.as_deref()).map_err(js_err)?;
+            Ok::<(), JsValue>(())
+        })?;
+        if speakers == SpeakerMode::Required && DIARIZER.with(|slot| slot.borrow().is_none()) {
+            return Err(js_err("no diarizer loaded: call load_sortformer first"));
+        }
         let (samples, offset_sec) = PCM
             .with(|slot| slot.borrow_mut().take())
             .ok_or_else(|| js_err("no audio prepared: call decode_audio first"))?;
-        run_staged(&samples, offset_sec, initial_prompt, language, speakers)
+        run_staged(&samples, offset_sec, params, speakers)
     }
 
     /// Compatibility wrapper over [`decode_audio`] + [`run_prepared`] (the
@@ -464,16 +677,16 @@ mod wasm_api {
         initial_prompt: Option<String>,
         language: Option<String>,
         denoise: Option<bool>,
+        vocabulary: Option<String>,
     ) -> Result<String, JsValue> {
         decode_audio(audio, ext, denoise.unwrap_or(true))?;
-        run_prepared(initial_prompt, language, None)
+        run_prepared(initial_prompt, language, None, vocabulary)
     }
 
     fn run_staged(
         samples: &[f32],
         offset_sec: f64,
-        initial_prompt: Option<String>,
-        language: Option<String>,
+        mut params: DecodeParams,
         speakers: SpeakerMode,
     ) -> Result<String, JsValue> {
         let processed_audio_sec = samples.len() as f64 / 16_000.0;
@@ -493,16 +706,8 @@ mod wasm_api {
             // instead of silently applying large-v3 alignment heads. The
             // deployed large-v3-turbo route is uniquely identified by its
             // four decoder layers and retains DTW.
-            let word_timestamps = speakers != SpeakerMode::Off
+            params.word_timestamps = speakers != SpeakerMode::Off
                 && !(model.hparams.n_text_layer == 32 && model.hparams.n_text_state == 1_280);
-            let params = DecodeParams {
-                timestamps: true,
-                word_timestamps,
-                n_threads: 1,
-                initial_prompt: initial_prompt.filter(|p| !p.trim().is_empty()),
-                language: language.filter(|l| !l.trim().is_empty() && l != "auto"),
-                ..DecodeParams::default()
-            };
             fw_stage("whisper:decode");
             decode::transcribe_samples(model, samples, &params, &|| Ok(())).map_err(js_err)
         })?;
@@ -526,12 +731,15 @@ mod wasm_api {
         fw_stage("done");
         Ok(serde_json::json!({
             "language": out.language,
+            "task": if params.translate { "translate" } else { "transcribe" },
+            "output_language": if params.translate { Some("en") } else { out.language.as_deref() },
             "segments": segments,
             "turns": [],
             "speaker_segments": [],
             "diarized": false,
             "diarization_error": diarization_error,
             "dropped_windows": out.dropped_windows.len(),
+            "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, offset_sec),
             "audio_sec": processed_audio_sec + offset_sec,
             "processed_audio_sec": processed_audio_sec,
             "skipped_leading_sec": offset_sec,
@@ -640,6 +848,7 @@ mod wasm_api {
                 "word_aligned_safe": word_aligned,
             },
             "dropped_windows": out.dropped_windows.len(),
+            "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, offset_sec),
             "audio_sec": processed_audio_sec + offset_sec,
             "processed_audio_sec": processed_audio_sec,
             "skipped_leading_sec": offset_sec,

@@ -46,6 +46,11 @@ pub struct LivePolicyDecision {
     pub commit_tokens: u64,
     pub commit_confidence: Option<f64>,
     pub holdback: bool,
+    /// Exact source whitespace between this committed prefix and its held
+    /// continuation. Some("") proves adjacency. Hosts retain this separator
+    /// for the next nonempty commit from the same utterance, including its
+    /// endpoint. None selects the ordinary segment separator.
+    pub continuation_separator: Option<String>,
 }
 
 fn decision(out: &DecodeOutput, committable: usize) -> LivePolicyDecision {
@@ -195,6 +200,7 @@ fn aligned_words(out: &DecodeOutput) -> Option<(String, Vec<AlignedWord<'_>>)> {
     let mut text = String::new();
     let mut words = Vec::new();
     let mut previous_end = 0.0_f64;
+    let unicode_units = crate::native_engine::dtw::uses_unicode_word_units(out.language.as_deref());
     for (segment, timed) in out.segments.iter().zip(timings) {
         let source = segment.text.trim();
         if source.is_empty() {
@@ -223,7 +229,7 @@ fn aligned_words(out: &DecodeOutput) -> Option<(String, Vec<AlignedWord<'_>>)> {
             let trimmed = remaining.trim_start();
             if word.text.is_empty()
                 || word.text.trim() != word.text
-                || (index > 0 && trimmed.len() == remaining.len())
+                || (!unicode_units && index > 0 && trimmed.len() == remaining.len())
                 || !word.start_sec.is_finite()
                 || !word.end_sec.is_finite()
                 || word.start_sec < start_sec
@@ -234,7 +240,7 @@ fn aligned_words(out: &DecodeOutput) -> Option<(String, Vec<AlignedWord<'_>>)> {
                 return None;
             }
             let suffix = trimmed.strip_prefix(word.text.as_str())?;
-            if suffix.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+            if !unicode_units && suffix.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
                 return None;
             }
             words.push(AlignedWord {
@@ -316,6 +322,7 @@ pub fn alignatt_word_step(
     let valid_len =
         std::str::from_utf8(&safe_bytes).map_or_else(|error| error.valid_up_to(), str::len);
     let safe_text = std::str::from_utf8(&safe_bytes[..valid_len]).unwrap_or_default();
+    let unicode_units = crate::native_engine::dtw::uses_unicode_word_units(out.language.as_deref());
     let mut remaining = safe_text;
     let mut count = 0usize;
     let mut consumed_bytes = 0usize;
@@ -323,7 +330,16 @@ pub fn alignatt_word_step(
         let Some(suffix) = remaining.trim_start().strip_prefix(word.text) else {
             break;
         };
-        if suffix.chars().next().is_some_and(|ch| !ch.is_whitespace()) || word.end_sec > limit_sec {
+        // `language` can name Chinese source audio translated into English.
+        // A space in the current transcript still marks a complete word boundary.
+        let source_has_separator = text[word.text_end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace);
+        if ((!unicode_units || source_has_separator)
+            && suffix.chars().next().is_some_and(|ch| !ch.is_whitespace()))
+            || word.end_sec > limit_sec
+        {
             break;
         }
         count += 1;
@@ -346,16 +362,32 @@ pub fn local_agreement_word_step(
     slice_sec: f64,
 ) -> Option<LivePolicyDecision> {
     let (text, words) = aligned_words(out)?;
-    let agreed = words
+    let unicode_units = crate::native_engine::dtw::uses_unicode_word_units(out.language.as_deref());
+    let previous_text = previous
         .iter()
-        .take(words.len().saturating_sub(1))
-        .zip(
-            previous
-                .iter()
-                .flat_map(|segment| segment.split_whitespace()),
-        )
-        .take_while(|(word, prior)| word.text == *prior && word.end_sec < slice_sec)
-        .count();
+        .map(|segment| segment.trim())
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut remaining = previous_text.as_str();
+    let mut agreed = 0;
+    for word in words.iter().take(words.len().saturating_sub(1)) {
+        let Some(suffix) = remaining.trim_start().strip_prefix(word.text) else {
+            break;
+        };
+        let source_has_separator = text[word.text_end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace);
+        if ((!unicode_units || source_has_separator)
+            && suffix.chars().next().is_some_and(|ch| !ch.is_whitespace()))
+            || word.end_sec >= slice_sec
+        {
+            break;
+        }
+        agreed += 1;
+        remaining = suffix;
+    }
     Some(word_prefix_decision(out, &text, &words[..agreed], agreed))
 }
 
@@ -372,7 +404,8 @@ fn word_prefix_decision(
         return decision(out, 0); // A commit must advance the next audio origin.
     }
     let confidences: Vec<f64> = agreed.iter().filter_map(|word| word.confidence).collect();
-    let tail = text[last.text_end..].trim_start();
+    let continuation = &text[last.text_end..];
+    let tail = continuation.trim_start();
     LivePolicyDecision {
         commit_text: text[..last.text_end].to_owned(),
         commit_through_sec: Some(last.end_sec),
@@ -381,6 +414,8 @@ fn word_prefix_decision(
         commit_confidence: (!confidences.is_empty())
             .then(|| confidences.iter().sum::<f64>() / confidences.len() as f64),
         holdback: false,
+        continuation_separator: (!tail.is_empty())
+            .then(|| continuation[..continuation.len() - tail.len()].to_owned()),
     }
 }
 
@@ -586,6 +621,136 @@ mod tests {
         assert_eq!(step.commit_tokens, 2);
         assert_eq!(step.partial_tail.as_deref(), Some("gamma"));
         assert_eq!(finalize(&out).commit_text, "alpha beta gamma");
+    }
+
+    #[test]
+    fn unicode_live_words_use_native_utf8_groups_for_all_unspaced_languages() {
+        for (language, text) in [
+            ("zh", "你好世界"),
+            ("ja", "日本語"),
+            ("th", "ภาษาไทย"),
+            ("lo", "ພາສາລາວ"),
+            ("my", "မြန်မာ"),
+            ("yue", "廣東話"),
+        ] {
+            let bytes: Vec<&[u8]> = text.as_bytes().chunks(1).collect();
+            let starts: Vec<f32> = (0..bytes.len()).map(|i| i as f32 * 0.02).collect();
+            let groups = crate::native_engine::dtw::group_tokens_into_words_for_language(
+                &bytes,
+                &starts,
+                2.0,
+                Some(language),
+            );
+            let words: Vec<_> = groups
+                .iter()
+                .map(|word| (word.start_sec, word.end_sec, word.text.as_str()))
+                .collect();
+            let taps: Vec<_> = bytes
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| (*bytes, index as u32))
+                .collect();
+            let mut out = word_output(text, &words, &taps);
+            out.language = Some(language.to_owned());
+            let expected = &text[..text.char_indices().next_back().unwrap().0];
+            let step = AlignAttGrain::Word.step(&out, 2.5, 10);
+            assert_eq!(step.commit_text, expected, "{language}");
+            assert_eq!(step.continuation_separator.as_deref(), Some(""));
+            assert_eq!(step.commit_through_sec, Some(words[words.len() - 2].1));
+            assert_eq!(step.partial_tail.as_deref(), Some(words.last().unwrap().2));
+
+            let agreement = local_agreement_word_step(&[text.to_owned()], &out, 2.5).unwrap();
+            assert_eq!(agreement.commit_text, expected, "{language}");
+            assert_eq!(agreement.continuation_separator.as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn unicode_live_words_hold_incomplete_utf8_and_attached_punctuation() {
+        let mut out = word_output(
+            "你好，世界",
+            &[(0.0, 0.5, "你"), (0.5, 1.0, "好，"), (1.0, 1.5, "世界")],
+            &[
+                ("你".as_bytes(), 5),
+                (&[0xe5, 0xa5], 10),
+                (&[0xbd], 75),
+                ("，".as_bytes(), 20),
+                ("世界".as_bytes(), 30),
+            ],
+        );
+        out.language = Some("zh".to_owned());
+        let partial_scalar = alignatt_word_step(&out, 1.5, 10);
+        assert_eq!(partial_scalar.commit_text, "你");
+        assert_eq!(partial_scalar.partial_tail.as_deref(), Some("好，世界"));
+        assert_eq!(partial_scalar.continuation_separator.as_deref(), Some(""));
+
+        out.windows[0].token_attn[2].attn_frame = 15;
+        out.windows[0].token_attn[3].attn_frame = 75;
+        assert_eq!(alignatt_word_step(&out, 1.5, 10).commit_text, "你");
+        out.windows[0].token_attn[3].attn_frame = 20;
+        assert_eq!(alignatt_word_step(&out, 1.5, 10).commit_text, "你好，");
+
+        out.word_timings.as_mut().unwrap()[0][1].text = "错误".to_owned();
+        let malformed = alignatt_word_step(&out, 1.5, 10);
+        assert!(malformed.commit_text.is_empty());
+        assert_eq!(malformed.continuation_separator, None);
+    }
+
+    #[test]
+    fn word_agreement_uses_current_units_and_preserves_the_source_separator() {
+        let mut out = word_output(
+            "你好\t Rust!  世界",
+            &[(0.0, 0.5, "你好"), (0.5, 1.0, "Rust!"), (1.0, 1.5, "世界")],
+            &[
+                ("你好\t ".as_bytes(), 5),
+                (b"Rust!  ", 20),
+                ("世界".as_bytes(), 35),
+            ],
+        );
+        out.language = Some("zh".to_owned());
+        let agreed = local_agreement_word_step(&["你好 Rust? 世界".to_owned()], &out, 1.5).unwrap();
+        assert_eq!(agreed.commit_text, "你好");
+        assert_eq!(agreed.continuation_separator.as_deref(), Some("\t "));
+        assert_eq!(agreed.commit_through_sec, Some(0.5));
+
+        let changed_units =
+            local_agreement_word_step(&["你好\t Rust! 新尾巴".to_owned()], &out, 1.5).unwrap();
+        assert_eq!(changed_units.commit_text, "你好\t Rust!");
+        assert_eq!(changed_units.continuation_separator.as_deref(), Some("  "));
+        assert_eq!(changed_units.partial_tail.as_deref(), Some("世界"));
+
+        out.language = Some("en".to_owned());
+        out.segments[0].text = "hello world tail".to_owned();
+        let words = out.word_timings.as_mut().unwrap();
+        for (word, text) in words[0].iter_mut().zip(["hello", "world", "tail"]) {
+            word.text = text.to_owned();
+        }
+        let english =
+            local_agreement_word_step(&["hello worldwide tail".to_owned()], &out, 1.5).unwrap();
+        assert_eq!(english.commit_text, "hello");
+        assert_eq!(english.continuation_separator.as_deref(), Some(" "));
+    }
+
+    #[test]
+    fn translated_unspaced_languages_still_require_complete_english_word_boundaries() {
+        let mut out = word_output(
+            "hello world tail",
+            &[(0.0, 0.5, "hello"), (0.5, 1.0, "world"), (1.0, 1.5, "tail")],
+            &[(b" helloworld", 5), (b" tail", 30)],
+        );
+        // DecodeOutput reports the detected source language during translation;
+        // the target transcript and its DTW units use English boundaries.
+        out.language = Some("zh".to_owned());
+        assert!(alignatt_word_step(&out, 1.5, 10).commit_text.is_empty());
+        let joined = local_agreement_word_step(&["helloworld tail".to_owned()], &out, 1.5).unwrap();
+        assert!(joined.commit_text.is_empty());
+        let changed =
+            local_agreement_word_step(&["hello worldwide tail".to_owned()], &out, 1.5).unwrap();
+        assert_eq!(changed.commit_text, "hello");
+        assert_eq!(changed.continuation_separator.as_deref(), Some(" "));
+
+        out.windows[0].token_attn[0].text_bytes = b" hello world".to_vec();
+        assert_eq!(alignatt_word_step(&out, 1.5, 10).commit_text, "hello world");
     }
 
     #[test]

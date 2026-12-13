@@ -202,14 +202,14 @@ private struct WhisperAdaptiveETA {
 @Observable
 final class LabModel {
     // ── Collaborators ──────────────────────────────────────────────────────
-    let store = ModelStore()
+    let store = ModelStore.shared
     let recorder = AudioRecorder()
-    let history = TranscriptHistoryStore()
-    private let engine = Engine()
+    let history = TranscriptHistoryStore.shared
+    private let engine: Engine
     /// A separate resident tiny model for realtime/keyboard work. Keeping it
     /// independent prevents the full-accuracy large-v3-turbo lane from being
     /// weakened or unloaded when the low-latency lane is used.
-    private let liveEngine = Engine()
+    private let liveEngine: Engine
 
     // ── Engine state ───────────────────────────────────────────────────────
     enum EngineState: Equatable {
@@ -246,7 +246,9 @@ final class LabModel {
         }
     }
     var input: Input = .none
-    var isImporting = false
+    private var importingMedia = false
+    private(set) var transcribingShortcut = false
+    var isImporting: Bool { importingMedia || transcribingShortcut }
     var inputName: String {
         switch input {
         case .none: ""
@@ -282,6 +284,8 @@ final class LabModel {
     /// Optional proper nouns, jargon, or domain context for batch decoding.
     /// Kept only in this in-memory workspace and never written to history.
     var vocabularyPrompt = ""
+    var domainPhrases = ""
+    var domainPhraseBias = 2.0
     /// The website's speaker-names field: comma- or newline-separated names
     /// and titles ("Jeff Emanuel (host), Dr. Sarah Chen (guest)"). Feeds
     /// Whisper's decoding prompt so the names come out spelled right, then
@@ -370,9 +374,13 @@ final class LabModel {
         }
     }
     private let qualityReviewer = LiveQualityReviewer()
+    // One immutable vocabulary for the armed microphone service. Closed-phrase
+    // jobs capture their own value and may finish after a later service starts.
+    private var liveVocabulary: DomainVocabulary?
     private(set) var liveQualityHistory: DictationQualityHistory?
     private(set) var previousQualityHistory: DictationQualityHistory?
     private var activeLiveFirstCharacter: Int?
+    private var activeLiveContinuationSeparator: String?
     private var qualityPausedForPressure = false
     private var liveDetector = LiveUtteranceDetector()
     private var liveCaptureTask: Task<Void, Never>?
@@ -386,7 +394,11 @@ final class LabModel {
     private var activeLiveUtteranceID: Int?
     private var activeLiveCommittedSamples = 0
     private var activeLiveLastScheduledSamples = 0
-    private var liveSessionID = ""
+    private(set) var liveSessionID = ""
+    private var loadedDictationRecovery = false
+    // All scenes share one AVAudioSession and one keyboard handoff. Reserve
+    // them on the main actor before permission or model loading can suspend.
+    private static weak var microphoneWorkspace: LabModel?
     private var liveServiceID = ""
     private var liveRevision = 0
     private var liveStopRequested = false
@@ -412,8 +424,59 @@ final class LabModel {
             UIApplication.shared.endBackgroundTask($0)
         }
     ) {
+        let hooks = EngineHooks()
+        self.engine = Engine(hooks: hooks)
+        self.liveEngine = Engine(hooks: hooks)
         self.acquireFinishTime = acquireFinishTime
         self.releaseFinishTime = releaseFinishTime
+    }
+
+    /// Hydrate only published terminal text. Mutable previews and lost PCM
+    /// cannot be recovered, and a different scene may still own a live mic.
+    private func restoreDictationIfNeeded(refresh: Bool = false) {
+        guard refresh || !loadedDictationRecovery else { return }
+        let saved = DictationBridge.read()
+        guard saved.state == .idle || saved.state == .failed else { return }
+        loadedDictationRecovery = true
+        previousLiveDictation = saved.previousSessionID.flatMap { DictationBridge.readPrevious(sessionID: $0) }
+        liveSessionID = saved.sessionID
+        liveRevision = saved.revision
+        liveDictationText = saved.text
+        liveTranscriptIncomplete = saved.incompleteTranscript == true
+        refreshQualityHistories()
+        if saved.state == .failed, let reason = saved.message {
+            liveDictationState = .failed(reason)
+        } else if case .failed = liveDictationState {
+            liveDictationState = .idle
+        }
+    }
+
+    private var managesLiveHandoff: Bool {
+        keyboardStartPending || liveStartTask != nil || isLiveDictationActive ||
+            hasArmedDictationSession || liveDecodeTask != nil
+    }
+
+    private var holdsMicrophoneWorkspace: Bool {
+        micRequestInFlight || recorder.isRecording || managesLiveHandoff
+    }
+
+    private var microphoneBusyInAnotherWindow: Bool {
+        guard let owner = Self.microphoneWorkspace, owner !== self else { return false }
+        return owner.holdsMicrophoneWorkspace
+    }
+
+    func reserveMicrophoneWorkspace(forDictation: Bool) -> Bool {
+        guard !microphoneBusyInAnotherWindow else {
+            lastError = "Finish microphone recording or dictation in the other window first."
+            return false
+        }
+        if forDictation && !managesLiveHandoff {
+            // A different window may have finished a dictation since this
+            // scene opened. Rotate that latest transaction into recovery.
+            restoreDictationIfNeeded(refresh: true)
+        }
+        Self.microphoneWorkspace = self
+        return true
     }
 
     /// One explicit activation buys a useful native-feeling work session.
@@ -444,6 +507,8 @@ final class LabModel {
     private var generation = 0
     private var liveEngineGeneration = 0
     private var runTask: Task<Void, Never>?
+    private var liveLoadTask: Task<Void, Never>?
+    private var batchLoadTask: Task<Void, Never>?
     private let runActivity = WhisperActivityController.shared
     private var eta = WhisperAdaptiveETA()
     private(set) var runStarted: Date?
@@ -502,7 +567,7 @@ final class LabModel {
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
-            EngineHooks.shared.set(span: nil, segments: nil)
+            self.engine.hooks.set(span: nil, segments: nil)
         }
 
         func appendReceipt(_ object: [String: Any]) throws {
@@ -594,7 +659,7 @@ final class LabModel {
                 "receipt_path": receiptURL.path,
             ])
 
-            EngineHooks.shared.set(
+            self.engine.hooks.set(
                 span: { span, value in spans.record(span: span, value: value) },
                 segments: nil
             )
@@ -779,6 +844,7 @@ final class LabModel {
     /// start immediately. This makes a cold keyboard launch pay ~78 MB of
     /// model load instead of the full 874 MB + auxiliary models.
     func prepareEngines() {
+        restoreDictationIfNeeded()
         if Self.usesFastLiveModel && liveEngineState != .ready {
             assembleLiveEngine()
         } else {
@@ -787,6 +853,7 @@ final class LabModel {
     }
 
     func assembleLiveEngine() {
+        guard !transcribingShortcut else { return }
         guard Self.usesFastLiveModel else {
             if engineState == .ready {
                 liveEngineState = .ready
@@ -809,7 +876,8 @@ final class LabModel {
         liveEngineState = .loading(stage: "waking the realtime model")
         let modelURL = store.url(for: ModelManifest.tiny)
 
-        Task { [liveEngine] in
+        liveLoadTask = Task { [liveEngine] in
+            defer { self.liveLoadTask = nil }
             do {
                 liveEngine.resetCancel()
                 try await liveEngine.load(
@@ -842,7 +910,7 @@ final class LabModel {
     /// Load whisper (+ Sortformer + denoiser) from the verified cache. The
     /// stage markers stream through EngineHooks into `engineState`.
     func assembleEngine() {
-        guard runTask == nil, !recorder.isRecording, !isLiveDictationActive,
+        guard !transcribingShortcut, runTask == nil, !recorder.isRecording, !isLiveDictationActive,
               liveDecodeTask == nil, store.phase == .ready,
               engineState == .notLoaded || isFailed(engineState)
         else {
@@ -858,7 +926,8 @@ final class LabModel {
         let receipt = store.url(for: ModelManifest.sortformerReceipt)
         let package = store.url(for: ModelManifest.sortformerWeights)
         let denoiser = store.url(for: ModelManifest.denoiser)
-        Task { [engine] in
+        batchLoadTask = Task { [engine] in
+            defer { self.batchLoadTask = nil }
             do {
                 // Cancellation is process-wide and sticky; a run cancelled
                 // earlier must not fail the Sortformer load's checkpoints.
@@ -989,7 +1058,7 @@ final class LabModel {
                 lastError = "Recording too short — hold the button and speak."
             }
         } else {
-            guard !isBusy else { return }
+            guard !isBusy, reserveMicrophoneWorkspace(forDictation: false) else { return }
             micRequestInFlight = true
             result = nil
             // Ask for the microphone explicitly: a denied permission would
@@ -1022,6 +1091,7 @@ final class LabModel {
         else { return }
 
         keyboardHandoffVisible = true
+        guard reserveMicrophoneWorkspace(forDictation: true) else { return }
         // Reopening the same URL while this service is already starting or
         // active is idempotent. Reinitializing the transaction here could
         // mark it failed while its original permission task still proceeds.
@@ -1031,7 +1101,7 @@ final class LabModel {
 
         // The keyboard arrives through an external URL, so it can bypass all
         // of LabView's disabled controls. Never let it overlap the batch
-        // engine (both lanes use EngineHooks.shared), an in-flight import, or
+        // engine (both lanes share workspace callbacks), an in-flight import, or
         // an ordinary recording. Most importantly, rejecting the handoff must
         // not stop and discard that unrelated recording.
         guard runTask == nil, !isImporting, !micRequestInFlight,
@@ -1059,6 +1129,7 @@ final class LabModel {
     }
 
     func retryKeyboardDictation() {
+        guard reserveMicrophoneWorkspace(forDictation: true) else { return }
         guard runTask == nil, !isImporting, !micRequestInFlight,
               !recorder.isRecording || hasArmedDictationSession
         else {
@@ -1133,6 +1204,7 @@ final class LabModel {
         liveDetector.reset()
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1156,6 +1228,7 @@ final class LabModel {
     /// after Finish, allowing subsequent keyboard starts to remain in
     /// the caller's app. While armed, captured samples are discarded locally.
     func startLiveDictation() {
+        guard reserveMicrophoneWorkspace(forDictation: true) else { return }
         guard runTask == nil, !isImporting, !micRequestInFlight,
               !recorder.isRecording || hasArmedDictationSession
         else {
@@ -1200,6 +1273,13 @@ final class LabModel {
         }
         guard liveStartTask == nil, !micRequestInFlight else { return }
 
+        let vocabulary: DomainVocabulary?
+        do {
+            vocabulary = try DomainVocabulary.parse(domainPhrases, bias: domainPhraseBias)
+        } catch {
+            rejectLiveDictation(error.localizedDescription)
+            return
+        }
         micRequestInFlight = true
         liveDictationState = .starting("Checking microphone access…")
         liveStartTask = Task {
@@ -1239,11 +1319,12 @@ final class LabModel {
                 return
             }
 
+            self.liveVocabulary = vocabulary
             self.liveServiceID = UUID().uuidString
             self.liveSessionExpiresAt = Date().addingTimeInterval(Self.liveSessionDuration)
             self.liveEndSessionRequested = false
             self.lastHandledDictationCommandID = DictationBridge.readCommand()?.id ?? ""
-            EngineHooks.shared.set(span: nil, segments: nil)
+            self.engine.hooks.set(span: nil, segments: nil)
             self.beginArmedUtterance()
 
             let serviceID = self.liveServiceID
@@ -1338,6 +1419,7 @@ final class LabModel {
         liveIsPreviewDecoding = false
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         liveQueuedUtterances = 0
         // A quick new Start can finish reviewing the retained previous text.
@@ -1426,6 +1508,16 @@ final class LabModel {
 
     func clearLiveDictationText() {
         guard !isLiveDictationActive else { return }
+        guard !microphoneBusyInAnotherWindow else {
+            lastError = "Finish microphone recording or dictation in the other window first."
+            return
+        }
+        let published = DictationBridge.read()
+        guard published.sessionID == liveSessionID && published.revision == liveRevision else {
+            restoreDictationIfNeeded(refresh: true)
+            lastError = "Dictation changed in another window. Review it before clearing."
+            return
+        }
         interruptQualityReviews(reason: "Dictation was cleared.")
         DictationQualityStore.clear()
         DictationBridge.writePrevious(nil)
@@ -1464,6 +1556,7 @@ final class LabModel {
         activeLiveUtteranceID = liveUtteranceCounter
         activeLiveFirstCharacter = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1492,7 +1585,8 @@ final class LabModel {
         }
         let admitted = liveQueue.admit(
             pcm, committedSamples: activeLiveCommittedSamples, utteranceID: id,
-            firstCommittedCharacter: first, qualitySkipReason: skipReason)
+            firstCommittedCharacter: first, qualitySkipReason: skipReason,
+            continuationSeparator: activeLiveContinuationSeparator)
         if !admitted {
             qualityReviewer.releaseReservation(id)
         } else if activeLiveCommittedSamples >= pcm.count {
@@ -1505,6 +1599,7 @@ final class LabModel {
         activeLiveFirstCharacter = nil
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1550,7 +1645,8 @@ final class LabModel {
             language: language,
             initialPrompt: prompt.isEmpty ? nil : prompt,
             endOfUtterance: false,
-            alignattGrain: liveCommitGrain)
+            alignattGrain: liveCommitGrain,
+            customVocab: liveVocabulary)
         let inferenceEngine = Self.usesFastLiveModel ? liveEngine : engine
 
         liveDecodeTask = Task { [inferenceEngine] in
@@ -1560,7 +1656,9 @@ final class LabModel {
                 if self.activeLiveUtteranceID == utteranceID,
                    self.activeLiveCommittedSamples == start
                 {
-                    self.applyLiveDecision(decision, baseSample: start, sliceSamples: pcm.count)
+                    self.activeLiveContinuationSeparator = self.applyLiveDecision(
+                        decision, baseSample: start, sliceSamples: pcm.count,
+                        continuationSeparator: self.activeLiveContinuationSeparator)
                 }
             } catch {
                 if let engineError = error as? EngineError, engineError.isCancellation {
@@ -1594,7 +1692,8 @@ final class LabModel {
         let options = LiveDecodeOptions(
             language: language,
             initialPrompt: prompt.isEmpty ? nil : prompt,
-            endOfUtterance: true)
+            endOfUtterance: true,
+            customVocab: liveVocabulary)
 
         let inferenceEngine = Self.usesFastLiveModel ? liveEngine : engine
         liveDecodeTask = Task { [inferenceEngine] in
@@ -1611,7 +1710,9 @@ final class LabModel {
                 // Earlier queued phrases have now published, so the offset
                 // is authoritative even when this phrase had no live preview.
                 let start = entry.firstCommittedCharacter ?? self.nextLiveWordOffset
-                self.applyLiveDecision(decision, baseSample: 0, sliceSamples: pcm.count)
+                self.applyLiveDecision(
+                    decision, baseSample: 0, sliceSamples: pcm.count,
+                    continuationSeparator: entry.continuationSeparator)
                 self.submitQualityReview(
                     id: entry.utteranceID, start: min(start, self.liveDictationText.count),
                     skipReason: entry.qualitySkipReason, language: decision.language ?? language)
@@ -1637,11 +1738,14 @@ final class LabModel {
         liveSessionID == sessionID && (liveDictationState == .listening || liveDictationState == .finishing)
     }
 
+    @discardableResult
     private func applyLiveDecision(
         _ decision: LiveDecodeResult,
         baseSample: Int,
-        sliceSamples: Int
-    ) {
+        sliceSamples: Int,
+        continuationSeparator: String?
+    ) -> String? {
+        var nextSeparator = continuationSeparator
         livePartialText = decision.partialTail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         livePolicyHoldingBack = decision.holdback
         let commit = decision.commitText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1649,20 +1753,21 @@ final class LabModel {
             let advance = Int((through * 16_000).rounded())
             activeLiveCommittedSamples = min(baseSample + max(0, advance), baseSample + sliceSamples)
         }
-        guard !commit.isEmpty || decision.hasFinalGap else { return }
+        guard !commit.isEmpty || decision.hasFinalGap else { return nextSeparator }
         if decision.hasFinalGap { liveTranscriptIncomplete = true }
         if !commit.isEmpty {
             if !decision.endOfUtterance && activeLiveFirstCharacter == nil {
-                activeLiveFirstCharacter = nextLiveWordOffset
+                activeLiveFirstCharacter = liveDictationText.count
+                    + (liveDictationText.isEmpty ? 0 : (nextSeparator ?? " ").count)
             }
-            let separator = liveDictationText.isEmpty ? "" : " "
-            liveDictationText += separator + commit
+            decision.appendCommit(to: &liveDictationText, continuationSeparator: &nextSeparator)
             liveLastPhrase = commit
             liveCommittedDeltaCount += 1
             liveRevision += 1
         }
         let state: DictationSnapshot.State = liveStopRequested ? .finishing : .listening
         publishLiveSnapshot(state: state, message: nil)
+        return nextSeparator
     }
 
     private var nextLiveWordOffset: Int {
@@ -1678,8 +1783,9 @@ final class LabModel {
 
     @discardableResult
     private func interruptQualityReviews(reason: String) -> Task<Void, Never>? {
+        let sessions = qualityReviewer.retainedSessionIDs
         let draining = qualityReviewer.cancel()
-        DictationQualityStore.interruptPending(reason: reason)
+        DictationQualityStore.interruptPending(reason: reason, sessions: sessions)
         refreshQualityHistories()
         if liveDictationState != .finishing { endLiveFinishBackgroundTask() }
         return draining
@@ -1721,12 +1827,12 @@ final class LabModel {
         let fastURL = store.url(for: ModelManifest.tiny)
         let allowLoad = canLoadQualityModelForLive
         let lifecycleToken = UInt64(generation)
-        let queued = qualityReviewer.enqueue(id: id) { [engine, liveEngine] pcm, token in
+        let queued = qualityReviewer.enqueue(id: id) { [engine, liveEngine, vocabulary = liveVocabulary] pcm, token in
             guard !token.isCancelled, qualityURL.standardizedFileURL != fastURL.standardizedFileURL,
                   await liveEngine.hasLoadedModel(at: fastURL)
             else { throw EngineError.invalid("The distinct live and quality models were unavailable.") }
             let options = LiveDecodeOptions(
-                language: language, endOfUtterance: true, nThreads: 1)
+                language: language, endOfUtterance: true, nThreads: 1, customVocab: vocabulary)
             return try await engine.reviewClosedPhrase(
                 pcm: pcm, options: options, modelURL: qualityURL, allowLoad: allowLoad,
                 lifecycleToken: lifecycleToken, sessionID: sessionID, cancellation: token)
@@ -1794,10 +1900,13 @@ final class LabModel {
         // The keyboard polls at 4 Hz. Publishing faster only burns energy in
         // UserDefaults synchronization without making the animation smoother.
         let now = Date().timeIntervalSince1970
-        guard now - lastLiveMeterPublishedAt >= 0.22 else { return }
+        let clockMovedBack = now < lastLiveMeterPublishedAt
+        guard clockMovedBack || now - lastLiveMeterPublishedAt >= 0.22 else { return }
         lastLiveMeterPublishedAt = now
-        if !DictationBridge.writeMeter(sessionID: liveSessionID, revision: liveRevision,
-                                       level: liveMeterLevel, spectrum: liveSpectrum, updatedAt: now) {
+        // Re-anchor the authoritative timestamp after a wall-clock change;
+        // the reader correctly rejects meter frames older than its base.
+        if clockMovedBack || !DictationBridge.writeMeter(sessionID: liveSessionID, revision: liveRevision,
+                                                         level: liveMeterLevel, spectrum: liveSpectrum, updatedAt: now) {
             publishLiveSnapshot(state: .listening, message: nil)
         }
     }
@@ -1812,6 +1921,7 @@ final class LabModel {
         liveStopRequested = false
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
+        activeLiveContinuationSeparator = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1881,7 +1991,7 @@ final class LabModel {
     private func publishLiveActivityState() {
         // A rejected external keyboard handoff must not replace or terminate
         // the Live Activity for a batch transcription already in progress.
-        guard runTask == nil else { return }
+        guard runTask == nil, Self.microphoneWorkspace === self else { return }
         runActivity.transitionLive(
             to: liveDictationState,
             sessionMinutesRemaining: liveSessionMinutesRemaining,
@@ -1909,14 +2019,14 @@ final class LabModel {
             return true
         }
         let scoped = url.startAccessingSecurityScopedResource()
-        isImporting = true
+        importingMedia = true
         Task {
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
                 if removeSourceAfterImport {
                     try? FileManager.default.removeItem(at: url)
                 }
-                self.isImporting = false
+                self.importingMedia = false
             }
             do {
                 let data = try await Task.detached(priority: .userInitiated) {
@@ -1960,7 +2070,7 @@ final class LabModel {
             return
         }
         let scoped = alreadyManaged ? false : url.startAccessingSecurityScopedResource()
-        isImporting = true
+        importingMedia = true
         Task {
             var preparedMedia: VideoInput?
             defer {
@@ -1968,7 +2078,7 @@ final class LabModel {
                 if removeSourceAfterImport {
                     try? FileManager.default.removeItem(at: url)
                 }
-                self.isImporting = false
+                self.importingMedia = false
             }
             do {
                 let media: VideoInput
@@ -2019,8 +2129,64 @@ final class LabModel {
 
     // ── The run ────────────────────────────────────────────────────────────
 
+    func transcribeShortcutAudio(_ data: Data, filename: String) async throws -> String {
+        try Task.checkCancellation()
+        guard store.qualityModelVerified else {
+            throw EngineError.invalid("Download or import Whisper large-v3-turbo in FrankenWhisper, then run this shortcut again.")
+        }
+        guard canAcceptInput, !microphoneBusyInAnotherWindow else {
+            throw EngineError.invalid("Finish the current recording, import, or transcription before running this shortcut.")
+        }
+        if case .loading = engineState, batchLoadTask == nil {
+            throw EngineError.invalid("The local models are being cleared. Retry after this finishes.")
+        }
+        transcribingShortcut = true
+        defer {
+            transcribingShortcut = false
+            prepareEngines()
+        }
+        let review = interruptQualityReviews(reason: "Review yielded to a Shortcuts transcription.")
+        let pending = [review, liveLoadTask, batchLoadTask].compactMap { $0 }
+        if !pending.isEmpty {
+            // The action can be cancelled while a shared model load finishes.
+            // A cancelled iterator returns immediately and leaves the load alone.
+            let (finished, signal) = AsyncStream<Void>.makeStream()
+            Task {
+                for task in pending { await task.value }
+                signal.finish()
+            }
+            for await _ in finished {}
+        }
+        try Task.checkCancellation()
+        // The native callbacks and cancellation flag belong to this workspace.
+        // Leave its chosen media, displayed transcript and local history intact.
+        engine.hooks.set(span: nil, segments: nil)
+        engine.resetCancel()
+        defer { engine.resetCancel() }
+        let cancellation = LiveDecodeCancellation()
+        return try await withTaskCancellationHandler {
+            try await engine.transcribeAudioFile(
+                data, filename: filename, modelPath: store.url(for: ModelManifest.whisper),
+                lifecycleToken: UInt64(generation), cancellation: cancellation)
+        } onCancel: { [engine] in
+            cancellation.cancel()
+            engine.requestCancel()
+        }
+    }
+
     func transcribe() {
         guard engineState == .ready, input != .none, !isBusy else { return }
+        guard !translateToEnglish || store.realtimeModelVerified else {
+            lastError = "Download the multilingual Whisper tiny translation model in Models first."
+            return
+        }
+        let vocabulary: DomainVocabulary?
+        do {
+            vocabulary = try DomainVocabulary.parse(domainPhrases, bias: domainPhraseBias)
+        } catch {
+            lastError = error.localizedDescription
+            return
+        }
         let drainingQuality = interruptQualityReviews(reason: "Review yielded to batch transcription.")
         generation += 1
         let gen = generation
@@ -2053,11 +2219,14 @@ final class LabModel {
                 context: vocabularyPrompt
             ),
             translate: translateToEnglish,
+            translationModelPath: translateToEnglish ? store.url(for: ModelManifest.tiny).path : nil,
             diarize: usesDiarization,
             wordTimestamps: wordTimestamps || input.isVideo,
-            beamSize: decodeMode.beamSize)
+            beamSize: decodeMode.beamSize,
+            customVocab: vocabulary)
         let denoise = self.denoise && denoiserLoaded
         let recovery = BatchTranscriptRecovery()
+        let historyBatch = history.beginBatch()
 
         engine.resetCancel()
         runTask = Task { [engine] in
@@ -2065,14 +2234,32 @@ final class LabModel {
             // subscribing to batch progress so its final windows cannot leak.
             await drainingQuality?.value
             defer {
-                EngineHooks.shared.set(span: nil, segments: nil)
+                self.history.endBatch(historyBatch)
+                self.engine.hooks.set(span: nil, segments: nil)
                 Task { @MainActor in
                     self.runTask = nil
                     UIApplication.shared.isIdleTimerDisabled = false
                 }
             }
             do {
-                self.installHooks(gen: gen, forLoad: false, recovery: recovery)
+                self.installHooks(gen: gen, forLoad: false, recovery: recovery) {
+                    do {
+                        try self.history.publishBatch(historyBatch, finished: false) {
+                            guard let partial = recovery.recover(
+                                language: options.language, audioSeconds: self.runAudioSeconds,
+                                skippedLeadingSeconds: self.liveOffsetSec,
+                                reason: "Last saved progress. Only completed decode windows are included."
+                            ) else { return nil }
+                            var context = self.exportContext
+                            context.names = [:]
+                            context.wallSeconds = self.elapsed(at: Date())
+                            context.translatedToEnglish = translateToEnglish
+                            return Self.historyResult(partial, context: context)
+                        }
+                    } catch {
+                        self.lastError = "Could not save partial progress to history. Transcription is continuing."
+                    }
+                }
                 let stage: StageInfo
                 switch input {
                 case .recording(let pcm):
@@ -2110,7 +2297,7 @@ final class LabModel {
                 self.wallSeconds = Date().timeIntervalSince(self.runStarted ?? Date())
                 self.eta.finish(elapsed: self.wallSeconds)
                 self.estimatedFinishElapsed = nil
-                self.saveCurrentResultToHistory(result)
+                self.saveCurrentResultToHistory(result, batch: historyBatch)
                 self.runState = .done
             } catch {
                 guard self.generation == gen else { return }
@@ -2127,7 +2314,7 @@ final class LabModel {
                     self.speakerNameMap = [:]
                     self.wallSeconds = self.elapsed(at: Date())
                     self.estimatedFinishElapsed = nil
-                    self.saveCurrentResultToHistory(partial)
+                    self.saveCurrentResultToHistory(partial, batch: historyBatch)
                 }
                 if cancelled {
                     self.runState = .idle
@@ -2139,6 +2326,7 @@ final class LabModel {
     }
 
     func cancelRun() {
+        guard runTask != nil else { return }
         engine.requestCancel()
     }
 
@@ -2212,23 +2400,27 @@ final class LabModel {
             sourceName: inputName.isEmpty ? "recording" : inputName,
             wallSeconds: wallSeconds,
             names: trimmed,
-            translatedToEnglish: resultWasTranslated)
+            translatedToEnglish: resultWasTranslated,
+            audioTimelineOffset: videoInput?.audioTimelineOffset ?? 0,
+            videoDuration: videoInput?.duration)
     }
 
-    private func saveCurrentResultToHistory(_ result: Transcription) {
-        guard !result.segments.isEmpty else { return }
-        let context = exportContext
+    private static func historyResult(_ result: Transcription, context: ExportContext) -> TranscriptHistoryResult {
+        TranscriptHistoryResult(
+            markdown: TranscriptExport.markdown(from: result, context: context),
+            sourceName: result.isPartial ? "\(context.sourceName) (partial)" : context.sourceName,
+            language: result.language ?? (context.translatedToEnglish ? "en" : "unknown"),
+            audioSeconds: result.audioSec,
+            processingSeconds: context.wallSeconds,
+            translatedToEnglish: context.translatedToEnglish
+        )
+    }
+
+    private func saveCurrentResultToHistory(_ result: Transcription, batch: UUID?) {
         do {
-            try history.recordAutomatically(
-                TranscriptHistoryResult(
-                    markdown: TranscriptExport.markdown(from: result, context: context),
-                    sourceName: result.isPartial ? "\(context.sourceName) (partial)" : context.sourceName,
-                    language: result.language ?? (context.translatedToEnglish ? "en" : "unknown"),
-                    audioSeconds: result.audioSec,
-                    processingSeconds: context.wallSeconds,
-                    translatedToEnglish: context.translatedToEnglish
-                )
-            )
+            try history.publishBatch(batch, finished: true) {
+                result.segments.isEmpty ? nil : Self.historyResult(result, context: self.exportContext)
+            }
         } catch {
             lastError = "The transcript is available here, but could not be saved to local history. Copy or share it before closing the app."
         }
@@ -2238,8 +2430,9 @@ final class LabModel {
 
     /// Route the engine's heartbeat into observable state. Handlers run on
     /// the decode thread; they hop to the main actor and drop stale updates.
-    private func installHooks(gen: Int, forLoad: Bool, recovery: BatchTranscriptRecovery? = nil) {
-        EngineHooks.shared.set(
+    private func installHooks(gen: Int, forLoad: Bool, recovery: BatchTranscriptRecovery? = nil,
+                              onCompletedWindow: (@MainActor @Sendable () -> Void)? = nil) {
+        self.engine.hooks.set(
             span: { [weak self] span, value in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == gen else { return }
@@ -2284,6 +2477,7 @@ final class LabModel {
                         self.runState.acceptsWindowSegments(forLoad: forLoad)
                     else { return }
                     self.liveSegments.append(contentsOf: batch)
+                    onCompletedWindow?()
                     self.runActivity.transition(
                         to: self.runState,
                         elapsed: self.elapsed(at: Date()),

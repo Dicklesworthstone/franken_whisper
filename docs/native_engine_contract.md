@@ -209,11 +209,13 @@ interval in order. Adjacent maximum-duration splits stay separate. Reads use
 the original WAV with absolute `offset_ms` and positive `duration_ms`; audio is
 not concatenated. Segment timestamps, decoder windows, recovery gaps, word-unit
 plans, and TinyDiarize boundaries keep the source timebase. The first interval
-that performs inference establishes the reported language; automatic requests
-reuse it for subsequent intervals. This preserves English-only models' use of
-English even when a valid different language hint was supplied. Silence results
-that load no model cannot pin or overwrite an inference language. Language-only
-requests independently detect the first selected voiced interval alone.
+with a model-backed language result establishes the reported language for later
+automatic requests. An English-only checkpoint reports English when it emits
+text, including when the request supplied another valid source-language hint.
+Empty excerpts can repeat a request hint even when the model was loaded. Native
+transcription results mark this case with `language_from_inference: false` so
+the hint cannot pin or overwrite the language of a later speech interval.
+Language-only requests independently detect the first selected voiced interval.
 
 Decoder context resets at each interval. The aggregate records this policy,
 the exact selected/executed intervals, each region's native diagnostics,
@@ -249,6 +251,16 @@ model and controls forwarded to that external runner. Local energy detection
 does not preempt that model. A failed bridge cannot recover through native ASR
 while discarding unconsumed VAD controls; a safetensors selection is always
 treated as a local-model request.
+
+## Native DTLN source separation
+
+With DTLN weights configured, native source separation reads normalized PCM in
+8,192-sample batches. The recurrent model carries its state across batches and
+writes each completed hop to a temporary WAV. The stage publishes the file
+after the final overlap, PCM quantization, and cancellation check. Input RMS
+includes the unframed tail. Output duration follows the last complete 512-sample
+frame with a 128-sample hop. The Sortformer duration limit applies to its own
+model admission.
 
 ## 2. Conformance Invariants
 
@@ -549,8 +561,23 @@ adjacent Unicode units within each engine segment. Separate engine segments
 use the established single-space separator. Batch and incremental projection
 share the same grouping, including groups carried across decode windows.
 Canonical normalization enforces positive, ordered intervals inside the parent
-segment. Live word-grain commits use the segment fallback when contiguous-script
-units cannot satisfy their whitespace-boundary proof.
+segment. Opt-in live word grain accepts these same complete UTF-8 groups for
+AlignAtt and library LocalAgreement. DTW geometry and exact text matching still
+guard every audio cut; AlignAtt additionally requires contiguous safe attention
+taps. The final group remains mutable. Missing or malformed alignment retains
+the segment fallback. A whitespace boundary in the current transcript still
+requires a complete word in the comparison prefix, including English output
+translated from a source language that ordinarily uses adjacent units.
+
+The live policy returns `continuation_separator` for a committed prefix with a
+held tail. Its string contains the exact intervening source whitespace; an
+empty string proves adjacency. Hosts save it until the next nonempty commit
+from that utterance, including the endpoint flush. Empty held steps leave the
+saved separator intact, and a new utterance starts with the usual segment
+separator. CLI delta bytes, decoder prompts, stored live histories, and Apple
+committed snapshots preserve this boundary. The units can still cover only part
+of a lexical word or grapheme; Apple keyboard delivery therefore tracks UTF-8
+byte offsets rather than assuming every commit increases a grapheme count.
 
 ### 6.5 Cancellation of parallel inference
 

@@ -12,9 +12,8 @@
 //!
 //! ## Pipeline
 //!
-//! 1. **Transcribe** (identical path to `whisper_cpp_native`): resolve the model
-//!    (`request.model` → `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`), load it, read
-//!    the normalized WAV, decode through the engine.
+//! 1. **Transcribe**: resolve the diarization request's Whisper checkpoint,
+//!    load it, read the normalized WAV, and decode through the native engine.
 //! 2. **Diarize**: assign a speaker to every real segment via the orchestrator's
 //!    heuristic diarizer ([`crate::orchestrator::diarize_segments`]). These are
 //!    provisional labels, so explicit count inputs are reserved for the later
@@ -35,14 +34,11 @@
 //!
 //! ## Model resolution, silence pre-gate, availability
 //!
-//! These policies are identical to
-//! [`whisper_cpp_native`](super::whisper_cpp_native): the model is resolved from
-//! `request.model` then `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`; a cheap energy
-//! pre-gate returns an empty result for pure silence without loading any weights;
-//! and availability **delegates** to
-//! [`whisper_cpp_native::is_available`](super::whisper_cpp_native::is_available)
-//! (the same native engine runs over the same ggml model files, so they must
-//! agree).
+//! A diarization-specific ASR checkpoint takes precedence over the general
+//! model. Speculative decoding selects each lane's own checkpoint. With no
+//! explicit checkpoint, the adapter uses the configured or release default.
+//! The silence pre-gate and default availability probe are shared with
+//! [`whisper_cpp_native`](super::whisper_cpp_native).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -89,15 +85,10 @@ pub fn is_available() -> bool {
     super::whisper_cpp_native::is_available()
 }
 
-/// Resolve the effective model spec for a request. Identical precedence to the
-/// whisper.cpp native engine:
-/// `request.model`, then `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`, then the
-/// authenticated default release-package sentinel.
 fn effective_model_spec(request: &TranscribeRequest) -> String {
-    if let Some(model) = request.model.clone().filter(|m| !m.is_empty()) {
-        return model;
-    }
-    native_engine::configured_or_release_model_spec()
+    super::NativeAsrModel::for_request(BackendKind::WhisperDiarization, request)
+        .spec()
+        .to_owned()
 }
 
 /// Build the [`decode::DecodeParams`] for a request. Native speaker projection
@@ -298,7 +289,9 @@ fn run_in_compute_pool(
 
     // Select the model spec up front. Package authentication stays below the
     // silence pre-gate so silent clips avoid hashing multi-GB weights.
-    let spec = effective_model_spec(request);
+    let selection = super::NativeAsrModel::for_request(BackendKind::WhisperDiarization, request);
+    selection.validate_task(request)?;
+    let spec = selection.spec().to_owned();
 
     // Requested audio window (`--offset-ms` / `--duration-ms`): the normalized
     // PCM is sliced before decode and timestamps are shifted back into the
@@ -326,14 +319,14 @@ fn run_in_compute_pool(
 
     // Resolve + load the model (cached). A resolution miss here is unavailable.
     let is_cancelled = || token.is_some_and(|token| token.checkpoint().is_err());
-    let model_source = native_engine::resolve_model_source_with_cancel(&spec, &is_cancelled)
+    let model_source = selection.resolve(&is_cancelled)
         .map_err(|error| match error {
             error @ FwError::Cancelled(_) => token
                 .and_then(|token| token.checkpoint().err())
                 .unwrap_or(error),
             error @ FwError::StageTimeout { .. } => error,
             other => FwError::BackendUnavailable(format!(
-                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `fw pull whisper`"
+                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `{}`", selection.install_hint()
             )),
         })?;
     let model_path = model_source.path().to_path_buf();
@@ -459,13 +452,6 @@ fn run_in_compute_pool(
         token,
     )?;
 
-    let language = output.language.clone().or_else(|| {
-        request
-            .language
-            .clone()
-            .filter(|language| language != "auto")
-    });
-
     // Honest audio provenance from the energy pre-gate (frame RMS, active
     // regions): this is the cheap waveform analysis, NOT the diarizer's clusters.
     let audio_provenance = analysis
@@ -493,6 +479,14 @@ fn run_in_compute_pool(
         ));
     }
     projected.annotate_raw_output(&mut raw_output);
+    let language = super::native_transcript_language(
+        model.loaded().tokenizer.is_multilingual(),
+        output.language.as_deref(),
+        !output.windows.is_empty(),
+        &projected.transcript,
+        request.language.as_deref(),
+        &mut raw_output,
+    );
     super::annotate_native_tiny_diarize(request, &mut raw_output, &output.speaker_turns_ms);
     super::tag_audio_window(&mut raw_output, audio_window, false);
     if let Some(emitted) = preview_segments {
@@ -667,6 +661,44 @@ mod tests {
             timeout_ms: None,
             backend_params: BackendParams::default(),
         }
+    }
+
+    #[test]
+    fn diarization_model_controls_readiness_inference_and_word_alignment() {
+        let mut req = request();
+        req.backend_params.diarization_config = Some(crate::model::DiarizationConfig {
+            whisper_model: Some("override.ggml".into()),
+            suppress_numerals: true,
+            ..Default::default()
+        });
+        assert!(decode_params(&req).suppress_numerals);
+        assert_eq!(effective_model_spec(&req), "override.ggml");
+        assert_eq!(
+            decode_params(&req).model_hint.as_deref(),
+            Some("override.ggml")
+        );
+        let reason = super::super::unavailable_reason(
+            BackendKind::WhisperDiarization,
+            super::super::NativeExecutionMode::NativeOnly,
+            &req,
+        );
+        assert!(reason.contains("override.ggml"), "{reason}");
+        for other in [BackendKind::WhisperCpp, BackendKind::InsanelyFast] {
+            assert_eq!(
+                super::super::requested_native_model(other, &req),
+                Some("tiny.en")
+            );
+        }
+        req.backend_params.speculative = Some(crate::model::SpeculativeRequest::default());
+        req.model = Some("quality-lane.ggml".into());
+        assert_eq!(effective_model_spec(&req), "quality-lane.ggml");
+        req.backend_params.speculative = None;
+        req.backend_params
+            .diarization_config
+            .as_mut()
+            .unwrap()
+            .whisper_model = Some(String::new());
+        assert_eq!(effective_model_spec(&req), "quality-lane.ggml");
     }
 
     #[test]

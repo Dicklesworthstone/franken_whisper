@@ -12,6 +12,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GOLDEN_DIR="$SCRIPT_DIR/../fixtures/golden"
+GOLDEN_OUTPUT="${FW_TEST_WHISPER_CPP_JSON:-$GOLDEN_DIR/whisper_cpp_output.json}"
 
 # Log invocation for debugging
 echo "Mock whisper_cpp called with args: $*" >&2
@@ -33,14 +34,14 @@ done
 
 # If no output file specified, write to stdout
 if [[ -z "$OUTPUT_FILE" ]]; then
-    cat "$GOLDEN_DIR/whisper_cpp_output.json"
+    cat "$GOLDEN_OUTPUT"
 else
     # whisper.cpp commonly uses -of prefix and emits <prefix>.json.
     case "$OUTPUT_FILE" in
         *.json) OUTPUT_JSON="$OUTPUT_FILE" ;;
         *) OUTPUT_JSON="${OUTPUT_FILE}.json" ;;
     esac
-    cp "$GOLDEN_DIR/whisper_cpp_output.json" "$OUTPUT_JSON"
+    cp "$GOLDEN_OUTPUT" "$OUTPUT_JSON"
 fi
 
 exit 0

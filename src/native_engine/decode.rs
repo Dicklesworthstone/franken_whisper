@@ -261,6 +261,10 @@ pub struct DecodeParams {
     /// from a multilingual model are rejected; valid hints are ignored by
     /// English-only models.
     pub language: Option<String>,
+    /// The explicit language was detected for the whole recording by a batch
+    /// caller. Keep auto-detection's leading digital-silence seek in each
+    /// range without running another language classifier there.
+    pub language_already_detected: bool,
     /// Translate to English instead of transcribing in the source language.
     pub translate: bool,
     /// Optional text prompt to bias the transcription (whisper `--prompt` /
@@ -275,7 +279,7 @@ pub struct DecodeParams {
     /// `--carry-initial-prompt`, whisper.cpp `prompt_past0`): its last
     /// `max(1, max_prompt_ctx - 1)` tokens prefix each carried prompt and the
     /// rolling decoded context fills the remaining budget. `false` (default)
-    /// seeds only the first window, byte-identical to before.
+    /// seeds the rolling history once, so older prompt tokens age out as new text arrives.
     pub carry_initial_prompt: bool,
     /// Optional bounded BPE-prefix continuation bias, independent of prompt
     /// context. The first token stays acoustically selected; no-speech windows
@@ -329,13 +333,18 @@ pub struct DecodeParams {
     /// Full-token Rust regular expression applied to text-token bytes before
     /// sampling. The expression cannot suppress control or timestamp tokens.
     pub suppress_regex: Option<String>,
+    /// Mask text tokens containing digits, percent or currency symbols so
+    /// forced alignment can receive model-selected spelled-out numbers.
+    pub suppress_numerals: bool,
     /// Max carried previous-context tokens (whisper `--max-context` /
     /// `n_max_text_ctx`). `None` uses the model policy: normally `n_text_ctx/2`,
     /// while tiny.en segment-timestamp decoding suppresses cross-window carry to
     /// avoid its measured failed-window re-decode. An explicit negative value
     /// restores the original `n_text_ctx/2` carry policy; `Some(0)` disables
     /// carrying entirely (per-request equivalent of `FW_NO_CONTEXT`), and
-    /// `Some(n)` caps the carry at `n` tokens.
+    /// `Some(n)` caps the carry at `min(n, n_text_ctx/2)` tokens, including the
+    /// previous-context marker. This leaves room for the per-window prompt
+    /// suffix and the structural generation budget.
     pub max_context: Option<i32>,
     /// Emit timestamp tokens and split the transcript into timed segments.
     /// When `false`, each window yields a single segment spanning the window.
@@ -389,9 +398,9 @@ pub struct DecodeParams {
     pub bypass_transcript_cache: bool,
     /// Record each selected token's alignment-head cross-attention argmax
     /// frame into [`WindowStats::token_attn`] (bd-rt-attn-tap-dfti; feeds
-    /// the AlignAtt streaming emission policy). Beam search is unsupported: with
-    /// an effective beam width > 1 the request fails with FW-UNSUPPORTED
-    /// (SimulStreaming shows beam variants exist; future work). Off by
+    /// the AlignAtt streaming emission policy). Beam search replays the
+    /// winning token prefix from its original prefilled state after acceptance.
+    /// Other hypotheses never contribute attention evidence. Off by
     /// default and zero-cost when off (attention scores are not
     /// materialized). Deviation from the bead's "TranscribeOptions, not
     /// DecodeParams" note, recorded deliberately: a hashable bool with
@@ -761,7 +770,7 @@ impl TranscriptionCache {
 /// Configuration the logit filter needs that does not change per step.
 #[derive(Clone, Copy)]
 struct FilterConfig<'a> {
-    regex_suppressed: &'a [i32],
+    suppressed_text: &'a [i32],
     /// Maximum seek advance and timestamp span for this encoder pass.
     window_cs: i64,
     /// Suppress the leading blank (`" "`) + `eot` on the first step
@@ -806,27 +815,41 @@ impl FilterConfig<'_> {
     }
 }
 
-/// Resolve the regular expression once per decode, before computing audio
-/// features. Anchor its parsed form so alternation has whole-token semantics.
-fn regex_suppressed_tokens(
+/// whisper-diarization's ASR alignment vocabulary excludes these symbols.
+fn contains_numeral_symbol(bytes: &[u8]) -> bool {
+    bytes.iter().any(|byte| byte.is_ascii_digit() || matches!(byte, b'%' | b'$'))
+        || bytes.windows(2).any(|pair| pair == "£".as_bytes())
+}
+
+/// Scan text-token bytes once per decode. The regex matches a whole token;
+/// numeral suppression matches anywhere in the piece, including a leading
+/// space or an alphanumeric word. Both masks precede all token selection.
+fn suppressed_text_tokens(
     tk: &Tokenizer,
     params: &DecodeParams,
     checkpoint: &dyn Fn() -> FwResult<()>,
 ) -> FwResult<Vec<i32>> {
     use regex_syntax::hir::{Hir, Look};
 
-    let Some(pattern) = params.suppress_regex.as_deref().filter(|s| !s.is_empty()) else {
+    let pattern = params.suppress_regex.as_deref().filter(|s| !s.is_empty());
+    if pattern.is_none() && !params.suppress_numerals {
         return Ok(Vec::new());
+    }
+    let regex = if let Some(pattern) = pattern {
+        let expr = regex_syntax::ParserBuilder::new()
+            .utf8(false)
+            .build()
+            .parse(pattern)
+            .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?;
+        let anchored = Hir::concat(vec![Hir::look(Look::Start), expr, Hir::look(Look::End)]);
+        Some(
+            regex_automata::meta::Regex::builder()
+                .build_from_hir(&anchored)
+                .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?,
+        )
+    } else {
+        None
     };
-    let expr = regex_syntax::ParserBuilder::new()
-        .utf8(false)
-        .build()
-        .parse(pattern)
-        .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?;
-    let anchored = Hir::concat(vec![Hir::look(Look::Start), expr, Hir::look(Look::End)]);
-    let regex = regex_automata::meta::Regex::builder()
-        .build_from_hir(&anchored)
-        .map_err(|e| FwError::InvalidRequest(format!("invalid --suppress-regex: {e}")))?;
 
     let mut suppressed = Vec::new();
     let mut has_text = false;
@@ -835,7 +858,8 @@ fn regex_suppressed_tokens(
             checkpoint()?;
         }
         if let Some(bytes) = tk.token_bytes(id) {
-            if regex.is_match(bytes) {
+            let numeral = params.suppress_numerals && contains_numeral_symbol(bytes);
+            if numeral || regex.as_ref().is_some_and(|regex| regex.is_match(bytes)) {
                 suppressed.push(id);
             } else if !has_text && !bytes.is_empty() && bytes != b" " {
                 has_text = !params.suppress_nst || !tk.non_speech_tokens().contains(&id);
@@ -844,7 +868,12 @@ fn regex_suppressed_tokens(
     }
     if !has_text {
         return Err(FwError::InvalidRequest(
-            "--suppress-regex leaves no selectable initial text token".into(),
+            if params.suppress_numerals {
+                "numeral/token suppression leaves no selectable initial text token"
+            } else {
+                "--suppress-regex leaves no selectable initial text token"
+            }
+            .into(),
         ));
     }
     Ok(suppressed)
@@ -925,7 +954,7 @@ fn process_logits(
         set(&mut logits, tk.sot + 1 + *lang_id);
     }
 
-    for &id in cfg.regex_suppressed {
+    for &id in cfg.suppressed_text {
         set(&mut logits, id);
     }
 
@@ -1071,21 +1100,19 @@ fn process_logits_with_vocabulary(
     }
 }
 
-/// Preserve the public final-row probability used by existing quality gates.
-/// Vocabulary admission uses Whisper's SOT row, which can precede language,
-/// task, and no-timestamps tokens. If SOT is last its projection is shared.
+/// Whisper predicts no-speech at SOT, before language, task, or no-timestamps
+/// prompt tokens. Both silence decisions and vocabulary admission must use
+/// that unfiltered distribution. `None` means SOT is the final prompt token,
+/// so its projection is shared with the next-token logits.
 fn window_speech_probabilities(
     next_logits: &[f32],
     sot_logits: Option<&[f32]>,
     no_speech_token: i32,
 ) -> (f64, Option<f64>) {
-    let (public, last_evidence) =
-        prefill_no_speech_probability(&compute_logprobs(next_logits), no_speech_token);
-    let evidence = match sot_logits {
-        Some(sot) => prefill_no_speech_probability(&compute_logprobs(sot), no_speech_token).1,
-        None => last_evidence,
-    };
-    (public, evidence)
+    prefill_no_speech_probability(
+        &compute_logprobs(sot_logits.unwrap_or(next_logits)),
+        no_speech_token,
+    )
 }
 
 /// The model's unmodified prefill no-speech probability must indicate speech.
@@ -1268,6 +1295,18 @@ fn seeded_prompt_past(prompt: Option<&str>, tokenizer: &Tokenizer) -> Vec<i32> {
     }
 }
 
+/// Bound history, including `sot_prev`, to half the decoder context. The other
+/// half holds up to four SOT-sequence tokens and the structural
+/// `n_text_ctx/2 - 4` generation steps. whisper.cpp applies the same model cap
+/// even when `n_max_text_ctx` requests more history.
+fn max_prompt_context(params: &DecodeParams, n_text_ctx: usize) -> usize {
+    let model_limit = n_text_ctx / 2;
+    match params.max_context {
+        Some(n) if n >= 0 => usize::try_from(n).unwrap_or(model_limit).min(model_limit),
+        _ => model_limit,
+    }
+}
+
 /// Split the seeded user-prompt tokens into the static carried prefix
 /// (whisper.cpp `prompt_past0`) and the initial rolling context
 /// (`prompt_past1`). Without `carry_initial_prompt` the prompt is only the
@@ -1304,6 +1343,26 @@ fn carried_prompt_tokens(
     carried.extend_from_slice(prompt_static);
     carried.extend_from_slice(&prompt_past[prompt_past.len() - take..]);
     carried
+}
+
+/// Seed the next window from the rolling tokens actually used by this accepted
+/// attempt. The static prefix is supplied separately on each carried prompt.
+/// An empty or static-only prefill discards older rolling history after a reset.
+fn update_rolling_prompt(
+    history: &mut Vec<i32>,
+    carried: &[i32],
+    static_len: usize,
+    accepted_text: impl Iterator<Item = i32>,
+    budget: usize,
+) {
+    history.clear();
+    if let Some(rolling) = carried.get(1 + static_len..) {
+        history.extend_from_slice(rolling);
+    }
+    history.extend(accepted_text);
+    if history.len() > budget {
+        history.drain(..history.len() - budget);
+    }
 }
 
 /// Default-OFF: on a window that fails to close any timestamp (`result_len == 0`,
@@ -1497,6 +1556,13 @@ fn selection_sequence_score(
     result_len: usize,
 ) -> f64 {
     sequence_score(selection_logprobs.unwrap_or(model_logprobs), result_len)
+}
+
+/// Immutable outputs at the prompt prefix of a same-window retry.
+struct RetryPrefill {
+    prompt: Vec<i32>,
+    logits: Vec<f32>,
+    speech: (f64, Option<f64>),
 }
 
 /// One completed decode attempt of a window at a `t > 0` ladder rung — the
@@ -2972,20 +3038,15 @@ fn decode_independent_no_timestamp_window(
     super::perf_span("encoder_window", t_enc.elapsed().as_secs_f64() * 1e3, "");
 
     let t_xkv = crate::native_engine::plat::Instant::now();
-    let mut st = DecoderState::new(&m.decoder, &enc)?;
+    let mut st = DecoderState::new_with_checkpoint(&m.decoder, &enc, checkpoint)?;
     super::perf_span("cross_kv", t_xkv.elapsed().as_secs_f64() * 1e3, "");
 
     // This fast path is admitted only when cross-window prompt carry is
     // disabled, so the prompt is exactly the per-window SOT sequence.
     let prompt = tk.sot_sequence(Some(language), params.translate, false);
     let t_prefill = crate::native_engine::plat::Instant::now();
-    let (prefill_logits, sot_logits) = decoder::forward_prefill(
-        &m.decoder,
-        &mut st,
-        &prompt,
-        vocabulary.map(|_| 0),
-        checkpoint,
-    )?;
+    let (prefill_logits, sot_logits) =
+        decoder::forward_prefill(&m.decoder, &mut st, &prompt, 0, checkpoint)?;
     work.decoder_prefill_calls = 1;
     work.decoder_prefill_tokens = prompt.len();
     super::perf_span(
@@ -3291,12 +3352,14 @@ fn decode_independent_no_timestamp_windows(
     let results = results
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(merge_independent_window_results(results, language))
+    // English-only models have no language-token decision to report.
+    let reported = m.tokenizer.is_multilingual().then_some(language);
+    Ok(merge_independent_window_results(results, reported))
 }
 
 fn merge_independent_window_results(
     mut results: Vec<IndependentWindowResult>,
-    language: &str,
+    language: Option<&str>,
 ) -> DecodeOutput {
     results.sort_by_key(|result| result.seek_cs);
     let mut segments = Vec::new();
@@ -3312,7 +3375,7 @@ fn merge_independent_window_results(
 
     DecodeOutput {
         segments,
-        language: Some(language.to_owned()),
+        language: language.map(str::to_owned),
         windows,
         dropped_windows,
         speaker_turns_ms: Vec::new(),
@@ -3367,6 +3430,74 @@ fn reduce_attn_frame(
         }
     }
     Some(best as u32)
+}
+
+/// Sampling and beam replay share the same attention reduction and BPE bytes.
+struct TokenAttentionRecorder<'a> {
+    tokenizer: &'a Tokenizer,
+    heads: Vec<(usize, usize)>,
+    include_text: bool,
+}
+
+impl TokenAttentionRecorder<'_> {
+    fn record(
+        &self,
+        st: &DecoderState,
+        n_head: usize,
+        i: usize,
+        tok: i32,
+        taps: &mut Vec<TokenAttn>,
+    ) {
+        if let Some(frame) = reduce_attn_frame(
+            st.cross_attn_weights(),
+            &self.heads,
+            n_head,
+            st.enc_frames(),
+        ) {
+            tracing::trace!(
+                token_index = i,
+                token_id = tok,
+                attn_frame = frame,
+                enc_frames = st.enc_frames(),
+                "token attention tap"
+            );
+            taps.push(TokenAttn {
+                token_index: i as u32,
+                attn_frame: frame,
+                text_bytes: if self.include_text && !self.tokenizer.is_special(tok) {
+                    self.tokenizer.token_bytes(tok).unwrap_or_default().to_vec()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+    }
+
+    fn replay_beam(
+        &self,
+        weights: &DecoderWeights,
+        st: &mut DecoderState,
+        decoded: &[i32],
+        result_len: usize,
+        checkpoint: &dyn Fn() -> FwResult<()>,
+    ) -> FwResult<Vec<TokenAttn>> {
+        if self.heads.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The last sampled token may have terminated the beam before its
+        // forward. A closed prefix preceding discarded tokens was forwarded
+        // in full. Never give AlignAtt evidence for the discarded suffix.
+        let take = result_len.min(decoded.len().saturating_sub(1));
+        let mut taps = Vec::with_capacity(take);
+        st.record_cross_attn = true;
+        for (i, &tok) in decoded[..take].iter().enumerate() {
+            checkpoint()?;
+            decoder::forward_step_hidden(weights, st, &[tok], checkpoint)?;
+            self.record(st, weights.n_head(), i, tok, &mut taps);
+        }
+        st.record_cross_attn = false;
+        Ok(taps)
+    }
 }
 
 /// Transcribe 16 kHz mono PCM `samples` with the requested decoding policy,
@@ -3459,6 +3590,9 @@ pub fn transcribe_samples_with_window_hook(
     on_window: Option<WindowHook<'_>>,
 ) -> FwResult<DecodeOutput> {
     checkpoint()?;
+    if params.translate {
+        m.hparams.require_translation()?;
+    }
     let effective_params = params_for_decode_language(params, &m.tokenizer)?;
     let params = effective_params.as_ref();
     // Enter before cache lookup too: a cached result's hook and checkpoints
@@ -3484,6 +3618,9 @@ pub(crate) fn transcribe_source_with_window_hook(
     on_window: Option<WindowHook<'_>>,
 ) -> FwResult<DecodeOutput> {
     checkpoint()?;
+    if params.translate {
+        m.hparams.require_translation()?;
+    }
     let effective_params = params_for_decode_language(params, &m.tokenizer)?;
     let params = effective_params.as_ref();
     super::with_compute_policy(
@@ -3499,12 +3636,7 @@ pub(crate) fn transcribe_source_with_window_hook(
                 checkpoint,
                 on_window,
                 |mel_threads| {
-                    mel::log_mel_spooled_with_checkpoint(
-                        source,
-                        &m.filters,
-                        mel_threads,
-                        checkpoint,
-                    )
+                    mel::recognition_mel_spooled(source, &m.filters, mel_threads, checkpoint)
                 },
             )
         },
@@ -3579,9 +3711,7 @@ fn transcribe_samples_uncached(
         params,
         checkpoint,
         on_window,
-        |mel_threads| {
-            mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)
-        },
+        |mel_threads| mel::recognition_mel(samples_16k_mono, &m.filters, mel_threads, checkpoint),
     )
 }
 
@@ -3591,7 +3721,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     params: &DecodeParams,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     on_window: Option<WindowHook<'_>>,
-    prepare_mel: impl FnOnce(usize) -> FwResult<M>,
+    prepare_mel: impl FnOnce(usize) -> FwResult<Option<(usize, M)>>,
 ) -> FwResult<DecodeOutput> {
     if n_samples == 0 {
         return Err(FwError::InvalidRequest(
@@ -3606,7 +3736,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         .tokenizer
         .resolve_decode_language(params.language.as_deref())?
         .map(str::to_owned);
-    let regex_suppressed = regex_suppressed_tokens(&m.tokenizer, params, checkpoint)?;
+    let suppressed_text = suppressed_text_tokens(&m.tokenizer, params, checkpoint)?;
 
     let tk = &m.tokenizer;
     let vocabulary = params
@@ -3625,7 +3755,30 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // `FW_MEL_THREADS` (inside `log_mel`) overrides the band count.
     let mel_threads = super::host_parallelism().min(16);
     let t_mel = crate::native_engine::plat::Instant::now();
-    let full_mel = prepare_mel(mel_threads)?;
+    let Some((probe_frame, full_mel)) = prepare_mel(mel_threads)? else {
+        checkpoint()?;
+        return Ok(DecodeOutput {
+            segments: Vec::new(),
+            language: if tk.is_multilingual() {
+                used_language
+            } else {
+                None
+            },
+            windows: Vec::new(),
+            dropped_windows: Vec::new(),
+            speaker_turns_ms: Vec::new(),
+            work: DecodeWorkStats::default(),
+            word_timings: params.word_timestamps.then(Vec::new),
+        });
+    };
+    // For auto-detection, start the first encoder window at the same source
+    // position as the language-only API. The whole-recording mel remains on
+    // the input clock, so partials, words and segment times need no rebasing.
+    let first_seek_cs = if used_language.is_none() || params.language_already_detected {
+        probe_frame as i64
+    } else {
+        0
+    };
     super::perf_span("mel", t_mel.elapsed().as_secs_f64() * 1e3, "");
 
     // Window bounds in centiseconds: seek runs [0, seek_end) where seek_end is
@@ -3674,7 +3827,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         .map(|mt| mt.min(n_max_tokens));
 
     let cfg = FilterConfig {
-        regex_suppressed: &regex_suppressed,
+        suppressed_text: &suppressed_text,
         suppress_blank: true,
         window_cs: CHUNK_CS,
         space_token,
@@ -3686,13 +3839,9 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         // mirroring upstream's `params.max_tokens > 0` gate.
         max_tokens: user_max_tokens,
     };
-    // Prompt context cap (whisper.cpp 6927): n_text_ctx/2.
-    // whisper `--max-context` / `n_max_text_ctx`: < 0 (or unset) → default
-    // n_text_ctx/2; 0 → no prompt carried; n → cap at n (whisper.cpp semantics).
-    let max_prompt_ctx = match params.max_context {
-        Some(n) if n >= 0 => usize::try_from(n).unwrap_or(n_text_ctx / 2),
-        _ => n_text_ctx / 2,
-    };
+    // Explicit history cannot consume the positions reserved for generation.
+    // Unset/negative retain the model limit; zero still disables prompt carry.
+    let max_prompt_ctx = max_prompt_context(params, n_text_ctx);
     // tiny.en's carried prompt is the proven cause of its segment-timestamp
     // failed-window retry. Suppress only cross-window carry by default; an
     // explicit request or operator override retains the historical behavior.
@@ -3710,8 +3859,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // Per-segment DTW word timings, accumulated 1:1 with `segments` when
     // `params.word_timestamps` is set (bd-rjsx).
     let mut word_timings: Vec<Vec<WordTiming>> = Vec::new();
-    // Alignment heads for this model, resolved once (DTW word timestamps only).
-    let align_heads = if params.word_timestamps {
+    // DTW word times and streaming taps use the same model-specific head set.
+    let align_heads = if params.word_timestamps || params.record_token_attn {
         dtw::alignment_heads(&m.hparams, params.model_hint.as_deref())
     } else {
         Vec::new()
@@ -3740,16 +3889,11 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     } else {
         1 // All attempts sample at positive temperatures; beams are never used.
     };
-    if params.record_token_attn && effective_beam_size > 1 {
-        return Err(FwError::Unsupported(format!(
-            "record_token_attn requires greedy decoding (effective beam width {effective_beam_size});              AlignAtt-over-beams is future work"
-        )));
-    }
-    let attn_align_heads = if params.record_token_attn {
-        dtw::alignment_heads(&m.hparams, params.model_hint.as_deref())
-    } else {
-        Vec::new()
-    };
+    let attention_recorder = params.record_token_attn.then(|| TokenAttentionRecorder {
+        tokenizer: tk,
+        heads: align_heads.clone(),
+        include_text: params.record_token_attn_text,
+    });
 
     // Long no-context jobs have no cross-window dependency: timestamp tokens
     // are masked (fixed 30 s seek), the language is already known, prompt carry
@@ -3788,6 +3932,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // cell where the windows genuinely ARE independent — on the sequential path.
     let prompt_carry_disabled = max_prompt_ctx <= 1 || condition_on_prev_disabled();
     if parallel_no_context_windows_enabled()
+        && first_seek_cs == 0
         && cfg.no_timestamps
         && prompt_carry_disabled
         && supports_independent_window_outputs(
@@ -3883,7 +4028,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         // in flight / waiting on `res_rx`), or None when nothing is prefetched.
         let mut prefetched: Option<usize> = None;
 
-        let mut seek_cs: i64 = 0;
+        let mut seek_cs = first_seek_cs;
         // Set for one iteration when retrying a failed window with the carried prompt
         // cleared (FW_RETRY_FAILED_WINDOW). Reset once the window completes.
         let mut force_empty_prompt = false;
@@ -3904,10 +4049,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         // decoders by sequence score and keeps the winner).
         let mut cand_idx: usize = 0;
         let mut rung_best: Option<WindowCandidate> = None;
-        // Holds `(frame_offset, enc)` from a window's first attempt so a
-        // FW_RETRY_FAILED_WINDOW retry (same seek) reuses the identical encode instead
-        // of paying a full re-encode. Only ever populated when the flag is on.
-        let mut retry_enc_cache = None;
+        // Only a retry at this same seek can take ownership of this state.
+        let mut retry_state: Option<(DecoderState, Option<RetryPrefill>)> = None;
         while seek_cs + DELTA_MIN < seek_end_cs {
             checkpoint()?;
             work.window_attempts += 1;
@@ -3929,7 +4072,12 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             let real_frames = usize::try_from((seek_end_cs - seek_cs).max(0))
                 .unwrap_or(0)
                 .min(FRAMES_PER_CHUNK);
-            let enc_ctx = resolve_window_enc_ctx(params, real_frames, seek_cs == 0, tail_truncate);
+            let enc_ctx = resolve_window_enc_ctx(
+                params,
+                real_frames,
+                seek_cs == first_seek_cs,
+                tail_truncate,
+            );
             let mel_frames = enc_ctx * 2;
             let cfg = cfg.for_window(mel_frames, real_frames);
             if mel_frames < FRAMES_PER_CHUNK {
@@ -3943,83 +4091,53 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     "tail-window encoder-context truncation engaged"
                 );
             }
-            let t_enc = crate::native_engine::plat::Instant::now();
-            // Reuse the encode from THIS seek's failed first attempt on a
-            // FW_RETRY_FAILED_WINDOW retry — same audio/window ⇒ byte-identical enc, so
-            // the retry skips a full re-encode. Only hit when the flag is on and a retry
-            // is in flight; otherwise falls through to prefetch/inline exactly as before.
-            // SAFE vs the pipeline prefetch below: the retry only fires on `result_len == 0`,
-            // which is a TS-mode-only failure (no_ts sets result_len = i+1 at its break), while
-            // `pipeline` is `… && cfg.no_timestamps` (no_ts only). Retry and pipeline are thus
-            // mutually exclusive, so the `if pipeline` dispatch is a no-op on any retry re-entry —
-            // no double-send / res_rx desync. (Verified: retry-on track01 transcript is coherent.)
-            let reuses_cached_encode = retry_enc_cache
-                .as_ref()
-                .is_some_and(|(off, _): &(usize, _)| *off == frame_offset);
-            let (enc, execution) = if reuses_cached_encode {
-                let cached = retry_enc_cache.take().expect("checked is_some_and above").1;
-                (cached, None)
-            } else if pipeline && prefetched == Some(frame_offset) {
-                let (enc, execution) = match super::recv_helping_pool(&res_rx) {
-                    Ok(r) => r?,
-                    Err(_) => encoder::forward_from_mel_source(
+            let (mut st, prior_prefill) = if let Some(retry) = retry_state.take() {
+                retry
+            } else {
+                let t_enc = crate::native_engine::plat::Instant::now();
+                let encode = || {
+                    encoder::forward_from_mel_source(
                         &m.encoder,
                         &full_mel,
                         frame_offset,
                         mel_frames,
                         params.n_threads,
                         checkpoint,
-                    )?,
+                    )
                 };
-                (enc, Some(execution))
-            } else {
-                let (enc, execution) = encoder::forward_from_mel_source(
-                    &m.encoder,
-                    &full_mel,
-                    frame_offset,
-                    mel_frames,
-                    params.n_threads,
-                    checkpoint,
-                )?;
-                (enc, Some(execution))
-            };
-            // A reused encode ran no forward, so it is neither counted nor recorded.
-            if let Some(execution) = execution {
+                let (enc, execution) = if pipeline && prefetched == Some(frame_offset) {
+                    match super::recv_helping_pool(&res_rx) {
+                        Ok(result) => result?,
+                        Err(_) => encode()?,
+                    }
+                } else {
+                    encode()?
+                };
                 work.encoder_calls += 1;
                 work.encoder_mel_frames += mel_frames;
                 work.encoder_executions.record(execution);
-            }
-            // Dispatch the NEXT window's encode NOW so it overlaps this window's decode.
-            // no_timestamps advance is always CHUNK_CS, so the next offset is known and
-            // its mel_frames mirror the inline `tail_enc_ctx` computation exactly.
-            //
-            // A same-seek re-entry (FW_TEMP_FALLBACK / FW_RETRY_FAILED_WINDOW) arrives
-            // here with the next window's encode ALREADY dispatched and unconsumed
-            // (`prefetched == Some(next_off)`); re-sending would queue a duplicate
-            // result and desync every later window's recv by one. Keep the in-flight
-            // one instead. Outside a retry this predicate is impossible (a fresh
-            // window has consumed or never set it), so the default path is untouched.
-            let next_off = frame_offset + CHUNK_CS as usize;
-            if prefetched != Some(next_off) {
+                // Only the first attempt dispatches the following window.
                 prefetched = None;
-                if pipeline {
-                    let next_seek = seek_cs + CHUNK_CS;
-                    if next_seek + DELTA_MIN < seek_end_cs {
-                        let next_real = usize::try_from((seek_end_cs - next_seek).max(0))
-                            .unwrap_or(0)
-                            .min(FRAMES_PER_CHUNK);
-                        let next_ctx =
-                            resolve_window_enc_ctx(params, next_real, false, tail_truncate);
-                        if req_tx.send((next_off, next_ctx * 2)).is_ok() {
-                            prefetched = Some(next_off);
-                        }
+                let next_seek = seek_cs + CHUNK_CS;
+                if pipeline && next_seek + DELTA_MIN < seek_end_cs {
+                    let next_off = frame_offset + CHUNK_CS as usize;
+                    let next_real = usize::try_from((seek_end_cs - next_seek).max(0))
+                        .unwrap_or(0)
+                        .min(FRAMES_PER_CHUNK);
+                    let next_ctx = resolve_window_enc_ctx(params, next_real, false, tail_truncate);
+                    if req_tx.send((next_off, next_ctx * 2)).is_ok() {
+                        prefetched = Some(next_off);
                     }
                 }
-            }
-            super::perf_span("encoder_window", t_enc.elapsed().as_secs_f64() * 1e3, "");
-            let t_xkv = crate::native_engine::plat::Instant::now();
-            let mut st = DecoderState::new(&m.decoder, &enc)?;
-            super::perf_span("cross_kv", t_xkv.elapsed().as_secs_f64() * 1e3, "");
+                super::perf_span("encoder_window", t_enc.elapsed().as_secs_f64() * 1e3, "");
+                let t_xkv = crate::native_engine::plat::Instant::now();
+                let mut state = DecoderState::new_with_checkpoint(&m.decoder, &enc, checkpoint)?;
+                if params.word_timestamps || params.record_token_attn {
+                    state.select_recording_heads(&align_heads);
+                }
+                super::perf_span("cross_kv", t_xkv.elapsed().as_secs_f64() * 1e3, "");
+                (state, None)
+            };
 
             // First-window language auto-detect (multilingual, no explicit
             // language): reuses this window's encode + this state's cross K/V.
@@ -4071,24 +4189,38 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             let sot_position = prompt.len();
             prompt.extend_from_slice(&sot_seq);
 
-            // Collect the unfiltered prefill probabilities before token selection.
-            let t_prefill = crate::native_engine::plat::Instant::now();
-            let (prefill_logits, sot_logits) = decoder::forward_prefill(
-                &m.decoder,
-                &mut st,
-                &prompt,
-                vocabulary.as_ref().map(|_| sot_position),
-                checkpoint,
-            )?;
-            work.decoder_prefill_calls += 1;
-            work.decoder_prefill_tokens += prompt.len();
-            super::perf_span(
-                "decoder_prefill",
-                t_prefill.elapsed().as_secs_f64() * 1e3,
-                &format!("\"prompt_tokens\":{}", prompt.len()),
-            );
-            let (no_speech_prob, no_speech_evidence) =
-                window_speech_probabilities(&prefill_logits, sot_logits.as_deref(), tk.no_speech);
+            // Temperature changes affect selection, not the unfiltered model
+            // logits. A hot rung or a prompt-reset retry can change the prefix.
+            let (prefill_logits, (no_speech_prob, no_speech_evidence)) =
+                if let Some(prior) = prior_prefill.filter(|p| p.prompt == prompt) {
+                    st.rewind_to_prompt(prompt.len());
+                    (prior.logits, prior.speech)
+                } else {
+                    if !st.is_empty() {
+                        st.reset();
+                    }
+                    let t_prefill = crate::native_engine::plat::Instant::now();
+                    let (logits, sot_logits) = decoder::forward_prefill(
+                        &m.decoder, &mut st, &prompt, sot_position, checkpoint,
+                    )?;
+                    work.decoder_prefill_calls += 1;
+                    work.decoder_prefill_tokens += prompt.len();
+                    super::perf_span(
+                        "decoder_prefill",
+                        t_prefill.elapsed().as_secs_f64() * 1e3,
+                        &format!("\"prompt_tokens\":{}", prompt.len()),
+                    );
+                    let speech =
+                        window_speech_probabilities(&logits, sot_logits.as_deref(), tk.no_speech);
+                    (logits, speech)
+                };
+            let may_repeat = (window_temp > 0.0 && cand_idx + 1 < best_of)
+                || (fallback_on && temp_attempt < ladder.len());
+            let retry_prefill = may_repeat.then(|| RetryPrefill {
+                prompt: prompt.clone(),
+                logits: prefill_logits.clone(),
+                speech: (no_speech_prob, no_speech_evidence),
+            });
 
             // Only a zero-temperature pass can use beam search. Each positive
             // temperature draws independent candidates with the seeded sampler.
@@ -4101,9 +4233,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 .filter(|_| window_temp > 0.0)
                 .map(|_| Vec::new());
             let mut window_token_attn: Vec<TokenAttn> = Vec::new();
-            let (decoded, plogs, has_ts, seek_delta_cs, result_len) = if effective_beam_size > 1
-                && window_temp == 0.0
-            {
+            let beam_attempt = effective_beam_size > 1 && window_temp == 0.0;
+            let (decoded, plogs, has_ts, seek_delta_cs, result_len) = if beam_attempt {
                 // `st` is left intact (beam clones per hypothesis) for the DTW
                 // re-forward below, which shares this window's cross-K/V.
                 beam_decode_window(
@@ -4234,30 +4365,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     // Forward the just-chosen token to get the next logits.
                     step_logits = decoder::forward_step(&m.decoder, &mut st, &[tok], checkpoint)?;
                     work.greedy_single_token_forwards += 1;
-                    if params.record_token_attn
-                        && let Some(frame) = reduce_attn_frame(
-                            st.cross_attn_weights(),
-                            &attn_align_heads,
-                            m.hparams.n_text_head.max(0) as usize,
-                            st.enc_frames(),
-                        )
-                    {
-                        tracing::trace!(
-                            token_index = i,
-                            token_id = tok,
-                            attn_frame = frame,
-                            enc_frames = st.enc_frames(),
-                            "token attention tap"
-                        );
-                        window_token_attn.push(TokenAttn {
-                            token_index: i as u32,
-                            attn_frame: frame,
-                            text_bytes: if params.record_token_attn_text && !tk.is_special(tok) {
-                                tk.token_bytes(tok).unwrap_or_default().to_vec()
-                            } else {
-                                Vec::new()
-                            },
-                        });
+                    if let Some(recorder) = &attention_recorder {
+                        recorder.record(&st, m.decoder.n_head(), i, tok, &mut window_token_attn);
                     }
                 }
                 st.record_cross_attn = false;
@@ -4324,7 +4433,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     if cand_idx + 1 < best_of {
                         rung_best = Some(best);
                         cand_idx += 1;
-                        retry_enc_cache = Some((frame_offset, enc));
+                        retry_state = Some((st, retry_prefill));
                         continue; // decode this rung's next candidate
                     }
                     // (cand_idx is reset by both downstream paths — the rung
@@ -4398,7 +4507,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     retry_temperature = window_temp,
                     "window failed the quality gate — temperature-fallback retry"
                 );
-                retry_enc_cache = Some((frame_offset, enc));
+                retry_state = Some((st, retry_prefill));
                 continue; // re-decode this window at the raised temperature
             }
             // Window accepted (or the ladder exhausted): restore the first-pass policy.
@@ -4425,14 +4534,19 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             {
                 force_empty_prompt = true;
                 work.prompt_reset_retries += 1;
-                // Stash this window's encode so the retry (same seek) reuses it instead
-                // of re-encoding. `st` owns its cross-KV copy (no borrow of `enc`), so
-                // this move is sound; `enc` is otherwise unused past DecoderState::new.
-                retry_enc_cache = Some((frame_offset, enc));
-                continue; // re-decode this window with no carried prompt (reusing this encode)
+                retry_state = Some((st, None));
+                continue;
             }
             let was_prompt_reset_retry = force_empty_prompt;
             force_empty_prompt = false;
+
+            // Beam search forked its own KV states. The original still holds
+            // this attempt's exact prompt. Record only the accepted winner
+            // without re-encoding the audio or projecting vocabulary logits.
+            if beam_attempt && !is_no_speech && let Some(recorder) = &attention_recorder {
+                window_token_attn =
+                    recorder.replay_beam(&m.decoder, &mut st, &decoded, result_len, checkpoint)?;
+            }
 
             // single-timestamp-ending: skip the rest of the chunk (whisper.cpp
             // 7753-7760). Ordering fix #5: upstream emits segments (7624-7730) and
@@ -4564,18 +4678,13 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 }
                 segments.extend(win_segments);
 
-                // Update rolling context: the decoded text tokens (whisper.cpp
-                // 7617-7622), capped to the prompt budget.
-                prompt_past.clear();
-                for &t in result_tokens {
-                    if !tk.is_special(t) {
-                        prompt_past.push(t);
-                    }
-                }
-                if prompt_past.len() > max_prompt_ctx {
-                    let drop = prompt_past.len() - max_prompt_ctx;
-                    prompt_past.drain(0..drop);
-                }
+                update_rolling_prompt(
+                    &mut prompt_past,
+                    &prompt[..sot_position],
+                    prompt_static.len(),
+                    result_tokens.iter().copied().filter(|&t| !tk.is_special(t)),
+                    max_prompt_ctx,
+                );
             } else if is_no_speech {
                 prompt_past.clear();
             }
@@ -5230,7 +5339,7 @@ pub struct LanguageDetection {
     pub multilingual: bool,
 }
 
-/// Detect the spoken language from the first 30 s window — exactly the
+/// Detect the spoken language from the first 30 s window with signal — the
 /// inputs and decision rule the decode loop uses for auto-detection (window-0
 /// encode, one decoder step on `<|startoftranscript|>`, first strict argmax
 /// over the language tokens in [`LANGUAGES`] order), without decoding any
@@ -5238,14 +5347,36 @@ pub struct LanguageDetection {
 ///
 /// # Errors
 ///
-/// Propagates mel/encoder/decoder failures and `checkpoint` cancellation.
+/// Rejects digitally silent input on multilingual models. Propagates
+/// mel/encoder/decoder failures and `checkpoint` cancellation.
 pub fn detect_language_samples(
     m: &LoadedModel,
     samples_16k_mono: &[f32],
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<LanguageDetection> {
+    spoken_language(probe_language_samples(m, samples_16k_mono, checkpoint)?)
+}
+
+/// A silent selected recording has no probe. A model-backed probe also
+/// carries its physical encoder execution into the batch's provenance.
+pub(crate) struct LanguageProbe {
+    pub detection: LanguageDetection,
+    pub execution: Option<encoder::EncoderExecution>,
+}
+
+fn spoken_language(probe: Option<LanguageProbe>) -> FwResult<LanguageDetection> {
+    probe.map(|p| p.detection).ok_or_else(|| {
+        FwError::InvalidRequest("cannot detect a spoken language in digitally silent audio".into())
+    })
+}
+
+pub(crate) fn probe_language_samples(
+    m: &LoadedModel,
+    samples_16k_mono: &[f32],
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<LanguageProbe>> {
     detect_language_with_frontend(m, checkpoint, |mel_threads| {
-        mel::log_mel_with_checkpoint(samples_16k_mono, &m.filters, mel_threads, checkpoint)
+        mel::recognition_mel(samples_16k_mono, &m.filters, mel_threads, checkpoint)
     })
 }
 
@@ -5258,38 +5389,60 @@ pub(crate) fn detect_language_source(
     source: &mut dyn mel::PcmSource,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<LanguageDetection> {
+    spoken_language(probe_language_source(m, source, checkpoint)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_language_source(
+    m: &LoadedModel,
+    source: &mut dyn mel::PcmSource,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Option<LanguageProbe>> {
     detect_language_with_frontend(m, checkpoint, |mel_threads| {
-        mel::log_mel_spooled_with_checkpoint(source, &m.filters, mel_threads, checkpoint)
+        mel::recognition_mel_spooled(source, &m.filters, mel_threads, checkpoint)
     })
 }
 
 fn detect_language_with_frontend<M: mel::MelSource>(
     m: &LoadedModel,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-    prepare_mel: impl FnOnce(usize) -> FwResult<M> + Send,
-) -> FwResult<LanguageDetection> {
+    prepare_mel: impl FnOnce(usize) -> FwResult<Option<(usize, M)>> + Send,
+) -> FwResult<Option<LanguageProbe>> {
     if !m.tokenizer.is_multilingual() {
-        return Ok(LanguageDetection {
-            language: "en".to_owned(),
-            probabilities: vec![("en".to_owned(), 1.0)],
-            multilingual: false,
-        });
+        return Ok(Some(LanguageProbe {
+            detection: LanguageDetection {
+                language: "en".to_owned(),
+                probabilities: vec![("en".to_owned(), 1.0)],
+                multilingual: false,
+            },
+            execution: None,
+        }));
     }
     checkpoint()?;
     // No thread request reaches this entry point: a backend run inherits its
     // `--threads` pool; a direct call gets the default width.
     let threads = super::effective_compute_threads(None);
-    let logits = super::with_compute_threads(threads, || {
+    let encoded = super::with_compute_threads(threads, || -> FwResult<_> {
         let mel_threads = super::host_parallelism().min(16);
-        let full_mel = prepare_mel(mel_threads)?;
-        let frames = FRAMES_PER_CHUNK.min(full_mel.n_frames());
-        // A language-only probe reports no encoder provenance.
-        let (enc, _execution) = encoder::forward_from_mel_source(
-            &m.encoder, &full_mel, 0, frames, threads, checkpoint,
+        let Some((probe_frame, full_mel)) = prepare_mel(mel_threads)? else {
+            return Ok(None);
+        };
+        let frames = FRAMES_PER_CHUNK.min(full_mel.n_frames().saturating_sub(probe_frame));
+        let (enc, execution) = encoder::forward_from_mel_source(
+            &m.encoder,
+            &full_mel,
+            probe_frame,
+            frames,
+            threads,
+            checkpoint,
         )?;
-        let mut st = DecoderState::new(&m.decoder, &enc)?;
-        decoder::forward_step(&m.decoder, &mut st, &[m.tokenizer.sot], checkpoint)
+        let mut st = DecoderState::new_with_checkpoint(&m.decoder, &enc, checkpoint)?;
+        let logits = decoder::forward_step(&m.decoder, &mut st, &[m.tokenizer.sot], checkpoint)?;
+        Ok(Some((logits, execution)))
     })??;
+    let Some((logits, execution)) = encoded else {
+        return Ok(None);
+    };
 
     let mut language_logits: Vec<(&str, f32)> = Vec::new();
     for (code, lang_id, _) in LANGUAGES {
@@ -5336,11 +5489,14 @@ fn detect_language_with_frontend<M: mel::MelSource>(
         })
         .collect();
     probabilities.sort_by(|a, b| b.1.total_cmp(&a.1));
-    Ok(LanguageDetection {
-        language: language.to_owned(),
-        probabilities,
-        multilingual: true,
-    })
+    Ok(Some(LanguageProbe {
+        detection: LanguageDetection {
+            language: language.to_owned(),
+            probabilities,
+            multilingual: true,
+        },
+        execution: Some(execution),
+    }))
 }
 
 fn detect_language_from_enc(
@@ -6211,8 +6367,9 @@ mod tests {
                 window(3_000, 6_025, &[2, 3, tk.eot]),
                 window(0, 6_025, &[tk.eot]),
             ],
-            "en",
+            None,
         );
+        assert_eq!(output.language, None);
         assert_eq!(output.segments.len(), 1);
         assert_eq!(output.segments[0].text, "hello world");
         assert_eq!(output.segments[0].start_sec, Some(30.0));
@@ -6457,7 +6614,7 @@ mod tests {
     fn base_cfg(tk: &Tokenizer) -> FilterConfig<'static> {
         let space = (0..tk.vocab_size()).find(|&id| tk.token_bytes(id) == Some(b" ".as_slice()));
         FilterConfig {
-            regex_suppressed: &[],
+            suppressed_text: &[],
             suppress_blank: true,
             space_token: space,
             suppress_nst: false,
@@ -6646,18 +6803,62 @@ mod tests {
     }
 
     #[test]
+    fn numeral_mask_composes_with_regex_and_excludes_control_ids() {
+        let pieces = [
+            "two", " 2030", "R2D2", "50%", " %", "$", "£", " £31", "hello", "dos",
+        ];
+        let mut vocab: Vec<Vec<u8>> = pieces.iter().map(|s| s.as_bytes().to_vec()).collect();
+        // The terminal/control ids, even if their byte spelling contains a digit,
+        // must remain governed by the timestamp/EOT rules.
+        vocab.resize(50_256, Vec::new());
+        vocab.push(b"<|42.0|>".to_vec());
+        let tk = Tokenizer::from_vocab(&hp(51_864), vocab);
+        let mut params = DecodeParams {
+            suppress_numerals: true,
+            ..Default::default()
+        };
+        let blocked = suppressed_text_tokens(&tk, &params, &|| Ok(())).unwrap();
+        assert_eq!(blocked, [1, 2, 3, 4, 5, 6, 7]);
+        let cfg = FilterConfig {
+            suppressed_text: &blocked,
+            no_timestamps: true,
+            ..base_cfg(&tk)
+        };
+        let mut logits = zeros(&tk);
+        logits[1] = 100.0;
+        logits[0] = 50.0;
+        let (logits, logprobs) = process_logits(&tk, &cfg, logits, &[9], false, CHUNK_CS, 1);
+        assert_eq!(argmax(&logits, &logprobs).0, 0);
+        assert!(!top_k_logprob_indices(&logprobs, 5).contains(&1));
+        assert_eq!(
+            sample_token_at_temperature(&logits, &logprobs, 0.1, &mut 7).0,
+            0
+        );
+        params.suppress_regex = Some("hello".to_owned());
+        assert_eq!(
+            suppressed_text_tokens(&tk, &params, &|| Ok(())).unwrap(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        params.suppress_numerals = false;
+        assert_eq!(
+            suppressed_text_tokens(&tk, &params, &|| Ok(())).unwrap(),
+            [8]
+        );
+    }
+
+    #[test]
     fn regex_suppression_masks_whole_tokens_before_sampling() {
         let tk = synth_tokenizer();
         let params = DecodeParams {
             suppress_regex: Some("he|hello|world".into()),
             ..DecodeParams::default()
         };
-        let blocked = regex_suppressed_tokens(&tk, &params, &|| Ok(())).unwrap();
+        let blocked = suppressed_text_tokens(&tk, &params, &|| Ok(())).unwrap();
         // "hello" matches despite the earlier short alternative. " world"
         // has a leading space, and this expression cannot match its full bytes.
         assert_eq!(blocked, [2]);
         let cfg = FilterConfig {
-            regex_suppressed: &blocked,
+            suppressed_text: &blocked,
             no_timestamps: true,
             ..base_cfg(&tk)
         };
@@ -6685,17 +6886,17 @@ mod tests {
         };
         for pattern in ["[", "a)|(?:b", ".*"] {
             assert!(matches!(
-                regex_suppressed_tokens(&tk, &params(pattern), &|| Ok(())),
+                suppressed_text_tokens(&tk, &params(pattern), &|| Ok(())),
                 Err(FwError::InvalidRequest(_))
             ));
         }
         let cancel = || Err(FwError::Cancelled("stop".into()));
         assert!(matches!(
-            regex_suppressed_tokens(&tk, &params("hello"), &cancel),
+            suppressed_text_tokens(&tk, &params("hello"), &cancel),
             Err(FwError::Cancelled(_))
         ));
         assert!(
-            regex_suppressed_tokens(&tk, &DecodeParams::default(), &cancel)
+            suppressed_text_tokens(&tk, &DecodeParams::default(), &cancel)
                 .unwrap()
                 .is_empty()
         );
@@ -6773,11 +6974,24 @@ mod tests {
         let vocabulary = decode_test_vocabulary(&tk, "hello world", 2.0);
         let next = [-10.0, 0.0];
         let sot = [0.0, -10.0];
-        let (original, last_evidence) = window_speech_probabilities(&next, None, 0);
+        let (last_row, last_evidence) = window_speech_probabilities(&next, None, 0);
         let (reported, evidence) = window_speech_probabilities(&next, Some(&sot), 0);
-        assert_eq!(reported.to_bits(), original.to_bits());
+        assert!(last_row < 0.001);
+        assert!(reported > 0.999);
+        assert_eq!(evidence, Some(reported));
+        let gates = QualityGates::for_params(&DecodeParams::default());
+        assert!(!gates.is_no_speech(last_row, -2.0));
+        assert!(gates.is_no_speech(reported, -2.0));
+        assert!(!gates.is_no_speech(reported, -0.1));
         assert!(vocabulary_for_window(Some(&vocabulary), last_evidence, 0.6).is_some());
         assert!(vocabulary_for_window(Some(&vocabulary), evidence, 0.6).is_none());
+
+        // A later prompt row predicting silence must not hide speech at SOT.
+        let (reported, evidence) = window_speech_probabilities(&sot, Some(&next), 0);
+        assert!(reported < 0.001);
+        assert_eq!(evidence, Some(reported));
+        assert!(!gates.is_no_speech(reported, -2.0));
+        assert!(vocabulary_for_window(Some(&vocabulary), evidence, 0.6).is_some());
     }
 
     #[test]
@@ -7984,7 +8198,7 @@ mod tests {
         // the live loop passes on sampled-token index `mt` (pre-push count).
         let tk = synth_tokenizer();
         let cfg = FilterConfig {
-            regex_suppressed: &[],
+            suppressed_text: &[],
             suppress_blank: false,
             space_token: None,
             suppress_nst: false,
@@ -9237,6 +9451,36 @@ mod tests {
     }
 
     #[test]
+    fn gated_temperature_ladder_prefills_again_when_carried_prompt_is_dropped() {
+        let Some(model) = load_tiny_en() else {
+            eprintln!("SKIP retry prompt transition: tiny.en missing");
+            return;
+        };
+        let speech = read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk_cut8.bin"))
+            .expect("decode the checked-in speech fixture");
+        let params = DecodeParams {
+            initial_prompt: Some("public service".to_owned()),
+            max_context: Some(64),
+            initial_temperature: SamplingTemperature::default(),
+            temperature_fallback: Some(true),
+            temperature_increment_milli: Some(400),
+            best_of: Some(2),
+            timestamps: false,
+            max_text_ctx: Some(3),
+            no_speech_threshold_milli: Some(1000),
+            logprob_threshold_milli: Some(0),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        let out = transcribe_samples(&model, &speech, &params, &noop).unwrap();
+        assert_eq!(out.work.temperature_fallback_retries, 2);
+        assert_eq!(out.work.window_attempts, 1 + 2 * temp_best_of(&params));
+        assert_eq!(out.work.encoder_calls, 1);
+        // 0.0 and 0.4 use the same carried prompt; 0.8 starts from bare SOT.
+        assert_eq!(out.work.decoder_prefill_calls, 2);
+    }
+
+    #[test]
     fn gated_initial_temperature_replays_best_of_without_fallback_across_windows() {
         let Some(model) = load_tiny_en() else {
             eprintln!("SKIP initial temperature replay: tiny.en model missing");
@@ -9265,6 +9509,7 @@ mod tests {
         );
         assert_eq!(first.work.encoder_calls, 2);
         assert_eq!(first.work.window_attempts, 2 * temp_best_of(&params));
+        assert_eq!(first.work.decoder_prefill_calls, 2, "one prefill per window");
         assert_eq!(first.work.temperature_fallback_retries, 0);
         assert_eq!(first.windows, replay.windows);
         assert!(!first.segments.is_empty());
@@ -9503,21 +9748,74 @@ mod tests {
     }
 
     #[test]
-    fn record_token_attn_defaults_off_and_rejects_beam() {
+    fn beam_attention_replays_only_the_forwarded_winning_prefix() {
+        let weights = decoder::tests::synthetic_weights(0xBA57);
+        let enc = super::super::Mat::from_vec(
+            6, 8, (0..48).map(|i| ((13 * i % 19) as f32 - 9.0) / 8.0).collect(),
+        );
+        let mut prompt_state = DecoderState::new(&weights, &enc).unwrap();
+        decoder::forward_step(&weights, &mut prompt_state, &[1, 4], &noop).unwrap();
+        let tk = synth_tokenizer();
+        let recorder = TokenAttentionRecorder {
+            tokenizer: &tk,
+            heads: vec![(0, 0), (1, 1)],
+            include_text: true,
+        };
+
+        // Compare the winner replay to the actual per-token cross-attention
+        // recorded by the existing generation path with the same carried prompt.
+        let mut reference = prompt_state.clone();
+        reference.record_cross_attn = true;
+        let mut expected = Vec::new();
+        for (i, tok) in [2, 3].into_iter().enumerate() {
+            decoder::forward_step(&weights, &mut reference, &[tok], &noop).unwrap();
+            let frame = reduce_attn_frame(reference.cross_attn_weights(), &recorder.heads, 2, 6)
+                .expect("synthetic decoder records both selected heads");
+            expected.push(TokenAttn {
+                token_index: i as u32,
+                attn_frame: frame,
+                text_bytes: tk.token_bytes(tok).unwrap().to_vec(),
+            });
+        }
+        // EOT is outside this fixture's embedding table. Neither the terminal
+        // token nor a rejected suffix after the accepted span may be forwarded.
+        for (tokens, len) in [(vec![2, 3, tk.eot], 3), (vec![2, 3, tk.eot, 7], 2)] {
+            let taps = recorder.replay_beam(&weights, &mut prompt_state.clone(), &tokens, len, &noop)
+                .unwrap();
+            assert_eq!(taps, expected);
+        }
+        let cancelled = recorder.replay_beam(
+            &weights, &mut prompt_state, &[2, 3, tk.eot], 3,
+            &|| Err(FwError::Cancelled("stop replay".to_owned())),
+        );
+        assert!(matches!(cancelled, Err(FwError::Cancelled(_))));
+    }
+
+    #[test]
+    fn gated_beam_attention_keeps_the_selected_transcript() {
         assert!(!DecodeParams::default().record_token_attn);
         assert!(!DecodeParams::default().record_token_attn_text);
         let Some(loaded) = load_tiny_en() else {
-            eprintln!("SKIP record_token_attn beam guard: tiny.en not found");
+            eprintln!("SKIP beam attention parity: tiny.en missing");
             return;
         };
-        let params = DecodeParams {
-            record_token_attn: true,
+        let samples = read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk_cut8.bin"))
+            .expect("decode checked-in JFK speech fixture");
+        let mut params = DecodeParams {
             beam_size: Some(4),
+            bypass_transcript_cache: true,
             ..e2e_params()
         };
-        let err = transcribe_samples(&loaded, &vec![0.0f32; 16_000], &params, &noop)
-            .expect_err("beam + attention tap must be rejected");
-        assert_eq!(err.error_code(), "FW-UNSUPPORTED");
+        let baseline = transcribe_samples(&loaded, &samples, &params, &noop).unwrap();
+        params.record_token_attn = true;
+        params.record_token_attn_text = true;
+        let observed = transcribe_samples(&loaded, &samples, &params, &noop).unwrap();
+        assert_eq!(observed.segments, baseline.segments);
+        assert_eq!(observed.dropped_windows, baseline.dropped_windows);
+        assert!(observed.windows.iter().flat_map(|w| &w.token_attn).any(|tap| !tap.text_bytes.is_empty()));
+        assert!(observed.windows.iter().all(|w|
+            w.token_attn.iter().all(|tap| (tap.token_index as usize) < w.tokens)
+        ));
     }
 
     #[test]
@@ -10238,6 +10536,91 @@ mod tests {
     }
 
     #[test]
+    fn max_context_preserves_default_negative_zero_and_smaller_requests() {
+        for (requested, expected) in [
+            (None, 224),
+            (Some(i32::MIN), 224),
+            (Some(-1), 224),
+            (Some(0), 0),
+            (Some(1), 1),
+            (Some(37), 37),
+            (Some(224), 224),
+            (Some(225), 224),
+            (Some(i32::MAX), 224),
+        ] {
+            let params = DecodeParams {
+                max_context: requested,
+                ..DecodeParams::default()
+            };
+            assert_eq!(max_prompt_context(&params, 448), expected);
+        }
+    }
+
+    #[test]
+    fn max_context_leaves_room_for_full_multilingual_decoder_continuation() {
+        let weights = decoder::tests::synthetic_weights(0x0C07_EA17);
+        let n_text_ctx = weights.n_text_ctx();
+        assert_eq!(n_text_ctx, 32);
+        let enc = super::super::Mat::zeros(4, weights.n_state());
+        let n_max_tokens = (n_text_ctx / 2).saturating_sub(4).max(1);
+        // Use the production multilingual prompt builder, remapping only its
+        // special-token IDs into the sixteen-token synthetic decoder.
+        let mut tk = Tokenizer::from_vocab(&hp(51_865), Vec::new());
+        tk.sot = 0;
+        tk.transcribe = 2;
+        tk.translate = 3;
+        tk.no_timestamps = 4;
+        tk.sot_prev = 5;
+        let seed: Vec<i32> = (0..96).map(|i| 6 + i % 8).collect();
+
+        for requested in [17, 32, i32::MAX] {
+            for carry_initial_prompt in [false, true] {
+                let params = DecodeParams {
+                    max_context: Some(requested),
+                    carry_initial_prompt,
+                    ..DecodeParams::default()
+                };
+                let budget = max_prompt_context(&params, n_text_ctx);
+                let (static_prompt, rolling_prompt) =
+                    split_carried_prompt(seed.clone(), &params, budget);
+                let mut prompt =
+                    carried_prompt_tokens(tk.sot_prev, &static_prompt, &rolling_prompt, budget);
+                let sot_position = prompt.len();
+                assert_eq!(prompt[0], tk.sot_prev);
+                assert_eq!(
+                    &prompt[1..],
+                    &seed[seed.len() - (sot_position - 1)..],
+                    "truncation must retain the newest history in its original order"
+                );
+                let suffix = tk.sot_sequence(Some("en"), false, false);
+                assert_eq!(suffix.len(), 4);
+                prompt.extend_from_slice(&suffix);
+
+                let mut state = DecoderState::new(&weights, &enc).unwrap();
+                decoder::forward_prefill(
+                    &weights,
+                    &mut state,
+                    &prompt,
+                    sot_position,
+                    &|| Ok(()),
+                )
+                .unwrap();
+                // The production loops can forward every selected token,
+                // including their final structural-budget iteration.
+                for _ in 0..n_max_tokens {
+                    decoder::forward_step(&weights, &mut state, &[6], &|| Ok(())).unwrap();
+                }
+                assert_eq!(state.len(), n_text_ctx);
+                assert!(matches!(
+                    decoder::forward_step(&weights, &mut state, &[6], &|| Ok(())),
+                    Err(FwError::InvalidRequest(_))
+                ));
+                assert_eq!(state.len(), n_text_ctx);
+            }
+        }
+    }
+
+    #[test]
     fn carried_prompt_is_a_static_prefix_only_when_requested() {
         let tokens = vec![10, 11, 12, 13, 14];
         let mut params = DecodeParams::default();
@@ -10264,6 +10647,69 @@ mod tests {
             split_carried_prompt(Vec::new(), &params, 224),
             (Vec::new(), Vec::new())
         );
+    }
+
+    #[test]
+    fn accepted_windows_preserve_only_used_rolling_history() {
+        const PREV: i32 = 99;
+        let mut history = vec![10, 11];
+        let first = carried_prompt_tokens(PREV, &[], &history, 6);
+        update_rolling_prompt(&mut history, &first, 0, [20, 21].into_iter(), 6);
+        let second = carried_prompt_tokens(PREV, &[], &history, 6);
+        assert_eq!(second, [PREV, 10, 11, 20, 21]);
+
+        update_rolling_prompt(&mut history, &second, 0, [30, 31].into_iter(), 6);
+        let third = carried_prompt_tokens(PREV, &[], &history, 6);
+        assert_eq!(third, [PREV, 11, 20, 21, 30, 31]);
+
+        // A static prefix displaces the oldest rolling tokens. Its tokens are
+        // never copied back into history or prepended twice on the next window.
+        let fixed = [70, 71];
+        let carried = carried_prompt_tokens(PREV, &fixed, &history, 6);
+        assert_eq!(carried, [PREV, 70, 71, 21, 30, 31]);
+        update_rolling_prompt(&mut history, &carried, fixed.len(), [40].into_iter(), 6);
+        assert_eq!(history, [21, 30, 31, 40]);
+
+        // tiny.en can suppress just the rolling portion. A hot retry or an
+        // explicit reset can omit the entire carried prompt.
+        let static_only = carried_prompt_tokens(PREV, &fixed, &[], 6);
+        update_rolling_prompt(&mut history, &static_only, fixed.len(), [50].into_iter(), 6);
+        assert_eq!(history, [50]);
+        update_rolling_prompt(&mut history, &[], fixed.len(), [60].into_iter(), 6);
+        assert_eq!(history, [60]);
+        update_rolling_prompt(&mut history, &[], 0, [80].into_iter(), 0);
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn gated_initial_prompt_ages_across_actual_decoder_windows() {
+        let Some(model) = load_tiny_en() else {
+            eprintln!("SKIP rolling prompt: tiny.en missing");
+            return;
+        };
+        let speech = read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk_cut8.bin"))
+            .expect("decode checked-in speech fixture");
+        let audio = speech.repeat(5); // 40 seconds, with a 10-second second window.
+        let initial = " public service".repeat(12);
+        let seed_len = seeded_prompt_past(Some(&initial), &model.tokenizer).len();
+        let params = DecodeParams {
+            initial_prompt: Some(initial),
+            carry_initial_prompt: false,
+            max_context: Some(96),
+            max_text_ctx: Some(3),
+            timestamps: false,
+            no_speech_threshold_milli: Some(1_000),
+            temperature_fallback: Some(false),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        assert!(seed_len > 4 && seed_len + 5 < 96);
+        let output = transcribe_samples(&model, &audio, &params, &noop).unwrap();
+        assert_eq!(output.work.decoder_prefill_calls, 2);
+        let suffix_len = model.tokenizer.sot_sequence(Some("en"), false, false).len();
+        // Each real prefill contains SOT-prev, every seed token, and its SOT
+        // suffix. A decoder that clears history loses the seed on window two.
+        assert!(output.work.decoder_prefill_tokens >= 2 * (1 + seed_len + suffix_len));
     }
 
     #[test]
@@ -10378,6 +10824,11 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ");
             eprintln!("{name}: {} segs, text={joined:?}", out.segments.len());
+            if name.ends_with("_silence") {
+                assert!(out.segments.is_empty() && out.dropped_windows.is_empty());
+                assert_eq!(out.work, DecodeWorkStats::default());
+                assert!(out.language.is_none());
+            }
             // No runaway output (a repetition loop on non-speech would balloon the
             // segment count) and every timestamp stays finite/ordered.
             assert!(

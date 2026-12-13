@@ -18,10 +18,10 @@ use franken_whisper::robot::{
     BatchItem, BatchTally, backends_discovery_value, batch_complete_value, batch_error_value,
     batch_result_value, build_backends_report, build_health_report, emit_batch_record,
     emit_event_value, emit_health_report, emit_pretty_run_report, emit_robot_batch_complete,
-    emit_robot_batch_error, emit_robot_batch_start, emit_robot_complete, emit_robot_error_from_fw,
-    emit_robot_stage, emit_robot_start, listen_device_value, require_stdout_reader,
-    robot_schema_value, routing_decision_line, routing_history_complete_value,
-    run_error_value_from_fw,
+    emit_robot_batch_error, emit_robot_batch_reused, emit_robot_batch_start, emit_robot_complete,
+    emit_robot_error_from_fw, emit_robot_stage, emit_robot_start, listen_device_value,
+    require_stdout_reader, robot_schema_value, routing_decision_line,
+    routing_history_complete_value, run_error_value_from_fw,
 };
 use franken_whisper::storage::RunStore;
 use franken_whisper::tty_audio;
@@ -560,16 +560,105 @@ fn write_human_recovery(
     if !recovery.transcript.ends_with('\n') {
         writeln!(writer)?;
     }
+    if let Some(artifacts) = error.recovery_artifacts() {
+        for path in &artifacts.artifact_paths {
+            writeln!(writer, "Incomplete artifact: {path}")?;
+        }
+        for warning in &artifacts.warnings {
+            writeln!(writer, "Warning: {warning}")?;
+        }
+    }
     writer.flush()?;
     Ok(())
 }
 
+fn checkpoint_interrupt() -> FwResult<()> {
+    if ShutdownController::is_shutting_down() {
+        Err(FwError::Cancelled(
+            "batch checkpoint interrupted".to_owned(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Preserve the ordinary per-input error path and the robot stdout-error
+/// boundary while sharing checkpoint preparation/publication across both CLIs.
+fn run_checkpointed_input(
+    checkpoint: &mut Option<franken_whisper::batch_checkpoint::BatchCheckpoint>,
+    request: FwResult<TranscribeRequest>,
+    run: impl FnOnce(TranscribeRequest) -> FwResult<FwResult<RunReport>>,
+) -> FwResult<FwResult<(RunReport, bool)>> {
+    let mut request = match request {
+        Ok(request) => request,
+        Err(error) => return Ok(Err(error)),
+    };
+    let started = std::time::Instant::now();
+    let budget = request.timeout_ms;
+    let check = || {
+        checkpoint_interrupt()?;
+        if let Some(budget_ms) = budget
+            && started.elapsed().as_millis() >= u128::from(budget_ms)
+        {
+            return Err(FwError::StageTimeout {
+                stage: "checkpoint".to_owned(),
+                budget_ms,
+            });
+        }
+        Ok(())
+    };
+    let mut prepared = match checkpoint.as_ref() {
+        Some(checkpoint) => match checkpoint.prepare(&request, &check) {
+            Ok(prepared) => Some(prepared),
+            Err(error) => return Ok(Err(error)),
+        },
+        None => None,
+    };
+    if let Some(prepared) = prepared.as_mut()
+        && let Some(report) = prepared.reused.take()
+    {
+        if let Err(error) = check() {
+            return Ok(Err(
+                franken_whisper::batch_checkpoint::retain_checkpoint_result(error, &report),
+            ));
+        }
+        return Ok(Ok((report, true)));
+    }
+    if checkpoint.is_some() {
+        if let Err(error) = check() {
+            return Ok(Err(error));
+        }
+        if let Some(budget_ms) = budget {
+            request.timeout_ms = Some(
+                budget_ms
+                    .saturating_sub(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    )
+                    .max(1),
+            );
+        }
+    }
+    let report = match run(request)? {
+        Ok(report) => report,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let (Some(checkpoint), Some(prepared)) = (checkpoint.as_mut(), prepared)
+        && let Err(error) = checkpoint.complete(prepared, &report, &check)
+    {
+        return Ok(Err(
+            franken_whisper::batch_checkpoint::retain_checkpoint_result(error, &report),
+        ));
+    }
+    Ok(Ok((report, false)))
+}
+
 fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
     let json = args.json;
-    let prepared = args
-        .into_batch()
-        .and_then(|batch| Ok((batch, BatchTranscriber::new()?)));
-    let (batch, transcriber) = match prepared {
+    let prepared = args.into_batch().and_then(|batch| {
+        let checkpoint = batch.open_checkpoint(&checkpoint_interrupt)?;
+        Ok((batch, checkpoint, BatchTranscriber::new()?))
+    });
+    let (batch, mut checkpoint, transcriber) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             if json {
@@ -578,8 +667,11 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             return Err(error);
         }
     };
-    if let Some(first) = batch.inputs.first() {
-        warn_if_threads_clamped(&batch.request_for(first));
+    if let Some(warning) = checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.reuse_warning())
+    {
+        eprintln!("warning: {warning}");
     }
     let total = batch.inputs.len();
     let mut tally = BatchTally {
@@ -593,16 +685,31 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             break;
         }
         let item = BatchItem::new(index, total, path);
-        match transcriber.transcribe(batch.request_for(path)) {
-            Ok(report) => {
+        let request = batch.try_request_for(path);
+        if index == 0
+            && let Ok(request) = &request
+        {
+            warn_if_threads_clamped(request);
+        }
+        match run_checkpointed_input(&mut checkpoint, request, |request| {
+            Ok(transcriber.transcribe(request))
+        })? {
+            Ok((report, reused)) => {
                 tally.succeeded += 1;
                 if json {
-                    emit_batch_record(&batch_result_value(&item, report)?)?;
+                    let mut record = batch_result_value(&item, report)?;
+                    if reused {
+                        record["reused"] = serde_json::json!(true);
+                    }
+                    emit_batch_record(&record)?;
                 } else {
                     if tally.succeeded > 1 {
                         println!();
                     }
                     println!("==> {} <==", item.input);
+                    if reused {
+                        println!("Resumed stored run {} (no inference).", report.run_id);
+                    }
                     print!(
                         "{}",
                         franken_whisper::export::render_console_transcript(&report.result)
@@ -634,10 +741,11 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
 /// run: an untagged `run_start`, then the terminal `run_error`.
 fn run_robot_batch(args: cli::TranscribeArgs) -> FwResult<()> {
     let summary = args.robot_summary();
-    let prepared = args
-        .into_batch()
-        .and_then(|batch| Ok((batch, BatchTranscriber::new()?)));
-    let (batch, transcriber) = match prepared {
+    let prepared = args.into_batch().and_then(|batch| {
+        let checkpoint = batch.open_checkpoint(&checkpoint_interrupt)?;
+        Ok((batch, checkpoint, BatchTranscriber::new()?))
+    });
+    let (batch, mut checkpoint, transcriber) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             emit_robot_start(summary)?;
@@ -645,7 +753,15 @@ fn run_robot_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             return Err(error);
         }
     };
+    if let Some(warning) = checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.reuse_warning())
+    {
+        eprintln!("warning: {warning}");
+    }
     let total = batch.inputs.len();
+    let checkpointed = checkpoint.is_some();
+    let mut reused_count = 0;
     let mut tally = BatchTally {
         total,
         succeeded: 0,
@@ -657,11 +773,20 @@ fn run_robot_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             break;
         }
         let item = BatchItem::new(index, total, path);
-        emit_robot_batch_start(summary.clone(), &item)?;
-        match stream_robot_run(&transcriber, batch.request_for(path))? {
-            Ok(report) => {
+        let mut input_summary = summary.clone();
+        input_summary["speaker_hints_present"] = serde_json::json!(batch.has_speaker_hints(path));
+        emit_robot_batch_start(input_summary, &item)?;
+        match run_checkpointed_input(&mut checkpoint, batch.try_request_for(path), |request| {
+            stream_robot_run(&transcriber, request)
+        })? {
+            Ok((report, reused)) => {
                 tally.succeeded += 1;
-                emit_robot_batch_complete(&report, &item)?;
+                if reused {
+                    reused_count += 1;
+                    emit_robot_batch_reused(&report, &item)?;
+                } else {
+                    emit_robot_batch_complete(&report, &item)?;
+                }
             }
             Err(error) => {
                 tally.failed += 1;
@@ -672,7 +797,11 @@ fn run_robot_batch(args: cli::TranscribeArgs) -> FwResult<()> {
     // Ctrl+C during the last input leaves nothing skipped, but the process
     // still exits 130: batch.complete must say cancelled, not incomplete.
     tally.interrupted = ShutdownController::is_shutting_down();
-    emit_event_value(&batch_complete_value(&tally))?;
+    let mut complete = batch_complete_value(&tally);
+    if checkpointed {
+        complete["reused"] = serde_json::json!(reused_count);
+    }
+    emit_event_value(&complete)?;
     tally.outcome()
 }
 
@@ -954,6 +1083,16 @@ fn run(cli: Cli) -> FwResult<()> {
             }
         },
         Command::Runs(args) => {
+            let query = franken_whisper::storage::RunHistoryQuery {
+                search: args.search.clone(),
+                input: args.input.clone(),
+                backend: args.backend,
+                since: args.since.clone(),
+                until: args.until.clone(),
+                limit: args.limit,
+                offset: args.offset,
+            };
+            query.validate()?;
             // Querying history must not create a database: a mistyped or
             // never-used `--db` path is reported, not silently initialized.
             let Some(store) = open_existing_history(&args.db)? else {
@@ -976,14 +1115,19 @@ fn run(cli: Cli) -> FwResult<()> {
 
             if let Some(run_id) = &args.id {
                 if !args.export.is_empty() {
-                    let result = store.load_export_result(run_id)?.ok_or_else(|| {
-                        FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
-                    })?;
                     let prefix = args.output_prefix.as_deref().ok_or_else(|| {
                         FwError::InvalidRequest("--export requires --output-prefix".to_owned())
                     })?;
-                    let paths =
-                        franken_whisper::export::write_artifacts(&args.export, &result, prefix)?;
+                    let paths = store
+                        .export_run_artifacts_with_live_speakers(
+                            run_id,
+                            &args.export,
+                            prefix,
+                            args.live_speaker_labels,
+                        )?
+                        .ok_or_else(|| {
+                            FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
+                        })?;
                     match args.format {
                         RunsOutputFormat::Plain => {
                             for path in &paths {
@@ -1033,7 +1177,7 @@ fn run(cli: Cli) -> FwResult<()> {
                     }
                 }
             } else {
-                let runs = store.list_recent_runs(args.limit)?;
+                let runs = store.query_runs(&query)?;
                 match args.format {
                     RunsOutputFormat::Plain => {
                         for run in runs {
@@ -1610,10 +1754,11 @@ fn run(cli: Cli) -> FwResult<()> {
                         println!("{}", serde_json::to_string_pretty(&summary)?);
                     } else {
                         println!(
-                            "YouTube ingestion: {} done, {} skipped, {} failed{}",
+                            "YouTube ingestion: {} done, {} skipped, {} videos failed, {} sources failed{}",
                             summary.done.len(),
                             summary.skipped.len(),
                             summary.failed.len(),
+                            summary.failed_sources.len(),
                             if summary.cancelled {
                                 " (cancelled)"
                             } else {
@@ -1622,6 +1767,9 @@ fn run(cli: Cli) -> FwResult<()> {
                         );
                         for f in &summary.failed {
                             eprintln!("  failed {}: {} — {}", f.id, f.title, f.error);
+                        }
+                        for source in &summary.failed_sources {
+                            eprintln!("  failed {} {}: {}", source.kind, source.input, source.error);
                         }
                         use franken_whisper::youtube::pipeline::PartialTranscriptOutput;
                         for (id, output) in &summary.partial_transcripts {
@@ -1643,10 +1791,12 @@ fn run(cli: Cli) -> FwResult<()> {
                 // trailing human/summary output is appended.
                 // Any failed video is a non-zero outcome; cancellation is
                 // surfaced through the global shutdown exit code in main().
-                if !summary.failed.is_empty() && !summary.cancelled {
+                if (!summary.failed.is_empty() || !summary.failed_sources.is_empty())
+                    && !summary.cancelled
+                {
                     return Err(FwError::Unsupported(format!(
-                        "{} youtube video(s) failed",
-                        summary.failed.len()
+                        "{} youtube video(s) failed, {} input source(s) failed",
+                        summary.failed.len(), summary.failed_sources.len()
                     )));
                 }
                 Ok(())
@@ -1738,6 +1888,7 @@ mod tests {
 
         let text = " Café\n你好 — retained words.";
         let error = super::FwError::RunIncomplete {
+            artifacts: None,
             cause: Box::new(super::FwError::Storage("database unavailable".to_owned())),
             recovery: Box::new(RecoverableTranscript {
                 schema_version: "franken-whisper-recoverable-transcript-v1",
@@ -1875,7 +2026,14 @@ mod tests {
             command: super::Command::Runs(franken_whisper::cli::RunsArgs {
                 db: db_path.clone(),
                 id: Some(report.run_id.clone()),
+                search: None,
+                input: None,
+                backend: None,
+                since: None,
+                until: None,
+                offset: 0,
                 speaker_review: false,
+                live_speaker_labels: false,
                 export: vec![OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
                 output_prefix: Some(prefix.clone()),
                 limit: 20,
@@ -1925,7 +2083,14 @@ mod tests {
             command: super::Command::Runs(franken_whisper::cli::RunsArgs {
                 db: db_path,
                 id: Some("failed-export".to_owned()),
+                search: None,
+                input: None,
+                backend: None,
+                since: None,
+                until: None,
+                offset: 0,
                 speaker_review: false,
+                live_speaker_labels: false,
                 export: vec![franken_whisper::model::OutputFormat::Txt],
                 output_prefix: Some(prefix.clone()),
                 limit: 20,

@@ -360,6 +360,13 @@ impl SessionBuffer {
         }
     }
 
+    /// Carry the same source-preserving bytes that the live delta emitted.
+    fn append_committed_delta(&mut self, delta: &str) {
+        if self.cfg.prompt_carry {
+            self.current_utterance_text.push_str(delta);
+        }
+    }
+
     /// Close the current utterance: its committed tail becomes the seed for
     /// the next utterance's prompt (cross-utterance carry, bd-rt-buffer
     /// polish item 1).
@@ -892,6 +899,53 @@ fn capture_read_end(
     native_cursor
         .checked_add(frames)
         .ok_or_else(|| FwError::ContractViolation("capture native-frame clock overflow".to_owned()))
+}
+
+/// Stop new input once, then continue pulling the producer's accepted frames
+/// and loss markers. File readers stop at their current position.
+#[derive(Default)]
+struct ListenCaptureDrain {
+    deadline: Option<std::time::Instant>,
+}
+
+impl ListenCaptureDrain {
+    fn stop(
+        &mut self,
+        source: &mut dyn crate::capture::CaptureSource,
+        endpoint_budget_ms: impl FnOnce() -> u64,
+    ) -> FwResult<()> {
+        if self.deadline.is_none() {
+            self.deadline = Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(endpoint_budget_ms()),
+            );
+            source.stop()?;
+        }
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        source: &mut dyn crate::capture::CaptureSource,
+        raw: &mut [f32],
+        wait: std::time::Duration,
+        request_stop: bool,
+        endpoint_budget_ms: impl FnOnce() -> u64,
+    ) -> FwResult<crate::capture::CaptureRead> {
+        use std::time::{Duration, Instant};
+        if request_stop {
+            self.stop(source, endpoint_budget_ms)?;
+        }
+        let wait = self.deadline.map_or(wait, |deadline| {
+            deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10))
+        });
+        let read = source.read(raw, wait)?;
+        if read.frames == 0 && !read.ended && read.discontinuity.is_none()
+            && self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(FwError::ContractViolation("stopped capture failed to reach end of stream".to_owned()));
+        }
+        Ok(read)
+    }
 }
 
 /// Full session configuration (CLI flags marshal into this).
@@ -1584,6 +1638,8 @@ pub struct PolicyDecision {
     /// True when the policy withheld an otherwise-eligible commit this step
     /// (quality gate / holdback zone) — counted into session stats.
     pub holdback: bool,
+    /// Verified separator before the held continuation, including adjacency.
+    pub continuation_separator: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1709,7 +1765,7 @@ fn decode_endpoint_with_budget<T>(
         }
         Ok(())
     };
-    match decode(&check) {
+    match check().and_then(|()| decode(&check)) {
         Err(FwError::StageTimeout { stage, .. }) if stage == "listen.endpoint" => Ok(None),
         other => other.map(Some),
     }
@@ -1728,6 +1784,15 @@ struct DecodedListenWindow {
 impl DecodedListenWindow {
     fn duration_sec(&self) -> f64 {
         self.end_sec - self.start_sec
+    }
+
+    /// Publish the same sample boundary that the next decode will use. Model
+    /// timestamps are slice-relative and may round past the last input frame.
+    fn commit_end_sec(&self, through: Option<f64>) -> f64 {
+        let end = (self.start_sec + through.unwrap_or_default())
+            .max(self.start_sec)
+            .min(self.end_sec);
+        samples_to_seconds(seconds_to_samples(end) as u64)
     }
 
     /// Native language detection runs before window acceptance. A noise-only
@@ -1864,13 +1929,18 @@ impl DecodeGapWarnings {
 /// Append the policy's next text chunk and return exactly the bytes added.
 /// The separator belongs to the delta as well as the final utterance: robot
 /// consumers reconstruct committed text by concatenating delta.text verbatim.
-fn append_live_commit<'a>(committed: &'a mut String, text: &str) -> &'a str {
+fn append_live_commit<'a>(
+    committed: &'a mut String,
+    continuation_separator: &mut Option<String>,
+    decision: &PolicyDecision,
+) -> &'a str {
     let start = committed.len();
-    if !text.is_empty() {
+    if !decision.commit_text.is_empty() {
         if !committed.is_empty() {
-            committed.push(' ');
+            committed.push_str(continuation_separator.as_deref().unwrap_or(" "));
         }
-        committed.push_str(text);
+        committed.push_str(&decision.commit_text);
+        *continuation_separator = decision.continuation_separator.clone();
     }
     &committed[start..]
 }
@@ -2004,6 +2074,7 @@ impl EmissionPolicy for EndpointCommitPolicy {
             commit_text: text,
             partial_tail: None,
             holdback: false,
+            continuation_separator: None,
         }
     }
 
@@ -2061,6 +2132,7 @@ impl From<crate::live_policy::LivePolicyDecision> for PolicyDecision {
             commit_tokens: decision.commit_tokens,
             commit_confidence: decision.commit_confidence,
             holdback: decision.holdback,
+            continuation_separator: decision.continuation_separator,
         }
     }
 }
@@ -2461,21 +2533,9 @@ fn resolve_fast_model(
     };
     let model = source.load_with_checkpoint(&checkpoint)?;
     if config.translate {
-        require_translation_model(&model.loaded().hparams)?;
+        model.loaded().hparams.require_translation()?;
     }
     Ok((model, label, warning))
-}
-
-/// Check the loaded shape so aliases, custom names, and quantizations obey
-/// the same task contract. Turbo's pruned 4-layer decoder was trained for
-/// transcription and can silently return source-language text for translation.
-fn require_translation_model(model: &crate::native_engine::WhisperHParams) -> FwResult<()> {
-    if !model.is_multilingual() || (model.n_audio_layer == 32 && model.n_text_layer == 4) {
-        return Err(FwError::Unsupported(
-            "live translation requires a multilingual non-turbo Whisper model; use `fw pull tiny` or provide an explicit multilingual checkpoint".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 /// (source, capture-backend label, device label, optional fallback warning).
@@ -2611,6 +2671,71 @@ impl ConfirmBackpressure {
     }
 }
 
+/// Confidence is measured evidence, not a default for missing metadata.
+fn measured_confidence(confidence: Option<f64>) -> Option<f64> {
+    confidence.filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+}
+
+/// The same unweighted source-segment mean used by CorrectionDrift, retained
+/// across incremental commits without copying the utterance's text history.
+/// A delta may contain several segments, or part of one segment in word mode;
+/// neither delta count nor the policy-dependent token counter is a weight.
+#[derive(Default)]
+struct CommittedConfidence {
+    sum: f64,
+    count: u64,
+    incomplete: bool,
+}
+
+impl CommittedConfidence {
+    fn observe_commit(
+        &mut self,
+        segments: &[crate::model::TranscriptionSegment],
+        committed: &str,
+    ) {
+        if committed.is_empty() {
+            return;
+        }
+        let mut remaining = committed;
+        for segment in segments {
+            let text = segment.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let suffix = if let Some(suffix) = remaining.strip_prefix(text) {
+                suffix
+            } else if text.starts_with(remaining) {
+                // Word-grain commits can end inside the last source segment.
+                ""
+            } else {
+                self.incomplete = true;
+                return;
+            };
+            if let Some(confidence) = measured_confidence(segment.confidence) {
+                self.sum += confidence;
+                self.count += 1;
+            } else {
+                self.incomplete = true;
+            }
+            if suffix.is_empty() {
+                return;
+            }
+            let Some(next) = suffix.strip_prefix(' ') else {
+                self.incomplete = true;
+                return;
+            };
+            remaining = next;
+        }
+        // A policy whose text cannot be traced to this decode has no usable
+        // confidence evidence. Its text still receives quality comparison.
+        self.incomplete = true;
+    }
+
+    fn mean(&self) -> Option<f64> {
+        (!self.incomplete && self.count > 0).then(|| self.sum / self.count as f64)
+    }
+}
+
 /// One closed utterance awaiting quality-lane re-transcription.
 pub(crate) struct ConfirmJob {
     pub utterance_id: u32,
@@ -2625,6 +2750,9 @@ pub(crate) struct ConfirmJob {
     pub pcm: Vec<f32>,
     /// The fast lane's committed text for this utterance.
     pub committed_text: String,
+    /// Measured mean of the source segments backing committed text. None
+    /// disables only confidence comparison, never text confirmation/repair.
+    pub committed_confidence: Option<f64>,
     /// Fast lane's pinned/detected language at close (stability: the quality
     /// decode must not re-detect and diverge mid-session).
     pub language: Option<String>,
@@ -2641,6 +2769,7 @@ impl ConfirmJob {
         from_sec: f64,
         through_sec: f64,
         committed_text: &str,
+        committed_confidence: Option<f64>,
         language: &Option<String>,
     ) -> Result<Self, ConfirmLaneEvent> {
         let window = buffer.window_between(from_sec, through_sec);
@@ -2665,6 +2794,7 @@ impl ConfirmJob {
             start_sec: window.start_sec(),
             pcm: window.samples.to_vec(),
             committed_text: committed_text.to_owned(),
+            committed_confidence: measured_confidence(committed_confidence),
             language: language.clone(),
         })
     }
@@ -2727,7 +2857,8 @@ pub(crate) struct ConfirmVerdict {
     /// Quality segments in session-absolute seconds (empty on confirm).
     pub corrected_segments: Vec<crate::model::TranscriptionSegment>,
     pub drift_wer: f64,
-    pub drift_confidence_delta: f64,
+    /// None when either lane lacks complete, valid confidence evidence.
+    pub drift_confidence_delta: Option<f64>,
     pub drift_edit_distance: usize,
     pub decode_ms: u64,
     pub quality_model_id: String,
@@ -2992,29 +3123,39 @@ impl ConfirmLane {
                                 }
                                 let decode_ms = decode_started.elapsed().as_millis() as u64;
                                 let window_id = u64::from(job.utterance_id);
+                                let fast_confidence = measured_confidence(job.committed_confidence);
+                                let compare_confidence = fast_confidence.is_some()
+                                    && !segments.is_empty()
+                                    && segments.iter().all(|segment| {
+                                        measured_confidence(segment.confidence).is_some()
+                                    });
                                 let fast_segment = crate::model::TranscriptionSegment {
                                     start_sec: Some(job.start_sec),
                                     end_sec: None,
                                     text: job.committed_text.clone(),
                                     speaker: None,
-                                    confidence: None,
+                                    confidence: fast_confidence,
                                 };
-                                tracker.register_partial(crate::speculation::PartialTranscript {
-                                    seq: window_id,
+                                tracker.register_partial(crate::speculation::PartialTranscript::new(
                                     window_id,
-                                    model_id: "fast".to_owned(),
-                                    segments: vec![fast_segment],
-                                    latency_ms: 0,
-                                    confidence_mean: 0.0,
-                                    emitted_at_rfc3339: chrono::Utc::now().to_rfc3339(),
-                                    status: crate::speculation::PartialStatus::Pending,
-                                });
-                                let mapped = match tracker.submit_quality_result(
                                     window_id,
-                                    &quality_model_id,
-                                    segments,
-                                    decode_ms,
-                                ) {
+                                    "fast".to_owned(),
+                                    vec![fast_segment],
+                                    0,
+                                    chrono::Utc::now().to_rfc3339(),
+                                ));
+                                // Unknown evidence removes only the confidence criterion.
+                                // Complete quality text can still confirm, repair, or recover
+                                // an utterance whose fast decode committed no words.
+                                let mapped = match tracker
+                                    .submit_quality_result_with_confidence_comparison(
+                                        window_id,
+                                        &quality_model_id,
+                                        segments,
+                                        decode_ms,
+                                        compare_confidence,
+                                    )
+                                {
                                     Ok(crate::speculation::CorrectionDecision::Confirm {
                                         drift,
                                         ..
@@ -3034,7 +3175,8 @@ impl ConfirmLane {
                                             correction_id: 0,
                                             corrected_segments: Vec::new(),
                                             drift_wer: drift.wer_approx,
-                                            drift_confidence_delta: drift.confidence_delta,
+                                            drift_confidence_delta: compare_confidence
+                                                .then_some(drift.confidence_delta),
                                             drift_edit_distance: drift.text_edit_distance,
                                             decode_ms,
                                             quality_model_id,
@@ -3065,9 +3207,8 @@ impl ConfirmLane {
                                             correction_id: correction.correction_id,
                                             corrected_segments: correction.corrected_segments,
                                             drift_wer: correction.drift.wer_approx,
-                                            drift_confidence_delta: correction
-                                                .drift
-                                                .confidence_delta,
+                                            drift_confidence_delta: compare_confidence
+                                                .then_some(correction.drift.confidence_delta),
                                             drift_edit_distance: correction
                                                 .drift
                                                 .text_edit_distance,
@@ -4184,7 +4325,7 @@ pub fn run_listen_session(
                             .and_then(std::convert::identity)
                             .and_then(|m| {
                                 if translate {
-                                    require_translation_model(&m.loaded().hparams)?;
+                                    m.loaded().hparams.require_translation()?;
                                 }
                                 Ok((m, spec_owned.clone()))
                             })
@@ -4275,13 +4416,6 @@ fn run_prepared_listen_session(
     let run_id = uuid::Uuid::new_v4().to_string();
     let mut seq: u64 = 0;
     let now_ts = || chrono::Utc::now().to_rfc3339();
-    let checkpoint = || -> FwResult<()> {
-        if is_cancelled() {
-            Err(FwError::Cancelled("listen session interrupted".to_owned()))
-        } else {
-            Ok(())
-        }
-    };
     let mut step_ctrl = config
         .adaptive_controllers
         .then(|| AdaptiveStepController::new(config.step_ms));
@@ -4480,9 +4614,13 @@ fn run_prepared_listen_session(
         let mut in_speech = false;
         let mut utterance_t0: f64 = 0.0;
         let mut committed_text = String::new();
-        let mut utterance_committed_through: f64 = 0.0;
+        let mut committed_confidence = CommittedConfidence::default();
+        let mut continuation_separator = None;
+        // Absolute end of audio already covered by a delta in this utterance.
+        let mut committed_end_sec = 0.0;
         let mut delta_count: u64 = 0;
         let mut partial_generation: u64 = 0;
+        let mut partial_visible = false;
         let mut gap_warnings = DecodeGapWarnings::default();
         let mut stats = ListenSessionStats::default();
         let mut pending_confirm_since: std::collections::HashMap<u32, std::time::Instant> =
@@ -4495,6 +4633,9 @@ fn run_prepared_listen_session(
         let mut resampled: Vec<f32> = Vec::new();
         let mut source_ended = false;
         let mut source_error = None;
+        // Stopping a producer freezes its ring. PCM and ordered gap markers
+        // already admitted to that ring still belong to this session.
+        let mut capture_drain = ListenCaptureDrain::default();
         let mut native_capture_cursor = 0u64;
         let mut admitted_capture_drops = 0u64;
         let mut overrun_notice_pending = false;
@@ -4507,6 +4648,18 @@ fn run_prepared_listen_session(
         // turbo fast-lane fallback) cannot consume the whole budget and end the
         // session before a single frame is read.
         let capture_started = std::time::Instant::now();
+        let capture_limit = std::time::Duration::try_from_secs_f64(config.max_seconds)
+            .ok()
+            .filter(|_| config.max_seconds > 0.0);
+        let remaining = || capture_limit.map(|limit| limit.saturating_sub(capture_started.elapsed()));
+        let out_of_time = || remaining().is_some_and(|left| left.is_zero());
+        let capture_checkpoint = || {
+            if is_cancelled() || out_of_time() {
+                Err(FwError::Cancelled("listen capture stopped".to_owned()))
+            } else {
+                Ok(())
+            }
+        };
         let step_time = |buffer: &SessionBuffer| {
             config
                 .source
@@ -4589,6 +4742,7 @@ fn run_prepared_listen_session(
                         utterance_t0,
                         $through_sec,
                         &committed_text,
+                        committed_confidence.mean(),
                         &pinned_language,
                     ) {
                         Ok(job) => {
@@ -4663,32 +4817,46 @@ fn run_prepared_listen_session(
         // All three close paths share the same deadline, loss report, and
         // language/finalization policy. The caller always emits utterance_end.
         macro_rules! finalize_tail {
-        ($through:expr, $phase:expr, $session:lifetime) => {{
-            let from = utterance_t0 + utterance_committed_through;
+        ($through:expr, $phase:expr) => {{
+            let from = committed_end_sec;
             let phase = $phase;
             // Unpaced replay is an accuracy/evaluation path: host speed must
             // not decide which words make it into a clean replay transcript.
-            let budget_ms = (phase == ListenDecodePhase::CaptureGap || !config.source.is_unpaced_replay() || cancelled || source_error.is_some() || config.max_seconds > 0.0)
-                .then(|| step_latencies_ms.endpoint_budget_ms());
-            let started = std::time::Instant::now();
-            let stop_check = || {
-                // Once interrupted, give the open utterance one bounded
-                // attempt. A fresh interrupt during an ordinary decode is
-                // still observed immediately by the existing session loop.
-                if matches!(phase, ListenDecodePhase::SessionEnd | ListenDecodePhase::CaptureGap) && cancelled {
-                    Ok(())
-                } else {
-                    checkpoint()
+            let (result, started, budget_ms) = loop {
+                cancelled |= is_cancelled();
+                if cancelled || out_of_time() {
+                    capture_drain.stop(capture.as_mut(), || step_latencies_ms.endpoint_budget_ms())?;
                 }
+                let started = std::time::Instant::now();
+                let budget_ms = match capture_drain.deadline {
+                    Some(deadline) => Some(deadline.saturating_duration_since(started).as_millis() as u64),
+                    None => (phase == ListenDecodePhase::CaptureGap || !config.source.is_unpaced_replay() || source_error.is_some() || config.max_seconds > 0.0)
+                        .then(|| step_latencies_ms.endpoint_budget_ms()),
+                };
+                let draining = capture_drain.deadline.is_some();
+                let check = || if draining { Ok(()) } else { capture_checkpoint() };
+                let result = decode_endpoint_with_budget(budget_ms, || started.elapsed(), &check, |check| {
+                    decode_utterance(&buffer, from, $through, &pinned_language, phase, check)
+                });
+                if !draining && matches!(result, Err(FwError::Cancelled(_))) {
+                    // The VAD already consumed the entire read. Finish this
+                    // boundary before processing the remaining edges in it.
+                    cancelled |= is_cancelled() || !out_of_time();
+                    capture_drain.stop(capture.as_mut(), || step_latencies_ms.endpoint_budget_ms())?;
+                    continue;
+                }
+                break (result, started, budget_ms);
             };
-            let result = decode_endpoint_with_budget(budget_ms, || started.elapsed(), &stop_check, |check| {
-                decode_utterance(&buffer, from, $through, &pinned_language, phase, check)
-            });
             match result {
                 Ok(Some(decoded)) => {
                     report_decode_gaps!(&decoded, true);
                     decoded.pin_language_from_speech(&mut pinned_language);
-                    (decoded.start_sec, policy.finalize(&decoded.output, decoded.duration_sec()))
+                    let decision = policy.finalize(&decoded.output, decoded.duration_sec());
+                    if confirm_lane.is_some() {
+                        committed_confidence
+                            .observe_commit(&decoded.output.segments, &decision.commit_text);
+                    }
+                    (decoded.start_sec, decision)
                 }
                 Ok(None) => {
                     emit_seq!(robot::listen_warning_value(
@@ -4701,14 +4869,6 @@ fn run_prepared_listen_session(
                         }),
                     ));
                     (from, PolicyDecision::default())
-                }
-                Err(FwError::Cancelled(_)) if phase == ListenDecodePhase::CaptureGap => {
-                    cancelled = true;
-                    (from, PolicyDecision::default())
-                }
-                Err(FwError::Cancelled(_)) if !cancelled => {
-                    cancelled = true;
-                    continue $session;
                 }
                 Err(error) if source_error.is_some() || phase == ListenDecodePhase::CaptureGap => {
                     emit_seq!(robot::listen_warning_value(
@@ -4778,17 +4938,19 @@ fn run_prepared_listen_session(
             if is_cancelled() {
                 cancelled = true;
             }
-            let out_of_time = config.max_seconds > 0.0
-                && capture_started.elapsed().as_secs_f64() >= config.max_seconds;
-            if cancelled || out_of_time || source_ended {
+            if source_ended {
                 // Final flush when speech is open.
                 if in_speech {
                     let t1 = buffer.session_duration_sec();
                     let (delta_start, decision) =
-                        finalize_tail!(t1, ListenDecodePhase::SessionEnd, 'session);
+                        finalize_tail!(t1, ListenDecodePhase::SessionEnd);
                     if !decision.commit_text.is_empty() {
-                        let delta_text =
-                            append_live_commit(&mut committed_text, &decision.commit_text);
+                        let delta_text = append_live_commit(
+                            &mut committed_text,
+                            &mut continuation_separator,
+                            &decision,
+                        );
+                        buffer.append_committed_delta(delta_text);
                         delta_count += 1;
                         stats.deltas += 1;
                         emit_seq!(robot::transcript_delta_value(
@@ -4823,7 +4985,8 @@ fn run_prepared_listen_session(
 
             // -- pull audio up to the next step deadline ----------------------
             let wait = step_schedule.capture_wait(step_time(&buffer), buffer.end_sample());
-            let read = capture.read(&mut raw, wait).and_then(|read| {
+            let wait = remaining().map_or(wait, |left| wait.min(left));
+            let read = capture_drain.read(capture.as_mut(), &mut raw, wait, cancelled || out_of_time(), || step_latencies_ms.endpoint_budget_ms()).and_then(|read| {
                 native_capture_cursor = capture_read_end(
                     &read,
                     native_capture_cursor,
@@ -4920,12 +5083,15 @@ fn run_prepared_listen_session(
                 if in_speech {
                     let (delta_start, decision) = finalize_tail!(
                         retained_through_sec,
-                        ListenDecodePhase::CaptureGap,
-                        'session
+                        ListenDecodePhase::CaptureGap
                     );
                     if !decision.commit_text.is_empty() {
-                        let delta_text =
-                            append_live_commit(&mut committed_text, &decision.commit_text);
+                        let delta_text = append_live_commit(
+                            &mut committed_text,
+                            &mut continuation_separator,
+                            &decision,
+                        );
+                        buffer.append_committed_delta(delta_text);
                         delta_count += 1;
                         stats.deltas += 1;
                         emit_seq!(robot::transcript_delta_value(
@@ -4970,10 +5136,13 @@ fn run_prepared_listen_session(
                 gap_warnings = DecodeGapWarnings::default();
                 in_speech = false;
                 utterance_t0 = samples_to_seconds(end_sample);
-                utterance_committed_through = 0.0;
+                committed_end_sec = utterance_t0;
                 committed_text.clear();
+                committed_confidence = CommittedConfidence::default();
+                continuation_separator = None;
                 delta_count = 0;
                 partial_generation = 0;
+                partial_visible = false;
                 step_schedule.advance(step_time(&buffer), buffer.end_sample(), config.step_ms);
                 overrun_notice_pending = admitted_capture_drops < stats.capture_overruns;
                 continue 'session;
@@ -5045,9 +5214,12 @@ fn run_prepared_listen_session(
                                 let t_sec = t_sec.max(samples_to_seconds(buffer.committed_through));
                                 utterance_t0 = t_sec;
                                 committed_text.clear();
-                                utterance_committed_through = 0.0;
+                                committed_confidence = CommittedConfidence::default();
+                                continuation_separator = None;
+                                committed_end_sec = utterance_t0;
                                 delta_count = 0;
                                 partial_generation = 0;
+                                partial_visible = false;
                                 policy.reset();
                                 emit_seq!(robot::speech_started_value(
                                     &run_id,
@@ -5060,17 +5232,21 @@ fn run_prepared_listen_session(
                         }
                         VadEdge::Endpoint { t_sec } => {
                             if in_speech {
-                                // The VAD backdates an endpoint to its last voiced
-                                // frame. A recent length split can already own that frame.
-                                let t_sec = t_sec.max(utterance_t0);
+                                // VAD reports the last voiced frame after a silence
+                                // hangover. A live delta can already own audio in
+                                // that hangover. Keep its full interval in the close,
+                                // the quality job, and the next onset's pre-pad floor.
+                                let t_sec = t_sec.max(committed_end_sec);
                                 let flush_started = std::time::Instant::now();
                                 let (delta_start, decision) =
-                                    finalize_tail!(t_sec, ListenDecodePhase::Endpoint, 'session);
+                                    finalize_tail!(t_sec, ListenDecodePhase::Endpoint);
                                 if !decision.commit_text.is_empty() {
                                     let delta_text = append_live_commit(
                                         &mut committed_text,
-                                        &decision.commit_text,
+                                        &mut continuation_separator,
+                                        &decision,
                                     );
+                                    buffer.append_committed_delta(delta_text);
                                     delta_count += 1;
                                     stats.deltas += 1;
                                     if stats.ttft_ms.is_none() {
@@ -5113,7 +5289,6 @@ fn run_prepared_listen_session(
                                 persist_flush!();
                                 submit_confirm!(t_sec);
                                 // Trim + prompt carry.
-                                buffer.append_committed_text(&decision.commit_text);
                                 buffer.set_committed_through(t_sec);
                                 buffer.trim_to_committed();
                                 buffer.end_utterance();
@@ -5126,7 +5301,7 @@ fn run_prepared_listen_session(
 
             // EOF owns the last flush. Preserve the final block until that flush
             // and avoid opening an empty successor at a coincident length limit.
-            if source_ended {
+            if source_ended || (capture_drain.deadline.is_none() && (is_cancelled() || out_of_time())) {
                 continue 'session;
             }
 
@@ -5136,9 +5311,14 @@ fn run_prepared_listen_session(
             {
                 let t1 = buffer.session_duration_sec();
                 let (delta_start, decision) =
-                    finalize_tail!(t1, ListenDecodePhase::Endpoint, 'session);
+                    finalize_tail!(t1, ListenDecodePhase::Endpoint);
                 if !decision.commit_text.is_empty() {
-                    let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
+                    let delta_text = append_live_commit(
+                        &mut committed_text,
+                        &mut continuation_separator,
+                        &decision,
+                    );
+                    buffer.append_committed_delta(delta_text);
                     delta_count += 1;
                     stats.deltas += 1;
                     emit_seq!(robot::transcript_delta_value(
@@ -5167,7 +5347,6 @@ fn run_prepared_listen_session(
                 ));
                 persist_flush!();
                 submit_confirm!(t1);
-                buffer.append_committed_text(&decision.commit_text);
                 buffer.set_committed_through(t1);
                 buffer.trim_to_committed();
                 buffer.end_utterance();
@@ -5175,9 +5354,12 @@ fn run_prepared_listen_session(
                 utterance_id += 1;
                 utterance_t0 = t1;
                 committed_text.clear();
-                utterance_committed_through = 0.0;
+                committed_confidence = CommittedConfidence::default();
+                continuation_separator = None;
+                committed_end_sec = utterance_t0;
                 delta_count = 0;
                 partial_generation = 0;
+                partial_visible = false;
                 policy.reset();
                 emit_seq!(robot::speech_started_value(
                     &run_id,
@@ -5190,11 +5372,12 @@ fn run_prepared_listen_session(
 
             // -- buffer cap ----------------------------------------------------
             if let Some(forced) = buffer.enforce_cap() {
-                // The decode origin just moved without a commit: history a policy
-                // kept across steps (LocalAgreement's previous hypothesis)
-                // describes audio that is no longer decoded, so agreeing against
-                // it could commit text for the wrong window.
-                policy.reset();
+                // Trimming old silence or already-committed audio leaves the
+                // next decode's origin intact. Only eviction into its window
+                // makes the previous LocalAgreement hypothesis incomparable.
+                if buffer.trimmed > seconds_to_samples(committed_end_sec) as u64 {
+                    policy.reset();
+                }
                 emit_seq!(robot::listen_warning_value(
                     &run_id,
                     seq,
@@ -5205,22 +5388,23 @@ fn run_prepared_listen_session(
             }
 
             // -- step decode (mid-utterance partials) ---------------------------
-            if in_speech && step_schedule.due(step_time(&buffer), buffer.end_sample()) {
+            if capture_drain.deadline.is_none() && in_speech && step_schedule.due(step_time(&buffer), buffer.end_sample()) {
                 let step_started = std::time::Instant::now();
                 if let Some(controller) = step_ctrl.as_mut() {
                     controller.begin_step();
                 }
-                let slice_from = utterance_t0 + utterance_committed_through;
+                let slice_from = committed_end_sec;
                 let decoded = match decode_utterance(
                     &buffer,
                     slice_from,
                     buffer.session_duration_sec(),
                     &pinned_language,
                     ListenDecodePhase::Step,
-                    &checkpoint,
+                    &capture_checkpoint,
                 ) {
                     Err(FwError::Cancelled(_)) => {
-                        cancelled = true;
+                        cancelled |= is_cancelled() || !out_of_time();
+                        capture_drain.stop(capture.as_mut(), || step_latencies_ms.endpoint_budget_ms())?;
                         continue 'session;
                     }
                     Err(error) => fail_open_decode!(error, buffer.session_duration_sec()),
@@ -5229,6 +5413,10 @@ fn run_prepared_listen_session(
                 report_decode_gaps!(&decoded, false);
                 decoded.pin_language_from_speech(&mut pinned_language);
                 let decision = policy.step(&decoded.output, decoded.duration_sec());
+                if confirm_lane.is_some() {
+                    committed_confidence
+                        .observe_commit(&decoded.output.segments, &decision.commit_text);
+                }
                 if decision.holdback {
                     stats.policy_holdbacks += 1;
                 }
@@ -5236,15 +5424,17 @@ fn run_prepared_listen_session(
                 // Committing ADVANCES the decode-slice origin past the committed
                 // audio (prefix-advancing): later decodes never re-transcribe it,
                 // so append-only holds by construction; linguistic continuity
-                // rides the prompt (append_committed_text below).
+                // rides the prompt (append_committed_delta below).
                 if !decision.commit_text.is_empty() {
                     let delta_t0 = decoded.start_sec;
-                    if let Some(through) = decision.commit_through_sec {
-                        utterance_committed_through = (decoded.start_sec - utterance_t0) + through;
-                    }
-                    let delta_t1 = utterance_t0 + utterance_committed_through;
-                    buffer.append_committed_text(&decision.commit_text);
-                    let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
+                    let delta_t1 = decoded.commit_end_sec(decision.commit_through_sec);
+                    committed_end_sec = delta_t1;
+                    let delta_text = append_live_commit(
+                        &mut committed_text,
+                        &mut continuation_separator,
+                        &decision,
+                    );
+                    buffer.append_committed_delta(delta_text);
                     delta_count += 1;
                     stats.deltas += 1;
                     if stats.ttft_ms.is_none() {
@@ -5261,6 +5451,8 @@ fn run_prepared_listen_session(
                         decision.commit_tokens,
                         decision.commit_confidence,
                     ));
+                    // A committed delta replaces the current mutable preview.
+                    partial_visible = false;
                 }
                 let elapsed_ms = step_started.elapsed().as_secs_f64() * 1000.0;
                 step_latencies_ms.record(elapsed_ms);
@@ -5282,26 +5474,27 @@ fn run_prepared_listen_session(
                     partial_chars = decision.partial_tail.as_deref().map_or(0, str::len),
                     "listen step"
                 );
-                if config.emit_partials
-                    && let Some(tail) = decision.partial_tail
-                {
-                    partial_generation += 1;
-                    let segment = crate::model::TranscriptionSegment {
-                        start_sec: Some(
-                            decoded
-                                .start_sec
-                                .max(utterance_t0 + utterance_committed_through),
-                        ),
-                        end_sec: Some(decoded.end_sec),
-                        text: tail,
-                        speaker: None,
-                        confidence: None,
-                    };
-                    let mut value =
-                        robot::transcript_partial_value(&run_id, seq, &now_ts(), &segment);
-                    value["utterance_id"] = serde_json::json!(utterance_id);
-                    value["generation"] = serde_json::json!(partial_generation);
-                    emit_seq!(value);
+                if config.emit_partials {
+                    let tail = decision.partial_tail.unwrap_or_default();
+                    // A newer decode may reject an earlier preview completely.
+                    // Publish that empty replacement once, or consumers retain
+                    // discarded words until a later delta/utterance boundary.
+                    if !tail.is_empty() || partial_visible {
+                        partial_visible = !tail.is_empty();
+                        partial_generation += 1;
+                        let segment = crate::model::TranscriptionSegment {
+                            start_sec: Some(decoded.start_sec.max(committed_end_sec)),
+                            end_sec: Some(decoded.end_sec),
+                            text: tail,
+                            speaker: None,
+                            confidence: None,
+                        };
+                        let mut value =
+                            robot::transcript_partial_value(&run_id, seq, &now_ts(), &segment);
+                        value["utterance_id"] = serde_json::json!(utterance_id);
+                        value["generation"] = serde_json::json!(partial_generation);
+                        emit_seq!(value);
+                    }
                 }
                 // Skip logic: schedule from completion (an overrunning decode
                 // skips ticks instead of queueing them). bd-yw68: the adaptive
@@ -5947,6 +6140,600 @@ mod tests {
         }
     }
 
+    #[test]
+    fn interrupt_in_capture_gap_decode_preserves_the_pre_gap_tail() {
+        use crate::capture::{CaptureDiscontinuity, MockStep};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let prepared = prepared_capture_fixture(16_000, vec![
+            MockStep::Deliver(vec![0.1; 1_600]),
+            MockStep::Discontinuity(CaptureDiscontinuity { start_frame: 1_600, end_frame: 3_200 }),
+            MockStep::End,
+        ]);
+        let signal = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let mut calls = 0;
+        let cancelled = run_prepared_listen_session(
+            &capture_gap_config(),
+            &mut |event| { events.push(event); Ok(()) },
+            &|| signal.load(Ordering::SeqCst),
+            prepared,
+            &mut |pcm, _, check| {
+                calls += 1;
+                if calls == 2 {
+                    // A provisional step preceded this first gap close.
+                    signal.store(true, Ordering::SeqCst);
+                    check()?;
+                    panic!("gap decode should yield to the interrupt");
+                }
+                check()?;
+                assert_eq!(pcm.len(), 1_600);
+                Ok(live_decode_output(&[(0.0, 0.1, "last words")], &[]))
+            },
+        ).expect("bounded gap finalization");
+        assert!(cancelled);
+        assert_eq!(calls, 3);
+        let ends: Vec<_> = events.iter().filter(|event| event["event"] == "utterance_end").collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0]["reason"], "capture_gap");
+        assert_eq!(ends[0]["text"], "last words");
+        assert_eq!(ends[0]["t1_sec"], 0.1);
+    }
+
+    #[test]
+    fn interrupted_endpoint_preserves_both_utterances_in_the_current_read() {
+        use crate::capture::MockStep;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let config = ListenConfig {
+            vad_enabled: true,
+            vad: StreamingVadConfig {
+                min_speech_ms: 40,
+                endpoint_ms: 40,
+                pre_pad_ms: 0,
+                ..StreamingVadConfig::default()
+            },
+            ..capture_gap_config()
+        };
+        // Two speech/silence pairs in ONE capture read. At the first
+        // endpoint the VAD has already consumed the second pair as well.
+        let mut pcm = Vec::new();
+        for level in [0.1, 0.0, 0.2, 0.0] {
+            pcm.extend(std::iter::repeat_n(level, 640));
+        }
+        let prepared = prepared_capture_fixture(16_000, vec![MockStep::Deliver(pcm), MockStep::End]);
+        let signal = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let mut calls = 0;
+        let cancelled = run_prepared_listen_session(
+            &config,
+            &mut |event| { events.push(event); Ok(()) },
+            &|| signal.load(Ordering::SeqCst),
+            prepared,
+            &mut |pcm, _, check| {
+                calls += 1;
+                if calls == 1 {
+                    signal.store(true, Ordering::SeqCst);
+                    check()?;
+                    panic!("first endpoint should yield to the interrupt");
+                }
+                check()?;
+                assert_eq!(pcm.len(), 640);
+                let label = if pcm[0] == 0.1 { "first" } else { "second" };
+                Ok(live_decode_output(&[(0.0, 0.04, label)], &[]))
+            },
+        ).expect("interrupted VAD block");
+        assert!(cancelled);
+        assert_eq!(calls, 3);
+        let ends: Vec<_> = events.iter().filter(|event| event["event"] == "utterance_end").collect();
+        assert_eq!(ends.len(), 2);
+        for (end, (text, from, through)) in ends.iter().zip([("first", 0.0, 0.04), ("second", 0.08, 0.12)]) {
+            assert_eq!(end["text"], text);
+            assert_eq!(end["reason"], "endpoint");
+            assert_eq!(end["t0_sec"], from);
+            assert_eq!(end["t1_sec"], through);
+        }
+    }
+
+    #[test]
+    fn wall_time_limit_cancels_a_provisional_decode_and_finishes_accepted_audio() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig { max_seconds: 0.25, ..capture_gap_config() };
+        let prepared = prepared_capture_fixture(16_000, vec![
+            MockStep::Deliver(vec![0.1; 1_600]),
+            MockStep::End,
+        ]);
+        let mut calls = 0;
+        let mut events = Vec::new();
+        let interrupted = run_prepared_listen_session(
+            &config,
+            &mut |event| { events.push(event); Ok(()) },
+            &|| false,
+            prepared,
+            &mut |_, _, check| {
+                calls += 1;
+                if calls == 1 {
+                    std::thread::sleep(Duration::from_millis(260));
+                    check()?;
+                    panic!("expired capture must stop the provisional pass");
+                }
+                check()?;
+                Ok(live_decode_output(&[(0.0, 0.1, "saved")], &[]))
+            },
+        ).expect("bounded listening");
+        assert!(!interrupted, "wall-time expiry is a normal completion");
+        assert_eq!(calls, 2);
+        assert!(events.iter().any(|event| event["event"] == "utterance_end" && event["text"] == "saved"));
+        assert!(!events.iter().any(|event| event["event"] == "transcript.partial"));
+    }
+
+    #[test]
+    fn interrupted_and_timed_capture_preserve_buffered_speech_across_ordered_loss() {
+        use crate::capture::{CaptureDiscontinuity, CaptureRead, CaptureSource, MockCaptureSource, MockStep};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        struct BufferedMic {
+            ring: MockCaptureSource,
+            first_read: Arc<AtomicBool>,
+            stopped: Arc<AtomicBool>,
+        }
+        impl CaptureSource for BufferedMic {
+            fn sample_rate(&self) -> u32 { self.ring.sample_rate() }
+            fn channels(&self) -> u16 { self.ring.channels() }
+            fn read(&mut self, raw: &mut [f32], wait: Duration) -> FwResult<CaptureRead> {
+                if self.first_read.swap(true, Ordering::SeqCst) {
+                    assert!(self.stopped.load(Ordering::SeqCst), "freeze the microphone before draining");
+                }
+                self.ring.read(raw, wait)
+            }
+            fn stop(&mut self) -> FwResult<()> {
+                // A stopped microphone retains the frames accepted by its callback.
+                self.stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        for interrupt in [true, false] {
+            let config = ListenConfig {
+                source: ListenSource::Mic { device: None, backend: CaptureBackend::Cpal },
+                max_seconds: if interrupt { 0.0 } else { f64::MIN_POSITIVE },
+                ..capture_gap_config()
+            };
+            let first_read = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut prepared = prepared_capture_fixture(16_000, vec![]);
+            prepared.capture.0 = Box::new(BufferedMic {
+                ring: MockCaptureSource::new(16_000, 1, vec![
+                    MockStep::Deliver(vec![0.1; 1_600]),
+                    MockStep::Discontinuity(CaptureDiscontinuity { start_frame: 1_600, end_frame: 3_200 }),
+                    MockStep::Deliver(vec![0.2; 1_600]),
+                    MockStep::End,
+                ]),
+                first_read: Arc::clone(&first_read),
+                stopped: Arc::clone(&stopped),
+            });
+            let mut events = Vec::new();
+            let cancelled = run_prepared_listen_session(
+                &config,
+                &mut |event| { events.push(event); Ok(()) },
+                &|| interrupt && first_read.load(Ordering::SeqCst),
+                prepared,
+                &mut |pcm, _, check| {
+                    check()?;
+                    assert!(stopped.load(Ordering::SeqCst));
+                    assert_eq!(pcm.len(), 1_600);
+                    let label = if pcm[0] == 0.1 { "before" } else { "after" };
+                    assert!(pcm.iter().all(|&sample| sample == pcm[0]));
+                    Ok(live_decode_output(&[(0.0, 0.1, label)], &[]))
+                },
+            ).expect("drain queued microphone data");
+            assert_eq!(cancelled, interrupt);
+            let ends: Vec<_> = events.iter().filter(|event| event["event"] == "utterance_end").collect();
+            assert_eq!(ends.len(), 2);
+            assert_eq!(ends[0]["reason"], "capture_gap");
+            assert_eq!(ends[0]["text"], "before");
+            assert_eq!(ends[1]["reason"], "session_end");
+            assert_eq!(ends[1]["text"], "after");
+            assert_eq!(ends[1]["t0_sec"], 0.2);
+            assert_eq!(ends[1]["t1_sec"], 0.3);
+            assert_eq!(events.last().unwrap()["audio_sec"], 0.2);
+            assert_eq!(events.last().unwrap()["capture_overruns"], 1_600);
+        }
+    }
+
+    #[test]
+    fn live_partial_retraction_clears_discarded_words_once_and_honors_no_partials() {
+        use crate::capture::MockStep;
+
+        for policy in [
+            ListenPolicy::AlignAtt,
+            ListenPolicy::EndpointCommit,
+            ListenPolicy::LocalAgreement,
+            ListenPolicy::LocalAgreementWord,
+        ] {
+            for emit_partials in [true, false] {
+                let config = ListenConfig {
+                    policy,
+                    emit_partials,
+                    step_ms: 20,
+                    ..capture_gap_config()
+                };
+                let prepared = prepared_capture_fixture(
+                    SAMPLE_RATE as u32,
+                    vec![
+                        MockStep::Deliver(vec![0.1; 320]),
+                        MockStep::Deliver(vec![0.1; 320]),
+                        MockStep::Deliver(vec![0.1; 320]),
+                        MockStep::Deliver(vec![0.1; 320]),
+                        MockStep::End,
+                    ],
+                );
+                let mut calls = 0;
+                let mut events = Vec::new();
+                run_prepared_listen_session(
+                    &config,
+                    &mut |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                    &|| false,
+                    prepared,
+                    &mut |pcm, _, _| {
+                        calls += 1;
+                        let text = match calls {
+                            2 => "discarded preview",
+                            5 => "accepted words",
+                            _ => return Ok(live_decode_output(&[], &[])),
+                        };
+                        Ok(live_decode_output(
+                            &[(0.0, pcm.len() as f64 / SAMPLE_RATE as f64, text)],
+                            &[],
+                        ))
+                    },
+                )
+                .expect("mutable preview can become empty before finalization");
+                assert_eq!(calls, 5);
+                robot::NdjsonStreamValidator::new(robot::StreamOutcome::Success)
+                    .validate(&events)
+                    .expect("retraction preserves the live event contract");
+                let partials: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["event"] == "transcript.partial")
+                    .collect();
+                let delta = events
+                    .iter()
+                    .find(|event| event["event"] == "transcript.delta")
+                    .unwrap();
+                assert_eq!(delta["text"], "accepted words");
+                if emit_partials {
+                    assert_eq!(partials.len(), 2, "policy {policy:?}");
+                    assert_eq!(partials[0]["text"], "discarded preview");
+                    assert_eq!(partials[0]["generation"], 1);
+                    assert_eq!(partials[1]["text"], "");
+                    assert_eq!(partials[1]["generation"], 2);
+                    assert!(partials[1]["seq"].as_u64() < delta["seq"].as_u64());
+                } else {
+                    assert!(partials.is_empty(), "--no-partials policy {policy:?}");
+                }
+                let end = events
+                    .iter()
+                    .find(|event| event["event"] == "utterance_end")
+                    .unwrap();
+                assert_eq!(end["text"], "accepted words");
+            }
+        }
+    }
+
+    #[test]
+    fn committed_delta_clears_the_preview_without_an_extra_empty_partial() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig {
+            policy: ListenPolicy::LocalAgreement,
+            step_ms: 20,
+            ..capture_gap_config()
+        };
+        let prepared = prepared_capture_fixture(
+            SAMPLE_RATE as u32,
+            vec![
+                MockStep::Deliver(vec![0.1; 320]),
+                MockStep::Deliver(vec![0.1; 320]),
+                MockStep::Deliver(vec![0.1; 320]),
+                MockStep::End,
+            ],
+        );
+        let mut calls = 0;
+        let mut events = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, _, _| {
+                calls += 1;
+                if calls <= 2 {
+                    Ok(live_decode_output(
+                        &[(0.0, pcm.len() as f64 / SAMPLE_RATE as f64, "agreed")],
+                        &[],
+                    ))
+                } else {
+                    Ok(live_decode_output(&[], &[]))
+                }
+            },
+        )
+        .unwrap();
+        let partials: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "transcript.partial")
+            .collect();
+        assert_eq!(partials.len(), 1, "the delta itself clears the preview");
+        assert_eq!(partials[0]["text"], "agreed");
+        let delta = events
+            .iter()
+            .find(|event| event["event"] == "transcript.delta")
+            .unwrap();
+        assert_eq!(delta["text"], "agreed");
+        assert!(delta["seq"].as_u64() > partials[0]["seq"].as_u64());
+        robot::NdjsonStreamValidator::new(robot::StreamOutcome::Success)
+            .validate(&events)
+            .unwrap();
+    }
+
+    #[test]
+    fn rolling_out_idle_audio_preserves_local_agreement_during_speech() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig {
+            policy: ListenPolicy::LocalAgreement,
+            step_ms: 20,
+            vad_enabled: true,
+            vad: StreamingVadConfig {
+                min_speech_ms: 20,
+                pre_pad_ms: 0,
+                ..StreamingVadConfig::default()
+            },
+            buffer: SessionBufferConfig {
+                max_buffer_sec: 0.2,
+                ..SessionBufferConfig::default()
+            },
+            ..capture_gap_config()
+        };
+        // Each speech block evicts 40 ms of old silence. Both step decodes
+        // still begin at the exact same speech onset, 400 ms into the session.
+        let prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.0; 6400]),
+                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::End,
+            ],
+        );
+        let mut events = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, params, _| {
+                assert!(pcm.iter().all(|&sample| sample == 0.1));
+                let text = if params.initial_prompt.is_some() {
+                    "tail"
+                } else {
+                    "stable"
+                };
+                Ok(live_decode_output(&[(0.0, 0.02, text)], &[]))
+            },
+        )
+        .unwrap();
+        let deltas: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "transcript.delta")
+            .collect();
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0]["text"], "stable");
+        assert_eq!(deltas[1]["text"], " tail");
+        assert_eq!(deltas[0]["t1_sec"], deltas[1]["t0_sec"]);
+    }
+
+    #[test]
+    fn live_confirmation_retains_source_confidence_across_commits_and_resets_after_gap() {
+        use crate::capture::{CaptureDiscontinuity, MockStep};
+
+        let config = ListenConfig {
+            policy: ListenPolicy::LocalAgreement,
+            step_ms: 20,
+            ..capture_gap_config()
+        };
+        let mut prepared = prepared_capture_fixture(
+            SAMPLE_RATE as u32,
+            vec![
+                MockStep::Deliver(vec![0.1; 320]),
+                MockStep::Deliver(vec![0.1; 320]),
+                MockStep::Discontinuity(CaptureDiscontinuity {
+                    start_frame: 640,
+                    end_frame: 1_280,
+                }),
+                MockStep::Deliver(vec![0.2; 320]),
+                MockStep::End,
+            ],
+        );
+        let (sent, observed) = std::sync::mpsc::channel();
+        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+            sent.send((
+                job.utterance_id,
+                job.committed_text.clone(),
+                job.committed_confidence,
+            ))
+            .unwrap();
+            let mut quality = if job.utterance_id == 1 {
+                live_decode_output(
+                    &[
+                        (0.0, 0.005, "first"),
+                        (0.005, 0.01, "second"),
+                        (0.01, 0.04, "third"),
+                    ],
+                    &[],
+                )
+                .segments
+            } else {
+                vec![segment("after")]
+            };
+            if job.utterance_id == 1 {
+                quality[0].confidence = Some(0.2);
+                quality[1].confidence = Some(0.8);
+            } else {
+                quality[0].confidence = Some(0.4);
+            }
+            DecodeOutcome::Segments(quality, "quality".to_owned())
+        });
+        prepared.confirm_label = Some("quality".to_owned());
+        prepared.confirm_lane = Some(ConfirmLane::spawn(2, ConfirmBackpressure::Block, decoder));
+        let mut before_gap_decodes = 0;
+        let mut events = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, _, _| {
+                let duration = samples_to_seconds(pcm.len() as u64);
+                if pcm[0] == 0.2 {
+                    let mut output = live_decode_output(&[(0.0, duration, "after")], &[]);
+                    output.segments[0].confidence = Some(0.4);
+                    return Ok(output);
+                }
+                before_gap_decodes += 1;
+                if before_gap_decodes == 3 {
+                    return Ok(live_decode_output(&[(0.0, duration, "third")], &[]));
+                }
+                let tail = if before_gap_decodes == 1 { "maybe" } else { "changing" };
+                let mut output = live_decode_output(
+                    &[
+                        (0.0, 0.005, "first"),
+                        (0.005, 0.01, "second"),
+                        (0.01, duration, tail),
+                    ],
+                    &[],
+                );
+                output.segments[0].confidence = Some(0.2);
+                output.segments[1].confidence = Some(0.8);
+                output.segments[2].confidence = None;
+                Ok(output)
+            },
+        )
+        .expect("source confidence follows every committed prefix");
+        assert_eq!(before_gap_decodes, 3);
+        robot::NdjsonStreamValidator::new(robot::StreamOutcome::Success)
+            .validate(&events)
+            .expect("confidence-aware confirmation preserves the event contract");
+        let jobs: Vec<_> = observed.try_iter().collect();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].0, 1);
+        assert_eq!(jobs[0].1, "first second third");
+        assert!((jobs[0].2.unwrap() - 1.9 / 3.0).abs() < 1e-12);
+        assert_eq!(jobs[1], (2, "after".to_owned(), Some(0.4)));
+        let confirms: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "transcript.confirm")
+            .collect();
+        assert_eq!(confirms.len(), 2);
+        assert!(confirms
+            .iter()
+            .all(|event| event["drift"]["confidence_delta"] == 0.0));
+        assert!(!events
+            .iter()
+            .any(|event| event["event"] == "transcript.correct"));
+    }
+
+    #[test]
+    fn backdated_vad_endpoint_preserves_committed_audio_and_next_onset() {
+        use crate::capture::MockStep;
+
+        let config = ListenConfig {
+            policy: ListenPolicy::LocalAgreement,
+            step_ms: 20,
+            vad_enabled: true,
+            vad: StreamingVadConfig {
+                min_speech_ms: 40,
+                endpoint_ms: 80,
+                pre_pad_ms: 200,
+                ..StreamingVadConfig::default()
+            },
+            ..capture_gap_config()
+        };
+        let mut prepared = prepared_capture_fixture(
+            16_000,
+            vec![
+                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::Deliver(vec![0.0; 640]), // agreement at 80 ms
+                MockStep::Deliver(vec![0.0; 640]), // endpoint backdated to 40 ms
+                MockStep::Deliver(vec![0.2; 640]),
+                MockStep::End,
+            ],
+        );
+        let (sent, observed) = std::sync::mpsc::channel();
+        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+            sent.send((job.utterance_id, job.pcm.len())).unwrap();
+            DecodeOutcome::Segments(vec![segment(&job.committed_text)], "quality".to_owned())
+        });
+        prepared.confirm_label = Some("quality".to_owned());
+        prepared.confirm_lane = Some(ConfirmLane::spawn(2, ConfirmBackpressure::Block, decoder));
+        let mut events = Vec::new();
+        run_prepared_listen_session(
+            &config,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &|| false,
+            prepared,
+            &mut |pcm, _, _| {
+                let text = if pcm.contains(&0.1) {
+                    "first"
+                } else {
+                    "second"
+                };
+                Ok(live_decode_output(
+                    &[(0.0, samples_to_seconds(pcm.len() as u64), text)],
+                    &[],
+                ))
+            },
+        )
+        .unwrap();
+
+        let delta = events
+            .iter()
+            .find(|event| event["event"] == "transcript.delta")
+            .unwrap();
+        let end = events
+            .iter()
+            .find(|event| event["event"] == "utterance_end")
+            .unwrap();
+        let next = events
+            .iter()
+            .find(|event| event["event"] == "speech_started" && event["utterance_id"] == 2)
+            .unwrap();
+        assert_eq!(delta["t1_sec"], 0.08);
+        assert_eq!(end["t1_sec"], delta["t1_sec"]);
+        assert_eq!(end["text"], "first");
+        assert_eq!(next["t_session_sec"], end["t1_sec"]);
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [(1, 1280), (2, 1280)]
+        );
+    }
+
     fn assert_capture_gap_driver_timestamps(persist: bool) {
         use crate::capture::{CaptureDiscontinuity, MockStep};
 
@@ -6128,17 +6915,17 @@ mod tests {
             n_mels: 80,
             ftype: 1,
         };
-        assert!(require_translation_model(&model).is_err());
+        assert!(model.require_translation().is_err());
         model.n_vocab = 51_865;
-        assert!(require_translation_model(&model).is_ok());
+        assert!(model.require_translation().is_ok());
         model.n_vocab = 51_866;
         model.n_audio_layer = 32;
         for ftype in [1, 7] {
             model.ftype = ftype;
-            assert!(require_translation_model(&model).is_err());
+            assert!(model.require_translation().is_err());
         }
         model.n_text_layer = 32;
-        assert!(require_translation_model(&model).is_ok());
+        assert!(model.require_translation().is_ok());
     }
 
     #[test]
@@ -6264,7 +7051,9 @@ mod tests {
                             &[20],
                         ))
                     } else {
-                        Err(FwError::InvalidRequest("injected decode failure".to_owned()))
+                        Err(FwError::InvalidRequest(
+                            "injected decode failure".to_owned(),
+                        ))
                     }
                 },
             )
@@ -6283,12 +7072,17 @@ mod tests {
             assert_eq!(closed["delta_count"], 1);
             assert_eq!(closed["t1_sec"], 1.25);
             assert_eq!(
-                events.iter().filter(|v| v["event"] == "utterance_end").count(),
+                events
+                    .iter()
+                    .filter(|v| v["event"] == "utterance_end")
+                    .count(),
                 1
             );
-            assert!(events.iter().any(|v| {
-                v["event"] == "transcript.partial" && v["text"] == "tentative"
-            }));
+            assert!(
+                events
+                    .iter()
+                    .any(|v| { v["event"] == "transcript.partial" && v["text"] == "tentative" })
+            );
             let store = crate::storage::RunStore::open(&config.db_path).unwrap();
             let saved = store
                 .load_run_details(closed["run_id"].as_str().unwrap())
@@ -6738,7 +7532,7 @@ mod tests {
                     correction_id: 0,
                     corrected_segments: Vec::new(),
                     drift_wer: 0.0,
-                    drift_confidence_delta: 0.0,
+                    drift_confidence_delta: Some(0.0),
                     drift_edit_distance: 0,
                     decode_ms: 10,
                     quality_model_id: "quality-model".to_owned(),
@@ -6749,7 +7543,7 @@ mod tests {
                     correction_id: 7,
                     corrected_segments: vec![segment("corrected text")],
                     drift_wer: 0.5,
-                    drift_confidence_delta: 0.25,
+                    drift_confidence_delta: Some(0.25),
                     drift_edit_distance: 2,
                     decode_ms: 11,
                     quality_model_id: "quality-model".to_owned(),
@@ -6999,7 +7793,7 @@ mod tests {
                     correction_id,
                     corrected_segments: segments,
                     drift_wer: 1.0,
-                    drift_confidence_delta: 0.1,
+                    drift_confidence_delta: Some(0.1),
                     drift_edit_distance: 10,
                     decode_ms: 1,
                     quality_model_id: "fixture-quality".to_owned(),
@@ -8582,6 +9376,7 @@ mod tests {
                                 from,
                                 t_sec,
                                 &decision.commit_text,
+                                decision.commit_confidence,
                                 &decoded.output.language,
                             )
                             .expect("complete utterance is retained");
@@ -8628,7 +9423,7 @@ mod tests {
             Some(UtteranceEndReason::MaxLen)
         );
         let end = buffer.session_duration_sec();
-        let job = ConfirmJob::from_buffer(&buffer, 1, start, end, "speech", &None).unwrap();
+        let job = ConfirmJob::from_buffer(&buffer, 1, start, end, "speech", None, &None).unwrap();
         assert_eq!(job.pcm.len(), 2 * SAMPLE_RATE + 1);
         assert_eq!(job.pcm.last(), Some(&0.5));
         assert_eq!(buffer.window_between(start, end).samples, job.pcm);
@@ -8675,7 +9470,9 @@ mod tests {
         decoded.output.windows[0].token_attn[0].attn_frame = 80;
         let decision = policy.step(&decoded.output, decoded.duration_sec());
         assert_eq!(decision.commit_text, "retained");
-        let committed_through = decoded.start_sec + decision.commit_through_sec.unwrap();
+        assert_eq!(decoded.commit_end_sec(Some(2.01)), decoded.end_sec);
+        assert_eq!(decoded.commit_end_sec(Some(-0.01)), decoded.start_sec);
+        let committed_through = decoded.commit_end_sec(decision.commit_through_sec);
         assert_eq!(committed_through, 4.5);
         let next = decode_listen_window(&buffer, committed_through, 5.0, |pcm| {
             assert_eq!(pcm.len(), SAMPLE_RATE / 2);
@@ -8893,7 +9690,7 @@ mod tests {
             ),
             policy.finalize(&live_decode_output(&[(0.0, 0.5, "café")], &[]), 0.5),
         ];
-        assert_live_deltas_reconstruct_text(decisions, "alignatt");
+        assert_live_deltas_reconstruct_text(decisions, "alignatt", ["alpha", " beta", " café"]);
     }
 
     #[test]
@@ -8955,10 +9752,115 @@ mod tests {
         assert_live_deltas_reconstruct_text(
             [first_decision, second_decision, final_decision],
             policy.name(),
+            ["alpha", " beta", " café"],
         );
     }
 
-    fn assert_live_deltas_reconstruct_text(decisions: [PolicyDecision; 3], policy: &str) {
+    #[test]
+    fn unicode_word_policies_preserve_source_separators_through_endpoint_and_prompt() {
+        for (first_text, first_words, second_text, second_words, expected_deltas) in [
+            (
+                "你好",
+                ["你", "好"],
+                "好世界",
+                ["好", "世界"],
+                ["你", "好", "世界"],
+            ),
+            (
+                "你好\t Rust",
+                ["你好", "Rust"],
+                "Rust  世界",
+                ["Rust", "世界"],
+                ["你好", "\t Rust", "  世界"],
+            ),
+            (
+                "你好Rust",
+                ["你好", "Rust"],
+                "Rust世界",
+                ["Rust", "世界"],
+                ["你好", "Rust", "世界"],
+            ),
+        ] {
+            for local_agreement in [false, true] {
+                let mut policy: Box<dyn EmissionPolicy> = if local_agreement {
+                    Box::new(LocalAgreementPolicy::word_grain())
+                } else {
+                    Box::new(AlignAttPolicy::with_grain(200, AlignAttGrain::Word))
+                };
+                let make_output = |text: &str, words: [&str; 2]| {
+                    let mut out = live_decode_output(&[(0.0, 1.0, text)], &[5, 30]);
+                    out.language = Some("zh".to_owned());
+                    out.word_timings = Some(vec![
+                        words
+                            .iter()
+                            .enumerate()
+                            .map(|(index, word)| crate::native_engine::dtw::WordTiming {
+                                text: (*word).to_owned(),
+                                start_sec: index as f64 * 0.5,
+                                end_sec: (index + 1) as f64 * 0.5,
+                            })
+                            .collect(),
+                    ]);
+                    out.windows[0].token_attn[0].text_bytes = words[0].as_bytes().to_vec();
+                    out.windows[0].token_attn[1].text_bytes =
+                        text.strip_prefix(words[0]).unwrap().as_bytes().to_vec();
+                    out
+                };
+                let mut buffer = SessionBuffer::new(cfg());
+                buffer.push(&vec![0.1; SAMPLE_RATE / 2]);
+                buffer.push(&vec![0.2; SAMPLE_RATE / 2]);
+                buffer.push(&vec![0.3; SAMPLE_RATE / 2]);
+                let first = decode_listen_window(&buffer, 0.0, 1.5, |_| {
+                    Ok(make_output(first_text, first_words))
+                })
+                .unwrap();
+                if local_agreement {
+                    assert!(
+                        policy
+                            .step(&first.output, first.duration_sec())
+                            .commit_text
+                            .is_empty()
+                    );
+                }
+                let first_decision = policy.step(&first.output, first.duration_sec());
+                assert_eq!(first_decision.commit_through_sec, Some(0.5));
+                let second = decode_listen_window(&buffer, 0.5, 1.5, |samples| {
+                    assert_eq!(samples.len(), SAMPLE_RATE);
+                    assert_eq!(samples.first(), Some(&0.2));
+                    Ok(make_output(second_text, second_words))
+                })
+                .unwrap();
+                if local_agreement {
+                    assert!(
+                        policy
+                            .step(&second.output, second.duration_sec())
+                            .commit_text
+                            .is_empty()
+                    );
+                }
+                let second_decision = policy.step(&second.output, second.duration_sec());
+                assert_eq!(second_decision.commit_through_sec, Some(0.5));
+                let final_decode = decode_listen_window(&buffer, 1.0, 1.5, |samples| {
+                    assert_eq!(samples, vec![0.3; SAMPLE_RATE / 2]);
+                    Ok(live_decode_output(&[(0.0, 0.5, "世界")], &[]))
+                })
+                .unwrap();
+                let final_decision =
+                    policy.finalize(&final_decode.output, final_decode.duration_sec());
+                assert_live_deltas_reconstruct_text(
+                    [first_decision, second_decision, final_decision],
+                    policy.name(),
+                    expected_deltas,
+                );
+            }
+        }
+    }
+
+    fn assert_live_deltas_reconstruct_text(
+        decisions: [PolicyDecision; 3],
+        policy: &str,
+        expected_deltas: [&str; 3],
+    ) {
         let info = ListenSessionInfo {
             source: "file-replay".to_owned(),
             capture_backend: "none".to_owned(),
@@ -8977,10 +9879,14 @@ mod tests {
             robot::speech_started_value("append-only", 1, "t1", 1, 0.0),
         ];
         let mut committed_text = String::new();
+        let mut continuation_separator = None;
         let mut buffer = SessionBuffer::new(cfg());
         for (index, decision) in decisions.iter().enumerate() {
             assert!(!decision.commit_text.is_empty());
-            let delta_text = append_live_commit(&mut committed_text, &decision.commit_text);
+            let delta_text =
+                append_live_commit(&mut committed_text, &mut continuation_separator, decision);
+            assert_eq!(delta_text, expected_deltas[index]);
+            buffer.append_committed_delta(delta_text);
             events.push(robot::transcript_delta_value(
                 "append-only",
                 events.len() as u64,
@@ -8992,16 +9898,19 @@ mod tests {
                 decision.commit_tokens,
                 decision.commit_confidence,
             ));
-            // Prompt carry receives each policy chunk, not the transport
-            // separator; its own join semantics stay unchanged.
-            buffer.append_committed_text(&decision.commit_text);
+            let saved_separator = continuation_separator.clone();
+            assert_eq!(
+                append_live_commit(
+                    &mut committed_text,
+                    &mut continuation_separator,
+                    &PolicyDecision::default(),
+                ),
+                ""
+            );
+            assert_eq!(continuation_separator, saved_separator);
         }
-        assert_eq!(committed_text, "alpha beta café");
+        assert_eq!(committed_text, expected_deltas.concat());
         assert_eq!(buffer.prompt().as_deref(), Some(committed_text.as_str()));
-        assert_eq!(events[2]["text"], "alpha");
-        assert_eq!(events[3]["text"], " beta");
-        assert_eq!(events[4]["text"], " café");
-        assert_eq!(append_live_commit(&mut committed_text, ""), "");
         events.push(robot::utterance_end_value(
             "append-only",
             events.len() as u64,
@@ -9043,6 +9952,7 @@ mod tests {
             0.0,
             5.0,
             "earlier words retained tail",
+            None,
             &Some("en".to_owned()),
         ) {
             Ok(_) => panic!("tail-only audio cannot certify the complete utterance"),
@@ -9077,8 +9987,16 @@ mod tests {
         assert_eq!(stats.confirmations_emitted, 0);
         assert_eq!(warnings, vec!["confirm_audio_unavailable"]);
 
-        let complete_tail = ConfirmJob::from_buffer(&buffer, 8, 3.0, 5.0, "retained tail", &None)
-            .expect("a complete later utterance remains eligible");
+        let complete_tail = ConfirmJob::from_buffer(
+            &buffer,
+            8,
+            3.0,
+            5.0,
+            "retained tail",
+            None,
+            &None,
+        )
+        .expect("a complete later utterance remains eligible");
         assert_eq!(complete_tail.start_sec, 3.0);
         assert_eq!(complete_tail.pcm.len(), SAMPLE_RATE * 2);
     }
@@ -9153,7 +10071,11 @@ mod tests {
         })
         .unwrap();
         let last = policy.finalize(&final_decode.output, final_decode.duration_sec());
-        assert_live_deltas_reconstruct_text([first, second, last], policy.name());
+        assert_live_deltas_reconstruct_text(
+            [first, second, last],
+            policy.name(),
+            ["alpha", " beta", " café"],
+        );
     }
 
     #[test]
@@ -9313,6 +10235,65 @@ mod tests {
     // no models on disk required)
     // ------------------------------------------------------------------
 
+    #[test]
+    fn committed_confidence_uses_source_segments_instead_of_delta_or_token_counts() {
+        let mut first = live_decode_output(
+            &[
+                (0.0, 0.1, "first"),
+                (0.1, 0.2, "second"),
+                (0.2, 0.3, "mutable suffix"),
+            ],
+            &[],
+        );
+        first.segments[0].confidence = Some(0.2);
+        first.segments[1].confidence = Some(0.8);
+        first.segments[2].confidence = None;
+        let mut evidence = CommittedConfidence::default();
+        evidence.observe_commit(&first.segments, "first second");
+        assert_eq!(evidence.mean(), Some(0.5));
+
+        // One later segment must not receive the weight of the earlier
+        // two-segment delta. The unknown mutable suffix was never evidence.
+        let later = live_decode_output(&[(0.0, 0.1, "third")], &[]);
+        evidence.observe_commit(&later.segments, "third");
+        assert!((evidence.mean().unwrap() - 1.9 / 3.0).abs() < 1e-12);
+
+        // Word-grain and adjacent Unicode prefixes use their actual source
+        // segment confidence without rebuilding or splitting the transcript.
+        for (source, committed) in [
+            ("hello   world continues", "hello   world"),
+            ("你好世界", "你好"),
+        ] {
+            let output = live_decode_output(&[(0.0, 0.5, source)], &[]);
+            let mut evidence = CommittedConfidence::default();
+            evidence.observe_commit(&output.segments, committed);
+            assert_eq!(evidence.mean(), Some(0.9));
+        }
+    }
+
+    #[test]
+    fn committed_confidence_keeps_missing_or_invalid_evidence_unknown() {
+        assert_eq!(CommittedConfidence::default().mean(), None);
+        for confidence in [None, Some(f64::NAN), Some(-0.1), Some(1.1)] {
+            let mut output = live_decode_output(&[(0.0, 0.1, "first")], &[]);
+            output.segments[0].confidence = confidence;
+            let mut evidence = CommittedConfidence::default();
+            evidence.observe_commit(&output.segments, "first");
+            assert_eq!(evidence.mean(), None);
+            output.segments[0].text = "later".to_owned();
+            output.segments[0].confidence = Some(0.9);
+            evidence.observe_commit(&output.segments, "later");
+            assert_eq!(evidence.mean(), None, "later evidence cannot fill a prior hole");
+        }
+        let mut output = live_decode_output(&[(0.0, 0.1, "measured zero")], &[]);
+        output.segments[0].confidence = Some(0.0);
+        let mut evidence = CommittedConfidence::default();
+        evidence.observe_commit(&output.segments, "measured zero");
+        assert_eq!(evidence.mean(), Some(0.0));
+        evidence.observe_commit(&output.segments, "untraceable text");
+        assert_eq!(evidence.mean(), None);
+    }
+
     fn fake_job(id: u32, text: &str) -> ConfirmJob {
         ConfirmJob {
             utterance_id: id,
@@ -9320,6 +10301,7 @@ mod tests {
             start_sec: 0.0,
             pcm: vec![0.0; 1600],
             committed_text: text.to_owned(),
+            committed_confidence: Some(0.9),
             language: Some("en".to_owned()),
         }
     }
@@ -9330,7 +10312,7 @@ mod tests {
             end_sec: None,
             text: text.to_owned(),
             speaker: None,
-            confidence: None,
+            confidence: Some(0.9),
         }
     }
 
@@ -9374,6 +10356,7 @@ mod tests {
         assert_eq!(verdicts.len(), 2, "both utterances confirm: {events:?}");
         assert!(verdicts.iter().all(|v| v.confirmed));
         assert_eq!(verdicts[0].quality_model_id, "fake-qm");
+        assert!(verdicts.iter().all(|v| v.drift_confidence_delta == Some(0.0)));
         // Language pinning: the quality decode receives the fast lane's
         // pinned language, not a re-detection.
         let seen = seen.lock().expect("seen lock");
@@ -9385,6 +10368,137 @@ mod tests {
         assert_eq!(seen[1].1, "hello world");
         let (_, abandoned) = lane.drain(0.05, &|| false);
         assert_eq!(abandoned, 0);
+    }
+
+    #[test]
+    fn confirm_lane_uses_measured_confidence_and_preserves_measured_zero() {
+        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+            let mut quality = segment(&job.committed_text);
+            if job.utterance_id == 2 {
+                quality.confidence = Some(0.0);
+            }
+            DecodeOutcome::Segments(vec![quality], "quality".to_owned())
+        });
+        let lane = ConfirmLane::spawn(2, ConfirmBackpressure::Block, decoder);
+        let mut low_confidence = fake_job(1, "same words");
+        low_confidence.committed_confidence = Some(0.2);
+        let mut measured_zero = fake_job(2, "zero is measured evidence");
+        measured_zero.committed_confidence = Some(0.0);
+        assert!(lane.submit(low_confidence, &|| false));
+        assert!(lane.submit(measured_zero, &|| false));
+        let (events, abandoned) = lane.drain_until_idle(&|| false);
+        assert_eq!(abandoned, 0);
+        assert_eq!(events.len(), 2);
+        let ConfirmLaneEvent::Verdict(first) = &events[0] else {
+            panic!("expected a confidence correction");
+        };
+        assert!(!first.confirmed);
+        assert_eq!(first.drift_wer, 0.0);
+        assert_eq!(first.drift_edit_distance, 0);
+        assert!((first.drift_confidence_delta.unwrap() - 0.7).abs() < 1e-12);
+        assert_eq!(first.corrected_segments[0].confidence, Some(0.9));
+        let ConfirmLaneEvent::Verdict(second) = &events[1] else {
+            panic!("expected confirmation of measured zero");
+        };
+        assert!(second.confirmed);
+        assert_eq!(second.drift_confidence_delta, Some(0.0));
+    }
+
+    #[test]
+    fn unknown_confidence_preserves_text_confirmation_correction_and_recovery() {
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&prompts);
+        let decoder: QualityDecoder = Box::new(move |job, previous, _| {
+            seen.lock().unwrap().push(previous.to_owned());
+            let text = match job.utterance_id {
+                3 => "corrected words",
+                4 => "recovered speech",
+                6 => "corrected without quality confidence",
+                7 => return DecodeOutcome::Segments(Vec::new(), "quality".to_owned()),
+                _ => &job.committed_text,
+            };
+            let mut quality = segment(text);
+            if matches!(job.utterance_id, 5 | 6) {
+                quality.confidence = None;
+            }
+            DecodeOutcome::Segments(vec![quality], "quality".to_owned())
+        });
+        let lane = ConfirmLane::spawn(8, ConfirmBackpressure::Block, decoder);
+        for (id, text) in [
+            (1, "trusted words"),
+            (2, "missing fast metadata"),
+            (3, "wrong words"),
+            (4, ""),
+            (5, "missing quality metadata"),
+            (6, "another wrong result"),
+            (7, "fast hallucination"),
+            (8, "later healthy utterance"),
+        ] {
+            let mut job = fake_job(id, text);
+            if matches!(id, 2..=4) {
+                job.committed_confidence = None;
+            }
+            assert!(lane.submit(job, &|| false));
+        }
+        let (events, abandoned) = lane.drain_until_idle(&|| false);
+        assert_eq!(abandoned, 0);
+        assert_eq!(events.len(), 8);
+        for (index, event) in events.iter().enumerate() {
+            let ConfirmLaneEvent::Verdict(verdict) = event else {
+                panic!("unknown confidence must not discard a complete text verdict");
+            };
+            let id = index as u32 + 1;
+            assert_eq!(verdict.utterance_id, id);
+            assert_eq!(verdict.confirmed, matches!(id, 1 | 2 | 5 | 8));
+            assert_eq!(
+                verdict.drift_confidence_delta,
+                matches!(id, 1 | 8).then_some(0.0)
+            );
+        }
+        let seen = prompts.lock().unwrap();
+        assert_eq!(seen[2], "missing fast metadata");
+        assert_eq!(seen[3], "corrected words");
+        assert_eq!(seen[4], "recovered speech");
+        assert_eq!(seen[6], "corrected without quality confidence");
+        assert!(seen[7].is_empty(), "confirmed silence clears carried speech");
+        drop(seen);
+
+        // The robot boundary retains the distinction between unknown drift
+        // and a measured match, while both kinds retire pending jobs.
+        let mut pending = (1..=8).map(|id| (id, Instant::now())).collect();
+        let mut seq = 0;
+        let mut emitted = Vec::new();
+        let mut stats = ListenSessionStats::default();
+        let mut lag = ListenLatencySummary::default();
+        let mut warnings = Vec::new();
+        for event in events {
+            handle_confirm_event(
+                event,
+                "confidence-session",
+                &mut seq,
+                &|| "2026-12-07T00:00:00Z".to_owned(),
+                &mut |value| {
+                    emitted.push(value);
+                    Ok(())
+                },
+                &mut stats,
+                &mut lag,
+                &mut pending,
+                &mut None,
+                &mut warnings,
+            )
+            .expect("confidence availability is advisory metadata");
+        }
+        assert!(pending.is_empty());
+        assert!(warnings.is_empty());
+        assert_eq!(stats.confirmations_emitted, 4);
+        assert_eq!(stats.corrections_emitted, 4);
+        assert_eq!(emitted[0]["drift"]["confidence_delta"], 0.0);
+        for event in &emitted[1..7] {
+            assert!(event["drift"]["confidence_delta"].is_null());
+        }
+        assert_eq!(emitted[3]["segments"][0]["text"], "recovered speech");
+        assert_eq!(emitted[6]["segments"], serde_json::json!([]));
     }
 
     #[test]
@@ -9616,8 +10730,16 @@ mod tests {
         });
         buffer.push(&vec![0.1; SAMPLE_RATE * 8]);
         buffer.enforce_cap().expect("trim earlier session audio");
-        let job = ConfirmJob::from_buffer(&buffer, 7, 6.5, 8.0, "hello", &Some("en".to_owned()))
-            .expect("complete later utterance remains buffered");
+        let job = ConfirmJob::from_buffer(
+            &buffer,
+            7,
+            6.5,
+            8.0,
+            "hello",
+            Some(0.9),
+            &Some("en".to_owned()),
+        )
+        .expect("complete later utterance remains buffered");
         assert!(lane.submit(job, &|| false));
         let events = collect(&lane, 1, 5);
         assert_eq!(events.len(), 1, "expected exactly one event: {events:?}");
@@ -9835,12 +10957,13 @@ mod tests {
                 _out: &mut [f32],
                 _max_wait: Duration,
             ) -> FwResult<crate::capture::CaptureRead> {
-                if !self.eof {
+                let ended = self.eof || self.stopped.load(Ordering::Acquire);
+                if !ended {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(crate::capture::CaptureRead {
                     frames: 0,
-                    ended: self.eof,
+                    ended,
                     overrun_frames_dropped: 0,
                     discontinuity: None,
                 })

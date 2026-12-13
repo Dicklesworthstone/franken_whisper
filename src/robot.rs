@@ -138,6 +138,17 @@ pub const YOUTUBE_FAILED_REQUIRED_FIELDS: &[&str] = &[
     "error",
     "attempts",
 ];
+pub const YOUTUBE_SOURCE_FAILED_REQUIRED_FIELDS: &[&str] = &[
+    "event",
+    "schema_version",
+    "run_id",
+    "seq",
+    "ts",
+    "kind",
+    "input",
+    "code",
+    "error",
+];
 pub const YOUTUBE_RUN_COMPLETE_REQUIRED_FIELDS: &[&str] = &[
     "event",
     "schema_version",
@@ -306,6 +317,9 @@ pub fn run_error_value_from_fw(error: &FwError) -> Value {
         value["run_id"] = json!(recovery.run_id);
         value["recovery"] = json!(recovery);
     }
+    if let Some(artifacts) = error.recovery_artifacts() {
+        value["recovery_artifacts"] = json!(artifacts);
+    }
     value
 }
 
@@ -471,6 +485,9 @@ pub fn batch_error_value(item: &BatchItem, error: &FwError) -> Value {
     if let Some(recovery) = error.recovery() {
         value["recovery"] = json!(recovery);
     }
+    if let Some(artifacts) = error.recovery_artifacts() {
+        value["recovery_artifacts"] = json!(artifacts);
+    }
     value
 }
 
@@ -511,6 +528,15 @@ pub fn emit_robot_batch_start(request_summary: Value, item: &BatchItem) -> FwRes
 pub fn emit_robot_batch_complete(report: &RunReport, item: &BatchItem) -> FwResult<()> {
     let mut complete = BorrowedComplete::new(report);
     complete.batch = Some(item);
+    emit_line(&complete)
+}
+
+/// A checkpoint hit has the normal completed-result shape and explicitly
+/// reports that it reused an earlier run instead of performing inference.
+pub fn emit_robot_batch_reused(report: &RunReport, item: &BatchItem) -> FwResult<()> {
+    let mut complete = BorrowedComplete::new(report);
+    complete.batch = Some(item);
+    complete.reused = Some(true);
     emit_line(&complete)
 }
 
@@ -944,6 +970,8 @@ pub fn emit_transcript_correct(
 /// engine agreed). Distinct from the speculative-window `transcript.confirm`
 /// (which carries `window_id`/`seq` bookkeeping): the listen variant keys on
 /// `utterance_id` and always follows its `utterance_end`.
+/// Confidence drift is null when either lane lacks measured evidence;
+/// text comparison still decides confirmation or correction.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn listen_transcript_confirm_value(
@@ -953,10 +981,11 @@ pub fn listen_transcript_confirm_value(
     utterance_id: u32,
     quality_model_id: &str,
     drift_wer: f64,
-    drift_confidence_delta: f64,
+    drift_confidence_delta: impl Into<Option<f64>>,
     drift_edit_distance: usize,
     latency_ms: u64,
 ) -> serde_json::Value {
+    let drift_confidence_delta = drift_confidence_delta.into();
     json!({
         "event": "transcript.confirm",
         "schema_version": ROBOT_SCHEMA_VERSION,
@@ -983,6 +1012,8 @@ pub fn listen_transcript_confirm_value(
 /// choose whether the corrected text supersedes what they acted on.
 /// Persistence note (bd-rt-persist-a66y interplay): stored segments prefer
 /// the corrected version when one arrives before the run finalizes.
+/// Confidence drift is null when either lane lacks measured evidence;
+/// text comparison can still correct or recover the utterance.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn listen_transcript_correct_value(
@@ -994,10 +1025,11 @@ pub fn listen_transcript_correct_value(
     segments: &[crate::model::TranscriptionSegment],
     quality_model_id: &str,
     drift_wer: f64,
-    drift_confidence_delta: f64,
+    drift_confidence_delta: impl Into<Option<f64>>,
     drift_edit_distance: usize,
     latency_ms: u64,
 ) -> serde_json::Value {
+    let drift_confidence_delta = drift_confidence_delta.into();
     json!({
         "event": "transcript.correct",
         "schema_version": ROBOT_SCHEMA_VERSION,
@@ -1853,7 +1885,7 @@ fn listen_required_fields(event: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn parse_listen_diarization_update(
+pub(crate) fn parse_listen_diarization_update(
     value: &Value,
 ) -> Result<crate::listen_diarization::ListenDiarizationCoverage, String> {
     use crate::listen_diarization::{ListenDiarizationCoverage, ListenDiarizationTurn};
@@ -2445,12 +2477,21 @@ fn batch_capability_value() -> Value {
         "flags": {
             "--input PATH": "repeatable; two or more select batch mode",
             "--inputs-from FILE": "one path per line, `-` reads stdin; always batch mode",
+            "--checkpoint FILE": "durable automatic resume for file inputs; requires persistence; selects batch mode even for one input",
+            "--speaker-hints-for RECORDING HINTS": "repeatable local file binding, selects batch mode; malformed or unreadable hints fail only their recording; answered reviews must match its normalized audio hash",
         },
         "input_order": "every --input, then each --inputs-from line; blank lines skipped",
         "model_loads": "once per process; every input reuses the authenticated, parsed models",
         "per_input_result": "identical to a single-input run with the same flags",
         "transcribe_json": transcribe_json,
         "robot_run": robot_run,
+        "checkpoint": {
+            "identity": "input SHA-256 plus canonical settings, working directory, local model content and behavior overrides",
+            "authority": "a receipt must match the readable SQLite request, result and history",
+            "retry": "incomplete, failed, changed and missing results run again",
+            "exports": "requested artifacts are regenerated from the authenticated saved result without inference",
+            "reused": "reused records and run_complete add reused:true; batch.complete includes a reused count",
+        },
         "failure_isolation": "a failed input does not stop the batch; a panicking input fails alone with FW-CONTRACT-VIOLATION in unwinding builds (the shipped release binary aborts on any panic)",
         "timeout": "--timeout SEC bounds each input separately: an input that exceeds it fails alone and the batch goes on; there is no whole-batch deadline",
         "exit_code_when_any_input_fails": 1,
@@ -3130,6 +3171,10 @@ pub fn robot_schema_value() -> serde_json::Value {
                     "emitted_by": "fw robot listen confirm lane, after the utterance's utterance_end",
                     "keyed_by": "utterance_id",
                     "required": LISTEN_TRANSCRIPT_CONFIRM_REQUIRED_FIELDS,
+                    "confidence_delta": {
+                        "type": ["number", "null"],
+                        "description": "Measured absolute segment-mean confidence difference; null when either lane lacks complete confidence evidence. Text tolerances still apply.",
+                    },
                     "example": listen_transcript_confirm_value(
                         "run-123", 7, "2026-02-22T00:00:04Z", 1, "large-v3-turbo", 0.0, 0.03, 0, 812,
                     ),
@@ -3178,6 +3223,10 @@ pub fn robot_schema_value() -> serde_json::Value {
                     "emitted_by": "fw robot listen confirm lane, after the utterance's utterance_end",
                     "keyed_by": "utterance_id",
                     "required": LISTEN_TRANSCRIPT_CORRECT_REQUIRED_FIELDS,
+                    "confidence_delta": {
+                        "type": ["number", "null"],
+                        "description": "Measured absolute segment-mean confidence difference; null when either lane lacks complete confidence evidence. Text tolerances still apply.",
+                    },
                     "example": listen_transcript_correct_value(
                         "run-123",
                         8,
@@ -3497,6 +3546,20 @@ fn youtube_event_schema_value() -> serde_json::Value {
                 "attempts": 1,
             },
         },
+        "youtube.source_failed": {
+            "required": YOUTUBE_SOURCE_FAILED_REQUIRED_FIELDS,
+            "example": {
+                "event": "youtube.source_failed",
+                "schema_version": ROBOT_SCHEMA_VERSION,
+                "run_id": "yt-run-123",
+                "seq": 9,
+                "ts": "2026-06-07T00:00:08Z",
+                "kind": "url",
+                "input": "invalid-url",
+                "code": "FW-INVALID-REQUEST",
+                "error": "invalid request: not a recognized URL",
+            },
+        },
         "youtube.run_complete": {
             "required": YOUTUBE_RUN_COMPLETE_REQUIRED_FIELDS,
             "terminal": true,
@@ -3733,12 +3796,22 @@ fn run_event_properties(name: &str, error_codes: &[&str]) -> Option<Map<String, 
             "warnings": { "type": "array", "items": string },
             "evidence": { "type": "array" },
             "batch": batch,
+            "reused": { "type": "boolean" },
         }),
         "run_error" => json!({
             "code": { "enum": error_codes },
             "message": string,
             "run_id": string,
             "recovery": { "$ref": "#/$defs/recoverable_transcript" },
+            "recovery_artifacts": {
+                "type": "object",
+                "required": ["artifact_paths", "warnings"],
+                "properties": {
+                    "artifact_paths": { "type": "array", "items": string },
+                    "warnings": { "type": "array", "items": string },
+                },
+                "additionalProperties": false,
+            },
             "clap_error_kind": string,
             "batch": batch,
         }),
@@ -3789,6 +3862,7 @@ fn run_event_properties(name: &str, error_codes: &[&str]) -> Option<Map<String, 
                 "skipped": count,
                 "status": { "enum": statuses },
                 "code": { "enum": codes },
+                "reused": count,
             })
         }
         _ => return None,
@@ -3963,6 +4037,8 @@ struct BorrowedComplete<'a> {
     /// Present only on a batch input's `run_complete`.
     #[serde(skip_serializing_if = "Option::is_none")]
     batch: Option<&'a BatchItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reused: Option<bool>,
 }
 
 impl<'a> BorrowedComplete<'a> {
@@ -3984,6 +4060,7 @@ impl<'a> BorrowedComplete<'a> {
             evidence: &report.evidence,
             acceleration_context: acceleration_context_ref_from_evidence(&report.evidence),
             batch: None,
+            reused: None,
         }
     }
 }
@@ -4065,7 +4142,7 @@ mod tests {
         std::env::var("FRANKEN_WHISPER_ULTRA_STRESS").is_ok_and(|value| value == "1")
     }
 
-    const ROBOT_SCHEMA_EVENT_TYPES: [&str; 32] = [
+    const ROBOT_SCHEMA_EVENT_TYPES: [&str; 33] = [
         "run_start",
         "stage",
         "run_complete",
@@ -4096,6 +4173,7 @@ mod tests {
         "youtube.done",
         "youtube.skipped",
         "youtube.failed",
+        "youtube.source_failed",
         "youtube.run_complete",
         "health.report",
     ];
@@ -6195,6 +6273,7 @@ mod tests {
             };
             let expected = serde_json::to_value(&recovery).expect("recovery JSON");
             let error = FwError::RunIncomplete {
+                artifacts: None,
                 cause: Box::new(cause),
                 recovery: Box::new(recovery),
             };
@@ -8369,6 +8448,43 @@ mod tests {
     }
 
     #[test]
+    fn live_confirm_lane_reports_unknown_confidence_as_null() {
+        let confirm = super::listen_transcript_confirm_value(
+            "run-live", 9, "t", 2, "turbo", 0.0, None::<f64>, 0, 40,
+        );
+        let correct = super::listen_transcript_correct_value(
+            "run-live",
+            10,
+            "t",
+            2,
+            1,
+            &[],
+            "turbo",
+            1.0,
+            None::<f64>,
+            12,
+            90,
+        );
+        let schema = robot_schema_value();
+        for (name, value) in [
+            ("transcript.confirm", confirm),
+            ("transcript.correct", correct),
+        ] {
+            assert!(value["drift"]["confidence_delta"].is_null());
+            assert_eq!(
+                schema["events"][name]["live_variant"]["confidence_delta"]["type"],
+                json!(["number", "null"])
+            );
+            assert!(value["drift"]["wer_approx"].is_number());
+            assert!(value["drift"]["text_edit_distance"].is_number());
+        }
+        let known = super::listen_transcript_confirm_value(
+            "run-live", 11, "t", 3, "turbo", 0.0, Some(0.03), 0, 40,
+        );
+        assert_eq!(known["drift"]["confidence_delta"], 0.03);
+    }
+
+    #[test]
     fn transcript_retract_value_contains_required_fields_and_reason() {
         let value = super::transcript_retract_value(
             "run-ret",
@@ -9648,6 +9764,7 @@ mod tests {
             "youtube.done",
             "youtube.skipped",
             "youtube.failed",
+            "youtube.source_failed",
             "youtube.run_complete",
         ] {
             let entry = events

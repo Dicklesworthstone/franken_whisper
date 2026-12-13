@@ -69,6 +69,15 @@ fn run_youtube(args: &[&str], state_root: &Path) -> CliRun {
 /// Exercise successful transcription/render/resume without downloading model
 /// weights: only the external ASR process is replaced by the tracked fixture.
 fn run_mock_youtube(args: &[&str], state_root: &Path, default_model: Option<&str>) -> CliRun {
+    run_mock_youtube_with_output(args, state_root, default_model, None)
+}
+
+fn run_mock_youtube_with_output(
+    args: &[&str],
+    state_root: &Path,
+    default_model: Option<&str>,
+    asr_json: Option<&Path>,
+) -> CliRun {
     let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
     command
         .args(["youtube", "run"])
@@ -92,6 +101,10 @@ fn run_mock_youtube(args: &[&str], state_root: &Path, default_model: Option<&str
         None => {
             command.env_remove("FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL");
         }
+    }
+    command.env_remove("FW_TEST_WHISPER_CPP_JSON");
+    if let Some(path) = asr_json {
+        command.env("FW_TEST_WHISPER_CPP_JSON", path);
     }
     let output = command.output().expect("spawn mock-backed YouTube run");
     CliRun {
@@ -118,6 +131,249 @@ fn successful_robot_events(run: CliRun) -> Vec<serde_json::Value> {
         "youtube.run_complete"
     );
     events
+}
+
+#[test]
+fn youtube_speaker_hints_are_scoped_and_reprocess_only_the_changed_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let file = dir.path().join("hints.json");
+    let binding = format!("SPEAKER0001={}", file.display());
+    let invoke = |bindings: &[&str]| {
+        let mut args = vec![
+            "https://www.youtube.com/watch?v=SPEAKER0001",
+            "https://www.youtube.com/watch?v=SPEAKER0002",
+            "--output-dir",
+            out.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--model",
+            "mock-model",
+            "--robot",
+        ];
+        for binding in bindings {
+            args.extend(["--speaker-hints-for", binding]);
+        }
+        run_mock_youtube(&args, dir.path(), None)
+    };
+    let manifest = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(out.join(".fw_youtube_manifest.json")).unwrap())
+            .unwrap()
+    };
+    let hint = |name: &str| {
+        serde_json::json!({
+            "schema_version": "speaker-hints-v1",
+            "known_intervals": [{
+                "speaker_ref": name, "start_ms": 0, "end_ms": 6000,
+                "confidence": 1.0, "policy": "hard_must_link",
+            }]
+        })
+    };
+    successful_robot_events(invoke(&[]));
+    let initial = manifest();
+    let mut previous_key = initial["entries"]["SPEAKER0001"]["request_fingerprint"].clone();
+    for name in ["participant-a", "participant-b"] {
+        std::fs::write(&file, hint(name).to_string()).unwrap();
+        let events = successful_robot_events(invoke(&[&binding]));
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["done"], serde_json::json!(["SPEAKER0001"]));
+        assert_eq!(terminal["skipped"], serde_json::json!(["SPEAKER0002"]));
+        let current = manifest();
+        assert_eq!(
+            current["entries"]["SPEAKER0002"],
+            initial["entries"]["SPEAKER0002"]
+        );
+        let entry = &current["entries"]["SPEAKER0001"];
+        assert_ne!(entry["request_fingerprint"], previous_key);
+        previous_key = entry["request_fingerprint"].clone();
+        let sidecar: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(entry["state"]["json_path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sidecar["run"]["speaker_hint_document_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert!(
+            sidecar["utterances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["speaker"] == name)
+        );
+    }
+    let stable = manifest();
+    let repeat = successful_robot_events(invoke(&[&binding]));
+    assert_eq!(repeat.last().unwrap()["done"], serde_json::json!([]));
+    std::fs::write(&file, "invalid JSON").unwrap();
+    let unknown = format!("OTHERID={}", file.display());
+    let failed = invoke(&[&binding, &unknown]);
+    assert!(!failed.status.success());
+    let terminal: serde_json::Value =
+        serde_json::from_str(failed.stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(terminal["failed_sources"].as_array().unwrap().len(), 2);
+    assert_eq!(terminal["done"], serde_json::json!([]));
+    assert_eq!(terminal["skipped"], serde_json::json!(["SPEAKER0002"]));
+    assert_eq!(manifest(), stable);
+}
+
+#[test]
+fn youtube_preserves_bridge_transcript_without_segment_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let fixture = dir.path().join("untimed.json");
+    let transcript = "# Notes\nSpoken words with no segment timestamps.";
+    std::fs::write(&fixture, serde_json::json!({ "text": transcript }).to_string()).unwrap();
+    let run = run_mock_youtube_with_output(
+        &[
+            "https://www.youtube.com/watch?v=UNTIMED0001", "--output-dir", out.to_str().unwrap(),
+            "--backend", "whisper-cpp", "--no-diarize", "--model", "mock-model", "--robot",
+        ],
+        dir.path(), None, Some(&fixture),
+    );
+    let events = successful_robot_events(run);
+    let done = events.iter().find(|event| event["event"] == "youtube.done").unwrap();
+    let markdown = std::fs::read_to_string(done["md_path"].as_str().unwrap()).unwrap();
+    assert!(markdown.contains(r"\# Notes"));
+    assert!(markdown.contains("Spoken words with no segment timestamps."));
+    assert!(!markdown.contains("No speech detected"));
+    assert!(!markdown.contains("?t="));
+    let sidecar: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(done["json_path"].as_str().unwrap()).unwrap(),
+    ).unwrap();
+    assert_eq!(sidecar["transcript"], transcript);
+    assert_eq!(sidecar["utterances"], serde_json::json!([]));
+}
+
+#[test]
+fn youtube_batch_source_failures_preserve_valid_work_and_resume() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let batch = dir.path().join("inputs.txt");
+    let unavailable = "https://www.youtube.com/playlist?list=PLtest&fw_stub_fail=private";
+    let good = "https://www.youtube.com/watch?v=SOURCEGOOD1";
+    std::fs::write(&batch, format!("bad-link\n{unavailable}\n{good}\n")).unwrap();
+    let invoke = |extra: &[&str]| {
+        let mut args = vec![
+            "--batch-file",
+            batch.to_str().unwrap(),
+            "--output-dir",
+            out.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--no-diarize",
+            "--model",
+            "mock-model",
+            "--robot",
+        ];
+        args.extend_from_slice(extra);
+        run_mock_youtube(&args, dir.path(), None)
+    };
+    let fail_fast = invoke(&["--abort-on-error"]);
+    assert!(!fail_fast.status.success());
+    let events: Vec<serde_json::Value> = fail_fast
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["event"], "youtube.run_complete");
+    assert_eq!(terminal["failed_sources"].as_array().unwrap().len(), 1);
+    assert_eq!(terminal["cancelled"], false);
+    assert!(
+        !std::fs::read_to_string(dir.path().join("ytdlp-calls.log"))
+            .unwrap()
+            .contains("--flat-playlist")
+    );
+
+    let mixed = invoke(&[]);
+    assert!(!mixed.status.success(), "a partial batch must exit nonzero");
+    let events: Vec<serde_json::Value> = mixed
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["event"], "youtube.run_complete");
+    assert_eq!(
+        terminal["done"],
+        serde_json::json!(["SOURCEGOOD1"]),
+        "{}",
+        mixed.stderr
+    );
+    assert_eq!(terminal["failed"], serde_json::json!([]));
+    let failures = terminal["failed_sources"].as_array().unwrap();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0]["input"], "bad-link");
+    assert_eq!(failures[0]["code"], "FW-INVALID-REQUEST");
+    assert_eq!(failures[1]["input"], unavailable);
+    assert!(
+        failures[1]["error"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("private")
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["event"] == "youtube.source_failed")
+            .count(),
+        2
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join(".fw_youtube_manifest.json")).unwrap())
+            .unwrap();
+    let state = &manifest["entries"]["SOURCEGOOD1"]["state"];
+    assert_eq!(state["state"], "done");
+    assert!(Path::new(state["json_path"].as_str().unwrap()).is_file());
+
+    std::fs::write(&batch, good).unwrap();
+    let resumed = successful_robot_events(invoke(&[]));
+    assert_eq!(
+        resumed.last().unwrap()["skipped"],
+        serde_json::json!(["SOURCEGOOD1"])
+    );
+}
+
+#[test]
+fn youtube_batch_source_failures_allow_explicit_url_with_unreadable_list() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let missing = dir.path().join("missing.txt");
+    let run = run_mock_youtube(
+        &[
+            "https://www.youtube.com/watch?v=SOURCEGOOD2",
+            "--batch-file",
+            missing.to_str().unwrap(),
+            "--output-dir",
+            out.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--no-diarize",
+            "--model",
+            "mock-model",
+            "--json-summary",
+        ],
+        dir.path(),
+        None,
+    );
+    assert!(!run.status.success());
+    let summary: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(
+        summary["done"],
+        serde_json::json!(["SOURCEGOOD2"]),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(summary["failed_sources"][0]["kind"], "batch_file");
+    assert_eq!(
+        summary["failed_sources"][0]["input"],
+        missing.to_str().unwrap()
+    );
 }
 
 #[test]
@@ -282,6 +538,156 @@ fn youtube_resume_reprocesses_changed_and_legacy_requests_without_redownloading(
         1,
         "configuration changes must reuse audio, not download it again"
     );
+}
+
+#[test]
+fn youtube_resume_repairs_missing_retained_audio_without_retranscribing() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let url = "https://youtu.be/REPAIRAUD01";
+    let run = |source: &[&str]| {
+        let mut args = source.to_vec();
+        args.extend(["--output-dir", out.to_str().unwrap(), "--backend", "whisper-cpp",
+                     "--model", "mock-model", "--no-diarize", "--robot"]);
+        run_mock_youtube(&args, dir.path(), None)
+    };
+    let entry = || -> serde_json::Value {
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join(".fw_youtube_manifest.json")).unwrap()
+        ).unwrap();
+        manifest["entries"]["REPAIRAUD01"].clone()
+    };
+    successful_robot_events(run(&[url]));
+    let first = entry();
+    let audio = Path::new(first["state"]["audio_path"].as_str().unwrap());
+    let markdown = Path::new(first["state"]["markdown_path"].as_str().unwrap());
+    let json = Path::new(first["state"]["json_path"].as_str().unwrap());
+    let original_audio = std::fs::read(audio).unwrap();
+    let transcripts = || (std::fs::read(markdown).unwrap(), std::fs::read(json).unwrap());
+    let original_transcripts = transcripts();
+    let metadata = out.join("audio/.REPAIRAUD01.fw-metadata-v1.json");
+    let original_metadata = std::fs::read(&metadata).unwrap();
+    let log = dir.path().join("ytdlp-calls.log");
+    let calls = std::fs::read(&log).unwrap();
+
+    // The unchanged request must notice the missing promised output offline.
+    std::fs::remove_file(audio).unwrap();
+    for _ in 0..4 {
+        let offline = run(&["--offline"]);
+        assert!(!offline.status.success());
+        assert!(offline.stdout.contains("no retained audio"));
+    }
+    assert_eq!(std::fs::read(&log).unwrap(), calls);
+    let pending = entry();
+    assert_eq!(pending["state"]["state"], "audio_repair_pending");
+    assert_eq!(pending["state"]["attempts"], 0);
+    assert_eq!(pending["request_fingerprint"], first["request_fingerprint"]);
+    assert_eq!(transcripts(), original_transcripts);
+    assert_eq!(std::fs::read(&metadata).unwrap(), original_metadata);
+
+    // An occupied destination must survive a failed repair. It can be moved
+    // aside before an online retry without spending another ASR pass.
+    std::fs::create_dir(audio).unwrap();
+    let blocked = run(&[url]);
+    assert!(!blocked.status.success());
+    assert!(blocked.stdout.contains("cannot restore audio"));
+    assert!(audio.is_dir());
+    assert_eq!(entry()["state"]["attempts"], 1);
+    assert_eq!(transcripts(), original_transcripts);
+    std::fs::remove_dir(audio).unwrap();
+
+    // Restoring the file locally satisfies the request even after a failed
+    // online attempt. The operator need not retry yt-dlp or rerun ASR.
+    std::fs::write(audio, &original_audio).unwrap();
+    let before_local = std::fs::read(&log).unwrap();
+    let local = successful_robot_events(run(&["--offline", "--no-retry"]));
+    assert!(local.iter().any(|event| event["reason"] == "already_done"));
+    assert_eq!(entry()["state"], first["state"]);
+    assert_eq!(std::fs::read(&log).unwrap(), before_local);
+    std::fs::remove_file(audio).unwrap();
+    let repaired = successful_robot_events(run(&[url]));
+    assert!(repaired.iter().any(|event| event["event"] == "youtube.done"));
+    assert!(!repaired.iter().any(|event| event["event"] == "youtube.transcribing"));
+    assert_eq!(entry()["state"], first["state"]);
+    assert_eq!(std::fs::read(audio).unwrap(), original_audio);
+    assert_eq!(transcripts(), original_transcripts);
+    assert_eq!(std::fs::read(&metadata).unwrap(), original_metadata);
+
+    let complete = successful_robot_events(run(&["--offline"]));
+    assert!(complete.iter().any(|event| event["reason"] == "already_done"));
+
+    successful_robot_events(run(&[url, "--no-keep-audio"]));
+    assert!(!audio.exists());
+    let intentionally_removed = successful_robot_events(run(&["--offline", "--no-keep-audio"]));
+    assert!(intentionally_removed.iter().any(|event| event["reason"] == "already_done"));
+}
+
+#[test]
+fn youtube_offline_reprocesses_retained_audio_and_metadata_without_ytdlp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out");
+    let output = out.to_str().unwrap();
+    let run = |source: &[&str], model: &str| {
+        let mut args = source.to_vec();
+        args.extend(["--output-dir", output, "--model", model, "--no-diarize", "--backend", "whisper-cpp", "--robot"]);
+        run_mock_youtube(&args, dir.path(), None)
+    };
+    successful_robot_events(run(&["https://youtu.be/OFFLINE0001"], "model-a"));
+    let log = dir.path().join("ytdlp-calls.log");
+    let original_calls = std::fs::read(&log).unwrap();
+    let events = successful_robot_events(run(&["--offline"], "model-b"));
+    assert!(events.iter().any(|e| e["event"] == "youtube.downloaded" && e["reused"] == true));
+    assert!(events.iter().any(|e| e["event"] == "youtube.done" && e["id"] == "OFFLINE0001"));
+
+    // Neither a damaged local record nor a missing recording can dispatch
+    // a remote request or exhaust the budget for a subsequent online repair.
+    let cached = out.join("audio/.OFFLINE0001.fw-metadata-v1.json");
+    let mut wrong_id: serde_json::Value = serde_json::from_slice(&std::fs::read(&cached).unwrap()).unwrap();
+    wrong_id["id"] = serde_json::json!("OTHER000001");
+    std::fs::write(&cached, serde_json::to_vec(&wrong_id).unwrap()).unwrap();
+    for _ in 0..4 {
+        let attempt = run(&["--offline"], "model-c");
+        assert!(!attempt.status.success());
+        assert!(attempt.stdout.contains("no valid retained metadata"));
+        assert!(!attempt.stdout.contains("youtube.transcribing"));
+    }
+    assert_eq!(std::fs::read(&log).unwrap(), original_calls);
+
+    let repaired = successful_robot_events(run(&["https://youtu.be/OFFLINE0001"], "model-c"));
+    assert!(repaired.iter().any(|e| e["event"] == "youtube.done"));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().filter(|line| line.contains("bestaudio/best")).count(), 1);
+    // Legacy entries had neither a source checkpoint nor, in older manifests,
+    // a request fingerprint. Keep the saved title and mark other fields unknown.
+    std::fs::remove_file(&cached).unwrap();
+    let manifest_path = out.join(".fw_youtube_manifest.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("order");
+    let entry = &mut manifest["entries"]["OFFLINE0001"];
+    entry.as_object_mut().unwrap().remove("request_fingerprint");
+    entry["title"] = serde_json::json!("Local saved title");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let legacy = successful_robot_events(run(&["--offline"], "model-c"));
+    assert!(legacy.iter().any(|e| e["event"] == "youtube.downloaded" && e["metadata_source"] == "manifest_only"));
+    let done = legacy.iter().find(|e| e["event"] == "youtube.done").unwrap();
+    let sidecar: serde_json::Value = serde_json::from_slice(&std::fs::read(done["json_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(sidecar["video"]["id"], "OFFLINE0001");
+    assert_eq!(sidecar["video"]["title"], "Local saved title");
+    assert_eq!(sidecar["video"]["metadata_source"], "manifest_only");
+    assert!(sidecar["video"]["channel"].is_null());
+
+    manifest["entries"]["OFFLINE0001"].as_object_mut().unwrap().remove("title");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let untitled = successful_robot_events(run(&["--offline"], "model-c"));
+    let done = untitled.iter().find(|e| e["event"] == "youtube.done").unwrap();
+    let sidecar: serde_json::Value = serde_json::from_slice(&std::fs::read(done["json_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(sidecar["video"]["title"], "OFFLINE0001");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), calls);
+    std::fs::remove_file(out.join("audio/OFFLINE0001.wav")).unwrap();
+    let missing = run(&["--offline"], "model-d");
+    assert!(!missing.status.success());
+    assert!(missing.stdout.contains("no retained audio"));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), calls);
 }
 
 #[test]

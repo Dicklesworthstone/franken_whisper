@@ -16,10 +16,10 @@ ARCHITECTURE CONTRACT (DTLN_model.py defaults at that revision):
 GATE CONTRACT: Keras LSTM columns are grouped [i, f, g, o] — identical to the
 native engine's `LstmWeights` row grouping (src/native_engine/nn.rs), so no
 permutation is applied or needed. Keras applies its fused bias ONCE per gate
-(bias maps to b_ih; b_hh is zeros). Recurrent activation is Keras' DEFAULT
-hard_sigmoid — clip(0.2*x + 0.5, 0, 1) — NOT the logistic sigmoid of the
-upstream ONNX exports (which are therefore reference-only and deliberately
-not consumed here). The Rust consumer must implement hard_sigmoid faithfully.
+(bias maps to b_ih; b_hh is zeros). The four LSTMs in the same revision's
+DTLN_norm_500h_saved_model explicitly serialize recurrent_activation="sigmoid".
+The training H5 stores weights without activation metadata. Bind the gate to
+the corresponding SavedModel rather than inferring it from a framework default.
 STFT SYNTHESIS: the analysis/synthesis bases are not stored in the model; the
 consumer synthesizes them deterministically from blockLen/block_shift. This
 receipt records those constants as the synthesis contract.
@@ -38,7 +38,7 @@ from typing import Any
 import h5py
 import numpy as np
 
-RECEIPT_SCHEMA = "franken-whisper-dtln-conversion-receipt-v1"
+RECEIPT_SCHEMA = "franken-whisper-dtln-conversion-receipt-v2"
 ARTIFACT_SCHEMA = "franken-whisper-dtln-weights-f32-v1"
 
 UPSTREAM_REPO = "breizhn/DTLN"
@@ -313,10 +313,12 @@ def main() -> int:
             "weights_location": "in-tree pretrained_model/ (inside licensed repository)",
             "checkpoint_bytes": CHECKPOINT_BYTES,
             "checkpoint_sha256": CHECKPOINT_SHA256,
+            "activation_source": "pretrained_model/DTLN_norm_500h_saved_model/saved_model.pb",
+            "activation_source_sha256": "9dad8f2a52cfd174150cbb73b23afbc34bceb3628a5096024848dfdbec1fbef3",
             "reference_only_onnx_sha256": REFERENCE_ONLY_ONNX_SHA256,
             "onnx_disposition": (
-                "reference-only: keras2onnx replaces the trained hard_sigmoid "
-                "recurrence with logistic sigmoid; h5 is the semantics-preserving source"
+                "reference-only: these separate ONNX files are not the pinned "
+                "normalized 500h training checkpoint"
             ),
         },
         "architecture_contract": {
@@ -328,9 +330,9 @@ def main() -> int:
             "stft_norm_eps": 1e-7,
             "gate_order": ["i", "f", "g", "o"],
             "gate_order_note": "Keras column order equals native LstmWeights row order; no permutation",
-            "recurrent_activation": "hard_sigmoid: clip(0.2*x + 0.5, 0, 1)",
+            "recurrent_activation": "sigmoid: 1 / (1 + exp(-x))",
             "bias_application": "single fused bias per gate -> b_ih; recurrent bias is zero",
-            "kernel_layout": "[input, 4H] matches native matmul_bias w_t convention without transpose",
+            "kernel_layout": "[input, 4H] and [H, 4H] are transposed once at load into native LSTM rows",
             "stft_synthesis": "analysis/synthesis bases synthesized from block_len/block_shift; not stored",
         },
         "runtime_identity": runtime,
@@ -342,7 +344,7 @@ def main() -> int:
             "bytes": len(artifact),
             "sha256": _sha256_bytes(artifact),
         },
-        "runtime_parity": "pending bd-f2se: Rust forward vs upstream TFLite/onnxruntime oracle on fixed fixtures",
+        "runtime_parity": "separate::tests::real_weights_match_normalized_500h_tensorflow_saved_model",
     }
 
     destination, directory_fd = _prepare_output_directory(Path(sys.argv[2]))

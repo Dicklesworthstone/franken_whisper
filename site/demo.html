@@ -4,25 +4,161 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#060b09">
-  <title>English transcription · franken_whisper</title>
+  <title>Lightweight transcription · franken_whisper</title>
   <link rel="stylesheet" href="./assets/css/site.css?v=@SITEV@">
 </head>
 <body>
   <main>
     <section class="wrap" aria-labelledby="title">
-      <a href="./#playground">← Multilingual transcription and speaker labels</a>
-      <h1 id="title">English transcription</h1>
+      <a href="./#playground">← High-accuracy transcription and speaker labels</a>
+      <h1 id="title">Lightweight transcription</h1>
       <p class="lede">Turn a recording into a timestamped transcript on this device.
-        Whisper tiny.en downloads once and uses about 78 MB of browser storage.</p>
+        Transcribe speech in its original language or use the multilingual model to translate it into English.
+        Download your model once to browser storage, or open a verified copy from your device.</p>
       <div class="panel pg-col">
+        <div class="pg-step">
+          <label for="demo-model">Transcription model</label>
+          <select id="demo-model" class="btn">
+            <option value="tiny-en">English · Whisper tiny.en</option>
+            <option value="tiny">Multilingual · Whisper tiny</option>
+          </select>
+        </div>
+        <div class="pg-step" id="spoken-language-field" hidden>
+          <label for="spoken-language">Spoken language</label>
+          <select id="spoken-language" class="btn" disabled>
+            <option value="auto">Auto-detect language</option>
+            <option value="af">Afrikaans</option>
+            <option value="sq">Albanian</option>
+            <option value="am">Amharic</option>
+            <option value="ar">Arabic</option>
+            <option value="hy">Armenian</option>
+            <option value="as">Assamese</option>
+            <option value="az">Azerbaijani</option>
+            <option value="ba">Bashkir</option>
+            <option value="eu">Basque</option>
+            <option value="be">Belarusian</option>
+            <option value="bn">Bengali</option>
+            <option value="bs">Bosnian</option>
+            <option value="br">Breton</option>
+            <option value="bg">Bulgarian</option>
+            <option value="ca">Catalan</option>
+            <option value="zh">Chinese</option>
+            <option value="hr">Croatian</option>
+            <option value="cs">Czech</option>
+            <option value="da">Danish</option>
+            <option value="nl">Dutch</option>
+            <option value="en">English</option>
+            <option value="et">Estonian</option>
+            <option value="fo">Faroese</option>
+            <option value="fi">Finnish</option>
+            <option value="fr">French</option>
+            <option value="gl">Galician</option>
+            <option value="ka">Georgian</option>
+            <option value="de">German</option>
+            <option value="el">Greek</option>
+            <option value="gu">Gujarati</option>
+            <option value="ht">Haitian Creole</option>
+            <option value="ha">Hausa</option>
+            <option value="haw">Hawaiian</option>
+            <option value="he">Hebrew</option>
+            <option value="hi">Hindi</option>
+            <option value="hu">Hungarian</option>
+            <option value="is">Icelandic</option>
+            <option value="id">Indonesian</option>
+            <option value="it">Italian</option>
+            <option value="ja">Japanese</option>
+            <option value="jw">Javanese</option>
+            <option value="kn">Kannada</option>
+            <option value="kk">Kazakh</option>
+            <option value="km">Khmer</option>
+            <option value="ko">Korean</option>
+            <option value="lo">Lao</option>
+            <option value="la">Latin</option>
+            <option value="lv">Latvian</option>
+            <option value="ln">Lingala</option>
+            <option value="lt">Lithuanian</option>
+            <option value="lb">Luxembourgish</option>
+            <option value="mk">Macedonian</option>
+            <option value="mg">Malagasy</option>
+            <option value="ms">Malay</option>
+            <option value="ml">Malayalam</option>
+            <option value="mt">Maltese</option>
+            <option value="mi">Maori</option>
+            <option value="mr">Marathi</option>
+            <option value="mn">Mongolian</option>
+            <option value="my">Myanmar</option>
+            <option value="ne">Nepali</option>
+            <option value="no">Norwegian</option>
+            <option value="nn">Nynorsk</option>
+            <option value="oc">Occitan</option>
+            <option value="ps">Pashto</option>
+            <option value="fa">Persian</option>
+            <option value="pl">Polish</option>
+            <option value="pt">Portuguese</option>
+            <option value="pa">Punjabi</option>
+            <option value="ro">Romanian</option>
+            <option value="ru">Russian</option>
+            <option value="sa">Sanskrit</option>
+            <option value="sr">Serbian</option>
+            <option value="sn">Shona</option>
+            <option value="sd">Sindhi</option>
+            <option value="si">Sinhala</option>
+            <option value="sk">Slovak</option>
+            <option value="sl">Slovenian</option>
+            <option value="so">Somali</option>
+            <option value="es">Spanish</option>
+            <option value="su">Sundanese</option>
+            <option value="sw">Swahili</option>
+            <option value="sv">Swedish</option>
+            <option value="tl">Tagalog</option>
+            <option value="tg">Tajik</option>
+            <option value="ta">Tamil</option>
+            <option value="tt">Tatar</option>
+            <option value="te">Telugu</option>
+            <option value="th">Thai</option>
+            <option value="bo">Tibetan</option>
+            <option value="tr">Turkish</option>
+            <option value="tk">Turkmen</option>
+            <option value="uk">Ukrainian</option>
+            <option value="ur">Urdu</option>
+            <option value="uz">Uzbek</option>
+            <option value="vi">Vietnamese</option>
+            <option value="cy">Welsh</option>
+            <option value="yi">Yiddish</option>
+            <option value="yo">Yoruba</option>
+          </select>
+          <p class="micro" id="language-unavailable" hidden>This engine supports automatic language detection only.</p>
+        </div>
+        <div class="pg-step" id="speech-task-field" hidden>
+          <label for="speech-task">Caption language</label>
+          <select id="speech-task" class="btn" disabled>
+            <option value="transcribe">Keep the spoken language</option>
+            <option value="translate">Translate into English</option>
+          </select>
+        </div>
         <div class="row">
           <button id="demo-start" class="btn primary">Load English model (78 MB)</button>
           <button id="demo-stop" class="btn" hidden>Stop</button>
         </div>
         <div class="pg-step">
-          <label for="demo-file">Transcribe an MP3, M4A, or WAV recording</label>
-          <input id="demo-file" type="file" accept=".m4a,.mp3,.wav,audio/mpeg,audio/mp4,audio/wav,audio/x-wav" disabled>
+          <label for="local-model-file">Open the selected model from a file</label>
+          <input id="local-model-file" type="file" accept=".bin" aria-describedby="local-model-hint">
+          <p class="micro" id="local-model-hint">Use your copy of <code id="local-model-name">ggml-tiny.en.bin</code> or <a id="local-model-download" href="https://github.com/Dicklesworthstone/franken_whisper/releases/download/whisper-tiny-en-f16-v1/ggml-tiny.en.bin">download the pinned model (78 MB)</a>. This tab verifies the file before using it.</p>
         </div>
+        <div class="pg-step">
+          <label for="demo-file">Transcribe an audio file</label>
+          <input id="demo-file" type="file" accept=".m4a,.mp3,.aac,.wav,.webm,.weba,.ogg,.oga,.opus,.flac,audio/*" disabled>
+        </div>
+        <p class="micro">MP3, M4A/AAC, WAV, FLAC, and Ogg/Vorbis are supported. WebM and Opus depend on this browser’s audio support.</p>
+        <div class="pg-step">
+          <label for="custom-vocabulary">Custom vocabulary (optional)</label>
+            <textarea id="custom-vocabulary" class="text-input" rows="3" maxlength="65536"
+              aria-describedby="vocabulary-help" placeholder="One name or phrase per line"></textarea>
+            <p class="micro" id="vocabulary-help">Add up to 512 names, technical terms, or part numbers. When Whisper starts hearing one of them, it favors the supplied spelling.</p>
+        </div>
+        <label><input id="live-captions" type="checkbox" checked> Show a live draft while recording</label>
+        <label><input id="keep-transcript" type="checkbox"> Save transcript text on this device</label>
+        <p class="micro">Keep decoded words if this tab closes, including live microphone drafts. The recording itself stays in this tab.</p>
         <div class="row">
           <button id="record-audio" class="btn" disabled>Record audio</button>
           <span id="record-duration" class="kv" aria-label="Recording duration"></span>
@@ -30,6 +166,31 @@
         </div>
         <p class="micro" id="record-status" role="status"></p>
         <p class="status" id="demo-status" role="status">Load the model to record or choose audio. Audio stays in this tab.</p>
+        <section id="draft-wrap" aria-labelledby="draft-label" hidden>
+          <p class="label" id="draft-label">Live draft</p>
+          <div id="draft-segments" class="output transcript" role="log" aria-live="polite" aria-labelledby="draft-label"></div>
+        </section>
+        <button type="button" id="saved-browse" class="btn">Browse saved transcripts</button>
+        <div id="saved-panel" hidden>
+          <label for="saved-list">Saved on this device</label>
+          <select id="saved-list" class="btn"></select>
+          <button type="button" id="saved-open" class="btn">Open</button>
+          <button type="button" id="saved-remove" class="btn">Remove saved copy</button>
+        </div>
+        <p id="saved-status" class="micro" role="status"></p>
+        <p class="label" id="completed-label" hidden></p>
+        <details id="transcript-editor" hidden>
+          <summary>Correct transcript text</summary>
+          <label for="edit-segment">Segment</label>
+          <select id="edit-segment" class="text-input"></select>
+          <label for="edit-words">Transcript text</label>
+          <textarea id="edit-words" class="text-input" rows="3"></textarea>
+          <div class="row">
+            <button type="button" id="edit-apply" class="btn">Apply correction</button>
+            <button type="button" id="edit-undo" class="btn" disabled>Restore original words</button>
+          </div>
+          <p id="edit-status" class="micro" role="status"></p>
+        </details>
         <div class="output transcript" id="demo-output" aria-label="Transcript"></div>
         <div class="row">
           <button id="demo-export-md" class="btn" disabled>Download Markdown</button>

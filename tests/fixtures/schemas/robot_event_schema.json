@@ -95,6 +95,9 @@
       "$ref": "#/$defs/youtube.failed"
     },
     {
+      "$ref": "#/$defs/youtube.source_failed"
+    },
+    {
       "$ref": "#/$defs/youtube.run_complete"
     },
     {
@@ -246,6 +249,9 @@
         },
         "batch": {
           "$ref": "#/$defs/batch"
+        },
+        "reused": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -291,6 +297,28 @@
         },
         "recovery": {
           "$ref": "#/$defs/recoverable_transcript"
+        },
+        "recovery_artifacts": {
+          "type": "object",
+          "required": [
+            "artifact_paths",
+            "warnings"
+          ],
+          "properties": {
+            "artifact_paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
         },
         "clap_error_kind": {
           "type": "string"
@@ -846,6 +874,10 @@
             "FW-BATCH-INCOMPLETE",
             "FW-CANCELLED"
           ]
+        },
+        "reused": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -1027,6 +1059,29 @@
       "properties": {
         "event": {
           "const": "youtube.failed"
+        },
+        "schema_version": {
+          "const": "1.1.0"
+        }
+      },
+      "additionalProperties": true
+    },
+    "youtube.source_failed": {
+      "type": "object",
+      "required": [
+        "event",
+        "schema_version",
+        "run_id",
+        "seq",
+        "ts",
+        "kind",
+        "input",
+        "code",
+        "error"
+      ],
+      "properties": {
+        "event": {
+          "const": "youtube.source_failed"
         },
         "schema_version": {
           "const": "1.1.0"

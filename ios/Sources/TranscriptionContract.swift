@@ -35,6 +35,9 @@ struct Transcription: Codable {
     var speakerSegments: [SpeakerRun]
     var words: [[WordTiming]]?
     var droppedWindows: Int
+    /// Decoder evidence in source audio time, including any leading silence.
+    /// Older saved transcripts carry only the count.
+    var droppedWindowDetails: [DroppedWindow]? = nil
     var audioSec: Double
     var skippedLeadingSec: Double
     /// Set when diarization was requested but failed after a successful
@@ -43,8 +46,22 @@ struct Transcription: Codable {
     /// Completed decode windows recovered after a cancelled or failed batch.
     /// Absent from successful native results and older saved JSON.
     var interruptionReason: String? = nil
+    /// Provenance attached when a batch is exported, including partial runs.
+    var asrModel: String? = nil
+    var asrModelSha256: String? = nil
+    var translatedToEnglish: Bool? = nil
+    var sourceVideoAudioOffsetSec: Double? = nil
 
     var isPartial: Bool { interruptionReason != nil }
+
+    struct DroppedWindow: Codable, Hashable {
+        var startSec: Double
+        var endSec: Double
+        var reason: String
+        var noSpeechProb: Double?
+        var avgLogprob: Double?
+        var retried: Bool
+    }
 
     struct Turn: Codable, Hashable {
         var startMs: UInt64
@@ -126,10 +143,50 @@ enum TranscriptionPrompt {
     }
 }
 
+/// The workspace keeps this list in memory. A line is one literal phrase,
+/// including embedded commas. Rust validates it again for the selected model.
+struct DomainVocabulary: Encodable, Equatable, Sendable {
+    let phrases: [String]
+    let bias: Double
+
+    enum InputError: String, LocalizedError {
+        case inputLength = "The vocabulary exceeds 64 KiB. Shorten the phrase list."
+        case phraseCount = "Use at most 512 domain phrases."
+        case phraseLength = "Each domain phrase must fit in 256 UTF-8 bytes."
+        case controlCharacter = "Remove control characters from the domain phrases."
+        case bias = "Choose a vocabulary bias between 0 and 5."
+
+        var errorDescription: String? { rawValue }
+    }
+
+    private init(phrases: [String], bias: Double) {
+        self.phrases = phrases
+        self.bias = bias
+    }
+
+    static func parse(_ text: String, bias: Double) throws -> Self? {
+        guard text.utf8.count <= 65_536 else { throw InputError.inputLength }
+        var phrases: [String] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            let phrase = line.trimmingCharacters(in: .whitespaces)
+            guard !phrase.isEmpty else { continue }
+            guard phrases.count < 512 else { throw InputError.phraseCount }
+            guard phrase.utf8.count <= 256 else { throw InputError.phraseLength }
+            guard !phrase.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
+            else { throw InputError.controlCharacter }
+            phrases.append(phrase)
+        }
+        guard !phrases.isEmpty else { return nil }
+        guard bias.isFinite, (0...5).contains(bias) else { throw InputError.bias }
+        return Self(phrases: phrases, bias: bias)
+    }
+}
+
 struct RunOptions {
     var language: String?
     var initialPrompt: String?
     var translate = false
+    var translationModelPath: String?
     var diarize = false
     /// `nil` preserves the native engine's normal timestamped transcript.
     /// Live keyboard dictation sets this to false because it only needs text.
@@ -138,6 +195,7 @@ struct RunOptions {
     /// `nil` keeps the engine's byte-identical greedy default. The careful
     /// UI mode sends five, matching whisper.cpp's quality-oriented default.
     var beamSize: Int?
+    var customVocab: DomainVocabulary?
 
     var json: String {
         var object: [String: Any] = [
@@ -145,6 +203,9 @@ struct RunOptions {
             "diarize": diarize,
             "word_timestamps": wordTimestamps
         ]
+        if translate, let translationModelPath {
+            object["translation_model_path"] = translationModelPath
+        }
         if let language, !language.isEmpty, language != "auto" {
             object["language"] = language
         }
@@ -156,6 +217,9 @@ struct RunOptions {
         }
         if let beamSize {
             object["beam_size"] = beamSize
+        }
+        if let customVocab {
+            object["custom_vocab"] = ["phrases": customVocab.phrases, "bias": customVocab.bias] as [String: Any]
         }
         let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
         return String(bytes: data, encoding: .utf8) ?? "{}"

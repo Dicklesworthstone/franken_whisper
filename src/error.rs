@@ -4,15 +4,15 @@ use thiserror::Error;
 
 pub type FwResult<T> = Result<T, FwError>;
 
-/// A failed pipeline can retain a completed transcription without asserting
-/// that the requested alignment, speaker analysis, or persistence succeeded.
+/// A failed pipeline can retain reviewed text from completed audio windows
+/// or an entire transcription when later processing fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryStatus {
     Incomplete,
 }
 
-/// The last authoritative text snapshot available when a later stage failed.
+/// The last authoritative text snapshot available when the run failed.
 /// Shared by native, browser, and Apple error surfaces; it requires only the
 /// portable segment contract and never imports the native CLI model surface.
 /// This is not a completed run report and excludes raw backend output, audio,
@@ -28,6 +28,14 @@ pub struct RecoverableTranscript {
     pub language: Option<String>,
     pub transcript: String,
     pub segments: Vec<crate::model::TranscriptionSegment>,
+}
+
+/// Outcome of an explicitly requested file export after a failed run. Kept
+/// separate from the portable text snapshot and its stage provenance.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct RecoveryArtifacts {
+    pub artifact_paths: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Stable process exit-code contract exposed by `capabilities --json`.
@@ -154,7 +162,7 @@ pub enum FwError {
     #[error("batch incomplete: {failed} of {total} inputs failed")]
     BatchIncomplete { failed: usize, total: usize },
 
-    /// ASR completed, but a later stage failed. The cause retains its stable
+    /// Reviewed ASR output survived a failed run. The cause retains its stable
     /// code and source identity; recovered text never changes failure into
     /// success or claims that the requested pipeline finished.
     #[error("{cause}")]
@@ -162,6 +170,7 @@ pub enum FwError {
         #[source]
         cause: Box<FwError>,
         recovery: Box<RecoverableTranscript>,
+        artifacts: Option<Box<RecoveryArtifacts>>,
     },
 }
 
@@ -184,12 +193,21 @@ impl FwError {
         }
     }
 
+    #[must_use]
+    pub fn recovery_artifacts(&self) -> Option<&RecoveryArtifacts> {
+        match self {
+            Self::RunIncomplete { artifacts, .. } => artifacts.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Attach an explicitly incomplete snapshot while retaining this cause.
     #[must_use]
     pub fn with_recovery(self, recovery: RecoverableTranscript) -> Self {
         Self::RunIncomplete {
             cause: Box::new(self),
             recovery: Box::new(recovery),
+            artifacts: None,
         }
     }
 

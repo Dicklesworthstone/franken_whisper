@@ -24,6 +24,11 @@ pub fn run(
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<TranscriptionResult> {
     super::reject_external_custom_vocabulary(request)?;
+    if request.translate {
+        return Err(FwError::Unsupported(
+            "the external whisper-diarization backend cannot translate; select native inference or a translation-capable backend".to_owned(),
+        ));
+    }
     let python = python_bin();
     let script = script_path();
     if !script.exists() {

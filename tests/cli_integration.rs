@@ -2338,7 +2338,23 @@ fn sync_cli_incremental_gzip_export_import_and_validate() {
     let manifest: serde_json::Value = serde_json::from_str(&stdout).expect("manifest json");
     assert_eq!(manifest["export_mode"], "incremental");
     assert_eq!(manifest["row_counts"]["runs"], 2);
-    assert!(inc1.join("runs.jsonl.gz").exists() && !inc1.join("runs.jsonl").exists());
+    let channels = inc1.join(
+        manifest["channels_dir"]
+            .as_str()
+            .expect("snapshot directory"),
+    );
+    let gzip_files = manifest["gzip_files"]
+        .as_array()
+        .expect("compressed file paths");
+    assert_eq!(gzip_files.len(), 4);
+    for file in gzip_files {
+        let path = inc1.join(file.as_str().expect("relative channel path"));
+        assert_eq!(path.parent(), Some(channels.as_path()));
+        assert!(path.is_file());
+    }
+    assert!(channels.join("runs.jsonl.gz").is_file());
+    assert!(channels.join("deleted_runs.jsonl.gz").is_file());
+    assert!(!channels.join("runs.jsonl").exists());
     let (ok, stdout, stderr) = fw(&[
         "sync",
         "import-jsonl",
@@ -2924,6 +2940,7 @@ fn transcribe_args_rejects_no_input() {
         vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: Vec::new(),
         inputs_from: None,
+        checkpoint: None,
         stdin: false,
         mic: false,
         mic_seconds: 15,
@@ -2939,6 +2956,7 @@ fn transcribe_args_rejects_no_input() {
         diarization_engine: DiarizationEngine::Auto,
         diarization_fallback: DiarizationFallbackPolicy::Unknown,
         speaker_hints: None,
+        speaker_hints_for: Vec::new(),
         enrollment_edge_guard_ms: 100,
         diarization_max_prototypes: 512,
         persist_speaker_profiles: false,
@@ -2952,6 +2970,7 @@ fn transcribe_args_rejects_no_input() {
         output_csv: false,
         output_json_full: false,
         output_lrc: false,
+        output_rttm: false,
         no_timestamps: false,
         detect_language_only: false,
         split_on_word: false,
@@ -3021,6 +3040,7 @@ fn transcribe_args_rejects_multiple_inputs() {
         vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: vec![PathBuf::from("file.wav")],
         inputs_from: None,
+        checkpoint: None,
         stdin: true,
         mic: false,
         mic_seconds: 15,
@@ -3036,6 +3056,7 @@ fn transcribe_args_rejects_multiple_inputs() {
         diarization_engine: DiarizationEngine::Auto,
         diarization_fallback: DiarizationFallbackPolicy::Unknown,
         speaker_hints: None,
+        speaker_hints_for: Vec::new(),
         enrollment_edge_guard_ms: 100,
         diarization_max_prototypes: 512,
         persist_speaker_profiles: false,
@@ -3049,6 +3070,7 @@ fn transcribe_args_rejects_multiple_inputs() {
         output_csv: false,
         output_json_full: false,
         output_lrc: false,
+        output_rttm: false,
         no_timestamps: false,
         detect_language_only: false,
         split_on_word: false,
@@ -3833,6 +3855,7 @@ fn transcribe_args_maps_output_formats_to_backend_params() {
         vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: vec![PathBuf::from("test.wav")],
         inputs_from: None,
+        checkpoint: None,
         stdin: false,
         mic: false,
         mic_seconds: 15,
@@ -3848,6 +3871,7 @@ fn transcribe_args_maps_output_formats_to_backend_params() {
         diarization_engine: DiarizationEngine::Auto,
         diarization_fallback: DiarizationFallbackPolicy::Unknown,
         speaker_hints: None,
+        speaker_hints_for: Vec::new(),
         enrollment_edge_guard_ms: 100,
         diarization_max_prototypes: 512,
         persist_speaker_profiles: false,
@@ -3861,6 +3885,7 @@ fn transcribe_args_maps_output_formats_to_backend_params() {
         output_csv: false,
         output_json_full: false,
         output_lrc: true,
+        output_rttm: false,
         no_timestamps: false,
         detect_language_only: false,
         split_on_word: false,
@@ -5074,6 +5099,7 @@ fn transcribe_args_maps_mic_line_in_envelope_into_request() {
         vocabulary: franken_whisper::cli::CustomVocabularyArgs::default(),
         input: Vec::new(),
         inputs_from: None,
+        checkpoint: None,
         stdin: false,
         mic: true,
         mic_seconds: 42,
@@ -5089,6 +5115,7 @@ fn transcribe_args_maps_mic_line_in_envelope_into_request() {
         diarization_engine: DiarizationEngine::Auto,
         diarization_fallback: DiarizationFallbackPolicy::Unknown,
         speaker_hints: None,
+        speaker_hints_for: Vec::new(),
         enrollment_edge_guard_ms: 100,
         diarization_max_prototypes: 512,
         persist_speaker_profiles: false,
@@ -5102,6 +5129,7 @@ fn transcribe_args_maps_mic_line_in_envelope_into_request() {
         output_csv: false,
         output_json_full: false,
         output_lrc: false,
+        output_rttm: false,
         no_timestamps: false,
         detect_language_only: false,
         split_on_word: false,
@@ -6295,6 +6323,164 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
 
 #[cfg(unix)]
 #[test]
+fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("recording.wav");
+    generate_voiced_wav_without_ffmpeg(&input, 3_000);
+    let stub = write_whisper_cpp_stub_binary(&dir.path().join("bin"));
+    std::fs::write(
+        dir.path().join("recording.txt"),
+        "previous complete transcript",
+    )
+    .unwrap();
+    let output_dir = dir.path().canonicalize().unwrap();
+    let partials = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".partial.")
+            })
+            .collect::<Vec<_>>()
+    };
+    let schema = robot_event_schema_fixture();
+    let mut original_code = None;
+    for surface in ["first-window", "no-exports", "json", "robot", "human"] {
+        let sentinel = dir.path().join(surface);
+        if surface == "first-window" {
+            std::fs::write(&sentinel, b"fail immediately").unwrap();
+        }
+        let mut args = match surface {
+            "robot" => vec!["robot", "run"],
+            "human" => vec!["transcribe"],
+            _ => vec!["transcribe", "--json"],
+        };
+        args.extend([
+            "--input",
+            input.to_str().unwrap(),
+            "--backend",
+            "whisper-cpp",
+            "--no-persist",
+            "--speculative",
+            "--fast-model",
+            "tiny",
+            "--quality-model",
+            "large",
+            "--speculative-window-ms",
+            "1000",
+            "--speculative-overlap-ms",
+            "0",
+            "--offset-ms",
+            "250",
+            "--no-adaptive",
+            "--always-correct",
+        ]);
+        if surface != "no-exports" {
+            args.extend([
+                "--output-txt",
+                "--output-vtt",
+                "--output-srt",
+                "--output-csv",
+                "--output-json-full",
+                "--output-lrc",
+            ]);
+        }
+        let previous_partials = partials().len();
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+            .args(&args)
+            .arg("--no-diarize")
+            .current_dir(dir.path())
+            .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub)
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+            .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .env("FW_TEST_STUB_QUALITY_MODEL", "large")
+            .env("FW_TEST_STUB_QUALITY_SENTINEL", &sentinel)
+            .output()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("recording.txt")).unwrap(),
+            "previous complete transcript"
+        );
+        let created = partials().len() - previous_partials;
+        assert_eq!(
+            created,
+            if matches!(surface, "first-window" | "no-exports") {
+                0
+            } else {
+                6
+            }
+        );
+        assert_eq!(output.status.code(), Some(1), "surface {surface}");
+        if surface == "human" {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                stdout.contains("Partial transcript") && stdout.contains("reviewed words"),
+                "{stdout}"
+            );
+            assert!(!stdout.contains("fast preview"));
+            assert_eq!(stdout.matches("Incomplete artifact: ").count(), 6);
+            continue;
+        }
+        let events = ndjson_lines(&output);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["event"], "run_error", "{events:?}");
+        if surface == "first-window" {
+            assert!(terminal.get("recovery").is_none(), "{terminal}");
+            assert!(terminal["code"].as_str().is_some());
+            original_code = terminal["code"].as_str().map(str::to_owned);
+            continue;
+        }
+        assert_eq!(terminal["code"].as_str(), original_code.as_deref());
+        assert!(
+            schema_violation(&schema, &schema, terminal, "$").is_none(),
+            "{terminal}"
+        );
+        let recovery = &terminal["recovery"];
+        if surface == "no-exports" {
+            assert!(terminal.get("recovery_artifacts").is_none());
+        } else {
+            let report = &terminal["recovery_artifacts"];
+            assert!(report["warnings"].as_array().unwrap().is_empty());
+            let run_id = recovery["run_id"].as_str().unwrap();
+            let paths = report["artifact_paths"].as_array().unwrap();
+            assert_eq!(paths.len(), 6);
+            for extension in ["txt", "vtt", "srt", "csv", "json_full", "lrc"] {
+                let path = output_dir.join(format!("recording.{run_id}.partial.{extension}"));
+                assert!(paths.iter().any(|entry| entry.as_str() == path.to_str()));
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(text.contains("reviewed words") && !text.contains("fast preview"));
+                match extension {
+                    "srt" => assert!(text.contains("00:00:00,250 --> 00:00:00,750")),
+                    "vtt" => assert!(text.contains("00:00:00.250 --> 00:00:00.750")),
+                    "lrc" => assert!(text.contains("[00:00.25]")),
+                    "csv" => assert!(text.contains("0.25,0.75,")),
+                    "json_full" => assert_eq!(
+                        &serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                        recovery
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(recovery["status"], "incomplete");
+        assert_eq!(recovery["failed_stage"], "backend");
+        assert_eq!(recovery["completed_stage"], "speculative_quality_windows");
+        assert_eq!(recovery["transcript"], "reviewed words");
+        assert_eq!(recovery["segments"].as_array().unwrap().len(), 1);
+        let segment = &recovery["segments"][0];
+        assert_eq!(segment["start_sec"], 0.25);
+        assert_eq!(segment["end_sec"], 0.75);
+        assert_eq!(segment["text"], "reviewed words");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn speculative_cli_applies_source_window_once_and_preserves_quality_language() {
     let dir = tempdir().expect("tempdir");
     let input_wav = dir.path().join("window_source.wav");
@@ -7114,6 +7300,230 @@ fn batch_fixture_clips(dir: &std::path::Path) -> Vec<PathBuf> {
             path
         })
         .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn file_batch_speaker_hints_isolate_invalid_documents_on_both_cli_surfaces() {
+    let dir = tempdir().unwrap();
+    let clips = batch_fixture_clips(dir.path());
+    let stub = write_whisper_cpp_checksum_stub_binary(dir.path());
+    let invalid = dir.path().join("invalid-review.json");
+    std::fs::write(&invalid, b"broken JSON").unwrap();
+    for (prefix, robot) in [
+        (vec!["transcribe", "--json"], false),
+        (vec!["robot", "run"], true),
+    ] {
+        let mut args = prefix;
+        args.extend(["--backend", "whisper-cpp", "--no-persist"]);
+        for clip in &clips {
+            args.extend(["--input", clip.to_str().unwrap()]);
+        }
+        args.extend([
+            "--speaker-hints-for",
+            clips[1].to_str().unwrap(),
+            invalid.to_str().unwrap(),
+        ]);
+        let output = run_fw_with_stub(&args, None, &stub, &dir.path().join("state"));
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let records = ndjson_lines(&output);
+        if robot {
+            let starts: Vec<_> = records
+                .iter()
+                .filter(|r| r["event"] == "run_start")
+                .map(|r| r["request"]["speaker_hints_present"].as_bool().unwrap())
+                .collect();
+            assert_eq!(starts, [false, true, false]);
+            let failures: Vec<_> = records
+                .iter()
+                .filter(|r| r["event"] == "run_error")
+                .collect();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0]["batch"]["index"], 1);
+            assert_eq!(records.last().unwrap()["succeeded"], 2);
+        } else {
+            let statuses: Vec<_> = records
+                .iter()
+                .map(|r| r["status"].as_str().unwrap())
+                .collect();
+            assert_eq!(statuses, ["ok", "error", "ok"]);
+        }
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("invalid-review.json"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpointed_batches_resume_retry_and_repair_outputs_across_cli_surfaces() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for mode in ["human", "json", "robot"] {
+        let directory = tempdir().unwrap();
+        let clips = batch_fixture_clips(directory.path());
+        let missing = directory.path().join("initially-missing.wav");
+        let inputs = [&clips[0], &missing, &clips[2]];
+        let counter = directory.path().join("backend-calls.txt");
+        let model = directory.path().join("ggml-tiny.en.bin");
+        let mut header = vec![0_u8; 48];
+        header[..4].copy_from_slice(&0x6767_6d6c_u32.to_le_bytes());
+        std::fs::write(&model, &header).unwrap();
+        let original_stub = write_whisper_cpp_checksum_stub_binary(directory.path());
+        let stub = directory.path().join("counted-backend.sh");
+        let body = std::fs::read_to_string(original_stub).unwrap();
+        std::fs::write(
+            &stub,
+            format!("#!/bin/bash\nprintf 'attempt\\n' >> \"$FW_CHECKPOINT_TEST_COUNTER\"\n{body}",),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checkpoint = directory.path().join("progress.json");
+        let database = directory.path().join("history.sqlite3");
+        let run = |language: &str| {
+            let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
+            command.current_dir(directory.path());
+            if mode == "robot" {
+                command.args(["robot", "run"]);
+            } else {
+                command.arg("transcribe");
+            }
+            for input in inputs {
+                command.arg("--input").arg(input);
+            }
+            command.args([
+                "--backend",
+                "whisper-cpp",
+                "--no-diarize",
+                "--output-txt",
+                "--language",
+                language,
+            ]);
+            command.args(["--model", "tiny.en"]);
+            command
+                .arg("--checkpoint")
+                .arg(&checkpoint)
+                .arg("--db")
+                .arg(&database);
+            if mode == "json" {
+                command.arg("--json");
+            }
+            command
+                .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub)
+                .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+                .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+                .env("FRANKEN_WHISPER_STATE_DIR", directory.path().join("state"))
+                .env("FRANKEN_WHISPER_MODEL_DIR", directory.path())
+                .env("FW_CHECKPOINT_TEST_COUNTER", &counter)
+                .output()
+                .unwrap()
+        };
+        let calls = || std::fs::read_to_string(&counter).unwrap().lines().count();
+
+        let first = run("en");
+        assert_eq!(
+            first.status.code(),
+            Some(1),
+            "{mode}: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(calls(), 2, "failed input must not reach the backend");
+        let completed_text = std::fs::read_to_string(directory.path().join("a.txt")).unwrap();
+
+        generate_voiced_wav_without_ffmpeg(&missing, 275);
+        let second = run("en");
+        assert!(
+            second.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(calls(), 3, "only the previously failed input should run");
+        if mode == "json" {
+            let records = ndjson_lines(&second);
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0]["reused"], true);
+            assert!(records[1].get("reused").is_none());
+            assert_eq!(records[2]["reused"], true);
+            for (index, record) in records.iter().enumerate() {
+                assert_eq!(record["index"], index);
+            }
+        }
+
+        // A regular file can be stale, not merely absent. Every requested
+        // artifact must be rebuilt from the authoritative reused result.
+        std::fs::write(
+            directory.path().join("a.txt"),
+            "wrong transcript from another run",
+        )
+        .unwrap();
+        std::fs::rename(
+            directory.path().join("c.txt"),
+            directory.path().join("retained-c.txt"),
+        )
+        .unwrap();
+        let third = run("en");
+        assert!(
+            third.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&third.stderr)
+        );
+        assert_eq!(
+            calls(),
+            3,
+            "resume and artifact repair must not perform inference"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("a.txt")).unwrap(),
+            completed_text
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("c.txt")).unwrap(),
+            std::fs::read(directory.path().join("retained-c.txt")).unwrap()
+        );
+        if mode == "robot" {
+            let records = ndjson_lines(&third);
+            let completed: Vec<_> = records
+                .iter()
+                .filter(|row| row["event"] == "run_complete")
+                .collect();
+            assert_eq!(completed.len(), 3);
+            for (index, record) in completed.iter().enumerate() {
+                assert_eq!(record["batch"]["index"], index);
+                assert_eq!(record["reused"], true);
+            }
+            assert!(!records.iter().any(|row| row["event"] == "stage"));
+            assert_eq!(records.last().unwrap()["reused"], 3);
+            assert_eq!(records.last().unwrap()["status"], "ok");
+        } else if mode == "human" {
+            assert_eq!(
+                String::from_utf8(third.stdout)
+                    .unwrap()
+                    .matches("Resumed stored run")
+                    .count(),
+                3
+            );
+        }
+
+        let changed_settings = run("fr");
+        assert!(
+            changed_settings.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&changed_settings.stderr)
+        );
+        assert_eq!(calls(), 6, "changed settings must perform fresh inference");
+        header.extend_from_slice(b"changed selected named model weights");
+        std::fs::write(model, header).unwrap();
+        let changed_model = run("fr");
+        assert!(
+            changed_model.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&changed_model.stderr)
+        );
+        assert_eq!(calls(), 9, "changed resolved model must invalidate reuse");
+    }
 }
 
 #[cfg(unix)]
@@ -8019,6 +8429,7 @@ fn recoverable_transcript_error_schema_accepts_incomplete_and_rejects_success_cl
     use franken_whisper::error::{FwError, RecoverableTranscript, RecoveryStatus};
 
     let error = FwError::RunIncomplete {
+        artifacts: None,
         cause: Box::new(FwError::Storage("fixture persistence failure".to_owned())),
         recovery: Box::new(RecoverableTranscript {
             schema_version: "franken-whisper-recoverable-transcript-v1",
@@ -8053,6 +8464,26 @@ fn recoverable_transcript_error_schema_accepts_incomplete_and_rejects_success_cl
     let mut invalid = value;
     invalid["recovery"]["artifact_paths"] = json!(["temporary.wav"]);
     assert!(schema_violation(&schema, &schema, &invalid, "$").is_some());
+}
+
+#[test]
+fn checkpoint_reuse_fields_have_typed_optional_robot_schema_entries() {
+    let schema = robot_event_schema_fixture();
+    let catalog = franken_whisper::robot::robot_schema_value();
+    for (event, valid, invalid) in [
+        ("run_complete", json!(true), json!("true")),
+        ("batch.complete", json!(2), json!(-1)),
+    ] {
+        let mut record = catalog["events"][event]["example"].clone();
+        assert!(schema_violation(&schema, &schema, &record, "$").is_none());
+        record["reused"] = valid;
+        assert!(schema_violation(&schema, &schema, &record, "$").is_none());
+        record["reused"] = invalid;
+        assert!(schema_violation(&schema, &schema, &record, "$").is_some());
+        record.as_object_mut().unwrap().remove("reused");
+        record["unexpected_resume_field"] = json!(true);
+        assert!(schema_violation(&schema, &schema, &record, "$").is_some());
+    }
 }
 
 /// Real `fw robot run` output (single input, batch, error) validates against

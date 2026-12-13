@@ -1,10 +1,17 @@
 // franken_whisper playground driver: consent → verified downloads → fused
 // transcribe+diarize → speaker-attributed transcript + exports.
 import { MODELS, totalBytes } from "./model-manifest.js?v=@SITEV@";
-import { captionFile } from "./captions.js?v=@SITEV@";
+import { recordingBatch } from "./batch-recordings.js?v=@SITEV@";
+import { readAudioInput } from "./audio-input.js?v=@SITEV@";
+import { captionFile, transcriptGapNotice } from "./captions.js?v=@SITEV@";
 import { MicrophoneRecorder, offerRecordingDownload } from "./microphone.js?v=@SITEV@";
+import { transcriptEditor } from "./transcript-editor.js?v=@SITEV@";
+import { editSavedText, savedTranscriptControls, renameSavedSpeaker } from "./saved-transcripts.js?v=@SITEV@";
 
 const $ = (id) => document.getElementById(id);
+let saved;
+let editor;
+let batch;
 
 function selectedModels() {
   const models = ["whisper"];
@@ -23,6 +30,7 @@ const state = {
   workerGeneration: 0,
   nextOperationId: 1,
   booted: false,
+  canReadFiles: false,
   modelsReady: false,
   loadedModels: new Set(),
   loadingModels: false,
@@ -34,6 +42,10 @@ const state = {
   resultContext: null,
   wallMs: 0,
   nameMap: new Map(),
+  reviewFile: null,
+  reviewUrl: null,
+  reviewEnd: null,
+  persistName: null,
   lane: "serial",
   activeStage: "idle",
   lastWorkerMessageAt: 0,
@@ -145,6 +157,103 @@ function displaySpeaker(label, nameMap) {
   return nameMap.get(label) ?? label;
 }
 
+function releaseReviewAudio() {
+  state.reviewEnd = null;
+  if (!state.reviewUrl) return;
+  const audio = $("review-player");
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  audio.hidden = true;
+  URL.revokeObjectURL(state.reviewUrl);
+  state.reviewUrl = null;
+}
+
+function setReviewSource(file, persistName) {
+  releaseReviewAudio();
+  state.reviewFile = file;
+  state.persistName = persistName;
+  $("review-status").textContent = "";
+}
+
+async function playSpeakerSample(segment) {
+  if (!state.reviewFile) return;
+  const audio = $("review-player");
+  if (!state.reviewUrl) {
+    state.reviewUrl = URL.createObjectURL(state.reviewFile);
+    audio.src = state.reviewUrl;
+  }
+  const url = state.reviewUrl;
+  state.reviewEnd = Math.min(segment.end_sec, segment.start_sec + 8);
+  audio.hidden = false;
+  try {
+    audio.currentTime = segment.start_sec;
+    await audio.play();
+  } catch {
+    if (state.reviewUrl === url) $("review-status").textContent = "The browser could not play this recording.";
+  }
+}
+
+function editSpeaker(label, input) {
+  const name = input.value.trim();
+  input.value = name;
+  if ((state.nameMap.get(label) ?? "") === name) return;
+  const context = state.resultContext;
+  const edits = new Map(context.speakerEdits);
+  edits.set(label, name);
+  context.speakerEdits = [...edits];
+  if (name) state.nameMap.set(label, name);
+  else state.nameMap.delete(label);
+  renderResult(false);
+  const notice = $("review-status");
+  notice.textContent = "Updated speaker names in the transcript and exports.";
+  if (state.persistName) {
+    state.persistName(label, name).then(updated => {
+      if (!updated && state.resultContext === context) notice.textContent = "Name updated in this tab. The saved copy is unavailable.";
+    }).catch(() => {
+      if (state.resultContext === context) notice.textContent = "Name updated in this tab. Could not update the saved transcript.";
+    });
+  }
+}
+
+function renderSpeakerReview(rows, attributed) {
+  const box = $("review-speakers");
+  box.textContent = "";
+  const samples = new Map();
+  if (attributed) for (const row of rows) {
+    if (!row.speaker) continue;
+    if (!samples.has(row.speaker)) samples.set(row.speaker, null);
+    if (!samples.get(row.speaker) && Number.isFinite(row.start_sec) && row.start_sec >= 0 &&
+        Number.isFinite(row.end_sec) && row.end_sec > row.start_sec) samples.set(row.speaker, row);
+  }
+  $("speaker-review").hidden = !samples.size;
+  $("review-attach").hidden = !!state.reviewFile || !samples.size;
+  for (const [speaker, sample] of samples) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const label = document.createElement("label");
+    label.textContent = speaker + " ";
+    const input = document.createElement("input");
+    input.className = "text-input";
+    input.maxLength = 120;
+    input.placeholder = "Speaker name";
+    input.value = state.nameMap.get(speaker) ?? "";
+    input.addEventListener("change", () => editSpeaker(speaker, input));
+    label.appendChild(input);
+    row.appendChild(label);
+    if (sample && state.reviewFile) {
+      const listen = document.createElement("button");
+      listen.type = "button";
+      listen.className = "btn";
+      listen.textContent = "Listen at " + fmtTime(sample.start_sec);
+      listen.setAttribute("aria-label", "Listen to " + speaker + " at " + fmtTime(sample.start_sec));
+      listen.addEventListener("click", () => playSpeakerSample(sample));
+      row.appendChild(listen);
+    }
+    box.appendChild(row);
+  }
+}
+
 // ---- run progress ----------------------------------------------------------
 //
 // The engine emits one "encoder_window" span per 30-second window, in order,
@@ -210,6 +319,7 @@ function appendLiveSegments(segments) {
   const live = $("live-transcript");
   document.getElementById("live-cue")?.remove();
   const offset = active.offsetSec;
+  const first = active.segments.length;
   for (const seg of segments) {
     if (!seg || typeof seg.text !== "string") continue;
     // The worker emits decoder windows before speaker attribution. Retain
@@ -232,6 +342,10 @@ function appendLiveSegments(segments) {
     txt.textContent = seg.text;
     row.append(t, txt);
     live.appendChild(row);
+  }
+  if (active.writer && active.segments.length > first) {
+    const context = resultContext(active, false, "Saved during transcription.");
+    active.writer.append(savedMetadata(active, context), active.segments.slice(first));
   }
   if (!live.hidden) {
     appendListeningCue();
@@ -392,7 +506,7 @@ function resetWorker(notice, kind, restart = true) {
   state.recoveryKind = kind;
   $("consent").hidden = true;
   $("progress-wrap").hidden = true;
-  setLoadButton(restart ? "Reload cached models" : "Retry starting engine", restart);
+  setLoadButton(restart ? "Reload models" : "Retry starting engine", restart);
   setStatus(notice, kind);
   maybeEnableRun();
   if (restart) bootWorker();
@@ -401,6 +515,7 @@ function resetWorker(notice, kind, restart = true) {
 function resultContext(active, complete, reason = "") {
   return {
     fileName: active.fileName,
+    sourceBytes: active.file.size,
     names: [...active.names],
     language: active.language ?? "auto",
     denoise: active.denoise,
@@ -409,7 +524,39 @@ function resultContext(active, complete, reason = "") {
   };
 }
 
-function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
+function savedMetadata(active, context) {
+  return { context, wallMs: Math.max(0, performance.now() - active.startedAt),
+    audioSec: active.audioSec == null ? null : active.audioSec + active.offsetSec,
+    offsetSec: active.offsetSec };
+}
+
+function restoreSaved(row) {
+  showTranscript(row, null,
+    (index, previous, text) => editSavedText(row.id, index, previous, text),
+    (label, name) => renameSavedSpeaker(row.id, label, name));
+}
+
+function reviewedSpeakerNames(result, context) {
+  const names = context.complete ? buildSpeakerNameMap(result, context.names) : new Map();
+  for (const [label, name] of context.speakerEdits ?? []) {
+    if (name) names.set(label, name);
+    else names.delete(label);
+  }
+  return names;
+}
+
+function showTranscript(row, file, saveText, saveName) {
+  state.resultContext = row.context;
+  state.wallMs = row.wallMs;
+  state.result = row.result ?? { audio_sec: row.audioSec, skipped_leading_sec: row.offsetSec,
+    speaker_segments: row.segments, turns: [] };
+  state.nameMap = reviewedSpeakerNames(state.result, row.context);
+  editor.open(row.context.complete ? originalRows(state.result) : [], row.context.textEdits, saveText);
+  setReviewSource(file, saveName);
+  renderResult();
+}
+
+function interruptRun(reason, { restartEngine = false, pauseBatch = true, kind = "err" } = {}) {
   const active = state.activeRun;
   if (!active) return;
   state.activeRun = null;
@@ -419,6 +566,7 @@ function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
   hideRunProgress();
 
   if (active.segments.length > 0) {
+    setReviewSource(null, null);
     state.result = {
       audio_sec: active.audioSec == null ? null : active.audioSec + active.offsetSec,
       skipped_leading_sec: active.offsetSec,
@@ -426,8 +574,10 @@ function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
       turns: [],
     };
     state.resultContext = resultContext(active, false, reason);
+    editor.open([]);
     state.wallMs = Math.max(0, performance.now() - active.startedAt);
     state.nameMap = new Map();
+    active.writer?.finish(savedMetadata(active, state.resultContext), state.result);
     renderResult();
   } else if (state.result) {
     // A failed new attempt must not erase a previous successful transcript.
@@ -440,18 +590,51 @@ function interruptRun(reason, { restartEngine = false, kind = "err" } = {}) {
   const retained = active.segments.length > 0
     ? " Received transcript is available below as an incomplete download; speakers were not assigned."
     : " No transcript was received from this attempt.";
-  const recovery = restartEngine ? " Reload the cached models to transcribe again." : "";
+  const recovery = restartEngine ? " Reload the models to transcribe again." : "";
   const notice = `${reason}${retained}${recovery}`;
   if (restartEngine) resetWorker(notice, kind);
   else setStatus(notice, kind);
   maybeEnableRun();
+  if (active.batchItem) batch.finish(active.batchItem,
+    active.segments.length ? currentBatchTranscript(active) : null, reason, pauseBatch);
+}
+
+function downloadBatch(items) {
+  const recordings = items.map(item => {
+    const entry = { index: item.index + 1, file_name: item.file.name, source_bytes: item.file.size,
+      status: item.status.toLowerCase(), error: item.failure || null };
+    if (!item.transcript) return { ...entry, transcript: null };
+    const { result, context, wallMs } = item.transcript;
+    const names = reviewedSpeakerNames(result, context);
+    const edits = new Map(context.textEdits);
+    const segments = originalRows(result).map((row, index) => ({
+      ...row,
+      ...(edits.has(index) ? { original_text: row.text, text: edits.get(index) } : {}),
+      ...(names.has(row.speaker) ? { speaker_name: names.get(row.speaker) } : {}),
+    }));
+    return { ...entry, transcript: {
+      complete: context.complete, incomplete_reason: context.reason || null,
+      audio_sec: result.audio_sec, wall_ms: wallMs, language: result.language ?? null,
+      skipped_leading_sec: result.skipped_leading_sec ?? 0,
+      dropped_windows: result.dropped_windows ?? null, diarization_error: result.diarization_error ?? null,
+      dropped_window_details: result.dropped_window_details ?? null,
+      segments, speaker_turns: result.turns,
+    } };
+  });
+  download("franken-whisper-batch.transcripts.json",
+    JSON.stringify({ schema: "franken_whisper.browser_batch.v1", recordings }, null, 2),
+    "application/json");
+}
+
+function currentBatchTranscript(active) {
+  return { result: state.result, context: state.resultContext, wallMs: state.wallMs, writer: active.writer };
 }
 
 function workerFailed(message) {
   if (state.activeRun) {
     interruptRun(`Processing failed: ${message}`, { restartEngine: true });
   } else {
-    resetWorker(`Engine error: ${message}. Restart the engine and reload its cached models.`, "err", false);
+    resetWorker(`Engine error: ${message}. Restart the engine and reload the models.`, "err", false);
   }
 }
 
@@ -481,6 +664,7 @@ function handle(m) {
   switch (m.type) {
     case "booted": {
       state.booted = true;
+      state.canReadFiles = m.canReadFiles === true;
       state.lane = m.lane ?? "serial";
       if (state.recoveryNotice) {
         setStatus(state.recoveryNotice, state.recoveryKind);
@@ -648,6 +832,9 @@ function handle(m) {
       state.resultContext = resultContext(active, true);
       state.wallMs = Number.isFinite(m.wall_ms) ? Math.max(0, m.wall_ms) : performance.now() - active.startedAt;
       state.nameMap = buildSpeakerNameMap(m.result, active.names);
+      editor.open(originalRows(state.result), [], active.writer?.editText);
+      setReviewSource(active.file, active.writer ? (label, name) => active.writer.rename(label, name) : null);
+      active.writer?.finish({ context: state.resultContext, wallMs: state.wallMs }, state.result);
       finishRunCalibration();
       state.activeRun = null;
       state.run = null;
@@ -661,6 +848,7 @@ function handle(m) {
         setStatus("Done.", "ok");
       }
       maybeEnableRun();
+      if (active.batchItem) batch.finish(active.batchItem, currentBatchTranscript(active));
       break;
     }
     case "cache-cleared": {
@@ -672,7 +860,10 @@ function handle(m) {
     }
     case "error": {
       if (state.activeRun) {
-        interruptRun(`Processing failed: ${m.message}`, { restartEngine: true });
+        interruptRun(`Processing failed: ${m.message}`, {
+          restartEngine: !m.invalidVocabulary && !m.invalidAudio,
+          pauseBatch: !m.invalidAudio,
+        });
         break;
       }
       if (!state.booted) {
@@ -701,11 +892,15 @@ function handle(m) {
 
 // ---- rendering -------------------------------------------------------------
 
-function transcriptRows(result) {
+function originalRows(result) {
   return result.diarized === false ? result.segments : result.speaker_segments;
 }
 
-function renderResult() {
+function transcriptRows(result) {
+  return editor.rows(originalRows(result));
+}
+
+function renderResult(refreshReview = true) {
   const r = state.result;
   const context = state.resultContext;
   if (!r || !context) return;
@@ -715,17 +910,19 @@ function renderResult() {
   $("result-wrap").hidden = false;
   const named = state.nameMap.size > 0;
   const attributed = context.complete && r.diarized !== false;
+  if (refreshReview) renderSpeakerReview(r.speaker_segments, attributed);
   const notice = $("result-notice");
   const speakerWarning = r.diarization_error ? `Speaker identification failed: ${r.diarization_error}` : "";
-  notice.hidden = context.complete && !speakerWarning;
-  notice.textContent = context.complete ? speakerWarning :
+  const completedNotice = [speakerWarning, transcriptGapNotice(r)].filter(Boolean).join(" ");
+  notice.hidden = context.complete && !completedNotice;
+  notice.textContent = context.complete ? completedNotice :
     `Incomplete transcript. ${context.reason} Only received transcript windows are included; ` +
     "the recording was not fully processed and speaker attribution is unavailable.";
   $("result-meta").textContent = context.complete
     ? `${context.fileName} · ${fmtTime(r.audio_sec)} of audio · ${(state.wallMs / 1000).toFixed(1)} s wall ` +
       `(${rt}× realtime on this machine) · ` +
       (attributed ? `${speakers.size} speaker(s) · ${r.turns.length} turns` : (speakerWarning ? "speaker labels unavailable" : "speaker identification off")) +
-      (named ? " · names assigned by first appearance" : "") +
+      (context.speakerEdits?.length ? " · speaker names reviewed" : named ? " · names assigned by first appearance" : "") +
       ((r.skipped_leading_sec ?? 0) > 0.5
         ? ` · skipped ${fmtDur(r.skipped_leading_sec)} of leading silence`
         : "") +
@@ -756,7 +953,7 @@ function renderResult() {
     row.appendChild(txt);
     box.appendChild(row);
   }
-  if (!transcriptRows(r).length) box.textContent = "(no speech detected)";
+  if (!transcriptRows(r).length) box.textContent = r.dropped_windows > 0 ? "(no transcript recovered)" : "(no speech detected)";
   $("download-md").hidden = false;
   $("download-html").hidden = false;
   $("download-srt").hidden = false;
@@ -782,11 +979,11 @@ function exportMd() {
       ? `- Audio: ${r.audio_sec.toFixed(1)} s · ${r.diarized === false ? "transcribed" : "transcribed + diarized"} in ${(state.wallMs / 1000).toFixed(1)} s in this browser`
       : `- Stopped after ${(state.wallMs / 1000).toFixed(1)} s; only received text is included. The recording was not fully processed and speaker attribution is unavailable.`,
     context.complete && state.nameMap.size > 0
-      ? `- Speaker names were assigned to detected voices in order of first appearance (${[...state.nameMap.entries()].map(([k, v]) => `${k} = ${v}`).join(", ")})`
+      ? `- ${context.speakerEdits?.length ? "Reviewed speaker names" : "Speaker names were assigned to detected voices in order of first appearance"} (${[...state.nameMap.entries()].map(([k, v]) => `${k} = ${v}`).join(", ")})`
       : null,
     r.diarization_error ? `- Speaker identification failed: ${r.diarization_error}` : null,
     r.dropped_windows > 0
-      ? `- **Warning: ${r.dropped_windows} window(s) dropped without output**`
+      ? `- **Warning: ${transcriptGapNotice(r)}**`
       : null,
     "",
   ].filter((l) => l !== null);
@@ -840,7 +1037,7 @@ function exportHtml() {
     : `franken_whisper wasm · received transcript windows · ${(state.wallMs / 1000).toFixed(1)} s elapsed`}</div>
 ${context.complete ? "" : `  <p class="notice"><strong>Incomplete transcript.</strong> ${esc(context.reason)} Only received text is included. The recording was not fully processed and speaker attribution is unavailable.</p>`}
 ${r.diarization_error ? `  <p class="notice">Speaker identification failed: ${esc(r.diarization_error)}</p>` : ""}
-${r.dropped_windows > 0 ? `  <p class="notice">${Number(r.dropped_windows)} window(s) dropped without output.</p>` : ""}
+${r.dropped_windows > 0 ? `  <p class="notice">${esc(transcriptGapNotice(r))}</p>` : ""}
 ${rows}
 </main></body></html>
 `;
@@ -861,21 +1058,28 @@ function download(name, text, mime) {
 function refreshModelSelection() {
   maybeEnableRun();
   $("selection-size").textContent = fmtBytes(selectionBytes());
+  $("local-model-names").textContent = selectedModels().flatMap((id) =>
+    [MODELS[id].weights, ...MODELS[id].sidecars].map((file) => file.name)).join(", ");
   if (!state.worker && state.recoveryNotice) {
     setLoadButton("Retry starting engine", state.busy || state.loadingModels);
   } else {
     setLoadButton(state.modelsReady ? "Models loaded ✓" : `Load models (${fmtBytes(selectionBytes())})`,
       !state.booted || state.modelsReady || state.loadingModels || state.busy);
   }
-  $("run").textContent = $("diarize").checked ? "Transcribe + diarize" : "Transcribe";
 }
 
 function maybeEnableRun() {
   state.modelsReady = selectedModels().every((id) => state.loadedModels.has(id));
   const recording = state.recorder !== null;
+  $("saved-open").disabled = state.busy || recording;
+  $("keep-transcript").disabled = state.busy;
   $("diarize").disabled = state.busy || state.loadingModels || recording;
   $("clean-audio").disabled = state.busy || state.loadingModels || recording;
-  $("run").disabled = !(state.modelsReady && state.file && !state.busy && !state.loadingModels && !recording);
+  const available = batch.count ? batch.hasPending : !!state.file;
+  $("run").textContent = batch.count ? "Transcribe queued recordings" :
+    ($("diarize").checked ? "Transcribe + diarize" : "Transcribe");
+  $("run").disabled = !(state.modelsReady && available && !state.busy && !state.loadingModels && !recording);
+  batch.controls(state.busy || recording || state.loadingModels);
   $("stop").hidden = !state.busy;
   $("stop").disabled = !state.busy;
   $("clear-cache").disabled = !state.booted || state.busy || state.loadingModels || recording;
@@ -884,14 +1088,27 @@ function maybeEnableRun() {
   $("record-stop").disabled = !state.recorder?.running || state.recorder?.stopping;
   $("record-cancel").hidden = !recording;
   $("record-meter").hidden = !recording;
-  $("file-input").disabled = recording;
-  $("sample").disabled = recording;
-  $("drop").setAttribute("aria-disabled", String(recording));
+  const inputLocked = recording || batch.active;
+  $("file-input").disabled = inputLocked;
+  $("sample").disabled = inputLocked || batch.count > 0;
+  $("record").disabled ||= batch.count > 0;
+  $("drop").setAttribute("aria-disabled", String(inputLocked));
   if (recording) $("load-models").disabled = true;
 }
 
+function acceptFiles(selection) {
+  const files = Array.from(selection ?? []);
+  if (!files.length || state.recorder || batch.active) return;
+  if (files.length === 1 && !batch.count) {
+    acceptFile(files[0]);
+    return;
+  }
+  state.file = null;
+  batch.add(files);
+}
+
 function acceptFile(file) {
-  if (!file || state.recorder) return false;
+  if (!file || state.recorder || batch.count) return false;
   state.file = file;
   $("record-status").textContent = "";
   $("drop-hint").textContent = `${file.name} (${fmtBytes(file.size)}), ready.`;
@@ -901,6 +1118,7 @@ function acceptFile(file) {
 
 async function startRecording() {
   if (state.recorder || state.busy || state.loadingModels || !MicrophoneRecorder.supported()) return;
+  releaseReviewAudio();
   const recorder = new MicrophoneRecorder({
     onProgress({ seconds, level, limit }) {
       if (state.recorder !== recorder) return;
@@ -954,20 +1172,30 @@ function cancelRecording() {
   $("record-status").textContent = "Recording cancelled.";
 }
 
-async function startRun() {
-  if (!state.file || state.busy || state.loadingModels || state.recorder || !state.modelsReady || !state.worker) return;
-  const file = state.file;
-  const worker = state.worker;
+function runOptions() {
   const names = parseSpeakerNames($("speaker-names").value);
-  const active = {
-    operationId: state.nextOperationId++,
-    workerGeneration: state.workerGeneration,
-    fileName: file.name,
+  return {
     names,
+    vocabulary: $("custom-vocabulary").value || undefined,
     prompt: names.length ? `Speakers: ${names.join(", ")}.` : undefined,
     language: $("language").value === "auto" ? undefined : $("language").value,
     denoise: $("clean-audio").checked,
     diarize: $("diarize").checked,
+  };
+}
+
+async function startRun(file, options, batchItem = null) {
+  if (!file || state.busy || state.loadingModels || state.recorder || !state.modelsReady || !state.worker) return;
+  releaseReviewAudio();
+  const worker = state.worker;
+  const active = {
+    ...options,
+    operationId: state.nextOperationId++,
+    writer: saved.begin(),
+    workerGeneration: state.workerGeneration,
+    fileName: file.name,
+    file,
+    batchItem,
     startedAt: performance.now(),
     submitted: false,
     audioSec: null,
@@ -993,10 +1221,11 @@ async function startRun() {
   setStatus(`Reading ${active.fileName}…`);
   maybeEnableRun();
   try {
-    const buf = await file.arrayBuffer();
-    if (state.activeRun !== active || state.worker !== worker ||
-        state.workerGeneration !== active.workerGeneration) return;
-    const ext = (active.fileName.split(".").pop() || "").toLowerCase();
+    const isCurrent = () => state.activeRun === active && state.worker === worker &&
+      state.workerGeneration === active.workerGeneration;
+    const input = await readAudioInput(file, isCurrent, state.canReadFiles);
+    if (!input || !isCurrent()) return;
+    const { buf, ext } = input;
     active.submitted = true;
     state.activeStage = "audio:decode";
     setStatus(`Processing ${active.fileName}…`);
@@ -1004,13 +1233,14 @@ async function startRun() {
       worker.postMessage({
         type: "transcribe",
         operationId: active.operationId,
-        audio: buf,
+        ...(input.file ? { file: input.file } : { audio: buf }),
         ext,
         prompt: active.prompt,
+        vocabulary: active.vocabulary,
         language: active.language,
         denoise: active.denoise,
         diarize: active.diarize,
-      }, [buf]);
+      }, input.file ? [] : [buf]);
     } catch (error) {
       active.submitted = false;
       throw error;
@@ -1019,38 +1249,84 @@ async function startRun() {
     // A stopped file read may settle after a different run has already
     // started. Its failure belongs only to the retired attempt.
     if (state.activeRun !== active) return;
-    interruptRun(`Could not read or send ${active.fileName}: ${error.message ?? error}`);
+    interruptRun(`Could not read or send ${active.fileName}: ${error.message ?? error}`, { pauseBatch: false });
   }
 }
 
 function init() {
+  editor = transcriptEditor(edits => {
+    state.resultContext.textEdits = edits;
+    renderResult(false);
+  }, fmtTime);
+  batch = recordingBatch(startRun, item => {
+    const row = item.transcript;
+    showTranscript(row, item.file, row.writer?.editText, row.writer?.rename);
+  }, downloadBatch, () => {
+    $("drop-hint").textContent = batch.count
+      ? batch.count + " recordings in this batch. Choose more to add them."
+      : "Drop recordings here, or click to choose.";
+    maybeEnableRun();
+  });
+  saved = savedTranscriptControls("turbo", () => !state.busy && !state.recorder, restoreSaved);
+  $("review-player").addEventListener("timeupdate", () => {
+    const audio = $("review-player");
+    if (state.reviewEnd !== null && audio.currentTime >= state.reviewEnd) {
+      state.reviewEnd = null;
+      audio.pause();
+    }
+  });
+  $("review-file").addEventListener("change", event => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !state.resultContext) return;
+    const { fileName, sourceBytes } = state.resultContext;
+    if (file.name !== fileName || (sourceBytes != null && file.size !== sourceBytes)) {
+      $("review-status").textContent = "Choose the original recording named " + fileName + ".";
+      return;
+    }
+    setReviewSource(file, state.persistName);
+    renderSpeakerReview(state.result.speaker_segments, state.resultContext.complete && state.result.diarized !== false);
+  });
+  globalThis.addEventListener("pagehide", releaseReviewAudio);
   $("license").textContent =
     `${MODELS.whisper.label}: ${MODELS.whisper.license} · ${MODELS.sortformer.label}: ${MODELS.sortformer.license}`;
 
   $("load-models").addEventListener("click", () => {
     if (state.busy || state.loadingModels || state.recorder) return;
     if (!state.booted || !state.worker) {
-      resetWorker("Reload the cached models once the engine is ready.", "warn");
+      resetWorker("Reload the models once the engine is ready.", "warn");
       return;
     }
     $("consent").hidden = false;
     $("load-models").disabled = true;
   });
-  $("consent-yes").addEventListener("click", () => {
+  function loadSelectedModels(localFiles) {
     if (state.busy || state.loadingModels || state.recorder || !state.booted || !state.worker) return;
     $("consent").hidden = true;
     state.recoveryNotice = null;
     state.loadingModels = true;
     setLoadButton("Loading models…", true);
-    setStatus("loading models (verified cache first; missing downloads resume where they left off)…");
+    const cacheFiles = $("cache-local-models").checked;
+    setStatus(localFiles
+      ? (cacheFiles ? "verifying and caching local model files…" : "verifying models from disk…")
+      : "loading models (verified cache first; missing downloads resume where they left off)…");
     maybeEnableRun();
     try {
       state.worker.postMessage({
         type: "load-models", diarize: $("diarize").checked, denoise: $("clean-audio").checked,
+        ...(localFiles ? (cacheFiles ? { localFiles } : { directFiles: localFiles }) : {}),
       });
     } catch (error) {
       workerFailed(error.message ?? String(error));
     }
+  }
+  $("consent-yes").addEventListener("click", () => loadSelectedModels());
+  const localModelInput = $("local-model-files");
+  $("choose-local-models").addEventListener("click", () => localModelInput.click());
+  localModelInput.addEventListener("change", () => {
+    const files = Array.from(localModelInput.files);
+    localModelInput.value = "";
+    if (files.length && !$("consent").hidden) loadSelectedModels(files);
   });
   $("consent-no").addEventListener("click", () => {
     $("consent").hidden = true;
@@ -1082,9 +1358,12 @@ function init() {
   drop.addEventListener("drop", (e) => {
     e.preventDefault();
     drop.classList.remove("hover");
-    acceptFile(e.dataTransfer?.files?.[0]);
+    acceptFiles(e.dataTransfer?.files);
   });
-  input.addEventListener("change", () => acceptFile(input.files?.[0]));
+  input.addEventListener("change", () => {
+    acceptFiles(input.files);
+    input.value = "";
+  });
 
   $("sample").addEventListener("click", async () => {
     if (state.recorder) return;
@@ -1122,7 +1401,8 @@ function init() {
   $("record-cancel").addEventListener("click", cancelRecording);
   globalThis.addEventListener("pagehide", cancelRecording);
   refreshModelSelection();
-  $("run").addEventListener("click", startRun);
+  $("run").addEventListener("click", () => batch.count
+    ? batch.start(runOptions()) : startRun(state.file, runOptions()));
   $("stop").addEventListener("click", stopRun);
 
   for (const format of ["srt", "vtt"]) {

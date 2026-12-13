@@ -301,8 +301,8 @@ pub fn read_normalized_wav_16k_mono_with_checkpoint(
 }
 
 /// Read the normalized waveform without applying any optional model stage.
-/// Source separation uses this so the explicit pipeline stage, rather than a
-/// process-global denoiser setting, owns the exact transform it reports.
+/// This resident reader enforces the denoiser input ceiling. File-based DTLN
+/// processing reads directly from the normalized PCM source.
 pub(crate) fn read_normalized_wav_16k_mono_raw_with_checkpoint(
     path: &Path,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
@@ -378,6 +378,51 @@ impl NativeTranscriptionInput {
             Self::Samples(samples) => samples.len(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Source(source) => source.n_samples(),
+        }
+    }
+
+    /// Open a whole raw waveform for a model transform. Native file processing
+    /// always streams the validated descriptor, including for short clips.
+    pub(crate) fn open_for_transform(
+        path: &Path,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (source, _) = NativePcmSource::open(path, None, checkpoint)?.ok_or_else(|| {
+                FwError::InvalidRequest("normalized WAV has no full-recording view".to_owned())
+            })?;
+            Ok(Self::Source(source))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            read_native_transcription_wav_with_checkpoint(path, checkpoint).map(Self::Samples)
+        }
+    }
+
+    pub(crate) fn read_samples_with_checkpoint(
+        &mut self,
+        start: usize,
+        chunk: &mut [f32],
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<()> {
+        match self {
+            Self::Samples(samples) => {
+                checkpoint()?;
+                let selected = start
+                    .checked_add(chunk.len())
+                    .and_then(|end| samples.get(start..end))
+                    .ok_or_else(|| {
+                        FwError::InvalidRequest("PCM read is outside the selected audio".to_owned())
+                    })?;
+                chunk.copy_from_slice(selected);
+                checkpoint()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source(source) => {
+                use crate::native_engine::mel::PcmSource as _;
+                source.read_samples(start, chunk, checkpoint)
+            }
         }
     }
 }
@@ -843,11 +888,37 @@ fn normalize_via_ffmpeg(
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<PathBuf> {
     let ffmpeg_program = resolve_tool_program("ffmpeg", FFMPEG_BIN_ENV, Some(work_dir), token)?;
+    normalize_via_ffmpeg_program(&ffmpeg_program, input, output, timeout, token)
+}
 
+fn normalize_via_ffmpeg_program(
+    ffmpeg_program: &str,
+    input: &Path,
+    output: &Path,
+    timeout: Duration,
+    token: Option<&crate::orchestrator::CancellationToken>,
+) -> FwResult<PathBuf> {
+    let checkpoint = || token.map_or(Ok(()), |token| token.checkpoint());
+    checkpoint()?;
+    let directory = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Close our descriptor before ffmpeg opens the path, including on Windows.
+    // A same-directory staging file also permits input == output without
+    // truncating the recording before the child has read it.
+    let staging = Builder::new()
+        .prefix(".franken_whisper_ffmpeg_")
+        .suffix(".wav")
+        .tempfile_in(directory)?
+        .into_temp_path();
     let args = vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
+        // ffmpeg otherwise tolerates decoding errors and may report success
+        // after discarding damaged packets, shortening the source timeline.
+        "-xerror".to_owned(),
         "-y".to_owned(),
         "-i".to_owned(),
         input.display().to_string(),
@@ -858,10 +929,50 @@ fn normalize_via_ffmpeg(
         "1".to_owned(),
         "-c:a".to_owned(),
         "pcm_s16le".to_owned(),
-        output.display().to_string(),
+        staging.display().to_string(),
     ];
-    run_audio_tool(&ffmpeg_program, &args, timeout, token)?;
+    run_audio_tool(ffmpeg_program, &args, timeout, token)?;
+    publish_ffmpeg_normalization(staging, output, &checkpoint)?;
     Ok(output.to_path_buf())
+}
+
+fn publish_ffmpeg_normalization(
+    staging: tempfile::TempPath,
+    output: &Path,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<()> {
+    checkpoint()?;
+    {
+        let mut file = open_regular_wav(&staging)?;
+        let file_bytes = file.metadata()?.len();
+        // Validate all declared chunk extents, including the tail, without
+        // allocating or decoding a recording-sized PCM buffer.
+        let layout = crate::native_engine::decode::read_pcm16_wav_layout(
+            &mut file,
+            file_bytes,
+            checkpoint,
+        )?;
+        if layout.frames() == 0 {
+            return Err(FwError::Unsupported(
+                "ffmpeg normalizer produced no audio frames".to_owned(),
+            ));
+        }
+        // The native layout reader also accepts multichannel PCM. Normalized
+        // files have the stricter mono contract requested from ffmpeg above.
+        file.seek(SeekFrom::Start(0))?;
+        let reader = hound::WavReader::new(&mut file).map_err(hound_error_to_fw)?;
+        if reader.spec().channels != 1 {
+            return Err(FwError::Unsupported(
+                "ffmpeg normalizer did not produce mono audio".to_owned(),
+            ));
+        }
+    }
+    checkpoint()?;
+    staging
+        .persist(output)
+        .map_err(|error| FwError::Io(error.error))?;
+    // Publication is the commit point, as it is for built-in normalization.
+    Ok(())
 }
 
 fn force_ffmpeg_normalizer() -> bool {
@@ -1416,8 +1527,9 @@ fn normalize_to_wav_with_builtin_decoder(
     let checkpoint = || token.map_or(Ok(()), |token| token.checkpoint());
     normalize_stream_to_wav_with_checkpoint(output, sample_rate, &checkpoint, |normalizer, emit| {
         // Reuse one decoded packet's mono buffer. Packet downmixing,
-        // channel sanitation, skipped decoder errors, and gapless options
-        // retain the established behavior; only retention changes.
+        // channel sanitation, and gapless options retain their established
+        // behavior. A damaged packet must fail this attempt: dropping it would
+        // remove speech and shift the timestamps of every following sample.
         let mut mono_packet = Vec::<f32>::new();
         loop {
             checkpoint()?;
@@ -1445,12 +1557,6 @@ fn normalize_to_wav_with_builtin_decoder(
                     mono_packet.clear();
                     append_decoded_audio_to_mono(&mut mono_packet, decoded, channel_count);
                     normalizer.push(&mono_packet, &checkpoint, emit)?;
-                }
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(SymphoniaError::IoError(io_err))
-                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
-                    break;
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     return Err(FwError::Unsupported(format!(
@@ -1675,8 +1781,21 @@ fn normalize_stream_to_wav_with_checkpoint(
         &mut dyn FnMut(&[f32]) -> FwResult<()>,
     ) -> FwResult<()>,
 ) -> FwResult<()> {
+    write_normalized_pcm_stream(output, checkpoint, |emit| {
+        let mut normalizer = StreamingMonoNormalizer::new(source_rate)?;
+        produce(&mut normalizer, emit)?;
+        normalizer.finish(checkpoint, emit)
+    })
+}
+
+/// Publish the complete PCM transform after finalization and the cancellation
+/// fence. A failed producer leaves an existing destination untouched.
+pub(crate) fn write_normalized_pcm_stream<T>(
+    output: &Path,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    produce: impl FnOnce(&mut dyn FnMut(&[f32]) -> FwResult<()>) -> FwResult<T>,
+) -> FwResult<T> {
     checkpoint()?;
-    let mut normalizer = StreamingMonoNormalizer::new(source_rate)?;
     let directory = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1684,7 +1803,7 @@ fn normalize_stream_to_wav_with_checkpoint(
     let mut staging = Builder::new()
         .prefix(".franken_whisper_normalize_")
         .tempfile_in(directory)?;
-    {
+    let result = {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 16_000,
@@ -1694,22 +1813,22 @@ fn normalize_stream_to_wav_with_checkpoint(
         let mut writer =
             hound::WavWriter::new(std::io::BufWriter::new(staging.as_file_mut()), spec)
                 .map_err(hound_error_to_fw)?;
-        {
+        let result = {
             let mut emit =
                 |samples: &[f32]| write_pcm16_normalization_batch(&mut writer, samples, checkpoint);
-            produce(&mut normalizer, &mut emit)?;
-            normalizer.finish(checkpoint, &mut emit)?;
-        }
+            produce(&mut emit)?
+        };
         checkpoint()?;
         writer.finalize().map_err(hound_error_to_fw)?;
-    }
+        result
+    };
     checkpoint()?;
     staging
         .persist(output)
         .map_err(|error| FwError::Io(error.error))?;
     // Publication is the commit point. A later cancellation belongs to the
-    // next pipeline stage, not a failed normalization after replacing output.
-    Ok(())
+    // next pipeline stage after the completed replacement.
+    Ok(result)
 }
 
 /// Quantize one bounded normalization batch with the existing writer's exact
@@ -1991,8 +2110,8 @@ fn resample_taps(input: &[f32], start: usize, ratio: f64) -> (F32x8, F32x8, F32x
     (left, right, frac)
 }
 
-/// Persist an in-process 16 kHz mono transform with bounded cancellation
-/// checkpoints. This is the canonical writer for model-produced pipeline WAVs.
+/// Write a complete fixture with the canonical PCM16 quantization.
+#[cfg(test)]
 pub(crate) fn write_normalized_wav_16k_mono_with_checkpoint(
     path: &Path,
     samples: &[f32],
@@ -2006,6 +2125,7 @@ fn write_mono_wav_i16(path: &Path, samples: &[f32], sample_rate: u32) -> FwResul
     write_mono_wav_i16_with_checkpoint(path, samples, sample_rate, &|| Ok(()))
 }
 
+#[cfg(test)]
 #[allow(
     clippy::manual_clamp,
     reason = "max/min avoids a documented aarch64 nightly clamp miscompile"
@@ -3742,6 +3862,347 @@ mod tests {
         let spec = reader.spec();
         assert_eq!(spec.channels, 1);
         assert_eq!(spec.sample_rate, 16_000);
+    }
+
+    mod normalization_integrity {
+        use std::fs;
+        use std::path::Path;
+        use std::time::Duration;
+
+        use super::{ffmpeg_available, write_test_wav};
+        use crate::audio::{
+            normalize_to_wav_with_builtin_decoder, normalize_via_ffmpeg_program,
+            publish_ffmpeg_normalization,
+        };
+        use crate::error::FwError;
+
+        /// Two independently decodable IMA ADPCM blocks. A zero nibble with
+        /// step index zero preserves each block's initial predictor exactly.
+        fn ima_adpcm_wav() -> (Vec<u8>, usize) {
+            let mut bytes = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+            bytes.extend_from_slice(&20u32.to_le_bytes());
+            bytes.extend_from_slice(&0x0011u16.to_le_bytes()); // IMA ADPCM
+            bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+            bytes.extend_from_slice(&16_000u32.to_le_bytes());
+            bytes.extend_from_slice(&(16_000u32 * 1024 / 2041).to_le_bytes());
+            bytes.extend_from_slice(&1024u16.to_le_bytes()); // bytes per block
+            bytes.extend_from_slice(&4u16.to_le_bytes()); // bits per sample
+            bytes.extend_from_slice(&2u16.to_le_bytes()); // extension size
+            bytes.extend_from_slice(&2041u16.to_le_bytes()); // samples per block
+            bytes.extend_from_slice(b"fact");
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&4082u32.to_le_bytes());
+            bytes.extend_from_slice(b"data");
+            bytes.extend_from_slice(&2048u32.to_le_bytes());
+            let data_offset = bytes.len();
+            for predictor in [1_000i16, -2_000i16] {
+                let block_end = bytes.len() + 1024;
+                bytes.extend_from_slice(&predictor.to_le_bytes());
+                bytes.extend_from_slice(&[0, 0]); // step index and reserved byte
+                bytes.resize(block_end, 0);
+            }
+            let riff_size = (bytes.len() - 8) as u32;
+            bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+            (bytes, data_offset)
+        }
+
+        #[test]
+        fn builtin_decodes_every_sample_of_valid_adpcm_blocks() {
+            let directory = tempfile::tempdir().unwrap();
+            let input = directory.path().join("complete.wav");
+            let output = directory.path().join("normalized.wav");
+            fs::write(&input, ima_adpcm_wav().0).unwrap();
+
+            normalize_to_wav_with_builtin_decoder(&input, &output, None).unwrap();
+
+            let reader = hound::WavReader::open(&output).unwrap();
+            assert_eq!(reader.spec().channels, 1);
+            assert_eq!(reader.spec().sample_rate, 16_000);
+            let samples = reader
+                .into_samples::<i16>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(samples.len(), 4082);
+            assert!(samples[..2041].iter().all(|sample| *sample == 1_000));
+            assert!(samples[2041..].iter().all(|sample| *sample == -2_000));
+        }
+
+        #[test]
+        fn builtin_rejects_damaged_later_packets_without_publishing_a_prefix() {
+            for truncated in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let input = directory.path().join("damaged.wav");
+                let output = directory.path().join("normalized.wav");
+                let (mut bytes, data_offset) = ima_adpcm_wav();
+                if truncated {
+                    // The demuxer still returns the second packet with its
+                    // declared block duration; the decoder encounters EOF.
+                    bytes.truncate(bytes.len() - 511);
+                } else {
+                    // IMA step indices are 0..=88. Damage only the second
+                    // packet, after a valid first packet has been decoded.
+                    bytes[data_offset + 1024 + 2] = 89;
+                }
+                fs::write(&input, bytes).unwrap();
+                write_test_wav(&output, &[-123; 80], 16_000);
+                let previous = fs::read(&output).unwrap();
+                let entries_before = fs::read_dir(directory.path()).unwrap().count();
+
+                let error = normalize_to_wav_with_builtin_decoder(&input, &output, None)
+                    .expect_err("damaged packet must not become a shortened successful recording");
+
+                assert!(
+                    matches!(
+                        &error,
+                        FwError::Unsupported(message) if message.contains("decode failed")
+                    ),
+                    "expected a decoder failure, got {error}"
+                );
+                assert_eq!(fs::read(&output).unwrap(), previous);
+                assert_eq!(
+                    fs::read_dir(directory.path()).unwrap().count(),
+                    entries_before
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        fn fake_ffmpeg(directory: &Path, status: u8) -> std::path::PathBuf {
+            let program = directory.join("fake-ffmpeg.sh");
+            fs::write(
+                &program,
+                format!(
+                    r#"#!/bin/sh
+set -eu
+input=
+output=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-i" ]; then
+        shift
+        input="$1"
+    fi
+    output="$1"
+    shift
+done
+cp "$input" "$output"
+exit {status}
+"#
+                ),
+            )
+            .unwrap();
+            crate::audio::mark_executable_if_unix(&program).unwrap();
+            program
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn failed_ffmpeg_cannot_publish_partial_output_or_replace_a_complete_file() {
+            for existing in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let input = directory.path().join("partial.wav");
+                let output = directory.path().join("normalized.wav");
+                write_test_wav(&input, &[456; 128], 16_000);
+                let file = fs::OpenOptions::new().write(true).open(&input).unwrap();
+                file.set_len(file.metadata().unwrap().len() - 3).unwrap();
+                drop(file);
+                let previous = if existing {
+                    write_test_wav(&output, &[-123; 80], 16_000);
+                    Some(fs::read(&output).unwrap())
+                } else {
+                    None
+                };
+                let program = fake_ffmpeg(directory.path(), 7);
+                let entries_before = fs::read_dir(directory.path()).unwrap().count();
+
+                let result = normalize_via_ffmpeg_program(
+                    program.to_str().unwrap(),
+                    &input,
+                    &output,
+                    Duration::from_secs(5),
+                    None,
+                );
+
+                assert!(matches!(result, Err(FwError::CommandFailed { status: 7, .. })));
+                if let Some(previous) = previous {
+                    assert_eq!(fs::read(&output).unwrap(), previous);
+                } else {
+                    assert!(!output.exists());
+                }
+                assert_eq!(
+                    fs::read_dir(directory.path()).unwrap().count(),
+                    entries_before
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn successful_ffmpeg_must_produce_complete_nonempty_normalized_audio() {
+            for (name, channels, sample_rate, frames, missing_bytes) in [
+                ("truncated", 1, 16_000, 128, 3),
+                ("empty", 1, 16_000, 0, 0),
+                ("stereo", 2, 16_000, 128, 0),
+                ("wrong-rate", 1, 8_000, 128, 0),
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let input = directory.path().join(format!("{name}.wav"));
+                let output = directory.path().join("normalized.wav");
+                let mut writer = hound::WavWriter::create(
+                    &input,
+                    hound::WavSpec {
+                        channels,
+                        sample_rate,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )
+                .unwrap();
+                for _ in 0..frames * usize::from(channels) {
+                    writer.write_sample(456i16).unwrap();
+                }
+                writer.finalize().unwrap();
+                if missing_bytes != 0 {
+                    let file = fs::OpenOptions::new().write(true).open(&input).unwrap();
+                    file.set_len(file.metadata().unwrap().len() - missing_bytes)
+                        .unwrap();
+                }
+                write_test_wav(&output, &[-123; 80], 16_000);
+                let previous = fs::read(&output).unwrap();
+                let program = fake_ffmpeg(directory.path(), 0);
+                let entries_before = fs::read_dir(directory.path()).unwrap().count();
+
+                let result = normalize_via_ffmpeg_program(
+                    program.to_str().unwrap(),
+                    &input,
+                    &output,
+                    Duration::from_secs(5),
+                    None,
+                );
+
+                assert!(result.is_err(), "accepted {name} ffmpeg output");
+                assert_eq!(fs::read(&output).unwrap(), previous, "{name}");
+                assert_eq!(
+                    fs::read_dir(directory.path()).unwrap().count(),
+                    entries_before,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn completed_ffmpeg_output_stays_private_when_publication_is_cancelled() {
+            for deadline in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let output = directory.path().join("normalized.wav");
+                write_test_wav(&output, &[-123; 80], 16_000);
+                let previous = fs::read(&output).unwrap();
+                let staging = tempfile::Builder::new()
+                    .suffix(".wav")
+                    .tempfile_in(directory.path())
+                    .unwrap()
+                    .into_temp_path();
+                write_test_wav(&staging, &[456; 128], 16_000);
+                let checkpoint = || {
+                    Err(if deadline {
+                        FwError::StageTimeout {
+                            stage: "normalize".to_owned(),
+                            budget_ms: 1,
+                        }
+                    } else {
+                        FwError::Cancelled("cancelled after ffmpeg completed".to_owned())
+                    })
+                };
+
+                let result = publish_ffmpeg_normalization(staging, &output, &checkpoint);
+
+                if deadline {
+                    assert!(matches!(result, Err(FwError::StageTimeout { .. })));
+                } else {
+                    assert!(matches!(result, Err(FwError::Cancelled(_))));
+                }
+                assert_eq!(fs::read(&output).unwrap(), previous);
+                assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+            }
+        }
+
+        fn write_stereo_48k_wav(path: &Path) {
+            let mut writer = hound::WavWriter::create(
+                path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for _ in 0..12_000 {
+                writer.write_sample(1_000i16).unwrap();
+                writer.write_sample(-1_000i16).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        #[test]
+        fn real_ffmpeg_rejects_a_damaged_tail_and_preserves_the_destination() {
+            if !ffmpeg_available() {
+                eprintln!("SKIPPED: ffmpeg not found on PATH");
+                return;
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let input = directory.path().join("truncated.wav");
+            let output = directory.path().join("normalized.wav");
+            write_stereo_48k_wav(&input);
+            let file = fs::OpenOptions::new().write(true).open(&input).unwrap();
+            file.set_len(file.metadata().unwrap().len() - 13).unwrap();
+            drop(file);
+            write_test_wav(&output, &[-123; 80], 16_000);
+            let previous = fs::read(&output).unwrap();
+            let entries_before = fs::read_dir(directory.path()).unwrap().count();
+
+            let result = normalize_via_ffmpeg_program(
+                "ffmpeg",
+                &input,
+                &output,
+                Duration::from_secs(10),
+                None,
+            );
+
+            assert!(matches!(result, Err(FwError::CommandFailed { .. })));
+            assert_eq!(fs::read(&output).unwrap(), previous);
+            assert_eq!(
+                fs::read_dir(directory.path()).unwrap().count(),
+                entries_before
+            );
+        }
+
+        #[test]
+        fn real_ffmpeg_can_normalize_in_place_without_losing_input() {
+            if !ffmpeg_available() {
+                eprintln!("SKIPPED: ffmpeg not found on PATH");
+                return;
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let audio = directory.path().join("recording.wav");
+            write_stereo_48k_wav(&audio);
+
+            let result = normalize_via_ffmpeg_program(
+                "ffmpeg",
+                &audio,
+                &audio,
+                Duration::from_secs(10),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(result, audio);
+            let reader = hound::WavReader::open(&audio).unwrap();
+            assert_eq!(reader.spec().channels, 1);
+            assert_eq!(reader.spec().sample_rate, 16_000);
+            assert_eq!(reader.duration(), 4_000);
+            assert!(reader.into_samples::<i16>().all(|sample| sample.unwrap() == 0));
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]
@@ -5920,6 +6381,24 @@ mod tests {
             .unwrap();
         file.set_len(44 + pcm_bytes).expect("extend sparse WAV");
         drop(file);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut transform =
+                super::NativeTranscriptionInput::open_for_transform(&path, &|| Ok(()))
+                    .expect("DTLN should admit the same complete, long normalized WAV");
+            assert!(matches!(
+                &transform,
+                super::NativeTranscriptionInput::Source(_)
+            ));
+            let frames = (pcm_bytes / 2) as usize;
+            assert_eq!(transform.n_samples(), frames);
+            let mut tail = [1.0; 3];
+            transform
+                .read_samples_with_checkpoint(frames - tail.len(), &mut tail, &|| Ok(()))
+                .unwrap();
+            assert_eq!(tail, [0.0; 3]);
+        }
         let checkpoints = AtomicUsize::new(0);
         let error = super::read_native_transcription_wav_with_checkpoint(&path, &|| {
             // Valid long-recording admission reaches layout parsing without

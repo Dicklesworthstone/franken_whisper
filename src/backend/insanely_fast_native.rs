@@ -24,6 +24,9 @@
 //! seek-continuation, rolling text prompt, and timestamp-seek behavior are
 //! preserved *within* a range. The per-range transcripts are then merged in
 //! range order, offsetting each range's timestamps by its base start time.
+//! Multilingual auto-detection chooses one source language from the selected
+//! recording before workers start, so the translation/transcription prompts
+//! in all ranges agree with the reported source language.
 //!
 //! Compared to the old design (hard per-window round-robin, one seam *per
 //! window*, no rolling prompt at all), contiguous ranges cut the discontinuities
@@ -167,15 +170,10 @@ pub fn is_available() -> bool {
     super::whisper_cpp_native::is_available()
 }
 
-/// Resolve the effective model spec for a request. Identical precedence to the
-/// whisper.cpp native engine:
-/// `request.model`, then `$FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL`, then the
-/// authenticated default release-package sentinel.
 fn effective_model_spec(request: &TranscribeRequest) -> String {
-    if let Some(model) = request.model.clone().filter(|m| !m.is_empty()) {
-        return model;
-    }
-    native_engine::configured_or_release_model_spec()
+    super::NativeAsrModel::for_request(BackendKind::InsanelyFast, request)
+        .spec()
+        .to_owned()
 }
 
 /// The number of 30 s windows `n_samples` spans (`ceil(len / N_SAMPLES_30S)`),
@@ -334,6 +332,26 @@ fn first_range_params(
         .clone()
         .filter(|prompt| !prompt.is_empty());
     first
+}
+
+/// Freeze one acoustic language decision before workers can emit partials.
+/// A single range can reuse its own first encoder pass for auto-detection.
+fn pin_batch_language(
+    params: &mut decode::DecodeParams,
+    ranges: usize,
+    multilingual: bool,
+    probe: impl FnOnce() -> FwResult<Option<decode::LanguageProbe>>,
+) -> FwResult<Option<native_engine::encoder::EncoderExecution>> {
+    if ranges < 2 || !multilingual || params.language.as_deref().is_some_and(|s| s != "auto") {
+        return Ok(None);
+    }
+    let Some(probe) = probe()? else {
+        // Every range of a digitally silent recording already returns empty.
+        return Ok(None);
+    };
+    params.language = Some(probe.detection.language);
+    params.language_already_detected = true;
+    Ok(probe.execution)
 }
 
 /// One contiguous range's decode result, tagged with its starting window index
@@ -593,7 +611,9 @@ fn run_in_compute_pool(
 
     // Select the model spec up front. Package authentication stays below the
     // silence pre-gate so silent clips avoid hashing multi-GB weights.
-    let spec = effective_model_spec(request);
+    let selection = super::NativeAsrModel::for_request(BackendKind::InsanelyFast, request);
+    selection.validate_task(request)?;
+    let spec = selection.spec().to_owned();
 
     // Requested audio window (`--offset-ms` / `--duration-ms`): the normalized
     // PCM is sliced before decode and timestamps are shifted back into the
@@ -619,14 +639,14 @@ fn run_in_compute_pool(
 
     // Resolve + load the model (cached, reference-counted, read-only weights).
     let is_cancelled = || token.is_some_and(|token| token.checkpoint().is_err());
-    let model_source = native_engine::resolve_model_source_with_cancel(&spec, &is_cancelled)
+    let model_source = selection.resolve(&is_cancelled)
         .map_err(|error| match error {
             error @ FwError::Cancelled(_) => token
                 .and_then(|token| token.checkpoint().err())
                 .unwrap_or(error),
             error @ FwError::StageTimeout { .. } => error,
             other => FwError::BackendUnavailable(format!(
-                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `fw pull whisper`"
+                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `{}`", selection.install_hint()
             )),
         })?;
     let model_path = model_source.path().to_path_buf();
@@ -679,7 +699,21 @@ fn run_in_compute_pool(
     let (n_workers, threads_per_worker) = plan_workers(win_count, batch_size, total_threads);
     let ranges = plan_ranges(win_count, n_workers);
 
-    let params = decode_params(request, threads_per_worker);
+    let mut params = decode_params(request, threads_per_worker);
+    let detection_execution = pin_batch_language(
+        &mut params,
+        ranges.len(),
+        model.loaded().tokenizer.is_multilingual(),
+        || match &mut audio {
+            NativeTranscriptionInput::Samples(samples) => {
+                decode::probe_language_samples(model.loaded(), samples, &checkpoint)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            NativeTranscriptionInput::Source(source) => {
+                decode::probe_language_source(model.loaded(), source, &checkpoint)
+            }
+        },
+    )?;
     let first_params = first_range_params(&params, request);
     let stream = on_segment.map(|callback| {
         Mutex::new(OrderedRangeStream::new(
@@ -702,6 +736,12 @@ fn run_in_compute_pool(
     )?;
 
     let mut merged = merge_ranges(&range_results)?;
+    if let Some(execution) = detection_execution {
+        let mut tally = native_engine::encoder::EncoderExecutionTally::default();
+        tally.record(execution);
+        tally.merge(&merged.encoder_executions);
+        merged.encoder_executions = tally;
+    }
     if window_offset_ms > 0 {
         shift_merged_output(&mut merged, window_offset_ms as f64 / 1000.0);
     }
@@ -716,12 +756,6 @@ fn run_in_compute_pool(
         merged.word_timings.as_deref(),
         token,
     )?;
-    let language = merged.language.or_else(|| {
-        request
-            .language
-            .clone()
-            .filter(|language| language != "auto")
-    });
     let version_tag = model.version_tag_with_checkpoint(&checkpoint)?;
 
     let mut raw_output = raw_output_json(
@@ -750,6 +784,14 @@ fn run_in_compute_pool(
         ));
     }
     projected.annotate_raw_output(&mut raw_output);
+    let language = super::native_transcript_language(
+        model.loaded().tokenizer.is_multilingual(),
+        merged.language.as_deref(),
+        !merged.windows.is_empty(),
+        &projected.transcript,
+        request.language.as_deref(),
+        &mut raw_output,
+    );
     super::annotate_native_tiny_diarize(request, &mut raw_output, &merged.speaker_turns_ms);
     super::tag_audio_window(&mut raw_output, audio_window, false);
     if let Some(stream) = stream {
@@ -1041,8 +1083,7 @@ struct MergedOutput {
 /// Merge per-range decode outputs in range order. Each range decodes its
 /// contiguous span with timestamps *relative to the range start*, so every
 /// segment/window-stat is offset by `start_window * 30 s` to map it back into
-/// whole-clip time. The detected language (if any) is taken from the first range
-/// that reports one.
+/// whole-clip time. All reported source languages must agree.
 ///
 /// Seam semantics: ranges are simply concatenated in start-window order. Each
 /// range's internal segments already carry whisper's seek-continuation; the
@@ -1079,8 +1120,17 @@ fn merge_ranges(results: &[RangeResult]) -> FwResult<MergedOutput> {
             )));
         }
         let offset = result.start_window as f64 * WINDOW_SECONDS;
-        if language.is_none() {
-            language = result.output.language.clone();
+        if let Some(range_language) = &result.output.language {
+            if language
+                .as_ref()
+                .is_some_and(|first| first != range_language)
+            {
+                return Err(FwError::ContractViolation(format!(
+                    "insanely-fast range starting at window {} reported conflicting source language {range_language:?}",
+                    result.start_window
+                )));
+            }
+            language.get_or_insert_with(|| range_language.clone());
         }
         encoder_executions.merge(&result.output.work.encoder_executions);
         prompt_reset_retries += result.output.work.prompt_reset_retries;
@@ -2077,6 +2127,95 @@ mod tests {
         // Window stats offset too.
         assert_eq!(merged.windows[1].window_offset_sec, 60.0);
         assert_eq!(merged.language, Some("en".to_owned()));
+    }
+
+    #[test]
+    fn batch_language_pins_one_recording_decision_for_all_range_prompts() {
+        for requested in [None, Some("auto".to_owned())] {
+            let mut req = request();
+            req.language = requested;
+            req.backend_params.prompt = Some("initial prompt".to_owned());
+            let mut params = decode_params(&req, 2);
+            let mut calls = 0;
+            pin_batch_language(&mut params, 3, true, || {
+                calls += 1;
+                Ok(Some(decode::LanguageProbe {
+                    detection: decode::LanguageDetection {
+                        language: "de".to_owned(),
+                        probabilities: vec![("de".to_owned(), 1.0)],
+                        multilingual: true,
+                    },
+                    execution: None,
+                }))
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+            let first = first_range_params(&params, &req);
+            assert_eq!(first.initial_prompt.as_deref(), Some("initial prompt"));
+            assert!(params.initial_prompt.is_none());
+            for worker in [&first, &params] {
+                assert_eq!(worker.language.as_deref(), Some("de"));
+                assert!(worker.language_already_detected);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_language_skips_unneeded_probes_and_preserves_silence_and_cancellation() {
+        for (ranges, multilingual, language) in [
+            (1, true, None),
+            (3, false, Some("auto")),
+            (3, true, Some("es")),
+        ] {
+            let mut params = decode::DecodeParams {
+                language: language.map(str::to_owned),
+                ..Default::default()
+            };
+            assert!(
+                pin_batch_language(&mut params, ranges, multilingual, || panic!(
+                    "unneeded probe"
+                ))
+                .unwrap()
+                .is_none()
+            );
+            assert!(!params.language_already_detected);
+            assert_eq!(params.language.as_deref(), language);
+        }
+        let mut auto = decode::DecodeParams::default();
+        assert!(
+            pin_batch_language(&mut auto, 3, true, || Ok(None))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(auto, decode::DecodeParams::default());
+        assert!(matches!(
+            pin_batch_language(&mut auto, 3, true, || Err(FwError::Cancelled(
+                "probe".into()
+            ))),
+            Err(FwError::Cancelled(_))
+        ));
+        assert_eq!(auto, decode::DecodeParams::default());
+    }
+
+    #[test]
+    fn batch_language_rejects_conflicting_completed_ranges() {
+        let first = out_with_segment(0.0, 2.0, "hello", 0.0);
+        let mut second = out_with_segment(0.0, 2.0, "hola", 0.0);
+        second.language = Some("es".into());
+        let ranges = [
+            RangeResult {
+                start_window: 0,
+                output: first,
+            },
+            RangeResult {
+                start_window: 1,
+                output: second,
+            },
+        ];
+        assert!(matches!(
+            merge_ranges(&ranges),
+            Err(FwError::ContractViolation(_))
+        ));
     }
 
     #[test]

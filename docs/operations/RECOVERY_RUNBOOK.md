@@ -44,28 +44,30 @@ Procedure:
 ## Scenario B: Export Failed Mid-Write
 
 Symptoms:
-- an unselected `snapshot-<id>/` directory contains partial channels, or an
-  incremental archive contains `*.jsonl.tmp` files.
+- an unselected `snapshot-<id>/` directory contains partial channels or gzip
+  temporary files after a full or incremental export.
 
 Procedure:
 1. Ensure sync lock is released or confirmed stale.
-2. For a full export, keep the root manifest and its selected snapshot intact.
-   Failed staging or compression does not change the previously published
-   snapshot. Re-run the full export into the same output directory; it creates
-   a new staging directory without reusing partial files.
-3. Restore into a fresh database with
-   `sync import-jsonl --input <snapshot_dir> --db <fresh_db> --conflict-policy reject`;
-   import verifies channel checksums and row contracts before publication. A
-   complete retained child directory can be passed directly as
-   `--input <snapshot_dir>/snapshot-<id>` for the same verified restore.
-   Do not infer which snapshot is current from directory names; consult the root
-   manifest's `channels_dir` field. Retained children carry their own timestamps.
-4. If publication reports a directory-sync failure, the complete new snapshot
-   is visible but crash durability is uncertain. Preserve it and verify after
-   storage is healthy; do not remove its selected child directory.
-5. For an incremental export, retain the existing cursor and archive. Retry a
-   failed gzip operation in place only while that cursor still matches the
-   archive's starting position; otherwise use a fresh output directory.
+2. Preserve the archive root and the directory selected by its `manifest.json`
+   field `channels_dir`. Staging or gzip failures leave any earlier published
+   manifest intact. A full export can retry into the same output directory.
+   For an incremental retry, keep the cursor and retry in place while it still
+   matches the archive's starting position. Use a fresh directory for the next
+   delta after the cursor advances.
+3. If publication reports a directory-sync failure, the complete snapshot is
+   visible but its crash durability is uncertain. Preserve the selected
+   directory and verify the archive once storage is healthy.
+4. Restore a full backup into a fresh database with
+   `sync import-jsonl --input <snapshot_dir> --db <fresh_db> --conflict-policy reject`.
+   Import verifies channel checksums and row contracts. A retained snapshot
+   with its own manifest also accepts `--input <snapshot_dir>/snapshot-<id>`.
+5. For incremental recovery, restore the matching baseline and apply later
+   deltas in cursor order to the same database. A first incremental export
+   with no prior cursor carries a baseline. A later delta carries only changes.
+   For an authoritative backup that should replace changed aggregates and apply
+   listed deletions, use `--conflict-policy overwrite-strict`. Verify each
+   replay with `sync validate-jsonl --input <delta_dir> --db <restored_db>`.
 
 ## Scenario C: Import Conflict
 
@@ -96,7 +98,8 @@ Symptoms:
 
 Procedure:
 1. Create timestamped backup copy of DB file.
-2. Attempt recovery by replaying latest valid JSONL snapshot into fresh DB.
+2. Restore a full JSONL backup into a fresh DB, or reconstruct its incremental
+   chain using Scenario B.
 3. Compare row counts + checksums against manifest.
 4. Switch active DB pointer only after validation.
 
@@ -108,10 +111,11 @@ Symptoms:
 Procedure:
 1. Preserve original DB as immutable evidence copy.
 2. Attempt reopen once to allow rollback-safe snapshot/rebuild/swap migration to finish.
-3. If failure persists, locate latest valid JSONL snapshot (`runs.jsonl`, `segments.jsonl`, `events.jsonl`, `manifest.json`).
+3. If failure persists, locate a full backup or a baseline and its ordered deltas.
 4. Create a fresh DB path.
 5. Import snapshot with reject policy:
-- `cargo run -- sync import-jsonl --input <snapshot_dir> --conflict-policy reject`
+- `cargo run -- sync import-jsonl --input <baseline_dir> --db <fresh_db> --conflict-policy reject`
+  and apply any subsequent deltas as described in Scenario B.
 6. Validate row counts/checksums and basic run queries.
 7. Verify that native-diarization index rows were rebuilt for runs whose
    `result_json` contains a typed diarization report.

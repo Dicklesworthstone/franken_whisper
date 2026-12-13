@@ -47,7 +47,7 @@ struct DictationSnapshot: Codable, Equatable {
     }
 }
 
-/// One superseded transaction from this containing-app launch. It can be
+/// One superseded transaction retained by the containing app. It can be
 /// copied manually, but it never enters the extension's delivery receipt.
 struct PreviousDictation: Codable, Equatable {
     let sessionID: String
@@ -74,6 +74,12 @@ struct DictationDelivery: Codable, Equatable {
     var sessionID: String
     var documentID: UUID
     private(set) var confirmedCharacters = 0
+    /// Append-only delivery uses bytes: a newly committed combining scalar
+    /// can extend a grapheme without increasing String.count.
+    private(set) var confirmedUTF8Bytes: Int?
+    /// First byte of the contiguous dictation at the last chosen insertion
+    /// point. Earlier bytes may have been delivered to a different caret.
+    private(set) var insertionStartByte: Int?
     private(set) var attempt: Attempt?
     /// Transaction metadata only. The original and candidate text belong
     /// to the containing app's immutable, bounded quality history.
@@ -103,26 +109,68 @@ struct DictationDelivery: Codable, Equatable {
     struct Attempt: Codable, Equatable {
         let id: UUID
         let throughCharacters: Int
+        let throughUTF8Bytes: Int?
+    }
+
+    private func confirmedByteCount(in snapshot: DictationSnapshot) -> Int? {
+        guard snapshot.sessionID == sessionID, confirmedCharacters >= 0 else { return nil }
+        if let confirmedUTF8Bytes {
+            guard confirmedUTF8Bytes >= 0, confirmedUTF8Bytes <= snapshot.text.utf8.count
+            else { return nil }
+            return confirmedUTF8Bytes
+        }
+        // Receipts from segment-only delivery predate the byte cursor.
+        guard confirmedCharacters <= snapshot.text.count else { return nil }
+        return snapshot.text.prefix(confirmedCharacters).utf8.count
+    }
+
+    func hasUndeliveredText(in snapshot: DictationSnapshot) -> Bool {
+        guard let offset = confirmedByteCount(in: snapshot) else { return false }
+        return offset < snapshot.text.utf8.count
+    }
+
+    func hasDelivered(_ snapshot: DictationSnapshot) -> Bool {
+        confirmedByteCount(in: snapshot) == snapshot.text.utf8.count
     }
 
     /// Reserve before calling insertText. A terminated extension can then
     /// offer recovery even if the host accepted the text just before exit.
     mutating func reserve(
-        _ snapshot: DictationSnapshot, document: UUID, explicit: Bool
+        _ snapshot: DictationSnapshot, document: UUID, explicit: Bool, before: String? = nil
     ) -> String? {
-        guard snapshot.sessionID == sessionID, confirmedCharacters >= 0,
-              confirmedCharacters < snapshot.text.count,
-              explicit || (document == documentID && attempt == nil)
+        guard let offset = confirmedByteCount(in: snapshot), offset < snapshot.text.utf8.count,
+              explicit || (document == documentID && attempt == nil),
+              let suffix = String(bytes: snapshot.text.utf8.dropFirst(offset), encoding: .utf8)
         else { return nil }
-        let suffix = String(snapshot.text.dropFirst(confirmedCharacters))
+        if explicit {
+            insertionStartByte = offset
+        } else if offset > 0 {
+            // Moving the caret within a field preserves its document ID.
+            // Compare all visible bytes shared with the text delivered here.
+            // The receipt contains only offsets, never host document text.
+            let start = insertionStartByte ?? 0
+            guard start >= 0, start < offset, let before, !before.isEmpty else { return nil }
+            let expected = snapshot.text.utf8.prefix(offset).dropFirst(start)
+            let overlap = min(expected.count, before.utf8.count)
+            guard before.utf8.suffix(overlap).elementsEqual(expected.suffix(overlap)) else { return nil }
+        }
         documentID = document
-        attempt = Attempt(id: UUID(), throughCharacters: snapshot.text.count)
+        attempt = Attempt(id: UUID(), throughCharacters: snapshot.text.count,
+                          throughUTF8Bytes: snapshot.text.utf8.count)
         return suffix
+    }
+
+    /// Only before insertText is invoked. An explicit retry may have superseded
+    /// an ambiguous delivery, so put back its exact reservation.
+    mutating func restoreUnsent(_ id: UUID, to prior: Self) {
+        guard attempt?.id == id, prior.sessionID == sessionID else { return }
+        self = prior
     }
 
     mutating func confirm(_ id: UUID) {
         guard let attempt, attempt.id == id else { return }
         confirmedCharacters = attempt.throughCharacters
+        confirmedUTF8Bytes = attempt.throughUTF8Bytes
         self.attempt = nil
     }
 
@@ -164,6 +212,73 @@ struct DictationCommand: Codable, Equatable {
 
     func applies(to sessionID: String) -> Bool {
         !sessionID.isEmpty && (targetSessionID == nil || targetSessionID == sessionID)
+    }
+}
+
+/// A persisted "listening" value can outlive the process that owns the mic.
+/// Automatic delivery belongs to a field that observed recent capture. The
+/// same field can drain final decoder output after the mic stops.
+struct DictationKeyboardDelivery {
+    struct Access {
+        let mayAttach: Bool
+        let mayInsert: Bool
+        let resumed: Bool
+        let missingSignal: Bool
+    }
+
+    private var observed: (session: String, document: UUID)?
+    private var wasReceiving = false
+
+    mutating func observe(_ snapshot: DictationSnapshot, document: UUID, at now: TimeInterval) -> Access {
+        let expired = snapshot.expiresAt.map { $0 <= now } ?? false
+        // Capture publishes at roughly 4 Hz, including silent PCM. Give the
+        // app's three-second input watchdog time to publish its final state.
+        let age = now - snapshot.updatedAt
+        let listening = snapshot.state == .listening && !snapshot.sessionID.isEmpty && !expired
+        let receiving = listening && age >= 0 && age < 4
+        let resumed = receiving && !wasReceiving
+        wasReceiving = receiving
+        if receiving {
+            observed = (snapshot.sessionID, document)
+        } else if observed?.session != snapshot.sessionID || observed?.document != document {
+            observed = nil
+        }
+        let canDrain = observed != nil && !expired
+            && (snapshot.state == .finishing || snapshot.state == .armed || snapshot.state == .idle)
+        return Access(mayAttach: receiving, mayInsert: receiving || canDrain,
+                      resumed: resumed, missingSignal: listening && !receiving)
+    }
+}
+
+/// Tracks only a keyboard request and elapsed time. The containing app remains
+/// authoritative for capture; a timeout simply offers a user-initiated link.
+struct DictationCommandWait {
+    enum Prompt: Equatable {
+        case waiting(DictationCommand.Action)
+        case openApp(startRequested: Bool)
+    }
+
+    private var pending: (action: DictationCommand.Action, session: String,
+                          state: DictationSnapshot.State, sentAt: TimeInterval)?
+
+    mutating func sent(_ action: DictationCommand.Action, for snapshot: DictationSnapshot, at uptime: TimeInterval) {
+        pending = (action, snapshot.sessionID, snapshot.state, uptime)
+    }
+
+    mutating func prompt(for snapshot: DictationSnapshot, at uptime: TimeInterval) -> Prompt? {
+        if pending?.session != snapshot.sessionID || pending?.state != snapshot.state {
+            pending = nil
+        }
+        // The extension can appear after Finish. A host killed during that
+        // last decode cannot publish another transition.
+        if pending == nil, snapshot.state == .finishing, !snapshot.sessionID.isEmpty {
+            sent(.stop, for: snapshot, at: uptime)
+        }
+        guard let pending else { return nil }
+        if uptime - pending.sentAt >= 4 {
+            return .openApp(startRequested: pending.action == .start)
+        }
+        return .waiting(pending.action)
     }
 }
 
@@ -256,6 +371,33 @@ enum DictationBridge {
               let snapshot = try? JSONDecoder().decode(DictationSnapshot.self, from: data)
         else { return .empty }
         return snapshot
+    }
+
+    /// Called once by a new containing-app process, before any scene can start
+    /// capture. Delivery receipts refer to the original session and byte
+    /// offsets, so closing a dead microphone must not create a new revision.
+    static func recoverAfterRelaunch(
+        in defaults: UserDefaults? = UserDefaults(suiteName: appGroup),
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        var snapshot = read(in: defaults)
+        DictationQualityStore.interruptPending(reason: "The app closed before review finished.", in: defaults)
+        switch snapshot.state {
+        case .listening, .finishing:
+            snapshot.state = .failed
+            snapshot.incompleteTranscript = true
+            snapshot.message = "Dictation was interrupted when the app closed. Check the recovered text before continuing."
+        case .armed:
+            snapshot.state = .idle
+            snapshot.message = nil
+        case .idle, .failed:
+            guard snapshot.expiresAt != nil else { return }
+        }
+        snapshot.expiresAt = nil
+        snapshot.level = 0
+        snapshot.spectrum = nil
+        snapshot.updatedAt = now
+        write(snapshot, in: defaults)
     }
 
     static func write(_ snapshot: DictationSnapshot, in defaults: UserDefaults? = UserDefaults(suiteName: appGroup)) {

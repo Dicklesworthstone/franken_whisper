@@ -1,7 +1,7 @@
 //! Speaker changes within decoder segments for display and export.
 use super::{
     build_speaker_attributed_segments, normalize_dtw_projection_units,
-    project_diarization_onto_segments,
+    overlap_episode_starts, project_with_episode_starts,
 };
 use crate::error::FwResult;
 use crate::model::{DiarizationTurn, SpeakerAttributedSegment, TranscriptionSegment};
@@ -23,6 +23,7 @@ pub fn build_word_timed_speaker_runs(
         return Ok(runs);
     };
     let mut pieces = Vec::with_capacity(parents.len());
+    let episode_starts = overlap_episode_starts(turns);
     let mut first_turn = 0;
     for (parent, words) in parents.iter().zip(timings) {
         checkpoint()?;
@@ -76,7 +77,7 @@ pub fn build_word_timed_speaker_runs(
             pieces.push(parent.clone());
             continue;
         }
-        let projected = project_diarization_onto_segments(&units.segments, local, true)?;
+        let projected = project_with_episode_starts(&units.segments, local, true, &episode_starts)?;
         let mut from = 0;
         for to in 1..=words.len() {
             let speaker = &projected.segments[from].speaker;

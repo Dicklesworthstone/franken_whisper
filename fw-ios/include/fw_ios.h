@@ -145,13 +145,24 @@ int32_t fw_stage_pcm(FwEngine *engine,
  *   {
  *     "language": "en" | null,        // null/"auto" = auto-detect
  *     "initial_prompt": "…" | null,
+ *     "custom_vocab": {"phrases":["FrankenWhisper"],"bias":2} | null,
  *     "translate": false,
+ *     "translation_model_path": null, // optional pinned ggml-tiny.bin for translate=true
  *     "diarize": false,               // needs fw_engine_load_sortformer
  *     "timestamps": true,
  *     "word_timestamps": false,       // DTW word timings -> "words"
  *     "beam_size": 1,                 // clamped [1,8]; 1 = greedy
  *     "n_threads": 4                  // default: engine host policy
  *   }
+ *
+ * An explicit translation model is verified for exact size and SHA-256 before
+ * staged PCM is consumed. Its weights are released after ASR. The engine
+ * retains its original weights, denoiser and diarizer for later runs. Without
+ * a translation model path, translate requires a translation-capable primary.
+ * custom_vocab uses the selected model's tokenizer. Bias (default 2, range
+ * 0..5) favors matching phrase continuations without using prompt tokens.
+ * The list accepts 1..512 phrases, at most 256 UTF-8 bytes per phrase and
+ * 64 KiB total. Invalid vocabulary leaves the staged PCM available to retry.
  *
  * Result JSON:
  *   {
@@ -163,6 +174,8 @@ int32_t fw_stage_pcm(FwEngine *engine,
  *     "overlap_suspected_segment_indices": [...],
  *     "words": [[{text, start_sec, end_sec}, …], …] | null,       // per segment
  *     "dropped_windows": 0,
+ *     "dropped_window_details": [{start_sec, end_sec, reason,
+ *                                 no_speech_prob, avg_logprob, retried}, …],
  *     "audio_sec": 12.3,
  *     "skipped_leading_sec": 0.0,
  *     "diarization_error": "…" | null
@@ -198,7 +211,7 @@ int32_t fw_run_prepared(FwEngine *engine,
  * AlignAtt durability decision shared with `fw robot listen`.
  *
  * options_json (NULL or "" = defaults; unknown keys rejected):
- *   {"language":null,"initial_prompt":null,"end_of_utterance":false,
+ *   {"language":null,"initial_prompt":null,"custom_vocab":null,"end_of_utterance":false,
  *    "alignatt_holdback_ms":200,"alignatt_grain":"segment","n_threads":4}
  *
  * Mid-utterance calls use dynamic AudioCtx and the real attention tap. The
@@ -206,7 +219,9 @@ int32_t fw_run_prepared(FwEngine *engine,
  * reports `commit_through_sec` relative to THIS PCM slice. Endpoint calls use
  * full encoder context and commit the complete remaining transcript. Result:
  *   {language, commit_text, commit_through_sec, partial_tail, commit_tokens,
- *    commit_confidence, holdback, end_of_utterance, dropped_windows}
+ *    commit_confidence, holdback, continuation_separator, end_of_utterance,
+ *    dropped_windows}
+ * dropped_window_details gives their times relative to the supplied PCM slice.
  * dropped_windows counts omitted windows in THIS decode. Subsequent previews
  * can recover them. A nonzero endpoint count means commit_text contains only
  * the surviving words and can be empty.
@@ -214,6 +229,12 @@ int32_t fw_run_prepared(FwEngine *engine,
  * `alignatt_grain` accepts "segment" (default) or "word". Word mode runs DTW
  * during previews so stable words can commit before their segment ends.
  * Both modes finalize the complete remainder at the endpoint.
+ * Save continuation_separator after a nonempty commit for the next nonempty
+ * commit in the SAME utterance, including its endpoint: "" preserves adjacent
+ * Unicode groups, other strings preserve source whitespace, null selects the
+ * ordinary space separator. Empty held steps keep the saved value unchanged.
+ * custom_vocab has the same meaning and limits as fw_run_prepared.
+ * Reset it at a new utterance; queued endpoints retain their own saved value.
  *
  * `alignatt_holdback_ms` is bounded to 0..300000 and 0 retains a one-frame
  * safety floor, matching the core live driver.

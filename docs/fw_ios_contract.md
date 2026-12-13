@@ -121,6 +121,16 @@ alignment-head attention tap, and applies the same AlignAtt decision as
 append-only `commit_text`; `commit_through_sec` is relative to the supplied
 slice so the host can advance its exact sample cursor.
 
+Word-grain decisions include `continuation_separator`: the exact source
+whitespace before the held continuation, or `""` for adjacent Unicode groups.
+The host saves this value for the next nonempty commit of that same utterance,
+including its queued endpoint. A held step with no committed text leaves the
+saved value untouched. A new utterance resets it; absent/null selects the usual
+single-space separator. The containing app preserves this boundary in the
+committed snapshot and prompt. The keyboard receipt tracks UTF-8 byte offsets,
+so combining scalars and emoji continuations remain deliverable when they
+extend an already inserted grapheme without increasing `String.count`.
+
 The app's live microphone producer retains at most 128,000 samples (eight
 seconds at 16 kHz), independently of the endpoint and quality queues. If the
 main actor falls behind, capture retains the contiguous prefix and latches the

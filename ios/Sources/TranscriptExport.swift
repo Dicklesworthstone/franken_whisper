@@ -1,6 +1,6 @@
 // Transcript export. The headline formats mirror the website's exports —
 // a self-contained dark HTML page and GitHub-flavored Markdown, both built
-// with the user's speaker names — plus plain text, SRT, and JSON.
+// with the user's speaker names — plus plain text, SRT, WebVTT, and JSON.
 //
 // Everything is built from the same segments the UI renders, so what you
 // share is exactly what you saw.
@@ -14,6 +14,7 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
     case markdown = "MD"
     case text = "TXT"
     case srt = "SRT"
+    case webVTT = "VTT"
     case json = "JSON"
     var id: String { rawValue }
 
@@ -23,6 +24,7 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
         case .markdown: "md"
         case .text: "txt"
         case .srt: "srt"
+        case .webVTT: "vtt"
         case .json: "json"
         }
     }
@@ -32,7 +34,7 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
         case .html: .html
         case .json: .json
         case .text: .plainText
-        case .markdown, .srt: UTType(filenameExtension: fileExtension, conformingTo: .plainText) ?? .plainText
+        case .markdown, .srt, .webVTT: UTType(filenameExtension: fileExtension, conformingTo: .plainText) ?? .plainText
         }
     }
 
@@ -42,6 +44,7 @@ enum TranscriptFormat: String, CaseIterable, Identifiable {
         case .markdown: "Markdown (GitHub-flavored)"
         case .text: "Plain text"
         case .srt: "Subtitles (SRT)"
+        case .webVTT: "Web captions (WebVTT)"
         case .json: "Structured data (JSON)"
         }
     }
@@ -55,10 +58,16 @@ struct ExportContext {
     var wallSeconds: Double
     var names: [String: String]
     var translatedToEnglish: Bool
+    var audioTimelineOffset: Double = 0
+    var videoDuration: Double? = nil
 
     func display(_ speaker: String?) -> String {
         guard let speaker else { return "UNKNOWN" }
         return names[speaker] ?? speaker
+    }
+
+    var asrModel: ModelFile {
+        translatedToEnglish ? ModelManifest.tiny : ModelManifest.whisper
     }
 
     var taskDescription: String {
@@ -86,7 +95,8 @@ enum TranscriptExport {
         case .markdown: markdown(from: result, context: context)
         case .text: text(from: result, context: context)
         case .srt: srt(from: result, context: context)
-        case .json: json(from: result)
+        case .webVTT: captions(from: result, context: context, webVTT: true)
+        case .json: json(from: result, context: context)
         }
     }
 
@@ -102,8 +112,9 @@ enum TranscriptExport {
         } else {
             body = result.transcript
         }
-        guard let reason = result.interruptionReason else { return body }
-        return "Partial transcript — \(reason)\n\n\(body)"
+        let notices = [result.interruptionReason.map { "Partial transcript — \($0)" },
+                       gapNotice(result, context: context)].compactMap { $0 }
+        return (notices + [body]).filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
     // ── GitHub-flavored Markdown (mirrors site/app.js exportMd) ────────────
@@ -112,7 +123,7 @@ enum TranscriptExport {
         var lines: [String] = [
             "# Transcript — \(context.sourceName)",
             "",
-            "- Engine: franken_whisper on-device (Whisper large-v3-turbo q8_0 + Sortformer diarization)",
+            "- Engine: franken_whisper on-device (\(context.asrModel.label))",
             String(
                 format: "- Audio: %.1f s · %@%@ in %.1f s on device",
                 result.audioSec,
@@ -131,8 +142,8 @@ enum TranscriptExport {
                 "- Speaker names were assigned to detected voices in order of first appearance (\(assigned))"
             )
         }
-        if result.droppedWindows > 0 {
-            lines.append("- **Warning: \(result.droppedWindows) window(s) dropped without output**")
+        if let notice = gapNotice(result, context: context) {
+            lines.append("- **Warning: \(notice)**")
         }
         if let reason = result.diarizationError {
             lines.append("- **Warning: diarization unavailable — \(reason)**")
@@ -179,16 +190,15 @@ enum TranscriptExport {
             }
             .joined(separator: "\n")
         }
-        let warning =
-            result.droppedWindows > 0
-            ? "<div class=\"warn\">⚠ \(result.droppedWindows) window(s) dropped without output — a real content gap</div>"
-            : ""
+        let warning = gapNotice(result, context: context).map {
+            "<div class=\"warn\">⚠ \(escape($0))</div>"
+        } ?? ""
         let partialWarning = result.interruptionReason.map {
             "<div class=\"warn\">Partial transcript — \(escape($0))</div>"
         } ?? ""
         let meta = String(
-            format: "franken_whisper on-device (large-v3-turbo q8_0 + Sortformer) · %.1f s of audio · %@ locally in %.1f s",
-            result.audioSec, context.taskDescription, context.wallSeconds)
+            format: "franken_whisper on-device (%@) · %.1f s of audio · %@ locally in %.1f s",
+            context.asrModel.label, result.audioSec, context.taskDescription, context.wallSeconds)
         return """
             <!doctype html>
             <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -212,20 +222,80 @@ enum TranscriptExport {
             """
     }
 
-    // ── SRT ────────────────────────────────────────────────────────────────
+    // ── SRT and WebVTT ──────────────────────────────────────────────────────
 
     static func srt(from result: Transcription, context: ExportContext) -> String {
-        var out = ""
-        var index = 1
-        for segment in result.segments {
-            guard let start = segment.startSec, let end = segment.endSec else { continue }
-            let text = segment.text.trimmingCharacters(in: .whitespaces)
-            if text.isEmpty { continue }
-            let speaker = segment.speaker.map { "[\(context.display($0))] " } ?? ""
-            out += "\(index)\n\(timestamp(start)) --> \(timestamp(end))\n\(speaker)\(text)\n\n"
-            index += 1
+        captions(from: result, context: context, webVTT: false)
+    }
+
+    private struct CaptionCue {
+        let start: Int64
+        let end: Int64
+        let text: String
+    }
+
+    private static func captions(
+        from result: Transcription, context: ExportContext, webVTT: Bool
+    ) -> String {
+        // The FFI already restores leading silence on both complete and
+        // recovered segments. Only shift from extracted audio to source video.
+        var cues: [CaptionCue] = []
+        func append(start: Double?, end: Double?, text: String, speaker: String?) {
+            guard let (from, to) = mediaRange(start, end, context: context) else { return }
+            let body = captionText(text)
+            guard !body.isEmpty else { return }
+            let label = speaker.map { "[" + captionText(context.display($0)) + "] " } ?? ""
+            cues.append(CaptionCue(start: from, end: to, text: label + body))
         }
-        return out
+
+        if result.speakerSegments.isEmpty {
+            for segment in result.segments {
+                append(start: segment.startSec, end: segment.endSec, text: segment.text, speaker: segment.speaker)
+            }
+        } else {
+            // A display run can span a long monologue. Keep individual caption
+            // times when the whole run matches consecutive decoder segments.
+            // A word-aligned change *inside* a segment must use its real run.
+            var firstSegmentAt: [Double: Int] = [:]
+            for (index, segment) in result.segments.enumerated() {
+                if let start = segment.startSec, start.isFinite, firstSegmentAt[start] == nil {
+                    firstSegmentAt[start] = index
+                }
+            }
+            for run in result.speakerSegments {
+                if let group = decoderSegments(for: run, in: result.segments, firstSegmentAt: firstSegmentAt) {
+                    for segment in group {
+                        append(start: segment.startSec, end: segment.endSec, text: segment.text, speaker: run.speaker)
+                    }
+                    continue
+                }
+                append(start: run.startSec, end: run.endSec, text: run.text, speaker: run.speaker)
+            }
+        }
+        let separator = webVTT ? "." : ","
+        var output = webVTT ? "WEBVTT\n\n" : ""
+        for (index, cue) in cues.sorted(by: { $0.start < $1.start }).enumerated() {
+            output += "\(index + 1)\n\(timestamp(cue.start, separator)) --> \(timestamp(cue.end, separator))\n\(cue.text)\n\n"
+        }
+        return output
+    }
+
+    private static func decoderSegments(
+        for run: SpeakerRun, in segments: [TranscriptSegment], firstSegmentAt: [Double: Int]
+    ) -> ArraySlice<TranscriptSegment>? {
+        guard let start = run.startSec, let end = run.endSec, let first = firstSegmentAt[start],
+              run.segmentCount > 1, run.segmentCount <= segments.count - first else { return nil }
+        let group = segments[first..<(first + run.segmentCount)]
+        guard group.last?.endSec == end, group.allSatisfy({ segment in
+            guard let from = segment.startSec, let to = segment.endSec else { return false }
+            return from >= start && to > from && to <= end
+        }), captionText(group.map(\.text).joined(separator: " ")) == captionText(run.text) else { return nil }
+        return group
+    }
+
+    private static func captionText(_ text: String) -> String {
+        // Embedded blank lines end cues, and markup-capable players parse angle brackets.
+        escape(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
     }
 
     // ── JSON ───────────────────────────────────────────────────────────────
@@ -233,7 +303,16 @@ enum TranscriptExport {
     /// The full structured result — segments, speaker runs, turns, and the
     /// DTW word timings when they were requested — in the engine's own
     /// snake_case key style. This is the only export that carries `words`.
-    static func json(from result: Transcription) -> String {
+    static func json(from result: Transcription, context: ExportContext? = nil) -> String {
+        var result = result
+        if let context {
+            result.asrModel = context.asrModel.label
+            result.asrModelSha256 = context.asrModel.sha256
+            result.translatedToEnglish = context.translatedToEnglish
+            if context.videoDuration != nil || context.audioTimelineOffset != 0 {
+                result.sourceVideoAudioOffsetSec = context.audioTimelineOffset
+            }
+        }
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -249,6 +328,32 @@ enum TranscriptExport {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
+    /// Native ranges already include leading silence. Apply the audio track's
+    /// presentation offset once and clip to the source video's visible span.
+    private static func mediaRange(
+        _ start: Double?, _ end: Double?, context: ExportContext
+    ) -> (Int64, Int64)? {
+        guard let start, let end, start.isFinite, end.isFinite,
+              start >= 0, end > start, context.audioTimelineOffset.isFinite else { return nil }
+        let lower = max(0, start + context.audioTimelineOffset)
+        let upper = min(end + context.audioTimelineOffset, context.videoDuration ?? .infinity)
+        guard upper > lower, let from = Int64(exactly: (lower * 1000).rounded()),
+              let to = Int64(exactly: (upper * 1000).rounded()), from < Int64.max else { return nil }
+        if let duration = context.videoDuration, Double(from) >= (duration * 1000).rounded() { return nil }
+        return (from, max(from + 1, to))
+    }
+
+    static func gapNotice(_ result: Transcription, context: ExportContext) -> String? {
+        guard result.droppedWindows > 0 else { return nil }
+        let summary = result.droppedWindows == 1 ? "1 window produced no transcript." :
+            "\(result.droppedWindows) windows produced no transcript."
+        let ranges = (result.droppedWindowDetails ?? []).compactMap { gap -> String? in
+            guard let (from, to) = mediaRange(gap.startSec, gap.endSec, context: context) else { return nil }
+            return timestamp(from, ".") + "–" + timestamp(to, ".")
+        }
+        return ranges.isEmpty ? summary : summary + " Review " + ranges.joined(separator: ", ") + "."
+    }
+
     private static func clock(_ seconds: Double?) -> String {
         guard let seconds else { return "—" }
         let clamped = max(0, Int(seconds.rounded()))
@@ -259,13 +364,10 @@ enum TranscriptExport {
         "\(clock(start))–\(clock(end))"
     }
 
-    private static func timestamp(_ seconds: Double) -> String {
-        let clamped = max(0, seconds)
-        let hours = Int(clamped) / 3600
-        let minutes = (Int(clamped) % 3600) / 60
-        let secs = Int(clamped) % 60
-        let millis = Int((clamped - clamped.rounded(.down)) * 1000)
-        return String(format: "%02d:%02d:%02d,%03d", hours, minutes, secs, millis)
+    private static func timestamp(_ milliseconds: Int64, _ separator: String) -> String {
+        String(format: "%02lld:%02lld:%02lld", milliseconds / 3_600_000,
+               milliseconds / 60_000 % 60, milliseconds / 1000 % 60)
+            + separator + String(format: "%03lld", milliseconds % 1000)
     }
 }
 
@@ -308,6 +410,8 @@ struct TranscriptFile: Transferable {
             .exportingCondition { $0.format == .markdown }
         FileRepresentation(exportedContentType: TranscriptFormat.srt.contentType) { try write($0) }
             .exportingCondition { $0.format == .srt }
+        FileRepresentation(exportedContentType: TranscriptFormat.webVTT.contentType) { try write($0) }
+            .exportingCondition { $0.format == .webVTT }
         FileRepresentation(exportedContentType: .json) { try write($0) }
             .exportingCondition { $0.format == .json }
         FileRepresentation(exportedContentType: .plainText) { try write($0) }

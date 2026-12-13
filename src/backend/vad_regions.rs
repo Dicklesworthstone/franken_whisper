@@ -27,7 +27,7 @@ pub(crate) struct NativeSpeechRegions<'a> {
     pub(crate) command_timeout: Duration,
     pub(crate) recommended_order: Option<&'a [BackendKind]>,
     pub(crate) token: Option<&'a CancellationToken>,
-    pub(crate) on_event: Option<BackendStreamSink<'a>>,
+    pub(crate) on_event: Option<super::BackendObserver<'a>>,
     pub(crate) regions: &'a [(f64, f64)],
     pub(crate) normalized_duration: Option<f64>,
     pub(crate) expected_input_sha256: Option<&'a str>,
@@ -64,7 +64,7 @@ pub(crate) fn execute_native_speech_regions(
         kind,
         input.command_timeout,
         &token,
-        input.on_event,
+        input.on_event.map(|observer| observer.publish),
         |token, emit| {
             // One policy invocation records one routing outcome for the whole
             // request, not one artificially short outcome per speech interval.
@@ -96,7 +96,14 @@ pub(crate) fn execute_native_speech_regions(
                             input.common_diarization_planned,
                             |region_request, preview| {
                                 super::run_native_with_progress(
-                                    kind, region_request, wav, dir, timeout, token, preview,
+                                    kind,
+                                    region_request,
+                                    wav,
+                                    dir,
+                                    timeout,
+                                    token,
+                                    preview,
+                                    input.on_event.is_some_and(|observer| observer.live),
                                 )
                             },
                         )
@@ -489,7 +496,11 @@ impl RegionAggregate {
                 self.identity.insert(key.to_owned(), value.clone());
             }
         }
-        if raw.get("model_loaded").and_then(Value::as_bool) != Some(false) {
+        let language_from_inference = raw
+            .get("language_from_inference")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| raw.get("model_loaded").and_then(Value::as_bool) != Some(false));
+        if language_from_inference {
             // An English-only model deliberately overrides a non-English
             // request hint with the language it actually decoded. The first
             // inference result owns that choice; only later inference can
@@ -1179,6 +1190,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn model_loaded_without_a_language_decision_cannot_pin_later_region_prompts() {
+        let mut request = request();
+        request.language = Some("auto".to_owned());
+        let mut seen = Vec::new();
+        let output = execute_regions_with_runner(
+            &request,
+            request.backend,
+            &regions(),
+            None,
+            None,
+            false,
+            |req, _| {
+                seen.push(req.language.clone());
+                let mut result = result(req, "speech");
+                if seen.len() == 1 {
+                    result.transcript.clear();
+                    result.segments.clear();
+                    result.language = Some("fr".into());
+                    result.raw_output["model_loaded"] = json!(true);
+                    result.raw_output["language_from_inference"] = json!(false);
+                }
+                Ok(result)
+            },
+        ).expect("an empty model-loaded excerpt must not override speech");
+        assert_eq!(seen, [Some("auto".to_owned()), Some("auto".to_owned())]);
+        assert_eq!(output.language.as_deref(), Some("en"));
     }
 
     #[test]

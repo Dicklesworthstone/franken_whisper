@@ -1,13 +1,10 @@
-// Included in sync::engine. Full snapshots publish through one manifest
+// Included in sync::engine. Snapshots publish through one manifest
 // replacement; channel files belonging to a published snapshot are immutable.
 
 const SNAPSHOT_DIRECTORY_PREFIX: &str = "snapshot-";
 
-fn validate_manifest_channel_layout(manifest: &SyncManifest) -> FwResult<()> {
-    match (
-        manifest.export_format_version.split('.').next(),
-        manifest.channels_dir.as_deref(),
-    ) {
+fn validate_manifest_channel_layout(version: &str, directory: Option<&str>) -> FwResult<()> {
+    match (version.split('.').next(), directory) {
         (Some("1"), None) => Ok(()),
         (Some("2"), Some(directory))
             if directory
@@ -21,10 +18,13 @@ fn validate_manifest_channel_layout(manifest: &SyncManifest) -> FwResult<()> {
         {
             Ok(())
         }
-        _ => Err(FwError::Storage(
+        (Some("1" | "2"), _) => Err(FwError::Storage(
             "invalid archive channel layout: format 1 requires root channels; format 2 requires a snapshot directory with a 32-digit lowercase hexadecimal identity"
                 .to_owned(),
         )),
+        _ => Err(FwError::Storage(format!(
+            "export format version mismatch: expected major 1 or 2, got {version}"
+        ))),
     }
 }
 
@@ -36,34 +36,57 @@ impl SyncManifest {
     /// This validates the format and rejects path traversal and symlinked
     /// snapshot directories. Checksums must still be verified before import.
     pub fn channel_directory(&self, archive_root: &Path) -> FwResult<PathBuf> {
-        validate_export_format_version(self)?;
-        let Some(directory) = self.channels_dir.as_deref() else {
-            return Ok(archive_root.to_path_buf());
-        };
-        let path = archive_root.join(directory);
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
-            FwError::Storage(format!(
-                "cannot open archive snapshot {}: {error}",
-                path.display()
-            ))
-        })?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(FwError::Storage(format!(
-                "archive snapshot must be a real directory, not a symlink: {}",
-                path.display()
-            )));
-        }
-        Ok(path)
+        resolve_snapshot_directory(
+            archive_root,
+            &self.export_format_version,
+            self.channels_dir.as_deref(),
+        )
     }
 }
 
-struct FullExportStaging {
+impl IncrementalExportManifest {
+    /// Locate the run, segment, event and deletion channels selected by this manifest.
+    pub fn channel_directory(&self, archive_root: &Path) -> FwResult<PathBuf> {
+        resolve_snapshot_directory(
+            archive_root,
+            &self.export_format_version,
+            self.channels_dir.as_deref(),
+        )
+    }
+}
+
+fn resolve_snapshot_directory(
+    archive_root: &Path,
+    version: &str,
+    directory: Option<&str>,
+) -> FwResult<PathBuf> {
+    validate_manifest_channel_layout(version, directory)?;
+    let Some(directory) = directory else {
+        return Ok(archive_root.to_path_buf());
+    };
+    let path = archive_root.join(directory);
+    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        FwError::Storage(format!(
+            "cannot open archive snapshot {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(FwError::Storage(format!(
+            "archive snapshot must be a real directory, not a symlink: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+struct SnapshotStaging {
     archive_root: PathBuf,
     channel_dir: PathBuf,
     directory_name: String,
 }
 
-impl FullExportStaging {
+impl SnapshotStaging {
     fn create(archive_root: &Path) -> FwResult<Self> {
         let directory_name = format!(
             "{SNAPSHOT_DIRECTORY_PREFIX}{}",
@@ -102,57 +125,98 @@ impl FullExportStaging {
         // manifest or copying channels. It is never recursively redirected.
         manifest.export_format_version = EXPORT_FORMAT_VERSION.to_owned();
         manifest.channels_dir = None;
-        seal_snapshot_directory(&self.channel_dir, &serde_json::to_vec_pretty(&manifest)?)?;
-        sync_parent_dir(&self.archive_root)?;
+        let standalone = serde_json::to_vec_pretty(&manifest)?;
+        manifest.export_format_version = SNAPSHOT_FORMAT_VERSION.to_owned();
+        manifest.channels_dir = Some(self.directory_name.clone());
+        self.commit(&standalone, &manifest, false, before_commit)?;
+        Ok(manifest)
+    }
 
-        retain_legacy_full_snapshot(&self.archive_root)?;
+    fn publish_incremental(
+        self,
+        mut manifest: IncrementalExportManifest,
+    ) -> FwResult<IncrementalExportManifest> {
+        let standalone = serde_json::to_vec_pretty(&manifest)?;
+        manifest.export_format_version = SNAPSHOT_FORMAT_VERSION.to_owned();
+        manifest.channels_dir = Some(self.directory_name.clone());
+        self.commit(
+            &standalone,
+            &manifest,
+            manifest.deleted_runs.is_some(),
+            || Ok(()),
+        )?;
+        Ok(manifest)
+    }
+
+    fn commit(
+        &self,
+        standalone: &[u8],
+        selected: &impl Serialize,
+        has_deletions: bool,
+        before_commit: impl FnOnce() -> FwResult<()>,
+    ) -> FwResult<()> {
+        seal_snapshot_directory(&self.channel_dir, standalone, has_deletions)?;
+        sync_parent_dir(&self.archive_root)?;
+        retain_legacy_snapshot(&self.archive_root)?;
         before_commit()?;
-        manifest.export_format_version = FULL_EXPORT_FORMAT_VERSION.to_owned();
-        manifest.channels_dir = Some(self.directory_name);
-        publish_snapshot_manifest(&self.archive_root, &manifest)?;
+        publish_snapshot_manifest(&self.archive_root, selected)?;
         // The directory deliberately has no RAII deletion guard. In
         // particular, a failure AFTER the manifest replacement must never
         // remove channels that readers can already see. Failed staging and
         // prior snapshots are retained; readers use only the selected one.
         sync_parent_dir(&self.archive_root.join("manifest.json")).map_err(|error| {
             FwError::Storage(format!(
-                "full snapshot was published in {}, but directory sync failed; the complete snapshot is visible and crash durability is uncertain: {error}",
+                "snapshot was published in {}, but directory sync failed; the complete snapshot is visible and crash durability is uncertain: {error}",
                 self.archive_root.display()
             ))
-        })?;
-        Ok(manifest)
+        })
     }
 }
 
-fn publish_snapshot_manifest(directory: &Path, manifest: &SyncManifest) -> FwResult<()> {
-    publish_snapshot_manifest_bytes(directory, &serde_json::to_vec_pretty(manifest)?)
+fn publish_snapshot_manifest(directory: &Path, manifest: &impl Serialize) -> FwResult<()> {
+    persist_replacement(
+        &directory.join("manifest.json"),
+        &serde_json::to_vec_pretty(manifest)?,
+    )
 }
 
-fn publish_snapshot_manifest_bytes(directory: &Path, bytes: &[u8]) -> FwResult<()> {
+// Both the manifest and the source cursor are commit points. Keep the old
+// file visible until its fully flushed replacement is ready, including on Windows.
+fn persist_replacement(path: &Path, bytes: &[u8]) -> FwResult<()> {
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut file = tempfile::Builder::new()
-        .prefix(".fw-manifest-")
+        .prefix(".fw-publish-")
         .tempfile_in(directory)?;
     file.write_all(bytes)?;
     file.flush()?;
     file.as_file().sync_all()?;
     // NamedTempFile::persist replaces atomically on both Unix and Windows;
     // never use the remove-then-rename fallback for this commit point.
-    file.persist(directory.join("manifest.json"))
-        .map_err(|error| {
-            FwError::Storage(format!(
-                "cannot publish snapshot manifest in {}: {}",
-                directory.display(),
-                error.error
-            ))
-        })?;
+    file.persist(path).map_err(|error| {
+        FwError::Storage(format!(
+            "cannot publish {}: {}",
+            path.display(),
+            error.error
+        ))
+    })?;
     Ok(())
 }
 
-fn seal_snapshot_directory(directory: &Path, manifest_bytes: &[u8]) -> FwResult<()> {
+fn seal_snapshot_directory(
+    directory: &Path,
+    manifest_bytes: &[u8],
+    has_deletions: bool,
+) -> FwResult<()> {
     // All writes and optional compression finish before publication. Sync
     // physical channels and directory entries before a durable root manifest
     // can select the new generation.
-    for stem in ["runs", "segments", "events"] {
+    for stem in ["runs", "segments", "events"]
+        .into_iter()
+        .chain(has_deletions.then_some(DELETED_RUNS_STEM))
+    {
         let path = resolve_jsonl_path(directory, stem);
         OpenOptions::new()
             .read(true)
@@ -160,19 +224,19 @@ fn seal_snapshot_directory(directory: &Path, manifest_bytes: &[u8]) -> FwResult<
             .open(&path)?
             .sync_all()?;
     }
-    publish_snapshot_manifest_bytes(directory, manifest_bytes)?;
+    persist_replacement(&directory.join("manifest.json"), manifest_bytes)?;
     sync_parent_dir(&directory.join("manifest.json"))?;
     sync_parent_dir(directory)?;
     Ok(())
 }
 
-fn retain_legacy_full_snapshot(archive_root: &Path) -> FwResult<()> {
-    let bytes = match fs::read(archive_root.join("manifest.json")) {
-        Ok(bytes) => bytes,
+fn retain_legacy_snapshot(archive_root: &Path) -> FwResult<()> {
+    let text = match fs::read_to_string(archive_root.join("manifest.json")) {
+        Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let manifest: SyncManifest = serde_json::from_slice(&bytes)
+    let manifest: SyncManifest = serde_json::from_str(&text)
         .map_err(|error| FwError::Storage(format!("invalid previous manifest: {error}")))?;
     validate_export_format_version(&manifest)?;
     if manifest.channels_dir.is_some() {
@@ -184,12 +248,23 @@ fn retain_legacy_full_snapshot(archive_root: &Path) -> FwResult<()> {
     // verified channels as a standalone snapshot first. Copy rather than hard
     // link: later edits of the old root channel names cannot corrupt recovery.
     let paths = validate_checksums(&manifest, archive_root)?;
-    let retained = FullExportStaging::create(archive_root)?;
+    let retained = SnapshotStaging::create(archive_root)?;
+    #[derive(Deserialize)]
+    struct Extensions {
+        deleted_runs: Option<DeletedRunsChannel>,
+    }
+    let extensions: Extensions = serde_json::from_str(&text)?;
+    let deleted = extensions
+        .deleted_runs
+        .map(|_| resolve_jsonl_path(archive_root, DELETED_RUNS_STEM));
     for (stem, source) in [
         ("runs", &paths.runs),
         ("segments", &paths.segments),
         ("events", &paths.events),
-    ] {
+    ]
+    .into_iter()
+    .chain(deleted.as_ref().map(|path| (DELETED_RUNS_STEM, path)))
+    {
         let suffix = if source.extension().is_some_and(|ext| ext == "gz") {
             "jsonl.gz"
         } else {
@@ -206,7 +281,10 @@ fn retain_legacy_full_snapshot(archive_root: &Path) -> FwResult<()> {
         writer.sync_all()?;
     }
     validate_checksums(&manifest, retained.path())?;
-    seal_snapshot_directory(retained.path(), &bytes)?;
+    if deleted.is_some() {
+        load_deleted_runs_channel(&text, retained.path())?;
+    }
+    seal_snapshot_directory(retained.path(), text.as_bytes(), deleted.is_some())?;
     Ok(())
 }
 
@@ -245,7 +323,7 @@ mod snapshot_publication_tests {
     }
 
     fn publish_fixture(root: &Path, label: &str) -> SyncManifest {
-        let staging = FullExportStaging::create(root).expect("staging");
+        let staging = SnapshotStaging::create(root).expect("staging");
         let manifest = write_channels(staging.path(), label);
         staging.publish(manifest).expect("publish")
     }
@@ -302,7 +380,7 @@ mod snapshot_publication_tests {
         let previous = publish_fixture(root.path(), "complete");
         let previous_bytes = snapshot_bytes(&previous, root.path());
         let root_manifest = fs::read(root.path().join("manifest.json")).expect("manifest");
-        let incomplete = FullExportStaging::create(root.path()).expect("staging");
+        let incomplete = SnapshotStaging::create(root.path()).expect("staging");
         fs::write(incomplete.path().join("runs.jsonl"), b"new runs\n").expect("partial write");
 
         incomplete
@@ -321,7 +399,7 @@ mod snapshot_publication_tests {
         let root = tempfile::tempdir().expect("tempdir");
         let previous = publish_fixture(root.path(), "complete");
         let root_manifest = fs::read(root.path().join("manifest.json")).expect("manifest");
-        let staging = FullExportStaging::create(root.path()).expect("staging");
+        let staging = SnapshotStaging::create(root.path()).expect("staging");
         let staged_path = staging.path().to_path_buf();
         let next = write_channels(&staged_path, "uncommitted");
         let error = staging
@@ -347,7 +425,7 @@ mod snapshot_publication_tests {
         let root = tempfile::tempdir().expect("tempdir");
         let previous = publish_fixture(root.path(), "complete");
         let root_manifest = fs::read(root.path().join("manifest.json")).expect("manifest");
-        let staging = FullExportStaging::create(root.path()).expect("staging");
+        let staging = SnapshotStaging::create(root.path()).expect("staging");
         let manifest = write_channels(staging.path(), "interrupted");
         let result = std::panic::catch_unwind(|| {
             staging.publish_with_before_commit(manifest, || panic!("interrupted before commit"))
@@ -365,7 +443,7 @@ mod snapshot_publication_tests {
         let root = tempfile::tempdir().expect("tempdir");
         let previous = publish_fixture(root.path(), "complete");
         let previous_bytes = snapshot_bytes(&previous, root.path());
-        let staging = FullExportStaging::create(root.path()).expect("staging");
+        let staging = SnapshotStaging::create(root.path()).expect("staging");
         write_channels(staging.path(), "compressing");
         // The first channel compresses successfully; the second fails while
         // creating its output. All of this still happens in private staging.
@@ -383,7 +461,7 @@ mod snapshot_publication_tests {
     #[test]
     fn gzip_snapshot_is_complete_before_it_becomes_visible() {
         let root = tempfile::tempdir().expect("tempdir");
-        let staging = FullExportStaging::create(root.path()).expect("staging");
+        let staging = SnapshotStaging::create(root.path()).expect("staging");
         let next = write_channels(staging.path(), "compressed");
         assert_eq!(gzip_export_files(staging.path()).expect("gzip").len(), 3);
         let manifest = staging.publish(next).expect("publish compressed snapshot");
@@ -446,7 +524,7 @@ mod snapshot_publication_tests {
             b"corrupt legacy channel",
         )
         .expect("corrupt channel");
-        let staging = FullExportStaging::create(root.path()).expect("staging");
+        let staging = SnapshotStaging::create(root.path()).expect("staging");
         let next = write_channels(staging.path(), "next");
         let error = staging
             .publish(next)

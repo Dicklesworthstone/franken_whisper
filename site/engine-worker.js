@@ -48,7 +48,9 @@ function enqueue(e) {
     try {
       await route(e);
     } catch (err) {
-      post("error", { message: describeError(err), command: message.type });
+      post("error", { message: describeError(err), command: message.type,
+        invalidAudio: err?.name === "InvalidAudioInput",
+        invalidVocabulary: err?.name === "InvalidCustomVocabulary" });
     } finally {
       activeOperationId = null;
     }
@@ -58,7 +60,7 @@ function enqueue(e) {
 let wasm = null;
 let loaderMod = null;
 let manifest = null;
-let whisperHandle = null; // FileSystemSyncAccessHandle over the ggml file
+let readWhisperTensor = null;
 let whisperReady = false;
 let sortformerReady = false;
 
@@ -69,16 +71,10 @@ function feedClock() {
 }
 
 // The engine's streamed ggml loader pulls tensor payloads through this hook:
-// a SYNCHRONOUS positioned read against the OPFS access handle. This is why
-// the 1.5 GB model never exists as one blob on either side of the boundary.
+// a synchronous positioned read against the selected file or verified cache.
 globalThis.__fwModelReadAt = (offset, len) => {
-  if (!whisperHandle) throw new Error("whisper OPFS handle not open");
-  const buf = new Uint8Array(len);
-  const got = whisperHandle.read(buf, { at: offset });
-  if (got !== len) {
-    throw new Error(`OPFS read at ${offset}: wanted ${len}, got ${got}`);
-  }
-  return buf;
+  if (!readWhisperTensor) throw new Error("Whisper model reader is closed");
+  return readWhisperTensor(offset, len);
 };
 
 // Engine stage callbacks (named stages, e.g. "whisper:weights",
@@ -112,49 +108,76 @@ globalThis.__fwSpan = (name, ms) => {
   }
 };
 
-async function ensureWithProgress(modelId) {
-  return loaderMod.ensureModel(modelId, (p) => post("model-progress", { model: modelId, ...p }));
+function modelProgress(model) {
+  return (progress) => post("model-progress", { model, ...progress });
 }
 
-async function loadWhisper() {
+async function loadWhisper({ localFiles, directFiles }) {
   if (whisperReady) return;
-  const dir = await ensureWithProgress("whisper");
-  const file = await dir.getFileHandle(manifest.MODELS.whisper.weights.name);
-  whisperHandle = await file.createSyncAccessHandle();
+  const spec = manifest.MODELS.whisper.weights;
+  const progress = modelProgress("whisper");
+  let handle;
   let info;
   try {
+    if (directFiles) {
+      readWhisperTensor = await loaderMod.openLocalWhisper(directFiles, progress);
+    } else {
+      const dir = await loaderMod.ensureModel("whisper", progress, localFiles);
+      handle = await (await dir.getFileHandle(spec.name)).createSyncAccessHandle();
+      readWhisperTensor = (offset, len) => {
+        const bytes = new Uint8Array(len);
+        const got = handle.read(bytes, { at: offset });
+        if (got !== len) throw new Error(`OPFS read at ${offset}: wanted ${len}, got ${got}`);
+        return bytes;
+      };
+    }
+    readWhisperTensor = loaderMod.bufferedModelReader(readWhisperTensor, spec.bytes);
     feedClock();
-    info = JSON.parse(wasm.load_whisper_streamed(manifest.MODELS.whisper.weights.bytes));
+    info = JSON.parse(wasm.load_whisper_streamed(spec.bytes));
   } finally {
-    // Close on BOTH paths: a leaked sync handle makes every retry fail with
-    // "access handle already open" until the worker restarts.
-    whisperHandle.close();
-    whisperHandle = null;
+    readWhisperTensor = null;
+    handle?.close();
   }
   whisperReady = true;
   post("whisper-ready", { info });
 }
 
 let denoiserReady = false;
-async function loadDenoiser() {
+async function assetReader(modelId, { directFiles, localFiles }) {
+  const progress = modelProgress(modelId);
+  if (directFiles) return (spec) => loaderMod.readLocalAsset(spec, directFiles, progress);
+  const dir = await loaderMod.ensureModel(modelId, progress, localFiles);
+  return async (spec) => {
+    const file = await (await dir.getFileHandle(spec.name)).getFile();
+    return new Uint8Array(await file.arrayBuffer());
+  };
+}
+
+async function loadDenoiser(source) {
   if (denoiserReady) return;
-  const dir = await ensureWithProgress("denoiser");
-  const file = await (await dir.getFileHandle("fastenhancer-s-48k-denoise.safetensors")).getFile();
+  const read = await assetReader("denoiser", source);
+  const bytes = await read(manifest.MODELS.denoiser.weights);
   feedClock();
-  wasm.load_denoiser(new Uint8Array(await file.arrayBuffer()));
+  wasm.load_denoiser(bytes);
   denoiserReady = true;
   post("denoiser-ready");
 }
 
-async function loadSortformer() {
+async function loadSortformer(source) {
   if (sortformerReady) return;
-  const dir = await ensureWithProgress("sortformer");
-  const weightsFile = await (await dir.getFileHandle("weights.safetensors")).getFile();
-  const receiptFile = await (await dir.getFileHandle("conversion-receipt.json")).getFile();
-  const weights = new Uint8Array(await weightsFile.arrayBuffer());
-  const receipt = new Uint8Array(await receiptFile.arrayBuffer());
-  feedClock();
-  const info = JSON.parse(wasm.load_sortformer(receipt, weights));
+  let result;
+  if (typeof FileReaderSync === "function" && typeof wasm.load_sortformer_streamed === "function") {
+    feedClock();
+    result = await loaderMod.loadStreamedSortformer(wasm, source, modelProgress("sortformer"));
+  } else {
+    const read = await assetReader("sortformer", source);
+    const model = manifest.MODELS.sortformer;
+    const weights = await read(model.weights);
+    const receipt = await read(model.sidecars[0]);
+    feedClock();
+    result = wasm.load_sortformer(receipt, weights);
+  }
+  const info = JSON.parse(result);
   sortformerReady = true;
   post("sortformer-ready", { info });
 }
@@ -170,9 +193,9 @@ async function route(e) {
       // the engine keeps its load on the calling thread on wasm), so the
       // parked workers only ever serve compute.
       await armThreadPool();
-      await loadWhisper();
-      if (m.diarize !== false) await loadSortformer();
-      if (m.denoise !== false) await loadDenoiser();
+      await loadWhisper(m);
+      if (m.diarize !== false) await loadSortformer(m);
+      if (m.denoise !== false) await loadDenoiser(m);
       post("ready", { version: wasm.version(), lane, threads, sortformerReady, denoiserReady });
       break;
     }
@@ -189,9 +212,18 @@ async function route(e) {
       // Two stages so the page can build its progress model (window total,
       // remaining-time estimate) from the decoded duration before the long
       // stage starts.
-      const meta = JSON.parse(
-        wasm.decode_audio(new Uint8Array(m.audio), m.ext ?? "", m.denoise !== false),
-      );
+      let decoded;
+      try {
+        decoded = loaderMod.decodeRecording(m, wasm.decode_audio, wasm.decode_audio_file, m.denoise !== false);
+      } catch (error) {
+        // The Rust audio reader returns format/data failures as JsValue strings.
+        // A WASM trap still goes through worker recovery.
+        if (typeof error !== "string") throw error;
+        const invalid = new Error(error);
+        invalid.name = "InvalidAudioInput";
+        throw invalid;
+      }
+      const meta = JSON.parse(decoded);
       post("audio-meta", {
         audio_sec: meta.audio_sec,
         skipped_leading_sec: meta.skipped_leading_sec ?? 0,
@@ -201,8 +233,8 @@ async function route(e) {
       const prompt = m.prompt ?? undefined;
       const language = m.language ?? undefined;
       const result = JSON.parse(diarize
-        ? wasm.run_prepared(prompt, language, true)
-        : wasm.run_prepared_transcript(prompt, language));
+        ? wasm.run_prepared(prompt, language, true, m.vocabulary)
+        : wasm.run_prepared_transcript(prompt, language, m.vocabulary));
       feedClock();
       post("result", { result, wall_ms: Math.round(performance.now() - t0) });
       break;
@@ -317,7 +349,8 @@ async function armThreadPool() {
     loaderMod = loader;
     manifest = mf;
     ready = true;
-    post("booted", { version: wasm.version(), lane });
+    post("booted", { version: wasm.version(), lane,
+      canReadFiles: typeof FileReaderSync === "function" && typeof wasm.decode_audio_file === "function" });
     for (const queued of pending.splice(0)) {
       enqueue(queued);
     }

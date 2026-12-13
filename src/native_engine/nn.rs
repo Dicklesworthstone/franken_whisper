@@ -5369,13 +5369,20 @@ impl KvCache {
 
     /// Clear the cache (retains the allocation).
     pub fn reset(&mut self) {
+        self.truncate(0);
+    }
+
+    /// Discard generated rows while retaining the prefix and allocations.
+    pub(super) fn truncate(&mut self, len: usize) {
+        assert!(len <= self.len);
         if self.live_prefix {
-            self.k.clear();
-            self.v.clear();
-            self.k16.clear();
-            self.v16.clear();
+            let elements = len * self.n_state;
+            self.k.truncate(elements);
+            self.v.truncate(elements);
+            self.k16.truncate(elements);
+            self.v16.truncate(elements);
         }
-        self.len = 0;
+        self.len = len;
     }
 
     /// Append `k`/`v` rows (`[t, n_state]` each) to the cache.
@@ -5494,8 +5501,7 @@ impl KvCache {
     /// repeated arms exclude cache construction while exercising real append.
     #[doc(hidden)]
     pub fn truncate_for_bench(&mut self, len: usize) {
-        assert!(len <= self.len, "KvCache benchmark truncate grows cache");
-        self.len = len;
+        self.truncate(len);
     }
 }
 

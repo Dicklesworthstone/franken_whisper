@@ -271,11 +271,23 @@ async function application(audioOptions = {}) {
     context,
     identifier: APP_URL.href,
   });
+  const batchURL = new URL("../batch-recordings.js", import.meta.url);
+  const batch = new vm.SourceTextModule(readFileSync(batchURL, "utf8"), { context });
+  const audioInputURL = new URL("../audio-input.js", import.meta.url);
+  const audioInput = new vm.SourceTextModule(readFileSync(audioInputURL, "utf8"), { context });
   const captionsURL = new URL("../captions.js", import.meta.url);
   const captions = new vm.SourceTextModule(readFileSync(captionsURL, "utf8"), { context });
+  const editorURL = new URL("../transcript-editor.js", import.meta.url);
+  const editor = new vm.SourceTextModule(readFileSync(editorURL, "utf8"), { context });
+  const savedURL = new URL("../saved-transcripts.js", import.meta.url);
+  const saved = new vm.SourceTextModule(readFileSync(savedURL, "utf8"), { context });
   await app.link((specifier) => {
     const resolved = new URL(specifier, APP_URL);
+    if (fileURLToPath(resolved) === fileURLToPath(batchURL)) return batch;
+    if (fileURLToPath(resolved) === fileURLToPath(audioInputURL)) return audioInput;
     if (fileURLToPath(resolved) === fileURLToPath(captionsURL)) return captions;
+    if (fileURLToPath(resolved) === fileURLToPath(editorURL)) return editor;
+    if (fileURLToPath(resolved) === fileURLToPath(savedURL)) return saved;
     if (fileURLToPath(resolved) === fileURLToPath(MICROPHONE_URL)) return microphone;
     assert.equal(fileURLToPath(resolved), fileURLToPath(MANIFEST_URL));
     return manifest;
@@ -350,6 +362,112 @@ function partial(ui, worker, request, text = "Words received before stopping.") 
   });
 }
 
+test("storage is opt-in and unavailable storage does not interrupt a run or its exports", async () => {
+  for (const enabled of [false, true]) {
+    const ui = await application();
+    ui.element("keep-transcript").checked = enabled;
+    const { worker, request } = await running(ui);
+    partial(ui, worker, request);
+    ui.reply(worker, request, { type: "result", result: result("Final words."), wall_ms: 32 });
+    await nextTurn();
+    assert.equal(ui.element("keep-transcript").disabled, false);
+    assert.equal(ui.element("saved-status").textContent.includes("Could not save"), enabled);
+    assert.match((await ui.exported("srt")).text, /Final words/);
+  }
+});
+
+test("reviewing a speaker name updates every export without another decode", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  const transcript = result("First voice.");
+  transcript.speaker_segments.push({ start_sec: 3, end_sec: 5, text: "Second line.", speaker: "SPEAKER_00" });
+  ui.reply(worker, request, { type: "result", result: transcript, wall_ms: 100 });
+  assert.equal(ui.element("speaker-review").hidden, false);
+  const [editor] = ui.element("review-speakers").children;
+  const input = editor.children[0].children[0];
+  input.value = "  Alicia & Sam  ";
+  await input.emit("change");
+  assert.match(ui.element("output").textContent, /Alicia & SamFirst voice/);
+  assert.match(ui.element("output").textContent, /Alicia & SamSecond line/);
+  for (const format of ["md", "html", "srt", "vtt"]) {
+    const { text } = await ui.exported(format);
+    assert.match(text, /Alicia &(?:amp;)? Sam/);
+    assert.match(text, /Second line/);
+  }
+  assert.equal(worker.messages.filter(m => m.type === "transcribe").length, 1);
+  input.value = "";
+  await input.emit("change");
+  assert.match((await ui.exported("vtt")).text, /SPEAKER_00/);
+});
+
+test("correcting a speaker segment updates every export and preserves timestamps and original words", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  const transcript = result("First voice.");
+  transcript.speaker_segments.push({ start_sec: 3, end_sec: 5, text: "The wrong name.", speaker: "SPEAKER_01" });
+  ui.reply(worker, request, { type: "result", result: transcript, wall_ms: 100 });
+  const panel = ui.element("transcript-editor");
+  assert.equal(panel.hidden, false);
+  panel.open = true;
+  await panel.emit("toggle");
+  const picker = ui.element("edit-segment");
+  assert.equal(picker.children.length, 2);
+  picker.value = "1";
+  await picker.emit("change");
+  const input = ui.element("edit-words");
+  assert.equal(input.value, "The wrong name.");
+  input.value = "  Dr. Solé <speaks>.  ";
+  await ui.click("edit-apply");
+  assert.equal(transcript.speaker_segments[1].text, "The wrong name.");
+  assert.match(ui.element("output").textContent, /Dr. Solé <speaks>/);
+  for (const format of ["md", "html", "srt", "vtt"]) {
+    const { text } = await ui.exported(format);
+    assert.match(text, /Dr. Solé/);
+    assert.match(text, /First voice/);
+    assert.doesNotMatch(text, /wrong name/);
+    if (format === "vtt") assert.match(text, /00:00:03\.000 --> 00:00:05\.000\nSPEAKER_01: Dr. Solé &lt;speaks&gt;/);
+  }
+  await ui.click("edit-undo");
+  assert.match((await ui.exported("vtt")).text, /The wrong name/);
+  assert.equal(worker.messages.filter(m => m.type === "transcribe").length, 1);
+});
+
+test("the full playground passes local model files only after explicit selection", async () => {
+  const ui = await application();
+  const worker = ui.workers[0];
+  worker.emit({ type: "booted", version: "fixture", lane: "serial" });
+  await ui.click("load-models");
+  assert.match(ui.element("local-model-names").textContent, /conversion-receipt\.json/);
+  ui.element("diarize").checked = false;
+  await ui.element("diarize").emit("change");
+  assert.doesNotMatch(ui.element("local-model-names").textContent, /conversion-receipt/);
+  const picker = ui.element("local-model-files");
+  await picker.emit("change");
+  assert.equal(worker.messages.length, 0);
+  picker.files = [new File(["weights fixture"], "ggml-large-v3-turbo-q8_0.bin")];
+  await picker.emit("change");
+  const [request] = worker.messages;
+  assert.equal(request.type, "load-models");
+  assert.equal(request.diarize, false);
+  assert.equal(request.directFiles.length, 1);
+  assert.equal(await request.directFiles[0].text(), "weights fixture");
+  assert.equal(request.localFiles, undefined);
+  assert.equal(ui.element("consent").hidden, true);
+});
+
+test("the full playground can still import selected files into its verified cache", async () => {
+  const ui = await application();
+  const worker = ui.workers[0];
+  worker.emit({ type: "booted", version: "fixture", lane: "serial" });
+  await ui.click("load-models");
+  ui.element("cache-local-models").checked = true;
+  const picker = ui.element("local-model-files");
+  picker.files = [new File(["local weights"], "weights.safetensors")];
+  await picker.emit("change");
+  assert.equal(worker.messages[0].directFiles, undefined);
+  assert.equal(await worker.messages[0].localFiles[0].text(), "local weights");
+});
+
 test("stop during file reading cancels dispatch and keeps the loaded worker usable", async () => {
   const ui = await application();
   ui.ready();
@@ -399,6 +517,19 @@ test("stop preserves received words as incomplete MD and HTML without assigning 
   }
   assert.match(markdown.text, /Actual <words> & nothing invented\./);
   assert.match(html.text, /Actual &lt;words&gt; &amp; nothing invented\./);
+});
+
+test("a dropped decoder interval is reviewable without turning it into a caption", async () => {
+  const ui = await application();
+  const { worker, request } = await running(ui);
+  const transcript = { ...result(), segments: [], speaker_segments: [], dropped_windows: 1,
+    skipped_leading_sec: 12, dropped_window_details: [{ start_sec: 30.25, end_sec: 36.5 }] };
+  ui.reply(worker, request, { type: "result", result: transcript, wall_ms: 2000 });
+  const range = /00:00:30\.250–00:00:36\.500/;
+  assert.match(ui.element("result-notice").textContent, range);
+  assert.doesNotMatch(ui.element("output").textContent, /no speech/i);
+  for (const format of ["md", "html"]) assert.match((await ui.exported(format)).text, range);
+  assert.equal((await ui.exported("srt")).text, "");
 });
 
 test("caption downloads preserve source time, speaker names, and text boundaries", async () => {
@@ -471,10 +602,12 @@ test("run snapshots file, speaker names, language, and denoise before asynchrono
   await ui.choose(file("original.wav", [7, 8], () => read.promise));
   ui.element("speaker-names").value = "Alice";
   ui.element("language").value = "de";
+  ui.element("custom-vocabulary").value = "Edelweiß\nMTR-4482";
   ui.element("clean-audio").checked = false;
   const pendingClick = ui.click("run");
   await ui.choose(file("next.mp3", [9]));
   ui.element("speaker-names").value = "Bob";
+  ui.element("custom-vocabulary").value = "next run";
   ui.element("language").value = "fr";
   ui.element("clean-audio").checked = true;
   read.resolve(Uint8Array.from([7, 8]).buffer);
@@ -482,6 +615,7 @@ test("run snapshots file, speaker names, language, and denoise before asynchrono
   const request = ui.request(worker);
   assert.equal(request.ext, "wav");
   assert.equal(request.prompt, "Speakers: Alice.");
+  assert.equal(request.vocabulary, "Edelweiß\nMTR-4482");
   assert.equal(request.language, "de");
   assert.equal(request.denoise, false);
   assert.deepEqual([...new Uint8Array(request.audio)], [7, 8]);
@@ -710,12 +844,14 @@ test("actual worker serializes loading and carries each operation ID through cal
       context.__fwStage("audio:decode");
       return JSON.stringify({ audio_sec: 12, skipped_leading_sec: 2, denoised: denoise });
     },
-    run_prepared_transcript(prompt, language) {
+    run_prepared_transcript(prompt, language, vocabulary) {
+      assert.equal(vocabulary, "Clermont-Ferrand");
       assert.equal(prompt, "Vocabulary");
       assert.equal(language, "fr");
       return JSON.stringify({ audio_sec: 14, diarized: false, segments: [], speaker_segments: [], turns: [] });
     },
-    run_prepared(prompt, _language, recoverDiarization) {
+    run_prepared(prompt, _language, recoverDiarization, vocabulary) {
+      assert.equal(vocabulary, prompt === "first operation" ? "Edelweiß" : undefined);
       assert.equal(recoverDiarization, true, "the page requests recovery after a completed decode");
       context.__fwStage("whisper:decode");
       context.__fwSegments(JSON.stringify([{ start_sec: 0, end_sec: 1, text: prompt, speaker: null }]));
@@ -726,6 +862,8 @@ test("actual worker serializes loading and carries each operation ID through cal
     },
   };
   const loaderBoundary = {
+    decodeRecording: (await import("../loader.js")).decodeRecording,
+    bufferedModelReader: (await import("../loader.js")).bufferedModelReader,
     async ensureModel(model, onProgress) {
       modelLoads.push(model);
       onProgress({ file: model, loaded: 1, total: 1, phase: "verified" });
@@ -782,6 +920,7 @@ test("actual worker serializes loading and carries each operation ID through cal
   ]) {
     self.onmessage({ data: {
       type: "transcribe", operationId, prompt, language: "en", denoise: false,
+      vocabulary: operationId === 101 ? "Edelweiß" : undefined,
       audio: Uint8Array.from([1, 2]).buffer, ext: "wav",
     } });
   }
@@ -823,7 +962,7 @@ test("actual worker serializes loading and carries each operation ID through cal
   self.onmessage({ data: { type: "clear-cache" } });
   self.onmessage({ data: { type: "load-models", diarize: false, denoise: false } });
   const send = (operationId, diarize, denoise) => self.onmessage({ data: {
-    type: "transcribe", operationId, prompt: "Vocabulary", language: "fr", diarize, denoise,
+    type: "transcribe", operationId, prompt: "Vocabulary", language: "fr", vocabulary: "Clermont-Ferrand", diarize, denoise,
     audio: new ArrayBuffer(1), ext: "wav",
   } });
   send(104, false, false);
@@ -924,4 +1063,160 @@ test("denied permission has an actionable status and leaves file input usable", 
   assert.equal(ui.element("file-input").disabled, false);
   assert.equal(ui.element("record").disabled, false);
   assert.equal(ui.audio.contexts[0].closes, 1);
+});
+
+test("multiple recordings share the worker and settings, and reviewed outputs stay independent", async () => {
+  const ui = await application();
+  ui.ready();
+  const worker = ui.workers[0], picker = ui.element("file-input");
+  const list = ui.element("batch-list");
+  picker.files = [file("same.wav", [1]), file("damaged.wav", [2]), file("same.wav", [3])];
+  await picker.emit("change");
+  ui.element("language").value = "fr";
+  await ui.click("run");
+  const first = ui.request(worker);
+  assert.deepEqual([...new Uint8Array(first.audio)], [1]);
+  assert.equal(ui.element("batch-clear").disabled, true);
+  ui.element("language").value = "de";
+  ui.reply(worker, first, { type: "result", result: result("First words.") });
+  // A mock native codec rejection applies only to the second input.
+  await waitUntil(() => list.children[2].textContent.includes("Processing") ||
+    worker.messages.filter(m => m.type === "transcribe").length === 2, "next recording");
+  const second = ui.request(worker);
+  if (new Uint8Array(second.audio)[0] === 2) {
+    ui.reply(worker, second, { type: "error", message: "Unsupported audio", invalidAudio: true });
+  }
+  await waitUntil(() => new Uint8Array(ui.request(worker).audio)[0] === 3, "last recording");
+  const third = ui.request(worker);
+  assert.equal(third.language, "fr");
+  assert.match(list.children[1].textContent, /Interrupted/);
+  ui.reply(worker, first, { type: "result", result: result("Stale words.") });
+  ui.reply(worker, third, { type: "result", result: result("Third words.") });
+  assert.equal(worker.terminations, 0);
+  assert.equal(ui.element("run").disabled, true);
+  async function open(index) {
+    list.value = String(index);
+    await list.emit("change");
+    await ui.click("batch-open");
+  }
+  await open(0);
+  const panel = ui.element("transcript-editor");
+  panel.open = true;
+  await panel.emit("toggle");
+  ui.element("edit-words").value = "Reviewed first.";
+  await ui.click("edit-apply");
+  await open(2);
+  assert.match((await ui.exported("md")).text, /Third words/);
+  await open(0);
+  assert.match((await ui.exported("md")).text, /Reviewed first/);
+  assert.doesNotMatch((await ui.exported("srt")).text, /Third|Stale/);
+  const archive = JSON.parse((await ui.exported("batch")).text);
+  assert.equal(archive.schema, "franken_whisper.browser_batch.v1");
+  assert.deepEqual(archive.recordings.map(row => [row.index, row.file_name]),
+    [[1, "same.wav"], [2, "damaged.wav"], [3, "same.wav"]]);
+  assert.equal(archive.recordings[0].transcript.segments[0].text, "Reviewed first.");
+  assert.equal(archive.recordings[0].transcript.segments[0].original_text, "First words.");
+  assert.equal(archive.recordings[1].transcript, null);
+  assert.match(archive.recordings[1].error, /Unsupported audio/);
+  assert.equal(archive.recordings[2].transcript.segments[0].text, "Third words.");
+  assert.equal(ui.workers.length, 1);
+});
+
+test("stopping a batch retains its partial recording and permits continuing after model reload", async () => {
+  const ui = await application();
+  ui.ready();
+  const worker = ui.workers[0], picker = ui.element("file-input");
+  picker.files = [file("first.wav", [4]), file("next.wav", [5])];
+  await picker.emit("change");
+  await ui.click("run");
+  const request = ui.request(worker);
+  partial(ui, worker, request, "Prefix from first.");
+  await ui.click("stop");
+  assert.match(ui.element("batch-list").children[0].textContent, /Incomplete/);
+  assert.match(ui.element("batch-list").children[1].textContent, /Queued/);
+  assert.equal(ui.element("run").disabled, true);
+  assert.equal(ui.workers.length, 2);
+  const replacement = ui.workers[1];
+  ui.ready(replacement);
+  await ui.click("run");
+  const next = ui.request(replacement);
+  assert.deepEqual([...new Uint8Array(next.audio)], [5]);
+  ui.reply(replacement, next, { type: "result", result: result("Second recording.") });
+  ui.element("batch-list").value = "0";
+  await ui.element("batch-list").emit("change");
+  await ui.click("batch-open");
+  assert.match((await ui.exported("md")).text, /Prefix from first/);
+  const archive = JSON.parse((await ui.exported("batch")).text);
+  assert.equal(archive.recordings[0].transcript.complete, false);
+  assert.match(archive.recordings[0].transcript.incomplete_reason, /Stopped/);
+  assert.equal(archive.recordings[0].transcript.segments[0].text, "Prefix from first.");
+  await ui.click("batch-retry");
+  assert.match(ui.element("batch-list").children[0].textContent, /Queued/);
+  await ui.click("run");
+  assert.deepEqual([...new Uint8Array(ui.request(replacement).audio)], [4]);
+});
+
+test("batch retries preserve the furthest draft and its file until a complete result supersedes it", async () => {
+  const ui = await application();
+  ui.ready();
+  const worker = ui.workers[0], picker = ui.element("file-input");
+  picker.files = [file("same.wav", [1]), file("same.wav", [2])];
+  await picker.emit("change");
+  await ui.click("run");
+  ui.reply(worker, ui.request(worker), { type: "result", result: result("Other recording.") });
+  await waitUntil(() => new Uint8Array(ui.request(worker).audio)[0] === 2, "second recording");
+
+  function preview(offset, end, text) {
+    const request = ui.request(worker);
+    ui.reply(worker, request, { type: "audio-meta", audio_sec: 60, skipped_leading_sec: offset });
+    ui.reply(worker, request, { type: "partial-segments", segments: [
+      { start_sec: 0, end_sec: end, text, speaker: null, confidence: 0.8 },
+    ] });
+  }
+  function fail(reason) {
+    ui.reply(worker, ui.request(worker), { type: "error", message: reason, invalidAudio: true });
+  }
+  async function retry(lastError) {
+    await ui.click("batch-retry");
+    assert.equal(ui.element("batch-retry").disabled, true);
+    const queued = JSON.parse((await ui.exported("batch")).text).recordings[1];
+    assert.equal(queued.status, "queued");
+    assert.match(queued.error, lastError);
+    await ui.click("run");
+    assert.deepEqual([...new Uint8Array(ui.request(worker).audio)], [2]);
+  }
+  async function checkDraft(text, reason, latestError) {
+    const recordings = JSON.parse((await ui.exported("batch")).text).recordings;
+    assert.equal(recordings[0].transcript.segments[0].text, "Other recording.");
+    const current = recordings[1];
+    assert.equal(current.status, "incomplete");
+    assert.match(current.error, latestError);
+    assert.match(current.transcript.incomplete_reason, reason);
+    assert.equal(current.transcript.segments[0].text, text);
+    assert.ok((await ui.exported("md")).text.includes(text));
+  }
+  preview(20, 4, "Original draft.");
+  fail("Initial failure");
+  await retry(/Initial failure/);
+  preview(0, 16, "Shorter draft.");
+  fail("Shorter retry failed");
+  await checkDraft("Original draft.", /Initial failure/, /Shorter retry failed/);
+  await retry(/Shorter retry failed/);
+  fail("No audio from retry");
+  await checkDraft("Original draft.", /Initial failure/, /No audio from retry/);
+  await retry(/No audio from retry/);
+  preview(0, 24, "Equal draft.");
+  fail("Equal retry failed");
+  await checkDraft("Original draft.", /Initial failure/, /Equal retry failed/);
+  await retry(/Equal retry failed/);
+  preview(0, 26, "More recovered words.");
+  fail("Later failure");
+  await checkDraft("More recovered words.", /Later failure/, /Later failure/);
+  await retry(/Later failure/);
+  ui.reply(worker, ui.request(worker), { type: "result", result: result("Final words.") });
+  const final = JSON.parse((await ui.exported("batch")).text).recordings[1];
+  assert.equal(final.status, "complete");
+  assert.equal(final.error, null);
+  assert.equal(final.transcript.complete, true);
+  assert.equal(final.transcript.segments[0].text, "Final words.");
 });

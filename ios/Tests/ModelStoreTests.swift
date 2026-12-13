@@ -2,6 +2,46 @@ import XCTest
 
 final class ModelStoreTests: XCTestCase {
     @MainActor
+    func testLocalImportChecksPinnedBytesAndPreservesExistingModels() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ModelStore(modelDirectory: root)
+        let source = root.appendingPathComponent("renamed-model.bin")
+        let pin = ModelFile(label: "fixture", relativePath: "lane/model.bin", bytes: 5,
+                            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", urls: [])
+        let other = ModelFile(label: "same size", relativePath: "lane/other.bin", bytes: 5,
+                              sha256: String(repeating: "0", count: 64), urls: [])
+        let destination = store.url(for: pin)
+        let receipt = destination.appendingPathExtension("verified")
+        try Data("hello".utf8).write(to: source)
+        try await store.installLocalFile(source, matching: [other, pin])
+        XCTAssertEqual(try Data(contentsOf: destination), Data("hello".utf8))
+        XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), pin.sha256 + "\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.url(for: other).path))
+        for bad in ["shorter", "wrong"] {
+            try Data(bad.utf8).write(to: source)
+            do {
+                try await store.installLocalFile(source, matching: [pin])
+                XCTFail("Unverified bytes were accepted")
+            } catch {}
+            XCTAssertEqual(try Data(contentsOf: destination), Data("hello".utf8))
+            XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), pin.sha256 + "\n")
+        }
+        try Data("hello".utf8).write(to: source)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await store.installLocalFile(source, matching: [pin])
+        }
+        do {
+            try await cancelled.value
+            XCTFail("Cancelled import succeeded")
+        } catch is CancellationError {}
+        XCTAssertEqual(try Data(contentsOf: destination), Data("hello".utf8))
+        XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), pin.sha256 + "\n")
+    }
+
+    @MainActor
     func testRealtimeInstallSurvivesRelaunchWithoutTheBatchModels() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

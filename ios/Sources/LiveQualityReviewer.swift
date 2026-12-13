@@ -63,6 +63,10 @@ final class LiveQualityReviewer {
         return task
     }
 
+    var retainedSessionIDs: Set<String> {
+        Set(audio.values.map(\.sessionID))
+    }
+
     var hasPendingWork: Bool {
         !jobs.isEmpty || (task != nil && cancellation?.isCancelled == false)
     }
