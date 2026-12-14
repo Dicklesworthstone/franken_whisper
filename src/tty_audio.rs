@@ -15,6 +15,8 @@ use crate::audio;
 use crate::error::{FwError, FwResult};
 use crate::process::run_command_with_timeout;
 
+pub mod stream;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtyAudioFrame {
     #[serde(default = "default_protocol_version")]

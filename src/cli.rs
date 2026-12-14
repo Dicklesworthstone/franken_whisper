@@ -1238,6 +1238,8 @@ pub enum ListenSourceArg {
     Mic,
     /// Raw PCM piped on stdin (`ffmpeg -i X -f s16le - | fw robot listen --source stdin-pcm`).
     StdinPcm,
+    /// Framed v1 TTY audio on stdin (bare frames or mic_audio_chunk events).
+    TtyAudio,
     /// Replay WAV, MP3, M4A/AAC, FLAC, or Ogg audio, optionally paced to real time.
     FileReplay,
 }
@@ -1556,6 +1558,11 @@ pub struct ListenArgs {
     #[arg(long, value_enum, default_value_t = StdinFormatArg::S16le)]
     pub stdin_format: StdinFormatArg,
 
+    /// Require an explicit session_close for --source tty-audio; otherwise
+    /// legacy senders may finish at EOF. Audio is always 8 kHz mono mu-law.
+    #[arg(long)]
+    pub tty_require_close: bool,
+
     /// Disable VAD gating: one continuous utterance split only by
     /// --max-utterance-sec (harness baselines, known-continuous feeds).
     #[arg(long)]
@@ -1656,6 +1663,22 @@ impl ListenArgs {
                 "explicit live diarization artifacts require --diarize".to_owned(),
             ));
         }
+        if self.tty_require_close && self.source != ListenSourceArg::TtyAudio {
+            return Err(FwError::InvalidRequest(
+                "--tty-require-close requires --source tty-audio".to_owned(),
+            ));
+        }
+        if self.source == ListenSourceArg::TtyAudio
+            && (self.stdin_rate != 16_000
+                || self.stdin_channels != 1
+                || self.stdin_format != StdinFormatArg::S16le
+                || self.input.is_some()
+                || self.realtime_pace)
+        {
+            return Err(FwError::InvalidRequest(
+                "--source tty-audio reads framed 8 kHz mono audio from stdin; raw PCM overrides, --input, and --realtime-pace do not apply".to_owned(),
+            ));
+        }
         let source = match self.source {
             ListenSourceArg::Mic => ListenSource::Mic {
                 device: self.mic_device.clone(),
@@ -1672,6 +1695,9 @@ impl ListenArgs {
                 },
                 sample_rate: self.stdin_rate,
                 channels: self.stdin_channels,
+            },
+            ListenSourceArg::TtyAudio => ListenSource::TtyAudio {
+                require_session_close: self.tty_require_close,
             },
             ListenSourceArg::FileReplay => {
                 let Some(path) = self.input.clone() else {
@@ -6499,6 +6525,51 @@ mod tests {
         for invalid in [f64::NAN, f64::INFINITY, -1.0, 3_601.0] {
             config.diarization.as_mut().unwrap().drain_sec = invalid;
             assert!(config.validate().is_err(), "invalid drain {invalid}");
+        }
+    }
+
+    #[test]
+    fn live_tty_audio_source_maps_on_robot_and_tui_surfaces() {
+        for surface in ["robot", "tui"] {
+            let cli = Cli::try_parse_from([
+                "fw", surface, "listen", "--source", "tty-audio", "--tty-require-close",
+            ])
+            .unwrap();
+            let args = match cli.command {
+                Command::Robot {
+                    command: RobotCommand::Listen(args),
+                }
+                | Command::Tui {
+                    command: TuiCommand::Listen(args),
+                } => args,
+                _ => panic!("expected live listen"),
+            };
+            let config = args.to_listen_config().unwrap();
+            assert!(matches!(
+                config.source,
+                crate::listen::ListenSource::TtyAudio {
+                    require_session_close: true,
+                }
+            ));
+            config.validate().unwrap();
+        }
+        for extra in [
+            vec!["--source", "stdin-pcm", "--tty-require-close"],
+            vec!["--source", "tty-audio", "--stdin-rate", "48000"],
+            vec!["--source", "tty-audio", "--stdin-channels", "2"],
+            vec!["--source", "tty-audio", "--stdin-format", "f32le"],
+            vec!["--source", "tty-audio", "--input", "recording.wav"],
+            vec!["--source", "tty-audio", "--realtime-pace"],
+        ] {
+            let mut argv = vec!["fw", "robot", "listen"];
+            argv.extend(extra);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Command::Robot {
+                command: RobotCommand::Listen(args),
+            } = cli.command else {
+                panic!("expected robot listen");
+            };
+            assert!(args.to_listen_config().is_err());
         }
     }
 

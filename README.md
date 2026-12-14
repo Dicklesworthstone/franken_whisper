@@ -1207,6 +1207,9 @@ fw robot listen | jq -r 'select(.event == "transcript.delta") | .text'
 # No device needed: pipe any producer in as raw PCM (16 kHz mono s16le shown; rate/channels configurable)
 ffmpeg -i stream.mp3 -f s16le -ar 16000 -ac 1 - | fw robot listen --source stdin-pcm
 
+# Framed low-bandwidth audio is decoded while it arrives; the receiver needs no ffmpeg
+fw tty-audio encode --input meeting.wav | fw robot listen --source tty-audio
+
 # Deterministic replay of a WAV through the identical event contract
 fw robot listen --source file-replay --input meeting.wav --realtime-pace
 
@@ -1279,7 +1282,7 @@ jfk-style single-sentence utterances close before policies can differ; continuou
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--source` | `mic` | `mic` \| `stdin-pcm` \| `file-replay` |
+| `--source` | `mic` | `mic` \| `stdin-pcm` \| `tty-audio` \| `file-replay` |
 | `--input` + `--realtime-pace` | — / off | WAV input for `file-replay`; pace at real time vs. as-fast-as-possible |
 | `--capture-backend` / `--mic-device` | `auto` / system default | capture backend `auto`\|`cpal`\|`ffmpeg`; input device name |
 | `--list-devices` | off | enumerate input devices as NDJSON and exit (metadata only; never triggers a TCC prompt) |
@@ -1299,6 +1302,7 @@ jfk-style single-sentence utterances close before policies can differ; continuou
 | `--diarization-drain-sec` | 10 | maximum wait for pending speaker activity at session end |
 | `--db` / `--no-persist` | `.franken_whisper/storage.sqlite3` / off | persistence store; disable persistence |
 | `--stdin-rate` / `--stdin-channels` / `--stdin-format` | 16000 / 1 / s16le | stdin-pcm format |
+| `--tty-require-close` | off | require a valid `session_close` for `--source tty-audio`; default also accepts EOF from legacy v1 encoders |
 
 Full semantics per flag: [`docs/realtime-streaming.md`](docs/realtime-streaming.md).
 
@@ -1790,7 +1794,7 @@ Agent-first interface with structured NDJSON output and a stable schema contract
 franken_whisper robot run [TRANSCRIBE_OPTIONS]
 
 # live microphone / pipe streaming (see "Real-Time Streaming" section)
-franken_whisper robot listen [--source mic|stdin-pcm|file-replay ...]
+franken_whisper robot listen [--source mic|stdin-pcm|tty-audio|file-replay ...]
 
 # emit the full JSON schema for every event type
 franken_whisper robot schema

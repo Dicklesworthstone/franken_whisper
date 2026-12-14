@@ -43,7 +43,9 @@ use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split as _};
 use crate::error::{FwError, FwResult};
 
 mod file;
+mod tty;
 pub use file::open_file_capture;
+pub use tty::TtyAudioSource;
 
 /// Poll granularity for consumer-side waits. The driver step cadence is
 /// hundreds of milliseconds; a 1 ms poll costs nothing measurable and avoids
@@ -1361,9 +1363,9 @@ pub struct PipePcmSource {
     /// Set until the first terminal verdict for an owned child. The child
     /// stays owned for stop/drop cleanup even if the reader fails first.
     check_child_exit: bool,
-    /// Only an owned child gives us authority to close the reader's pipe.
-    /// Externally owned readers such as stdin must be detached on stop rather
-    /// than joined while another process can keep them blocked indefinitely.
+    /// Owned children and cooperative pollable readers can be joined on stop.
+    /// Other externally owned readers must be detached rather than joined
+    /// while another process can keep them blocked indefinitely.
     join_reader_on_stop: bool,
     sample_rate: u32,
     channels: u16,
@@ -1406,6 +1408,30 @@ impl PipePcmSource {
         ring_capacity_sec: f64,
         input: PipeInput,
     ) -> FwResult<Self> {
+        Self::open_reader_with_factory(
+            |_| Ok(reader),
+            format,
+            sample_rate,
+            channels,
+            ring_capacity_sec,
+            input,
+        )
+    }
+
+    /// Give framed readers the same stop state as their PCM publication pump.
+    /// This lets them checkpoint even while consuming control-only traffic.
+    fn open_reader_with_factory<R, F>(
+        factory: F,
+        format: PcmFormat,
+        sample_rate: u32,
+        channels: u16,
+        ring_capacity_sec: f64,
+        input: PipeInput,
+    ) -> FwResult<Self>
+    where
+        R: std::io::Read + Send + 'static,
+        F: FnOnce(Arc<SharedState>) -> FwResult<R>,
+    {
         let capacity_samples =
             capture_ring_capacity_samples(sample_rate, channels, ring_capacity_sec)?;
         let (mut producer, consumer) = capture_ring(
@@ -1414,6 +1440,7 @@ impl PipePcmSource {
             CAPTURE_GAP_CAPACITY,
         );
         let shared = SharedState::new();
+        let reader = factory(Arc::clone(&shared))?;
         let shared_reader = Arc::clone(&shared);
         let ch = usize::from(channels);
         let join = std::thread::Builder::new()

@@ -1256,7 +1256,7 @@ impl UtteranceEndReason {
 /// agents key on it before feeding audio expectations.
 #[derive(Debug, Clone)]
 pub struct ListenSessionInfo {
-    /// `mic` | `stdin-pcm` | `file-replay`.
+    /// `mic` | `stdin-pcm` | `tty-audio` | `file-replay`.
     pub source: String,
     /// `cpal` | `ffmpeg` (or `none` for non-device sources).
     pub capture_backend: String,
@@ -2377,12 +2377,27 @@ pub fn capabilities_value() -> serde_json::Value {
             {"command": "fw robot backends", "output": "json"},
             {"command": "fw robot run --input AUDIO", "output": "ndjson"},
             {"command": "fw robot run --inputs-from LIST", "output": "ndjson"},
+            {"command": "fw robot listen --source tty-audio", "output": "ndjson"},
             {"command": "fw transcribe --inputs-from LIST --json", "output": "ndjson"},
             {"command": "fw youtube run --url URL --json-summary", "output": "json"},
             {"command": "fw youtube search QUERY [--limit N] [--flat]", "output": "json"},
             {"command": "fw youtube enrich URL_OR_ID...", "output": "json"},
         ],
         "batch": batch_capability_value(),
+        "live_listen": {
+            "sources": ["mic", "stdin-pcm", "tty-audio", "file-replay"],
+            "tty_audio_input": {
+                "protocol_version": 1,
+                "codec": "mulaw+zlib+b64",
+                "sample_rate_hz": crate::tty_audio::stream::PCM_SAMPLE_RATE_HZ,
+                "channels": crate::tty_audio::stream::PCM_CHANNELS,
+                "accepts_mic_audio_chunk_events": true,
+                "incremental": true,
+                "sequence_gaps": "error_after_verified_prefix",
+                "explicit_close_flag": "--tty-require-close",
+                "legacy_eof_accepted_by_default": true,
+            },
+        },
         "privacy": {
             "agent_discovery_network_access": false,
             "inference_model_downloads_automatic": false,

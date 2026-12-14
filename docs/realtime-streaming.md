@@ -471,11 +471,45 @@ English-only fast models pin English at startup. For transcription, missing pack
 `fast_model_fallback` warning (confirm lane then disables itself); provision
 with `fw pull tiny` / `fw pull tiny-en`.
 
+### Framed TTY audio input
+
+`fw robot listen --source tty-audio` accepts v1 `mulaw+zlib+b64` audio frames
+from stdin, including the `mic_audio_chunk` envelopes emitted by the existing
+microphone streamer. `fw tui listen` accepts the same source. Each complete
+frame is decoded to 8 kHz mono PCM and passed through the normal capture ring,
+16 kHz resampler, VAD, emission policy, optional speaker lane, and persistence.
+The receiver does not require ffmpeg or wait for the sender to finish before
+making audio available. Terminal stdin is supported for newline-framed input.
+
+```sh
+fw tty-audio encode --input meeting.wav | fw robot listen --source tty-audio
+```
+
+Memory is bounded by the capture ring, one 1 MiB NDJSON line, and one decoded
+frame (at most 80,000 mu-law samples). A full ring backpressures the input.
+Sequences must start at zero and remain contiguous; corrupt frames, sequence
+gaps, duplicates, invalid metadata, and malformed streams terminate reception
+after the verified audio prefix drains. Supplied CRC32 and SHA-256 fields are
+checked before publication; legacy frames may omit them. These checks detect
+corruption and do not authenticate the sender. Transcript-v2 payloads are not
+audio and are rejected by this source.
+
+By default, transport EOF finishes a legacy audio stream. With
+`--tty-require-close`, EOF without a valid close packet is a truncation error.
+An explicit normal or peer-requested `session_close` must identify exactly the
+last data sequence and finishes the logical session immediately, even if an
+SSH/PTY transport remains open. Bytes after that close are outside this
+session. A remote error/timeout close reports failure. On Linux, Android, and
+Apple platforms, idle stdin uses bounded polling so stop joins its reader
+without waiting for the sender; other platforms use the existing detachable
+blocking-reader contract. Raw `--stdin-*` format overrides and file-replay
+options do not apply to framed input.
+
 ## 4. Tunables reference (CLI flags and defaults)
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--source` | `mic` | `mic` \| `stdin-pcm` \| `file-replay` |
+| `--source` | `mic` | `mic` \| `stdin-pcm` \| `tty-audio` \| `file-replay` |
 | `--input` | — | WAV, MP3, M4A/AAC, FLAC, or Ogg input for `file-replay`, with streaming downmix and resampling |
 | `--realtime-pace` | off | pace replay at real time (default: as fast as possible) |
 | `--capture-backend` | `auto` | `auto` \| `cpal` \| `ffmpeg` |
@@ -498,6 +532,7 @@ with `fw pull tiny` / `fw pull tiny-en`.
 | `--no-context` | off | disable cross-trim/cross-utterance prompt carry |
 | `--capture-buffer-sec` | 30 | capture ring capacity absorbing consumer stalls |
 | `--stdin-rate` / `--stdin-channels` / `--stdin-format` | 16000 / 1 / s16le | stdin-pcm format |
+| `--tty-require-close` | off | require a valid session close from a framed TTY audio sender |
 | `--no-vad` | off | disable VAD gating (harness baselines, continuous feeds) |
 | `--vad-gate-db` | 9 | energy gate above running noise floor |
 | `--vad-min-speech-ms` | 250 | sustained voice before an utterance opens |

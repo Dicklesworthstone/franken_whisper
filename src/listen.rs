@@ -800,6 +800,11 @@ pub enum ListenSource {
         sample_rate: u32,
         channels: u16,
     },
+    /// Framed v1 mu-law TTY audio, decoded incrementally from stdin.
+    TtyAudio {
+        /// Reject transport EOF unless a valid session_close was received.
+        require_session_close: bool,
+    },
     /// Replay WAV, MP3, M4A/AAC, FLAC, or Ogg audio, paced or as-fast-as-possible.
     FileReplay {
         path: std::path::PathBuf,
@@ -2569,6 +2574,15 @@ fn open_capture_source(config: &ListenConfig) -> FwResult<OpenedCapture> {
                 std::io::stdin().is_terminal(),
             )?;
             Ok((Box::new(source), "none", "<stdin>".to_owned(), None))
+        }
+        ListenSource::TtyAudio {
+            require_session_close,
+        } => {
+            let source = crate::capture::TtyAudioSource::open(
+                config.capture_buffer_sec,
+                *require_session_close,
+            )?;
+            Ok((Box::new(source), "none", "<tty-audio:stdin>".to_owned(), None))
         }
         ListenSource::Mic { device, backend } => {
             let device_label = device.clone().unwrap_or_else(|| "<default>".to_owned());
@@ -4417,6 +4431,7 @@ fn run_prepared_listen_session(
     let source_label = match &config.source {
         ListenSource::Mic { .. } => "mic",
         ListenSource::StdinPcm { .. } => "stdin-pcm",
+        ListenSource::TtyAudio { .. } => "tty-audio",
         ListenSource::FileReplay { .. } => "file-replay",
     };
     let mut policy: Box<dyn EmissionPolicy> = match config.policy {
@@ -4445,10 +4460,12 @@ fn run_prepared_listen_session(
             sample_rate,
             channels,
         } => format!("stdin-pcm:{format:?}/{sample_rate}Hz/{channels}ch"),
+        ListenSource::TtyAudio { .. } => "tty-audio:mulaw/8000Hz/1ch".to_owned(),
     };
     let request_json = serde_json::json!({
         "kind": "listen",
         "source": source_label,
+        "tty_require_close": matches!(&config.source, ListenSource::TtyAudio { require_session_close: true }),
         "fast_model": config.fast_model,
         "custom_vocab": config.custom_vocab,
         "language": config.language,
@@ -11064,6 +11081,9 @@ mod tests {
         for max_seconds in [0.0, 1.0] {
             for source in [
                 replay(true),
+                ListenSource::TtyAudio {
+                    require_session_close: false,
+                },
                 ListenSource::StdinPcm {
                     format: crate::capture::PcmFormat::S16le,
                     sample_rate: 16_000,
@@ -11303,6 +11323,9 @@ mod tests {
     #[test]
     fn real_time_sources_keep_wall_clock_step_throttling() {
         for source in [
+            ListenSource::TtyAudio {
+                require_session_close: true,
+            },
             ListenSource::Mic {
                 device: None,
                 backend: CaptureBackend::Auto,
