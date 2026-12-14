@@ -9407,6 +9407,125 @@ mod tests {
     }
 
     #[test]
+    fn speculative_short_words_survive_final_output_and_reviewed_prefix_recovery() {
+        for (fail_in_quality, panic_in_quality) in [(false, false), (true, false), (true, true)] {
+            let words = vec![
+                TranscriptionSegment {
+                    start_sec: Some(0.0),
+                    end_sec: Some(0.05),
+                    text: "I".to_owned(),
+                    speaker: Some("SPEAKER_01".to_owned()),
+                    confidence: Some(0.9),
+                },
+                TranscriptionSegment {
+                    start_sec: Some(0.05),
+                    end_sec: Some(0.1),
+                    text: "am".to_owned(),
+                    speaker: Some("SPEAKER_01".to_owned()),
+                    confidence: Some(0.8),
+                },
+                TranscriptionSegment {
+                    start_sec: Some(0.1),
+                    end_sec: Some(0.3),
+                    text: "here".to_owned(),
+                    speaker: Some("SPEAKER_01".to_owned()),
+                    confidence: Some(0.85),
+                },
+            ];
+            let expected = words.clone();
+            let mut reviewed = Vec::new();
+            let outcome = run_stage_with_timeout_streaming(
+                "backend",
+                std::time::Duration::from_secs(5),
+                || FwError::StageTimeout {
+                    stage: "backend".to_owned(),
+                    budget_ms: 5_000,
+                },
+                &mut |segments| reviewed = segments,
+                move |publish| {
+                    let config = crate::streaming::SpeculativeConfig {
+                        window_size_ms: 1_000,
+                        overlap_ms: 0,
+                        adaptive: false,
+                        ..Default::default()
+                    };
+                    let mut pipeline = crate::streaming::SpeculativeStreamingPipeline::new(
+                        config,
+                        "short-word-prefix".to_owned(),
+                    );
+                    super::process_reviewed_speculative_windows(
+                        &mut pipeline,
+                        |pipeline| {
+                            let result = pipeline.process_duration_with_lanes(
+                                if fail_in_quality { 2_500 } else { 1_000 },
+                                "fixture",
+                                || Ok(()),
+                                |window| Ok(window.window_id),
+                                |&id| {
+                                    if id == 0 {
+                                        Ok(words.clone())
+                                    } else {
+                                        Ok(recovery_transcript_fixture("unreviewed preview")
+                                            .segments)
+                                    }
+                                },
+                                |&id| {
+                                    if id == 0 {
+                                        return Ok(words.clone());
+                                    }
+                                    assert!(!panic_in_quality, "injected quality worker panic");
+                                    Err(FwError::Cancelled("stopped during review".to_owned()))
+                                },
+                            )?;
+                            assert_eq!(result.transcript, "I am here");
+                            assert_eq!(
+                                serde_json::to_value(&result.segments).unwrap(),
+                                serde_json::to_value(&words).unwrap(),
+                                "the completed speculative result must retain every short word"
+                            );
+                            Ok(result)
+                        },
+                        publish,
+                    )
+                },
+            );
+
+            // This is the same reviewed-prefix publication path used after a
+            // worker failure. Previously its timestamp-only deduplication
+            // silently changed this sentence to "I here".
+            assert_eq!(
+                serde_json::to_value(&reviewed).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "reviewed publication must preserve every word and its metadata"
+            );
+            if fail_in_quality {
+                let error = super::with_backend_window_prefix(
+                    outcome.unwrap_err(),
+                    "short-word-prefix",
+                    BackendKind::WhisperCpp,
+                    "speculative_quality_windows",
+                    reviewed,
+                );
+                let expected_code = if panic_in_quality {
+                    "FW-BACKEND-UNAVAILABLE"
+                } else {
+                    "FW-CANCELLED"
+                };
+                assert_eq!(error.error_code(), expected_code);
+                let snapshot = error.recovery().unwrap();
+                assert_eq!(snapshot.transcript, "I am here");
+                assert_eq!(
+                    serde_json::to_value(&snapshot.segments).unwrap(),
+                    serde_json::to_value(&expected).unwrap()
+                );
+                assert_eq!(snapshot.completed_stage, "speculative_quality_windows");
+            } else {
+                outcome.unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn transcript_recovery_snapshot_survives_consumed_and_mutated_stage_input() {
         let text = "Retain λ 世界. ".repeat(20_000);
         let original = recovery_transcript_fixture(&text);

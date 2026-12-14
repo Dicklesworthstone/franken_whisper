@@ -647,17 +647,20 @@ impl WindowManager {
     /// deduplicated list.
     ///
     /// For each resolved window, the quality result is preferred; if absent the
-    /// fast result's segments are used. Segments are sorted by `start_sec` and
-    /// overlapping segments (within 0.1 s) are deduplicated by keeping the one
-    /// with higher confidence.
+    /// fast result's segments are used. Segments are sorted by `start_sec`.
+    /// Overlapping observations from distinct, overlapping audio windows, with
+    /// both boundaries within 0.1 s, are deduplicated by keeping the one with
+    /// higher confidence. Distinct segments from the same window and
+    /// non-overlapping words are retained, even with very close timestamps.
     #[must_use]
     pub fn merge_segments(&self) -> Vec<TranscriptionSegment> {
         // Count the resolved segments first so the aggregate is allocated at
         // exact capacity and each window's chosen segments are cloned directly
         // into it — avoiding a per-window temporary `Vec` (from `.clone()`) and
-        // the aggregate's incremental reallocation. Byte-identical: `self` is
-        // borrowed so both passes pick the same quality/fast branch per window,
-        // and the same segments are appended in the same order.
+        // the aggregate's incremental reallocation. `self` is borrowed so both
+        // passes pick the same quality/fast branch per window. Carry source
+        // windows through sorting: timestamp proximity alone cannot distinguish
+        // a repeated observation from adjacent short words in one decode.
         let mut total = 0usize;
         for ws in &self.windows {
             if ws.status != WindowStatus::Resolved {
@@ -670,22 +673,28 @@ impl WindowManager {
             }
         }
 
-        let mut all_segments: Vec<TranscriptionSegment> = Vec::with_capacity(total);
+        let mut all_segments: Vec<(&SpeculationWindow, TranscriptionSegment)> =
+            Vec::with_capacity(total);
 
         for ws in &self.windows {
             if ws.status != WindowStatus::Resolved {
                 continue;
             }
             if let Some(ref quality) = ws.quality_result {
-                all_segments.extend(quality.iter().cloned());
+                all_segments.extend(quality.iter().cloned().map(|segment| (&ws.window, segment)));
             } else if let Some(ref fast) = ws.fast_result {
-                all_segments.extend(fast.segments.iter().cloned());
+                all_segments.extend(
+                    fast.segments
+                        .iter()
+                        .cloned()
+                        .map(|segment| (&ws.window, segment)),
+                );
             }
         }
 
         // Treat timestamp-less segments as the earliest items so speculative
         // partials without timing metadata surface before later timed segments.
-        all_segments.sort_by(|a, b| match (a.start_sec, b.start_sec) {
+        all_segments.sort_by(|(_, a), (_, b)| match (a.start_sec, b.start_sec) {
             (Some(left), Some(right)) => left
                 .partial_cmp(&right)
                 .unwrap_or(std::cmp::Ordering::Equal),
@@ -694,21 +703,40 @@ impl WindowManager {
             (None, None) => std::cmp::Ordering::Equal,
         });
 
-        // Deduplicate overlapping segments (within 0.1 sec tolerance).
+        // At most one observation from each source window may contribute to
+        // a deduplication group. Remember losing origins too: if B replaces
+        // A's first word, A's next word must not merge into B and disappear.
+        // All source windows must share audio; timestamp jitter cannot make
+        // distinct audio from disjoint windows into duplicate observations.
+        // Only the last output group is compared, so its small origin list
+        // is reused rather than retained separately for every transcript word.
         let mut deduped: Vec<TranscriptionSegment> = Vec::new();
-        for seg in all_segments {
-            let dominated = if let Some(last) = deduped.last() {
-                match (last.start_sec, seg.start_sec, last.end_sec, seg.end_sec) {
-                    (Some(last_start), Some(seg_start), Some(last_end), Some(seg_end)) => {
-                        (seg_start - last_start).abs() < 0.1 && (seg_end - last_end).abs() < 0.1
+        let mut last_group_windows: Vec<&SpeculationWindow> = Vec::new();
+        for (window, seg) in all_segments {
+            let distinct_overlapping_windows = last_group_windows.iter().all(|other| {
+                window.window_id != other.window_id
+                    && window.start_ms.max(other.start_ms) < window.end_ms.min(other.end_ms)
+            });
+            let dominated = distinct_overlapping_windows
+                && deduped.last().is_some_and(|last| {
+                    match (last.start_sec, seg.start_sec, last.end_sec, seg.end_sec) {
+                        (Some(last_start), Some(seg_start), Some(last_end), Some(seg_end)) => {
+                            [last_start, seg_start, last_end, seg_end]
+                                .into_iter()
+                                .all(f64::is_finite)
+                                && last_start < last_end
+                                && seg_start < seg_end
+                                && seg_start < last_end
+                                && last_start < seg_end
+                                && (seg_start - last_start).abs() < 0.1
+                                && (seg_end - last_end).abs() < 0.1
+                        }
+                        _ => false,
                     }
-                    _ => false,
-                }
-            } else {
-                false
-            };
+                });
 
             if dominated {
+                last_group_windows.push(window);
                 // Keep the one with higher confidence.
                 let seg_conf = seg.confidence.unwrap_or(0.0);
                 if let Some(last) = deduped.last_mut() {
@@ -719,6 +747,8 @@ impl WindowManager {
                 }
             } else {
                 deduped.push(seg);
+                last_group_windows.clear();
+                last_group_windows.push(window);
             }
         }
 
@@ -938,8 +968,7 @@ impl CorrectionTracker {
 
         let needs_correction = self.tolerance.always_correct
             || drift.wer_approx > self.tolerance.max_wer
-            || (compare_confidence
-                && drift.confidence_delta > self.tolerance.max_confidence_delta)
+            || (compare_confidence && drift.confidence_delta > self.tolerance.max_confidence_delta)
             || drift.text_edit_distance > self.tolerance.max_edit_distance;
 
         let decision = if needs_correction {
@@ -3481,7 +3510,10 @@ mod tests {
             ));
         }
         assert_eq!(tracker.retract_pending_window(11), None);
-        assert_eq!(tracker.get_partial(7).unwrap().status, PartialStatus::Pending);
+        assert_eq!(
+            tracker.get_partial(7).unwrap().status,
+            PartialStatus::Pending
+        );
         tracker
             .submit_quality_result(12, "quality", vec![seg("current window", Some(0.9))], 70)
             .unwrap();
@@ -3920,11 +3952,11 @@ mod tests {
 
     #[test]
     fn window_manager_merge_segments_overlap_dedup_by_confidence() {
-        let mut wm = WindowManager::new("run-1", 5000, 0);
+        let mut wm = WindowManager::new("run-1", 5000, 3000);
         let w0 = wm.next_window(0, "h0");
-        let w1 = wm.next_window(5000, "h1");
+        let w1 = wm.next_window(2000, "h1");
 
-        // Both windows produce a segment at nearly the same time range.
+        // Both windows observe this interval in their shared audio.
         wm.record_quality_result(
             w0.window_id,
             vec![timed_seg("low conf", 2.0, 4.0, Some(0.3))],
@@ -3941,6 +3973,187 @@ mod tests {
         // Overlap within 0.1s tolerance → dedup keeps higher confidence.
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "high conf");
+    }
+
+    #[test]
+    fn window_manager_merge_segments_preserves_adjacent_words_from_one_window() {
+        for use_quality in [false, true] {
+            let mut wm = WindowManager::new("run-short-words", 1_000, 0);
+            let window = wm.next_window(0, "h0");
+            let mut words = vec![
+                timed_seg("I", 0.0, 0.05, Some(0.9)),
+                timed_seg("am", 0.05, 0.1, Some(0.8)),
+                timed_seg("here", 0.1, 0.3, Some(0.85)),
+            ];
+            for word in &mut words {
+                word.speaker = Some("SPEAKER_01".to_owned());
+            }
+            if use_quality {
+                wm.record_quality_result(window.window_id, words.clone());
+            } else {
+                wm.record_fast_result(
+                    window.window_id,
+                    PartialTranscript::new(
+                        0,
+                        window.window_id,
+                        "fast".to_owned(),
+                        words.clone(),
+                        100,
+                        "2026-01-01T00:00:00Z".to_owned(),
+                    ),
+                );
+            }
+            wm.resolve_window(window.window_id);
+
+            // Timestamp proximity alone used to discard "am", even though this
+            // window contains three distinct, non-overlapping words.
+            let merged = wm.merge_segments();
+            assert_eq!(
+                merged
+                    .iter()
+                    .map(|segment| segment.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["I", "am", "here"]
+            );
+            assert_eq!(
+                serde_json::to_value(&merged).unwrap(),
+                serde_json::to_value(&words).unwrap(),
+                "merging one resolved window must retain its words and metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn window_manager_merge_segments_preserves_equal_time_segments_from_one_window() {
+        let mut wm = WindowManager::new("run-equal-time-words", 5_000, 0);
+        let window = wm.next_window(0, "h0");
+        let words = vec![
+            timed_seg("first", 1.0, 2.0, Some(0.85)),
+            timed_seg("second", 1.0, 2.0, Some(0.85)),
+        ];
+        wm.record_quality_result(window.window_id, words.clone());
+        wm.resolve_window(window.window_id);
+
+        // Equal timestamps do not make two observations from the same decode
+        // interchangeable. The cross-window tie rule is tested separately.
+        assert_eq!(
+            serde_json::to_value(wm.merge_segments()).unwrap(),
+            serde_json::to_value(&words).unwrap()
+        );
+    }
+
+    #[test]
+    fn window_manager_merge_segments_preserves_adjacent_words_from_different_windows() {
+        let mut wm = WindowManager::new("run-adjacent-windows", 1_000, 100);
+        let first_window = wm.next_window(0, "h0");
+        let second_window = wm.next_window(900, "h1");
+        let first = timed_seg("yes", 0.9, 0.95, Some(0.8));
+        let second = timed_seg("yes", 0.95, 1.0, Some(0.9));
+        wm.record_quality_result(first_window.window_id, vec![first.clone()]);
+        wm.resolve_window(first_window.window_id);
+        wm.record_quality_result(second_window.window_id, vec![second.clone()]);
+        wm.resolve_window(second_window.window_id);
+
+        // Repeated words can be intentional. Touching intervals are adjacent
+        // speech, even when both boundaries fall inside the old 0.1 s tolerance.
+        assert_eq!(
+            serde_json::to_value(wm.merge_segments()).unwrap(),
+            serde_json::to_value(vec![first, second]).unwrap()
+        );
+    }
+
+    #[test]
+    fn window_manager_merge_segments_preserves_words_from_disjoint_audio_windows() {
+        for second_start_ms in [1_000, 1_050] {
+            let mut wm = WindowManager::new("run-disjoint-windows", 1_000, 0);
+            let first_window = wm.next_window(0, "h0");
+            let second_window = wm.next_window(second_start_ms, "h1");
+            let first = timed_seg("one", 0.97, 1.03, Some(0.8));
+            let second = timed_seg("two", 0.99, 1.05, Some(0.9));
+            wm.record_quality_result(first_window.window_id, vec![first.clone()]);
+            wm.resolve_window(first_window.window_id);
+            wm.record_quality_result(second_window.window_id, vec![second.clone()]);
+            wm.resolve_window(second_window.window_id);
+
+            // Rounded or imprecise timestamps can overlap across a boundary.
+            // These windows share no audio, so they cannot observe one word twice.
+            assert_eq!(
+                serde_json::to_value(wm.merge_segments()).unwrap(),
+                serde_json::to_value(vec![first, second]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn window_manager_merge_segments_does_not_bridge_disjoint_source_windows() {
+        let mut wm = WindowManager::new("run-window-chain", 1_000, 500);
+        let first_window = wm.next_window(0, "h0");
+        let middle_window = wm.next_window(500, "h1");
+        let last_window = wm.next_window(1_000, "h2");
+        let first = timed_seg("uncertain first", 0.97, 1.03, Some(0.2));
+        let middle = timed_seg("reviewed first", 0.98, 1.04, Some(0.9));
+        let last = timed_seg("second", 0.99, 1.05, Some(0.95));
+        wm.record_quality_result(first_window.window_id, vec![first]);
+        wm.resolve_window(first_window.window_id);
+        wm.record_quality_result(middle_window.window_id, vec![middle.clone()]);
+        wm.resolve_window(middle_window.window_id);
+        wm.record_quality_result(last_window.window_id, vec![last.clone()]);
+        wm.resolve_window(last_window.window_id);
+
+        // The middle window overlaps both neighbors, but its winning segment
+        // must not erase that the first and last windows share no audio.
+        assert_eq!(
+            serde_json::to_value(wm.merge_segments()).unwrap(),
+            serde_json::to_value(vec![middle, last]).unwrap()
+        );
+    }
+
+    #[test]
+    fn window_manager_merge_segments_remembers_origin_after_confidence_replacement() {
+        let mut wm = WindowManager::new("run-replaced-origin", 5_000, 500);
+        let first_window = wm.next_window(0, "h0");
+        let second_window = wm.next_window(4_500, "h1");
+        let low_confidence_first = timed_seg("uncertain first", 4.6, 4.65, Some(0.2));
+        let next_word = timed_seg("second", 4.65, 4.7, Some(0.6));
+        let replacement = timed_seg("reviewed first", 4.625, 4.675, Some(0.9));
+        wm.record_quality_result(
+            first_window.window_id,
+            vec![low_confidence_first, next_word.clone()],
+        );
+        wm.resolve_window(first_window.window_id);
+        wm.record_quality_result(second_window.window_id, vec![replacement.clone()]);
+        wm.resolve_window(second_window.window_id);
+
+        // The winning segment came from window 1, but window 0 already
+        // contributed its first word to this group. Its second word must survive.
+        assert_eq!(
+            serde_json::to_value(wm.merge_segments()).unwrap(),
+            serde_json::to_value(vec![replacement, next_word]).unwrap()
+        );
+    }
+
+    #[test]
+    fn window_manager_merge_segments_remembers_origin_of_lower_confidence_candidate() {
+        let mut wm = WindowManager::new("run-losing-origin", 5_000, 500);
+        let first_window = wm.next_window(0, "h0");
+        let second_window = wm.next_window(4_500, "h1");
+        let winner = timed_seg("reviewed first", 4.6, 4.7, Some(0.9));
+        let losing_first = timed_seg("uncertain first", 4.62, 4.66, Some(0.2));
+        let next_word = timed_seg("second", 4.66, 4.72, Some(0.8));
+        wm.record_quality_result(first_window.window_id, vec![winner.clone()]);
+        wm.resolve_window(first_window.window_id);
+        wm.record_quality_result(
+            second_window.window_id,
+            vec![losing_first, next_word.clone()],
+        );
+        wm.resolve_window(second_window.window_id);
+
+        // Remember the origin even when its candidate loses. Otherwise both
+        // words from window 1 can disappear into the same window 0 segment.
+        assert_eq!(
+            serde_json::to_value(wm.merge_segments()).unwrap(),
+            serde_json::to_value(vec![winner, next_word]).unwrap()
+        );
     }
 
     #[test]
@@ -5166,9 +5379,9 @@ mod tests {
 
     #[test]
     fn merge_segments_dominated_lower_confidence_keeps_existing() {
-        let mut wm = WindowManager::new("run-1", 5000, 0);
+        let mut wm = WindowManager::new("run-1", 5000, 3000);
         let w0 = wm.next_window(0, "h0");
-        let w1 = wm.next_window(5000, "h1");
+        let w1 = wm.next_window(2000, "h1");
 
         // Window 0 produces a segment with HIGH confidence.
         wm.record_quality_result(
@@ -6227,13 +6440,13 @@ mod tests {
 
     #[test]
     fn merge_segments_chain_of_three_overlapping_deduplicates_to_one() {
-        let mut wm = WindowManager::new("run-chain", 5000, 0);
+        let mut wm = WindowManager::new("run-chain", 5000, 4000);
 
         let w0 = wm.next_window(0, "h0");
-        let w1 = wm.next_window(5000, "h1");
-        let w2 = wm.next_window(10000, "h2");
+        let w1 = wm.next_window(1000, "h1");
+        let w2 = wm.next_window(2000, "h2");
 
-        // Three overlapping segments within 0.1s tolerance, varying confidence.
+        // Three windows observe shared audio within 0.1s tolerance, varying confidence.
         wm.record_quality_result(w0.window_id, vec![timed_seg("low", 2.0, 4.0, Some(0.3))]);
         wm.resolve_window(w0.window_id);
 
@@ -7952,17 +8165,15 @@ mod tests {
 
     #[test]
     fn merge_segments_no_dedup_when_start_sec_differ_beyond_tolerance() {
-        let mut wm = WindowManager::new("run-nodedup", 5000, 0);
+        let mut wm = WindowManager::new("run-nodedup", 5000, 4000);
         let w0 = wm.next_window(0, "h0");
-        // Two segments with start_sec differing by >= 0.1 should NOT be deduped.
-        wm.record_quality_result(
-            w0.window_id,
-            vec![
-                timed_seg("alpha", 0.0, 1.0, Some(0.9)),
-                timed_seg("beta", 0.15, 1.15, Some(0.8)),
-            ],
-        );
+        let w1 = wm.next_window(1000, "h1");
+        // Cross-window observations with only their starts differing by >= 0.1
+        // should NOT be deduped, even though their audio windows overlap.
+        wm.record_quality_result(w0.window_id, vec![timed_seg("alpha", 1.0, 2.0, Some(0.9))]);
         wm.resolve_window(w0.window_id);
+        wm.record_quality_result(w1.window_id, vec![timed_seg("beta", 1.15, 2.05, Some(0.8))]);
+        wm.resolve_window(w1.window_id);
         let merged = wm.merge_segments();
         assert_eq!(merged.len(), 2, "segments 0.1+ apart should NOT be deduped");
         assert_eq!(merged[0].text, "alpha");
@@ -9111,21 +9322,15 @@ mod tests {
 
     #[test]
     fn merge_segments_not_deduped_when_start_matches_but_end_differs() {
-        // Exercises the AND condition at line 594:
-        //   (seg_start - last_start).abs() < 0.1 && (seg_end - last_end).abs() < 0.1
-        // When start_sec values are within 0.1s but end_sec values differ by
-        // >= 0.1s, segments should NOT be deduplicated.
-        let mut wm = WindowManager::new("run-end-diff", 5000, 0);
+        // When cross-window starts are within 0.1s but ends differ by >= 0.1s,
+        // segments should NOT be deduplicated.
+        let mut wm = WindowManager::new("run-end-diff", 5000, 4000);
         let w0 = wm.next_window(0, "h0");
-        wm.record_quality_result(
-            w0.window_id,
-            vec![
-                timed_seg("alpha", 1.0, 2.0, Some(0.9)),
-                // Same start (within 0.1) but end differs by 0.5s.
-                timed_seg("beta", 1.05, 2.5, Some(0.8)),
-            ],
-        );
+        let w1 = wm.next_window(1000, "h1");
+        wm.record_quality_result(w0.window_id, vec![timed_seg("alpha", 1.0, 2.0, Some(0.9))]);
         wm.resolve_window(w0.window_id);
+        wm.record_quality_result(w1.window_id, vec![timed_seg("beta", 1.05, 2.5, Some(0.8))]);
+        wm.resolve_window(w1.window_id);
         let merged = wm.merge_segments();
         assert_eq!(
             merged.len(),
@@ -9138,25 +9343,24 @@ mod tests {
 
     #[test]
     fn merge_segments_equal_confidence_keeps_first_segment() {
-        // Exercises the `seg_conf > last_conf` false branch at line 604
-        // when both overlapping segments have identical confidence.
-        // The strict `>` means the first segment is kept (not replaced).
-        let mut wm = WindowManager::new("run-equal-conf", 5000, 0);
+        // Equal-confidence observations of the same interval from different
+        // windows keep the first candidate. Using one window here would
+        // incorrectly bless the loss of distinct segments from one decode.
+        let mut wm = WindowManager::new("run-equal-conf", 5_000, 500);
         let w0 = wm.next_window(0, "h0");
-        wm.record_quality_result(
-            w0.window_id,
-            vec![
-                timed_seg("first", 1.0, 2.0, Some(0.85)),
-                // Same start and end within tolerance, same confidence.
-                timed_seg("second", 1.0, 2.0, Some(0.85)),
-            ],
-        );
+        let w1 = wm.next_window(4_500, "h1");
+        wm.record_quality_result(w0.window_id, vec![timed_seg("first", 4.5, 5.0, Some(0.85))]);
         wm.resolve_window(w0.window_id);
+        wm.record_quality_result(
+            w1.window_id,
+            vec![timed_seg("second", 4.5, 5.0, Some(0.85))],
+        );
+        wm.resolve_window(w1.window_id);
         let merged = wm.merge_segments();
         assert_eq!(
             merged.len(),
             1,
-            "overlapping equal-confidence segments should dedup to one"
+            "overlapping equal-confidence observations from different windows should dedup"
         );
         assert_eq!(
             merged[0].text, "first",
