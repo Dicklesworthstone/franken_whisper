@@ -63,7 +63,7 @@ use rayon::prelude::*;
 
 use ft_core::Float16;
 
-use super::nn::{self, KvCache, WeightMat};
+use super::nn::{self, KvCache, WeightMat, buffer_capacity_bytes};
 use super::{Mat, WhisperHParams};
 use crate::error::{FwError, FwResult};
 
@@ -271,6 +271,22 @@ struct Linear {
 }
 
 impl Linear {
+    fn resident_bytes(&self) -> usize {
+        [
+            self.w.resident_bytes(),
+            self.bias.as_ref().map_or(0, buffer_capacity_bytes),
+            self.w_i8.as_ref().map_or(0, nn::I8Mat::resident_bytes),
+            self.w_i8_block
+                .as_ref()
+                .map_or(0, nn::I8BlockMat::resident_bytes),
+            self.w_i4_pack
+                .as_ref()
+                .map_or(0, nn::I4BlockMat::resident_bytes),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
     /// Attach an int8-quantized copy of an f16 weight for the memory-halved decode
     /// GEMV, when [`super::int8_mlp_enabled`] is on. No-op on f32/gate-off (so the
     /// forward stays bit-identical to f16). Applied only to the bandwidth-bound MLP
@@ -531,6 +547,10 @@ fn decoder_fused_ln_enabled() -> bool {
 }
 
 impl LayerNorm {
+    fn resident_bytes(&self) -> usize {
+        buffer_capacity_bytes(&self.w).saturating_add(buffer_capacity_bytes(&self.b))
+    }
+
     /// In-place normalize each row of `x` then apply the affine transform.
     fn apply(&self, x: &mut Mat) {
         nn::layer_norm(x, &self.w, &self.b, LN_EPS);
@@ -578,6 +598,29 @@ struct DecoderLayer {
     mlp_ln: LayerNorm,
     mlp_0: Linear,
     mlp_2: Linear,
+}
+
+impl DecoderLayer {
+    fn resident_bytes(&self) -> usize {
+        [
+            self.attn_ln.resident_bytes(),
+            self.attn_q.resident_bytes(),
+            self.attn_k.resident_bytes(),
+            self.attn_v.resident_bytes(),
+            self.attn_qkv.as_ref().map_or(0, Linear::resident_bytes),
+            self.attn_out.resident_bytes(),
+            self.cross_attn_ln.resident_bytes(),
+            self.cross_attn_q.resident_bytes(),
+            self.cross_attn_k.resident_bytes(),
+            self.cross_attn_v.resident_bytes(),
+            self.cross_attn_out.resident_bytes(),
+            self.mlp_ln.resident_bytes(),
+            self.mlp_0.resident_bytes(),
+            self.mlp_2.resident_bytes(),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
 }
 
 /// Fully-loaded decoder weights, ready for [`forward_step`].
@@ -809,6 +852,26 @@ fn load_layer_norm(
 }
 
 impl DecoderWeights {
+    /// Retained vector-buffer capacity, including fused QKV and every
+    /// optional quantized representation. Excludes inference KV/scratch.
+    pub(super) fn resident_bytes(&self) -> usize {
+        let fixed = [
+            self.token_embedding.resident_bytes(),
+            self.token_embedding_i8
+                .as_ref()
+                .map_or(0, nn::I8Mat::resident_bytes),
+            buffer_capacity_bytes(&self.positional_embedding.data),
+            buffer_capacity_bytes(&self.layers),
+            self.ln.resident_bytes(),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add);
+        self.layers
+            .iter()
+            .map(DecoderLayer::resident_bytes)
+            .fold(fixed, usize::saturating_add)
+    }
+
     /// Load and pre-transpose every decoder weight from a parsed ggml model.
     ///
     /// All linear weights are transposed to `[in, out]`; the token embedding
@@ -1351,7 +1414,6 @@ fn logits_argmax_u32(l: &[f32]) -> u32 {
     bi
 }
 
-
 /// Whether to int8/Q8 the window-constant cross-attention K/V (encoder keys and
 /// values) on the per-token decode path. The encoder K/V (~30 MB f16 for turbo)
 /// are read in full every decode token, so they are DRAM-resident and int8 halves
@@ -1513,7 +1575,14 @@ fn cross_attention(
 
         // out_h = scores @ vh  ([tk, d_head] precomputed).
         let out_h = nn::matmul(&scores, values)?; // [tq, d_head]
-        Ok((if retain_scores { scores } else { Mat::zeros(0, 0) }, out_h))
+        Ok((
+            if retain_scores {
+                scores
+            } else {
+                Mat::zeros(0, 0)
+            },
+            out_h,
+        ))
     };
 
     let scatter = |out: &mut [f32], h: usize, out_h: &Mat| {
@@ -1725,7 +1794,9 @@ fn forward_hidden_rows(
                 st.enc_frames,
                 w.n_head,
                 st.record_cross_attn,
-                st.recording_heads.as_ref().map(|mask| &mask[h0..h0 + w.n_head]),
+                st.recording_heads
+                    .as_ref()
+                    .map(|mask| &mask[h0..h0 + w.n_head]),
                 &mut st.cross_attn_weights,
             )?
         );
@@ -1877,7 +1948,9 @@ pub fn forward_step_batch(
                     st.enc_frames,
                     w.n_head,
                     st.record_cross_attn,
-                    st.recording_heads.as_ref().map(|mask| &mask[h0..h0 + w.n_head]),
+                    st.recording_heads
+                        .as_ref()
+                        .map(|mask| &mask[h0..h0 + w.n_head]),
                     &mut st.cross_attn_weights,
                 )?;
                 Ok(cross.data)
@@ -2370,6 +2443,70 @@ pub(super) mod tests {
             n_vocab: N_VOCAB,
             n_text_ctx: N_CTX,
         }
+    }
+
+    #[test]
+    fn resident_bytes_cover_decoder_fusion_and_optional_embedding() {
+        let mut weights = synthetic_weights(17);
+        // 128 token embeddings + 256 position values + 16 final-norm values,
+        // plus two blocks of 1160 f32 matrix, norm, and bias values.
+        let expected = (128 + 256 + 16 + 2 * 1160) * 4
+            + weights.layers.capacity() * std::mem::size_of::<DecoderLayer>();
+        assert_eq!(weights.resident_bytes(), expected);
+        weights.layers[0].attn_qkv = Some(Linear {
+            w: WeightMat::F16 {
+                data: vec![Float16::from_f32(0.0); 3 * 8 * 8],
+                out: 24,
+                inp: 8,
+            },
+            bias: Some(vec![0.0; 24]),
+            w_i8: None,
+            w_i8_block: None,
+            w_i4_pack: None,
+        });
+        weights.token_embedding_i8 = Some(nn::I8Mat {
+            data: vec![0; 16 * 8],
+            scales: vec![1.0; 16],
+            out: 16,
+            inp: 8,
+        });
+        assert_eq!(
+            weights.resident_bytes(),
+            expected + (3 * 8 * 8 * 2 + 24 * 4) + (16 * 8 + 16 * 4)
+        );
+    }
+
+    #[test]
+    fn resident_bytes_count_all_retained_linear_representations() {
+        let linear = Linear {
+            w: WeightMat::F16 {
+                data: vec![Float16::from_f32(0.0); 64],
+                out: 2,
+                inp: 32,
+            },
+            bias: Some(vec![0.0; 2]),
+            w_i8: Some(nn::I8Mat {
+                data: vec![0; 64],
+                scales: vec![1.0; 2],
+                out: 2,
+                inp: 32,
+            }),
+            w_i8_block: Some(nn::I8BlockMat {
+                data: vec![0; 64],
+                scales: vec![1.0; 2],
+                out: 2,
+                inp: 32,
+                block: 32,
+            }),
+            w_i4_pack: Some(nn::I4BlockMat {
+                data: vec![0; 32],
+                scales: vec![1.0; 2],
+                out: 2,
+                inp: 32,
+            }),
+        };
+        // Lower-priority copies are still owned when a packed copy wins dispatch.
+        assert_eq!(linear.resident_bytes(), 128 + 8 + 72 + 72 + 40);
     }
 
     /// Convert the tiny f32 fixture to the production decode representations:
@@ -2930,7 +3067,13 @@ pub(super) mod tests {
         }
         let align = |state: &DecoderState| {
             super::super::dtw::token_timestamps(
-                state.cross_attn_weights(), N_HEAD, &heads, 1, 2, enc.rows, 7,
+                state.cross_attn_weights(),
+                N_HEAD,
+                &heads,
+                1,
+                2,
+                enc.rows,
+                7,
             )
         };
         let expected = align(&dense);

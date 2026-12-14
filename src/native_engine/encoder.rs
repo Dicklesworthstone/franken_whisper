@@ -57,7 +57,7 @@ use ft_core::Float16;
 use rayon::prelude::*;
 
 use super::ggml::GgmlModel;
-use super::nn;
+use super::nn::{self, buffer_capacity_bytes};
 use super::{Mat, Mel, WhisperHParams};
 use crate::error::{FwError, FwResult};
 
@@ -117,6 +117,43 @@ struct EncoderLayer {
     /// extra weight bit preserves proper nouns on this residual-feeding path.
     /// `None` = f32/i7 path.
     attn_out_i8: Option<EncI8Mat>,
+}
+
+impl EncoderLayer {
+    fn resident_bytes(&self) -> usize {
+        [
+            buffer_capacity_bytes(&self.attn_ln_w),
+            buffer_capacity_bytes(&self.attn_ln_b),
+            self.attn_q_w.resident_bytes(),
+            buffer_capacity_bytes(&self.attn_q_b),
+            self.attn_k_w.resident_bytes(),
+            self.attn_v_w.resident_bytes(),
+            buffer_capacity_bytes(&self.attn_v_b),
+            self.attn_out_w.resident_bytes(),
+            buffer_capacity_bytes(&self.attn_out_b),
+            buffer_capacity_bytes(&self.mlp_ln_w),
+            buffer_capacity_bytes(&self.mlp_ln_b),
+            self.mlp_fc_w.resident_bytes(),
+            buffer_capacity_bytes(&self.mlp_fc_b),
+            self.mlp_proj_w.resident_bytes(),
+            buffer_capacity_bytes(&self.mlp_proj_b),
+            self.attn_q_i7.as_ref().map_or(0, nn::I7Mat::resident_bytes),
+            self.attn_k_i7.as_ref().map_or(0, nn::I7Mat::resident_bytes),
+            self.attn_v_i7.as_ref().map_or(0, nn::I7Mat::resident_bytes),
+            self.attn_out_i7
+                .as_ref()
+                .map_or(0, nn::I7Mat::resident_bytes),
+            self.mlp_fc_i7.as_ref().map_or(0, nn::I7Mat::resident_bytes),
+            self.mlp_proj_i7
+                .as_ref()
+                .map_or(0, nn::I7Mat::resident_bytes),
+            self.attn_out_i8
+                .as_ref()
+                .map_or(0, EncI8Mat::resident_bytes),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
 }
 
 /// Fully loaded, pre-transposed encoder weights for one whisper model.
@@ -762,6 +799,27 @@ fn validate_mel_window_shape(w: &EncoderWeights, n_mel: usize, n_frames: usize) 
 }
 
 impl EncoderWeights {
+    /// Retained vector-buffer capacity, including optional quantized copies.
+    /// Allocator metadata and inference scratch are not included.
+    pub(super) fn resident_bytes(&self) -> usize {
+        let fixed = [
+            buffer_capacity_bytes(&self.conv1_wt.data),
+            buffer_capacity_bytes(&self.conv1_b),
+            buffer_capacity_bytes(&self.conv2_wt.data),
+            buffer_capacity_bytes(&self.conv2_b),
+            buffer_capacity_bytes(&self.pos_emb.data),
+            buffer_capacity_bytes(&self.layers),
+            buffer_capacity_bytes(&self.ln_post_w),
+            buffer_capacity_bytes(&self.ln_post_b),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add);
+        self.layers
+            .iter()
+            .map(EncoderLayer::resident_bytes)
+            .fold(fixed, usize::saturating_add)
+    }
+
     /// The encoder embedding width (`n_audio_state`).
     #[must_use]
     pub fn n_state(&self) -> usize {
@@ -2308,6 +2366,12 @@ struct EncI8Mat {
     out: usize,
 }
 
+impl EncI8Mat {
+    fn resident_bytes(&self) -> usize {
+        buffer_capacity_bytes(&self.data).saturating_add(buffer_capacity_bytes(&self.scale))
+    }
+}
+
 /// Shared inner for [`EncI8Mat`]: for output channel `o`, `weight(o, i)` yields the
 /// f32 weight at contraction index `i` (`0..inp`). Parallel over channels; identical
 /// amax/scale arithmetic for every caller — the ONLY thing that varies is WHERE the
@@ -3148,6 +3212,44 @@ pub(super) mod tests {
             ln_post_w: vec![1.0; n_state],
             ln_post_b: vec![0.0; n_state],
         }
+    }
+
+    #[test]
+    fn resident_bytes_cover_encoder_layers_and_all_quantized_copies() {
+        let mut weights = synthetic_weights(7);
+        // Fixed stem/position/final norm: 376 f32s. Each of the two
+        // width-8 blocks owns 768 matrix values and 96 bias/norm values.
+        let expected = (376 + 2 * (768 + 96)) * 4
+            + weights.layers.capacity() * std::mem::size_of::<EncoderLayer>();
+        assert_eq!(weights.resident_bytes(), expected);
+
+        let i7 = |out: usize, inp: usize| {
+            nn::quantize_f16_bytes_to_i7(&vec![0; out * inp * 2], out, inp)
+        };
+        let layer = &mut weights.layers[0];
+        layer.attn_q_i7 = Some(i7(8, 8));
+        layer.attn_k_i7 = Some(i7(8, 8));
+        layer.attn_v_i7 = Some(i7(8, 8));
+        layer.attn_out_i7 = Some(i7(8, 8));
+        layer.mlp_fc_i7 = Some(i7(32, 8));
+        layer.mlp_proj_i7 = Some(i7(8, 32));
+        layer.attn_out_i8 = Some(EncI8Mat {
+            data: vec![0; 64],
+            scale: vec![1.0; 8],
+            inp: 8,
+            out: 8,
+        });
+        // I7 stores one byte/value and eight bytes/output row; I8 stores
+        // one byte/value and four bytes/output row. Original weights stay live.
+        let copies = 4 * (64 + 8 * 8) + (256 + 32 * 8) + (256 + 8 * 8) + (64 + 8 * 4);
+        assert_eq!(weights.resident_bytes(), expected + copies);
+
+        let old_capacity = weights.layers.capacity();
+        weights.layers.reserve_exact(5);
+        let added =
+            (weights.layers.capacity() - old_capacity) * std::mem::size_of::<EncoderLayer>();
+        assert!(added > 0);
+        assert_eq!(weights.resident_bytes(), expected + copies + added);
     }
 
     /// A mel-major `[n_mel, n_frames]` window from an LCG seed.

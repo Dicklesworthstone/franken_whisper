@@ -118,6 +118,34 @@ const EMPTY_WINDOW_AVG_LOGPROB: f64 = -999.0;
 // Public model bundle + parameters + output (the bd-hsbx interface contract)
 // ---------------------------------------------------------------------------
 
+/// Retained immutable model-buffer capacity, measured from owned vectors.
+///
+/// Includes unused vector capacity, layer-vector storage, vocabulary token
+/// buffers and reverse-map key copies. Excludes allocator metadata, hash-table
+/// bucket allocations, the model struct itself, source artifacts, temporary
+/// construction buffers, inference scratch/results, and request caches. This
+/// is neither total process RSS nor a peak-memory limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoadedModelMemory {
+    /// Encoder/decoder weights, including every resident fused or quantized copy.
+    pub weight_bytes: usize,
+    /// The model's mel-filterbank buffer.
+    pub frontend_bytes: usize,
+    /// Immutable tokenizer buffers, excluding its request vocabulary cache.
+    pub tokenizer_bytes: usize,
+}
+
+impl LoadedModelMemory {
+    /// Sum of the accounted buffers. Saturation prevents an overflow from
+    /// understating a caller-constructed accounting value.
+    #[must_use]
+    pub const fn total_bytes(self) -> usize {
+        self.weight_bytes
+            .saturating_add(self.frontend_bytes)
+            .saturating_add(self.tokenizer_bytes)
+    }
+}
+
 /// A fully-loaded whisper model: hyper-parameters, mel filterbank, tokenizer,
 /// and the encoder / decoder transformer weights, ready for
 /// [`transcribe_samples`].
@@ -132,6 +160,21 @@ pub struct LoadedModel {
 }
 
 impl LoadedModel {
+    /// Report the retained immutable buffer capacity of this loaded model.
+    /// See [`LoadedModelMemory`] for the exact exclusions; in particular this
+    /// does not account for peak construction memory or inference scratch.
+    #[must_use]
+    pub fn resident_memory(&self) -> LoadedModelMemory {
+        LoadedModelMemory {
+            weight_bytes: self
+                .encoder
+                .resident_bytes()
+                .saturating_add(self.decoder.resident_bytes()),
+            frontend_bytes: super::nn::buffer_capacity_bytes(&self.filters.data),
+            tokenizer_bytes: self.tokenizer.resident_bytes(),
+        }
+    }
+
     /// Build a [`LoadedModel`] from a parsed ggml model file, loading the
     /// encoder and decoder weights and constructing the tokenizer from the
     /// embedded vocabulary.
@@ -395,7 +438,17 @@ pub struct DecodeParams {
     /// process can serve batch requests (cache useful) and live sessions
     /// (cache harmful) at the same time. Effective caching =
     /// env_enabled && !bypass.
+    /// Also bypasses lookup and retention of the custom-vocabulary trie so a
+    /// private request leaves neither its audio/results nor its phrases in
+    /// the model's request caches.
     pub bypass_transcript_cache: bool,
+    /// Keep this request's partial transcripts out of the process-global
+    /// [`crate::native_engine::plat::set_segment_hook`] callback. Default
+    /// `false` preserves the shared host feed. Private embedding requests
+    /// set this to `true`; their scoped [`WindowHook`] still receives the
+    /// request's windows, and an unrelated global hook cannot force their
+    /// otherwise independent windows onto the sequential decode path.
+    pub suppress_global_segment_hook: bool,
     /// Record each selected token's alignment-head cross-attention argmax
     /// frame into [`WindowStats::token_attn`] (bd-rt-attn-tap-dfti; feeds
     /// the AlignAtt streaming emission policy). Beam search replays the
@@ -817,7 +870,9 @@ impl FilterConfig<'_> {
 
 /// whisper-diarization's ASR alignment vocabulary excludes these symbols.
 fn contains_numeral_symbol(bytes: &[u8]) -> bool {
-    bytes.iter().any(|byte| byte.is_ascii_digit() || matches!(byte, b'%' | b'$'))
+    bytes
+        .iter()
+        .any(|byte| byte.is_ascii_digit() || matches!(byte, b'%' | b'$'))
         || bytes.windows(2).any(|pair| pair == "£".as_bytes())
 }
 
@@ -2663,7 +2718,7 @@ fn supports_independent_window_outputs(
     !params.word_timestamps
         && !params.record_token_attn
         && on_window.is_none()
-        && !global_hook_active
+        && (params.suppress_global_segment_hook || !global_hook_active)
 }
 
 fn parallel_no_context_window_lanes(
@@ -3535,6 +3590,17 @@ pub fn transcribe_samples(
 pub type WindowHook<'a> =
     &'a (dyn Fn(&[TranscriptionSegment], Option<&[Vec<WordTiming>]>) -> FwResult<()> + Sync);
 
+/// Publish only to the legacy process-wide feed. Scoped consumers are
+/// dispatched separately, so private requests can keep their own callback.
+fn emit_global_window_segments(params: &DecodeParams, segments: &[TranscriptionSegment]) {
+    if !params.suppress_global_segment_hook
+        && crate::native_engine::plat::segment_hook_active()
+        && let Ok(json) = serde_json::to_string(segments)
+    {
+        crate::native_engine::plat::emit_partial_segments(&json);
+    }
+}
+
 /// Validate language requests before compute admission and cache lookup.
 /// Normalize `auto` to the same request as an omitted language, so the cache
 /// cannot retain an incorrectly English-prompted result under that sentinel.
@@ -3576,7 +3642,9 @@ fn params_for_compute_policy(
 /// decode thread) while the transcription is still running — the confirm
 /// lane streams long-utterance output through this, and it avoids the
 /// process-global [`crate::native_engine::plat::set_segment_hook`] registry
-/// so concurrent sessions cannot observe each other's windows. The hook is
+/// so scoped consumers cannot observe each other's windows. The legacy
+/// global feed remains active unless [`DecodeParams::suppress_global_segment_hook`]
+/// is set. The hook is
 /// deliberately NOT part of [`DecodeParams`], which must stay
 /// `Clone + Hash + Eq` as the transcription-cache key. A cache hit returns the full
 /// cached output through one callback, including its word timings, after
@@ -3742,7 +3810,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     let vocabulary = params
         .custom_vocab
         .as_ref()
-        .map(|request| tk.compiled_vocabulary(request, checkpoint))
+        .map(|request| tk.compiled_vocabulary(request, params.bypass_transcript_cache, checkpoint))
         .transpose()?
         .filter(|compiled| compiled.can_bias());
 
@@ -4201,7 +4269,11 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     }
                     let t_prefill = crate::native_engine::plat::Instant::now();
                     let (logits, sot_logits) = decoder::forward_prefill(
-                        &m.decoder, &mut st, &prompt, sot_position, checkpoint,
+                        &m.decoder,
+                        &mut st,
+                        &prompt,
+                        sot_position,
+                        checkpoint,
                     )?;
                     work.decoder_prefill_calls += 1;
                     work.decoder_prefill_tokens += prompt.len();
@@ -4543,7 +4615,10 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             // Beam search forked its own KV states. The original still holds
             // this attempt's exact prompt. Record only the accepted winner
             // without re-encoding the audio or projecting vocabulary logits.
-            if beam_attempt && !is_no_speech && let Some(recorder) = &attention_recorder {
+            if beam_attempt
+                && !is_no_speech
+                && let Some(recorder) = &attention_recorder
+            {
                 window_token_attn =
                     recorder.replay_beam(&m.decoder, &mut st, &decoded, result_len, checkpoint)?;
             }
@@ -4663,11 +4738,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 // segments without any JSON round-trip. Ordering contract:
                 // fires on the decode thread, after timestamp rules, before
                 // the next window's decode; times include this window's seek.
-                if crate::native_engine::plat::segment_hook_active()
-                    && let Ok(json) = serde_json::to_string(&win_segments)
-                {
-                    crate::native_engine::plat::emit_partial_segments(&json);
-                }
+                emit_global_window_segments(params, &win_segments);
                 if let Some(hook) = on_window {
                     checkpoint()?;
                     let timed = params
@@ -5815,6 +5886,45 @@ fn append_pcm16_frames(out: &mut Vec<f32>, data: &[u8], channels: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_memory_reports_loaded_buffers_and_unused_frontend_capacity() {
+        let ggml =
+            GgmlModel::from_bytes(crate::native_engine::tests::synthetic_model_bytes().to_vec())
+                .expect("valid synthetic GGML");
+        let mut loaded = LoadedModel::from_ggml(ggml).expect("build native weights");
+        let memory = loaded.resident_memory();
+        assert!(memory.weight_bytes > 1_000_000);
+        assert!(memory.tokenizer_bytes > 0);
+        assert_eq!(memory.frontend_bytes, 4 * 201 * 4);
+        assert_eq!(
+            memory.total_bytes(),
+            memory.weight_bytes + memory.frontend_bytes + memory.tokenizer_bytes
+        );
+        let capacity_before = loaded.filters.data.capacity();
+        loaded.filters.data.reserve_exact(73);
+        let updated = loaded.resident_memory();
+        assert_eq!(updated.weight_bytes, memory.weight_bytes);
+        assert_eq!(updated.tokenizer_bytes, memory.tokenizer_bytes);
+        assert_eq!(
+            updated.frontend_bytes - memory.frontend_bytes,
+            (loaded.filters.data.capacity() - capacity_before) * 4
+        );
+        assert!(updated.frontend_bytes > memory.frontend_bytes);
+    }
+
+    #[test]
+    fn resident_memory_total_never_wraps_to_a_smaller_charge() {
+        assert_eq!(
+            LoadedModelMemory {
+                weight_bytes: usize::MAX - 2,
+                frontend_bytes: 2,
+                tokenizer_bytes: 1,
+            }
+            .total_bytes(),
+            usize::MAX
+        );
+    }
 
     // -----------------------------------------------------------------------
     // Synthetic tokenizer for hermetic logit-filter / segment tests.
@@ -8489,6 +8599,17 @@ mod tests {
             false
         ));
         assert!(!supports_independent_window_outputs(&batch, None, true));
+        let private = DecodeParams {
+            suppress_global_segment_hook: true,
+            ..batch.clone()
+        };
+        assert!(supports_independent_window_outputs(&private, None, false));
+        assert!(supports_independent_window_outputs(&private, None, true));
+        assert!(!supports_independent_window_outputs(
+            &private,
+            Some(&hook),
+            true
+        ));
         for observed in [
             DecodeParams {
                 record_token_attn: true,
@@ -9509,7 +9630,10 @@ mod tests {
         );
         assert_eq!(first.work.encoder_calls, 2);
         assert_eq!(first.work.window_attempts, 2 * temp_best_of(&params));
-        assert_eq!(first.work.decoder_prefill_calls, 2, "one prefill per window");
+        assert_eq!(
+            first.work.decoder_prefill_calls, 2,
+            "one prefill per window"
+        );
         assert_eq!(first.work.temperature_fallback_retries, 0);
         assert_eq!(first.windows, replay.windows);
         assert!(!first.segments.is_empty());
@@ -9615,6 +9739,62 @@ mod tests {
             matches!(result, Err(FwError::Cancelled(message)) if message == "stream consumer stopped after first window")
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn global_segment_hook_suppression_keeps_private_segments_out_of_host_feed() {
+        let _hook_guard = crate::native_engine::plat::SEGMENT_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner = std::thread::current().id();
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hook_received = std::sync::Arc::clone(&received);
+        crate::native_engine::plat::set_segment_hook(Box::new(move |json| {
+            // Other decode tests can run concurrently; only this test's
+            // synchronous production dispatch belongs to this observation.
+            if std::thread::current().id() == owner {
+                hook_received
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(json.to_owned());
+            }
+        }));
+        let segments = vec![TranscriptionSegment {
+            start_sec: Some(1.25),
+            end_sec: Some(2.5),
+            text: "Private caller's transcript".to_owned(),
+            speaker: Some("speaker-7".to_owned()),
+            confidence: Some(0.875),
+        }];
+        let public = DecodeParams {
+            // Cache bypass must remain independent of host publication.
+            bypass_transcript_cache: true,
+            ..DecodeParams::default()
+        };
+        assert!(!public.suppress_global_segment_hook);
+        let private = DecodeParams {
+            suppress_global_segment_hook: true,
+            ..public.clone()
+        };
+        emit_global_window_segments(&private, &segments);
+        assert!(
+            received
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        emit_global_window_segments(&public, &segments);
+        emit_global_window_segments(&private, &segments);
+        crate::native_engine::plat::set_segment_hook(Box::new(|_| {}));
+        let received = received
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Vec<TranscriptionSegment>>(&received[0])
+                .expect("serialized window segments"),
+            segments
+        );
     }
 
     #[test]
@@ -9751,7 +9931,11 @@ mod tests {
     fn beam_attention_replays_only_the_forwarded_winning_prefix() {
         let weights = decoder::tests::synthetic_weights(0xBA57);
         let enc = super::super::Mat::from_vec(
-            6, 8, (0..48).map(|i| ((13 * i % 19) as f32 - 9.0) / 8.0).collect(),
+            6,
+            8,
+            (0..48)
+                .map(|i| ((13 * i % 19) as f32 - 9.0) / 8.0)
+                .collect(),
         );
         let mut prompt_state = DecoderState::new(&weights, &enc).unwrap();
         decoder::forward_step(&weights, &mut prompt_state, &[1, 4], &noop).unwrap();
@@ -9780,14 +9964,15 @@ mod tests {
         // EOT is outside this fixture's embedding table. Neither the terminal
         // token nor a rejected suffix after the accepted span may be forwarded.
         for (tokens, len) in [(vec![2, 3, tk.eot], 3), (vec![2, 3, tk.eot, 7], 2)] {
-            let taps = recorder.replay_beam(&weights, &mut prompt_state.clone(), &tokens, len, &noop)
+            let taps = recorder
+                .replay_beam(&weights, &mut prompt_state.clone(), &tokens, len, &noop)
                 .unwrap();
             assert_eq!(taps, expected);
         }
-        let cancelled = recorder.replay_beam(
-            &weights, &mut prompt_state, &[2, 3, tk.eot], 3,
-            &|| Err(FwError::Cancelled("stop replay".to_owned())),
-        );
+        let cancelled =
+            recorder.replay_beam(&weights, &mut prompt_state, &[2, 3, tk.eot], 3, &|| {
+                Err(FwError::Cancelled("stop replay".to_owned()))
+            });
         assert!(matches!(cancelled, Err(FwError::Cancelled(_))));
     }
 
@@ -9812,10 +9997,18 @@ mod tests {
         let observed = transcribe_samples(&loaded, &samples, &params, &noop).unwrap();
         assert_eq!(observed.segments, baseline.segments);
         assert_eq!(observed.dropped_windows, baseline.dropped_windows);
-        assert!(observed.windows.iter().flat_map(|w| &w.token_attn).any(|tap| !tap.text_bytes.is_empty()));
-        assert!(observed.windows.iter().all(|w|
-            w.token_attn.iter().all(|tap| (tap.token_index as usize) < w.tokens)
-        ));
+        assert!(
+            observed
+                .windows
+                .iter()
+                .flat_map(|w| &w.token_attn)
+                .any(|tap| !tap.text_bytes.is_empty())
+        );
+        assert!(observed.windows.iter().all(|w| {
+            w.token_attn
+                .iter()
+                .all(|tap| (tap.token_index as usize) < w.tokens)
+        }));
     }
 
     #[test]
@@ -10597,14 +10790,8 @@ mod tests {
                 prompt.extend_from_slice(&suffix);
 
                 let mut state = DecoderState::new(&weights, &enc).unwrap();
-                decoder::forward_prefill(
-                    &weights,
-                    &mut state,
-                    &prompt,
-                    sot_position,
-                    &|| Ok(()),
-                )
-                .unwrap();
+                decoder::forward_prefill(&weights, &mut state, &prompt, sot_position, &|| Ok(()))
+                    .unwrap();
                 // The production loops can forward every selected token,
                 // including their final structural-budget iteration.
                 for _ in 0..n_max_tokens {

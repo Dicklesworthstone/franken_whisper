@@ -57,6 +57,13 @@ use super::Mat;
 use crate::error::{FwError, FwResult};
 use crate::simd::F64x8;
 
+/// Bytes reserved by a vector's backing buffer, including unused capacity.
+/// This deliberately excludes allocator bookkeeping and any allocations owned
+/// by the elements themselves; callers account for nested buffers separately.
+pub(super) fn buffer_capacity_bytes<T>(buffer: &Vec<T>) -> usize {
+    buffer.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
 /// Build a contiguous 2-D f32 CPU `TensorMeta` for a `[rows, cols]` tensor.
 ///
 /// Mirrors how `ft-dispatch` constructs metas for a plain contiguous
@@ -862,6 +869,14 @@ pub struct I7Mat {
     out: usize,
     /// Input / contraction dimension (columns).
     inp: usize,
+}
+
+impl I7Mat {
+    pub(super) fn resident_bytes(&self) -> usize {
+        buffer_capacity_bytes(&self.data)
+            .saturating_add(buffer_capacity_bytes(&self.scale))
+            .saturating_add(buffer_capacity_bytes(&self.colsum))
+    }
 }
 
 /// Shared inner quantizer for [`I7Mat`]: for output row `o`, `weight(o, i)` yields
@@ -1881,6 +1896,16 @@ pub enum WeightMat {
     },
 }
 
+impl WeightMat {
+    pub(super) fn resident_bytes(&self) -> usize {
+        match self {
+            Self::F32(mat) => buffer_capacity_bytes(&mat.data),
+            Self::F16 { data, .. } => buffer_capacity_bytes(data),
+            Self::Q8_0 { raw, .. } => buffer_capacity_bytes(raw),
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl WeightMat {
     /// The pre-transposed f32 arm. Native macOS construction always builds
@@ -2474,6 +2499,12 @@ pub struct I8Mat {
     pub out: usize,
     /// Input dimension (contraction length).
     pub inp: usize,
+}
+
+impl I8Mat {
+    pub(super) fn resident_bytes(&self) -> usize {
+        buffer_capacity_bytes(&self.data).saturating_add(buffer_capacity_bytes(&self.scales))
+    }
 }
 
 /// AVX2+F16C symmetric int8 quantize of ONE f16 weight row into `out`, returning
@@ -3611,6 +3642,12 @@ pub struct I8BlockMat {
     pub block: usize,
 }
 
+impl I8BlockMat {
+    pub(super) fn resident_bytes(&self) -> usize {
+        buffer_capacity_bytes(&self.data).saturating_add(buffer_capacity_bytes(&self.scales))
+    }
+}
+
 /// Quantize a natural `[out, inp]` f16 weight to block-wise int8 (`block`
 /// columns share a symmetric `amax/127` scale). Mirrors [`quantize_f16_to_i8`]
 /// but per block, so the whisper.cpp-Q8_0-class accuracy on wide rows.
@@ -3924,6 +3961,12 @@ pub struct I4BlockMat {
     pub scales: Vec<f32>,
     pub out: usize,
     pub inp: usize,
+}
+
+impl I4BlockMat {
+    pub(super) fn resident_bytes(&self) -> usize {
+        buffer_capacity_bytes(&self.data).saturating_add(buffer_capacity_bytes(&self.scales))
+    }
 }
 
 /// Quantize a natural `[out, inp]` f16 weight to PACKED block-wise int4. Produces
@@ -6831,6 +6874,72 @@ impl LstmWeights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_bytes_use_capacity_and_each_weight_representation() {
+        let mut f32_values = Vec::with_capacity(19);
+        f32_values.extend_from_slice(&[1.0, 2.0]);
+        let f32_bytes = f32_values.capacity() * std::mem::size_of::<f32>();
+        assert_eq!(
+            WeightMat::F32(Mat::from_vec(1, 2, f32_values)).resident_bytes(),
+            f32_bytes
+        );
+        let mut halves = Vec::with_capacity(13);
+        halves.push(Float16::from_f32(1.0));
+        let f16_bytes = halves.capacity() * std::mem::size_of::<Float16>();
+        assert_eq!(
+            WeightMat::F16 {
+                data: halves,
+                out: 1,
+                inp: 1,
+            }
+            .resident_bytes(),
+            f16_bytes
+        );
+        let mut raw = Vec::with_capacity(71);
+        raw.resize(34, 0);
+        let q8_bytes = raw.capacity();
+        assert_eq!(
+            WeightMat::Q8_0 {
+                raw,
+                out: 1,
+                inp: 32,
+            }
+            .resident_bytes(),
+            q8_bytes
+        );
+
+        let i7 = I7Mat {
+            data: vec![0; 64],
+            scale: vec![1.0; 2],
+            colsum: vec![0; 2],
+            out: 2,
+            inp: 32,
+        };
+        assert_eq!(i7.resident_bytes(), 64 + 2 * 4 + 2 * 4);
+        let i8 = I8Mat {
+            data: vec![0; 64],
+            scales: vec![1.0; 2],
+            out: 2,
+            inp: 32,
+        };
+        assert_eq!(i8.resident_bytes(), 64 + 2 * 4);
+        let blocked = I8BlockMat {
+            data: vec![0; 128],
+            scales: vec![1.0; 4],
+            out: 2,
+            inp: 64,
+            block: 32,
+        };
+        assert_eq!(blocked.resident_bytes(), 128 + 4 * 4);
+        let packed = I4BlockMat {
+            data: vec![0; 64],
+            scales: vec![1.0; 4],
+            out: 2,
+            inp: 64,
+        };
+        assert_eq!(packed.resident_bytes(), 64 + 4 * 4);
+    }
 
     /// Deterministic LCG (Numerical Recipes constants) -> f32 in [-1, 1).
     struct Lcg(u64);

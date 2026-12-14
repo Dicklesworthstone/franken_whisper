@@ -587,13 +587,33 @@ fn gpt2_split_words(text: &str) -> Vec<&[u8]> {
 }
 
 impl Tokenizer {
+    /// Capacity of the immutable vocabulary buffers, token-vector storage,
+    /// reverse-map key copies, and non-speech-token list. Hash-table buckets,
+    /// allocator metadata, and the request-specific vocabulary cache are not
+    /// included.
+    pub(super) fn resident_bytes(&self) -> usize {
+        let fixed = super::nn::buffer_capacity_bytes(&self.tokens)
+            .saturating_add(super::nn::buffer_capacity_bytes(&self.non_speech));
+        self.tokens
+            .iter()
+            .chain(self.token_to_id.keys())
+            .map(super::nn::buffer_capacity_bytes)
+            .fold(fixed, usize::saturating_add)
+    }
+
     /// Reuse the model-specific trie across streaming previews of new audio.
+    /// A private request can bypass both lookup and retention so its phrase
+    /// list and compiled trie never enter the shared model's cache.
     pub(super) fn compiled_vocabulary(
         &self,
         request: &CustomVocabulary,
+        bypass_cache: bool,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Arc<CompiledVocabulary>> {
         checkpoint()?;
+        if bypass_cache {
+            return request.compile(self, checkpoint).map(Arc::new);
+        }
         {
             let cache = self
                 .vocabulary_cache
@@ -1277,12 +1297,14 @@ mod tests {
     fn compiled_vocabulary_reuses_one_entry_and_keys_on_phrases_and_bias() {
         let tk = vocabulary_tokenizer();
         let first = vocabulary(&["ZB45KCE"], 2.0);
-        let get = |request: &CustomVocabulary| tk.compiled_vocabulary(request, &|| Ok(())).unwrap();
+        let get = |request: &CustomVocabulary| {
+            tk.compiled_vocabulary(request, false, &|| Ok(())).unwrap()
+        };
         let compiled = get(&first);
         let canonical = vocabulary(&[" ZB45KCE ", "ZB45KCE"], 2.0);
         let from_clone = tk
             .clone()
-            .compiled_vocabulary(&canonical, &|| Ok(()))
+            .compiled_vocabulary(&canonical, false, &|| Ok(()))
             .unwrap();
         assert!(Arc::ptr_eq(&compiled, &from_clone));
 
@@ -1294,14 +1316,107 @@ mod tests {
     }
 
     #[test]
+    fn resident_bytes_count_spare_token_and_reverse_key_capacity() {
+        let mut tk = Tokenizer::from_vocab(
+            &hp(51864, 4),
+            vec![b"a".to_vec(), b"a".to_vec(), b"b".to_vec()],
+        );
+        assert_eq!(
+            tk.token_to_id.len(),
+            2,
+            "duplicate tokens share one reverse key"
+        );
+        assert!(tk.non_speech.is_empty());
+        let expected = tk.tokens.capacity() * std::mem::size_of::<Vec<u8>>()
+            + 3
+            + 2
+            + tk.non_speech.capacity() * std::mem::size_of::<i32>();
+        assert_eq!(tk.resident_bytes(), expected);
+
+        let original = tk.tokens[0].capacity();
+        tk.tokens[0].reserve_exact(31);
+        let token_growth = tk.tokens[0].capacity() - original;
+        assert_eq!(tk.resident_bytes(), expected + token_growth);
+        let (mut key, id) = tk.token_to_id.remove_entry(b"a".as_slice()).unwrap();
+        let original = key.capacity();
+        key.reserve_exact(47);
+        let key_growth = key.capacity() - original;
+        tk.token_to_id.insert(key, id);
+        assert_eq!(tk.resident_bytes(), expected + token_growth + key_growth);
+        assert_eq!(tk.encode("ab"), vec![0, 2]);
+    }
+
+    #[test]
+    fn compiled_vocabulary_bypass_neither_reuses_nor_replaces_model_cache() {
+        let tk = vocabulary_tokenizer();
+        let first = vocabulary(&["ZB45KCE"], 2.0);
+        let private = tk.compiled_vocabulary(&first, true, &|| Ok(())).unwrap();
+        assert_eq!(Arc::strong_count(&private), 1);
+        assert!(tk.vocabulary_cache.lock().unwrap().is_none());
+        let cached = tk.compiled_vocabulary(&first, false, &|| Ok(())).unwrap();
+        let private_again = tk.compiled_vocabulary(&first, true, &|| Ok(())).unwrap();
+        assert!(!Arc::ptr_eq(&private_again, &cached));
+        assert!(!Arc::ptr_eq(&private, &private_again));
+        let second = vocabulary(&["MTR-4482"], 3.0);
+        let private_other = tk.compiled_vocabulary(&second, true, &|| Ok(())).unwrap();
+        let weak = Arc::downgrade(&private_other);
+        drop(private_other);
+        assert!(
+            weak.upgrade().is_none(),
+            "no private trie retained by the model"
+        );
+        assert!(Arc::ptr_eq(
+            &cached,
+            &tk.compiled_vocabulary(&first, false, &|| Ok(())).unwrap()
+        ));
+        assert!(matches!(
+            tk.compiled_vocabulary(&second, true, &|| {
+                Err(FwError::Cancelled("private request stopped".into()))
+            }),
+            Err(FwError::Cancelled(_))
+        ));
+
+        // Exercise the actual transcription entry point, which must pass its
+        // per-request cache policy through to vocabulary compilation too.
+        let ggml = crate::native_engine::ggml::GgmlModel::from_bytes(
+            crate::native_engine::tests::synthetic_model_bytes().to_vec(),
+        )
+        .unwrap();
+        let mut model = crate::native_engine::decode::LoadedModel::from_ggml(ggml).unwrap();
+        model.tokenizer = tk;
+        let params = crate::native_engine::decode::DecodeParams {
+            n_threads: 1,
+            no_gpu: true,
+            bypass_transcript_cache: true,
+            custom_vocab: Some(second),
+            ..Default::default()
+        };
+        let output = crate::native_engine::decode::transcribe_samples(
+            &model,
+            &[0.0; 1600],
+            &params,
+            &|| Ok(()),
+        )
+        .expect("digitally silent input has no transcript");
+        assert!(output.segments.is_empty());
+        assert!(Arc::ptr_eq(
+            &cached,
+            &model
+                .tokenizer
+                .compiled_vocabulary(&first, false, &|| Ok(()))
+                .unwrap()
+        ));
+    }
+
+    #[test]
     fn compiled_vocabulary_honors_model_eot_and_cancellation_on_hits() {
         let tk = vocabulary_tokenizer();
         let request = vocabulary(&["ZB45KCE"], 2.0);
         let ok = || Ok(());
-        let first = tk.compiled_vocabulary(&request, &ok).unwrap();
+        let first = tk.compiled_vocabulary(&request, false, &ok).unwrap();
         let cancel = || Err(FwError::Cancelled("stop preview".into()));
         assert!(matches!(
-            tk.compiled_vocabulary(&request, &cancel),
+            tk.compiled_vocabulary(&request, false, &cancel),
             Err(FwError::Cancelled(_))
         ));
 
@@ -1316,7 +1431,7 @@ mod tests {
             }
         };
         assert!(matches!(
-            tk.compiled_vocabulary(&different, &cancel_during_compile),
+            tk.compiled_vocabulary(&different, false, &cancel_during_compile),
             Err(FwError::Cancelled(_))
         ));
 
@@ -1324,7 +1439,7 @@ mod tests {
         let other_model = Tokenizer::from_vocab(&hp(51864, 4), vec![b"!".to_vec()]);
         assert_eq!(other_model.eot, tk.eot);
         assert!(matches!(
-            other_model.compiled_vocabulary(&request, &ok),
+            other_model.compiled_vocabulary(&request, false, &ok),
             Err(FwError::InvalidRequest(_))
         ));
 
@@ -1332,12 +1447,12 @@ mod tests {
         let mut changed = tk.clone();
         changed.eot = 2;
         assert!(matches!(
-            changed.compiled_vocabulary(&request, &ok),
+            changed.compiled_vocabulary(&request, false, &ok),
             Err(FwError::InvalidRequest(_))
         ));
         assert!(Arc::ptr_eq(
             &first,
-            &tk.compiled_vocabulary(&request, &ok).unwrap()
+            &tk.compiled_vocabulary(&request, false, &ok).unwrap()
         ));
     }
 
