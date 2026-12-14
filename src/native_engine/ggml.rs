@@ -769,6 +769,14 @@ impl Drop for TensorBytes<'_> {
 /// Mirrors the unix `Streamed` arm's contract (thread-safe, no cursor).
 type ReadAt = dyn Fn(u64, &mut [u8]) -> std::io::Result<()> + Send + Sync;
 
+/// A caller-owned source for positioned model reads.
+///
+/// [`Self::new`] accepts an exact-read callback. [`Self::new_bounded`] also
+/// accepts short reads, limits the slice passed to each callback, and checks
+/// cancellation or admission withdrawal before and after every callback.
+/// Neither constructor opens files, resolves model names, or downloads data.
+/// The caller must keep the source generation immutable while the reader is
+/// alive; a successful read alone does not authenticate the source bytes.
 pub struct HostReader {
     len: u64,
     read_at: Box<ReadAt>,
@@ -787,6 +795,85 @@ impl HostReader {
         }
     }
 
+    /// Read an immutable source through bounded, cancellable positioned reads.
+    ///
+    /// `len` is the exact source length. Every `read_at` call receives a
+    /// nonempty slice no larger than `max_read_bytes` and must return the
+    /// number of bytes filled. Short reads advance the position and continue;
+    /// a zero read before the requested range is complete is an error.
+    /// Requests outside `[0, len]`, including arithmetic overflow, fail before
+    /// either callback is invoked. The callbacks may run concurrently and
+    /// must not rely on a shared seek position.
+    ///
+    /// `checkpoint` runs before and after each source callback. Returning an
+    /// error prevents further reads and discards the incomplete result. Typed
+    /// [`FwError`] values, including cancellation and deadline errors, survive
+    /// both directory parsing and tensor reads unchanged. Callbacks must
+    /// return promptly themselves: an in-progress synchronous read cannot be
+    /// forcibly interrupted by this adapter.
+    ///
+    /// This limits individual I/O requests, **not** the tensor destination
+    /// allocation or loaded model memory. Tensor reads still use a full-sized
+    /// pooled destination; the caller must budget those allocations separately.
+    ///
+    /// # Errors
+    ///
+    /// A zero `max_read_bytes` is [`FwError::InvalidRequest`]. At read time,
+    /// an invalid range or premature EOF is also `InvalidRequest`; a callback
+    /// claiming more bytes than its supplied slice is
+    /// [`FwError::ContractViolation`]. Other callback errors propagate as-is.
+    pub fn new_bounded(
+        len: u64,
+        max_read_bytes: usize,
+        read_at: impl Fn(u64, &mut [u8]) -> FwResult<usize> + Send + Sync + 'static,
+        checkpoint: impl Fn() -> FwResult<()> + Send + Sync + 'static,
+    ) -> FwResult<Self> {
+        if max_read_bytes == 0 {
+            return Err(FwError::InvalidRequest(
+                "host reader maximum read size must be positive".to_owned(),
+            ));
+        }
+        Ok(Self::new(len, move |offset, buf| {
+            let mut read = || -> FwResult<()> {
+                let byte_len = u64::try_from(buf.len()).map_err(|_| {
+                    FwError::InvalidRequest("host reader range length overflow".to_owned())
+                })?;
+                if offset.checked_add(byte_len).is_none_or(|end| end > len) {
+                    return Err(FwError::InvalidRequest(format!(
+                        "host reader range at {offset} (+{byte_len}) exceeds source length {len}"
+                    )));
+                }
+                if buf.is_empty() {
+                    return checkpoint();
+                }
+                let mut filled = 0usize;
+                while filled < buf.len() {
+                    let take = (buf.len() - filled).min(max_read_bytes);
+                    // The complete range was checked above, so this addition
+                    // cannot overflow and every sub-read remains in range.
+                    let at = offset + filled as u64;
+                    checkpoint()?;
+                    let result = read_at(at, &mut buf[filled..filled + take]);
+                    checkpoint()?;
+                    let count = result?;
+                    if count > take {
+                        return Err(FwError::ContractViolation(format!(
+                            "host reader returned {count} bytes for a {take}-byte buffer at {at}"
+                        )));
+                    }
+                    if count == 0 {
+                        return Err(FwError::InvalidRequest(format!(
+                            "host reader reached EOF at {at} before completing {byte_len} bytes at {offset}"
+                        )));
+                    }
+                    filled += count;
+                }
+                Ok(())
+            };
+            read().map_err(std::io::Error::other)
+        }))
+    }
+
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
         (self.read_at)(offset, buf)
     }
@@ -797,6 +884,23 @@ impl std::fmt::Debug for HostReader {
         f.debug_struct("HostReader")
             .field("len", &self.len)
             .finish()
+    }
+}
+
+/// The `Read` trait carries errors through `io::Error`, but a bounded host
+/// reader's cancellation and admission errors must retain their public type.
+/// Ordinary I/O errors keep the legacy parser/tensor error presentation.
+fn host_error_or(
+    error: std::io::Error,
+    fallback: impl FnOnce(&std::io::Error) -> FwError,
+) -> FwError {
+    let fallback = fallback(&error);
+    match error
+        .into_inner()
+        .and_then(|cause| cause.downcast::<FwError>().ok())
+    {
+        Some(cause) => *cause,
+        None => fallback,
     }
 }
 
@@ -863,7 +967,9 @@ impl<R: std::borrow::Borrow<HostReader>> std::io::Read for HostStream<R> {
         if n == 0 {
             return Ok(0);
         }
-        self.reader.borrow().read_exact_at(self.pos, &mut buf[..n])?;
+        self.reader
+            .borrow()
+            .read_exact_at(self.pos, &mut buf[..n])?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -1230,11 +1336,12 @@ impl GgmlModel {
     ///
     /// The resident parse's errors: malformed structure as
     /// [`FwError::InvalidRequest`], unsupported dtypes as
-    /// [`FwError::Unsupported`]. A reader failure during the directory scan
-    /// surfaces as an [`FwError::InvalidRequest`] "unexpected end of file"
-    /// error at the failed offset (the reader's own error is not kept); a
-    /// payload read that fails later is an [`FwError::InvalidRequest`] naming
-    /// the tensor and the reader's error.
+    /// [`FwError::Unsupported`]. Errors from [`HostReader::new_bounded`]
+    /// retain their original [`FwError`] variant, including cancellation and
+    /// deadline errors. With [`HostReader::new`], an ordinary I/O failure
+    /// during the directory scan surfaces as an `InvalidRequest` "unexpected
+    /// end of file" error at the failed offset; a payload read that fails
+    /// later is an `InvalidRequest` naming the tensor and the reader's error.
     pub fn load_from_host_reader(reader: HostReader) -> FwResult<Self> {
         let len = usize::try_from(reader.len).unwrap_or(usize::MAX);
         let cur = StreamCursor::new(HostStream::new(&reader), len);
@@ -1468,9 +1575,11 @@ impl GgmlModel {
                 reader
                     .read_exact_at(entry.byte_offset as u64, bytes.payload_mut())
                     .map_err(|e| {
-                        FwError::InvalidRequest(format!(
-                            "tensor '{name}' payload host read failed: {e}"
-                        ))
+                        host_error_or(e, |e| {
+                            FwError::InvalidRequest(format!(
+                                "tensor '{name}' payload host read failed: {e}"
+                            ))
+                        })
                     })?;
                 Ok(bytes)
             }
@@ -2050,7 +2159,7 @@ impl<R: std::io::Read + std::io::Seek> StreamCursor<R> {
         }
         self.inner
             .read_exact(buf)
-            .map_err(|_| self.eof(buf.len()))?;
+            .map_err(|error| host_error_or(error, |_| self.eof(buf.len())))?;
         self.pos += buf.len();
         Ok(())
     }
@@ -3445,6 +3554,314 @@ mod tests {
             pool.iter().all(|buf| buf.len() <= largest),
             "a buffer grows only to the largest payload it served"
         );
+    }
+
+    #[test]
+    fn bounded_host_reader_matches_resident_tensors_across_small_read_windows() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bytes = Arc::new(many_tensor_model(3));
+        let resident = GgmlModel::parse(bytes.to_vec()).expect("resident parse");
+        for max_read_bytes in 1..=8 {
+            let source = Arc::clone(&bytes);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&reads);
+            let reader = HostReader::new_bounded(
+                source.len() as u64,
+                max_read_bytes,
+                move |offset, buf| {
+                    assert!(!buf.is_empty());
+                    assert!(buf.len() <= max_read_bytes, "read limit exceeded");
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    let start = offset as usize;
+                    // Short reads also stop at artificial seven-byte page
+                    // boundaries, including within scalars and f16 payloads.
+                    let count = buf.len().min(3).min(7 - start % 7);
+                    buf[..count].copy_from_slice(&source[start..start + count]);
+                    Ok(count)
+                },
+                || Ok(()),
+            )
+            .expect("bounded reader");
+            let host = GgmlModel::load_from_host_reader(reader).expect("bounded parse");
+            assert_same_directory(&resident, &host, "bounded reader");
+            for name in resident.tensor_names() {
+                let expected = resident
+                    .tensor_raw(name, &resident.tensors[name])
+                    .expect("resident payload");
+                let actual = host
+                    .tensor_raw(name, &host.tensors[name])
+                    .expect("bounded payload");
+                assert_eq!(
+                    &*actual, &*expected,
+                    "payload {name} differs with read limit {max_read_bytes}"
+                );
+                assert_eq!(
+                    host.tensor_f32(name).expect("host tensor").1,
+                    resident.tensor_f32(name).expect("resident tensor").1
+                );
+            }
+            assert!(reads.load(Ordering::Relaxed) > 0);
+        }
+    }
+
+    #[test]
+    fn bounded_host_reader_rejects_invalid_limits_and_ranges_before_callbacks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let error = HostReader::new_bounded(
+            16,
+            0,
+            |_, _| panic!("invalid limit must not read"),
+            || panic!("invalid limit must not checkpoint"),
+        )
+        .expect_err("zero limit");
+        assert!(matches!(error, FwError::InvalidRequest(_)));
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let checkpoints = Arc::new(AtomicUsize::new(0));
+        let checked = Arc::clone(&checkpoints);
+        let reader = HostReader::new_bounded(
+            16,
+            4,
+            move |_, buf| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            },
+            move || {
+                checked.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .expect("bounded reader");
+        for (offset, len) in [(17, 0), (16, 1), (15, 2), (u64::MAX, 2)] {
+            let mut buf = [0u8; 2];
+            let error = reader
+                .read_exact_at(offset, &mut buf[..len])
+                .expect_err("invalid range");
+            let error = host_error_or(error, |e| {
+                FwError::ContractViolation(format!(
+                    "bounded reader lost its typed range error: {e}"
+                ))
+            });
+            assert!(matches!(error, FwError::InvalidRequest(_)), "{error}");
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert_eq!(checkpoints.load(Ordering::Relaxed), 0);
+
+        reader
+            .read_exact_at(16, &mut [])
+            .expect("empty range at EOF");
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(checkpoints.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn bounded_host_reader_rejects_premature_eof_and_overreported_counts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let reader = HostReader::new_bounded(
+            4,
+            4,
+            move |offset, buf| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                if offset == 0 {
+                    buf[..3].copy_from_slice(b"ggm");
+                    Ok(3)
+                } else {
+                    assert_eq!(offset, 3);
+                    Ok(0)
+                }
+            },
+            || Ok(()),
+        )
+        .expect("bounded reader");
+        let error = GgmlModel::load_from_host_reader(reader).expect_err("short source");
+        assert!(matches!(error, FwError::InvalidRequest(_)), "{error}");
+        assert!(error.to_string().contains("reached EOF at 3"), "{error}");
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+        let reader = HostReader::new_bounded(4, 4, |_, buf| Ok(buf.len() + 1), || Ok(()))
+            .expect("bounded reader");
+        let error = GgmlModel::load_from_host_reader(reader).expect_err("invalid count");
+        assert!(matches!(error, FwError::ContractViolation(_)), "{error}");
+        assert!(
+            error.to_string().contains("5 bytes for a 4-byte buffer"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn bounded_host_reader_preserves_cancellation_and_deadlines_during_scan() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let reader = HostReader::new_bounded(
+            4,
+            4,
+            |_, _| panic!("cancelled scan must not read"),
+            || Err(FwError::Cancelled("withdrawn before scan".to_owned())),
+        )
+        .expect("bounded reader");
+        let error = GgmlModel::load_from_host_reader(reader).expect_err("cancelled scan");
+        assert!(matches!(
+            error,
+            FwError::Cancelled(reason) if reason == "withdrawn before scan"
+        ));
+
+        let revoked = Arc::new(AtomicBool::new(false));
+        let revoke_after_read = Arc::clone(&revoked);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let reader = HostReader::new_bounded(
+            4,
+            4,
+            move |_, buf| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                buf.copy_from_slice(b"lmgg");
+                revoke_after_read.store(true, Ordering::SeqCst);
+                Ok(buf.len())
+            },
+            move || {
+                if revoked.load(Ordering::SeqCst) {
+                    Err(FwError::StageTimeout {
+                        stage: "model_store.read".to_owned(),
+                        budget_ms: 7,
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("bounded reader");
+        let error = GgmlModel::load_from_host_reader(reader).expect_err("post-read deadline");
+        assert!(matches!(
+            error,
+            FwError::StageTimeout { stage, budget_ms: 7 } if stage == "model_store.read"
+        ));
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        let reader = HostReader::new_bounded(
+            4,
+            4,
+            |_, _| Err(FwError::Cancelled("source was retired".to_owned())),
+            || Ok(()),
+        )
+        .expect("bounded reader");
+        let error = GgmlModel::load_from_host_reader(reader).expect_err("source cancellation");
+        assert!(matches!(
+            error,
+            FwError::Cancelled(reason) if reason == "source was retired"
+        ));
+    }
+
+    #[test]
+    fn bounded_host_reader_withdrawal_during_payload_returns_buffer_and_stops_reads() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let bytes = Arc::new(many_tensor_model(2));
+        let resident = GgmlModel::parse(bytes.to_vec()).expect("resident parse");
+        let payload_start = resident.tensors["t0001"].byte_offset as u64;
+        let payload_end = payload_start + resident.tensors["t0001"].byte_len as u64;
+        let revoked = Arc::new(AtomicBool::new(false));
+        let revoke_during_read = Arc::clone(&revoked);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let payload_reads = Arc::new(AtomicUsize::new(0));
+        let payload_counted = Arc::clone(&payload_reads);
+        let reader = HostReader::new_bounded(
+            bytes.len() as u64,
+            8,
+            move |offset, buf| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let start = offset as usize;
+                buf.copy_from_slice(&bytes[start..start + buf.len()]);
+                if (payload_start..payload_end).contains(&offset)
+                    && payload_counted.fetch_add(1, Ordering::Relaxed) == 1
+                {
+                    revoke_during_read.store(true, Ordering::SeqCst);
+                }
+                Ok(buf.len())
+            },
+            move || {
+                if revoked.load(Ordering::SeqCst) {
+                    Err(FwError::Cancelled("admission withdrawn".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("bounded reader");
+        let host = GgmlModel::load_from_host_reader(reader).expect("scan skips payloads");
+        assert_eq!(payload_reads.load(Ordering::Relaxed), 0);
+        let error = host
+            .tensor_f32("t0001")
+            .expect_err("mid-payload withdrawal");
+        assert!(matches!(
+            error,
+            FwError::Cancelled(reason) if reason == "admission withdrawn"
+        ));
+        assert_eq!(payload_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            host.read_buffers.0.lock().expect("pool").len(),
+            1,
+            "failed reads return their destination to the pool"
+        );
+        let stopped_at = reads.load(Ordering::Relaxed);
+        assert!(matches!(
+            host.tensor_f32("w_f32"),
+            Err(FwError::Cancelled(_))
+        ));
+        assert_eq!(reads.load(Ordering::Relaxed), stopped_at);
+        assert_eq!(host.read_buffers.0.lock().expect("pool").len(), 1);
+    }
+
+    #[test]
+    fn bounded_host_reader_concurrent_tensor_reads_have_independent_positions() {
+        use std::sync::Arc;
+
+        let bytes = Arc::new(many_tensor_model(4));
+        let resident = GgmlModel::parse(bytes.to_vec()).expect("resident parse");
+        let reader = HostReader::new_bounded(
+            bytes.len() as u64,
+            7,
+            move |offset, buf| {
+                assert!(buf.len() <= 7);
+                let start = offset as usize;
+                let count = buf.len().min(5);
+                buf[..count].copy_from_slice(&bytes[start..start + count]);
+                Ok(count)
+            },
+            || Ok(()),
+        )
+        .expect("bounded reader");
+        let host = GgmlModel::load_from_host_reader(reader).expect("host parse");
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let (host, resident) = (&host, &resident);
+                scope.spawn(move || {
+                    for name in ["t0003", "w_f16", "t0000", "t0002", "w_f32", "t0001"] {
+                        let actual = host
+                            .tensor_raw(name, &host.tensors[name])
+                            .expect("concurrent payload");
+                        let expected = resident
+                            .tensor_raw(name, &resident.tensors[name])
+                            .expect("resident payload");
+                        assert_eq!(&*actual, &*expected, "thread {thread}, tensor {name}");
+                    }
+                });
+            }
+        });
+        let pool = host.read_buffers.0.lock().expect("pool");
+        assert!(!pool.is_empty());
+        assert!(pool.len() <= 8, "at most one outstanding read per thread");
     }
 
     /// A host reader that fails mid-scan gets an "unexpected end of file"
