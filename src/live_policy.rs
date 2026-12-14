@@ -353,9 +353,77 @@ pub fn alignatt_word_step(
     word_prefix_decision(out, &text, &words[..count], token_count)
 }
 
+/// Agree lexical text independently of the decoder's segment breaks, then
+/// cut only at a complete current segment's timestamp. This is the
+/// model-agnostic LocalAgreement path: neither DTW nor an attention tap is
+/// required. A common prefix that ends inside a current segment stays mutable
+/// because text agreement alone cannot authorize an earlier audio cut.
+///
+/// Whitespace separates words for comparison, while emitted text retains the
+/// current segments' exact internal bytes. Without word timing evidence an
+/// unspaced token likewise stays whole; never infer word boundaries or timing
+/// from character counts. `keep_last_segment_mutable` preserves the stricter
+/// fallback contract of the optional word-grain policy.
+pub(crate) fn local_agreement_segment_step(
+    previous: &[String],
+    out: &DecodeOutput,
+    slice_sec: f64,
+    keep_last_segment_mutable: bool,
+) -> LivePolicyDecision {
+    if !slice_sec.is_finite() || slice_sec <= 0.0 {
+        return decision(out, 0);
+    }
+
+    // Check the whole timeline, including the disagreeing tail: committing
+    // a segment whose end overlaps that tail would discard uncommitted audio.
+    let mut previous_end = 0.0;
+    for segment in out.segments.iter().filter(|s| !s.text.trim().is_empty()) {
+        let (Some(start), Some(end)) = (segment.start_sec, segment.end_sec) else {
+            return decision(out, 0);
+        };
+        if !start.is_finite() || !end.is_finite() || start < previous_end || end < start {
+            return decision(out, 0);
+        }
+        previous_end = end;
+    }
+
+    let limit = if keep_last_segment_mutable {
+        out.segments.len().saturating_sub(1)
+    } else {
+        out.segments.len()
+    };
+    let mut previous_words = previous
+        .iter()
+        .flat_map(|segment| segment.split_whitespace());
+    let mut committable = 0;
+    for (index, segment) in out.segments.iter().take(limit).enumerate() {
+        if segment.text.trim().is_empty() {
+            continue;
+        }
+        // A padded/rounded tail may extend beyond the actual input. It stays
+        // provisional without withholding an earlier safe agreed segment.
+        if segment.end_sec.is_some_and(|end| end > slice_sec) {
+            break;
+        }
+        if !segment
+            .text
+            .split_whitespace()
+            .all(|word| previous_words.next() == Some(word))
+        {
+            break;
+        }
+        // Zero-duration prefix text can accompany a later advancing segment,
+        // but it cannot become an irreversible delta on its own.
+        if segment.end_sec.is_some_and(|end| end > 0.0) {
+            committable = index + 1;
+        }
+    }
+    decision(out, committable)
+}
+
 /// Compare successive hypotheses across segment boundaries. The current
 /// hypothesis owns the audio cut. Without valid DTW word boundaries the
-/// caller can still agree at the original segment grain.
+/// caller can still agree lexical text at complete current segment cuts.
 pub fn local_agreement_word_step(
     previous: &[String],
     out: &DecodeOutput,
@@ -621,6 +689,125 @@ mod tests {
         assert_eq!(step.commit_tokens, 2);
         assert_eq!(step.partial_tail.as_deref(), Some("gamma"));
         assert_eq!(finalize(&out).commit_text, "alpha beta gamma");
+    }
+
+    #[test]
+    fn local_agreement_segment_cuts_survive_split_and_merged_hypotheses() {
+        let split = output(&[(0.0, 0.5, "hello"), (0.5, 1.5, "world again")], &[]);
+        let merged = output(&[(0.0, 0.8, "Au\t café"), (0.8, 1.5, "blanc")], &[]);
+        for keep_last in [false, true] {
+            let cut =
+                local_agreement_segment_step(&["hello world".to_owned()], &split, 1.5, keep_last);
+            assert_eq!(cut.commit_text, "hello");
+            assert_eq!(cut.commit_through_sec, Some(0.5));
+            assert_eq!(cut.partial_tail.as_deref(), Some("world again"));
+            assert_eq!(cut.commit_tokens, 1);
+
+            let cut = local_agreement_segment_step(
+                &["Au".to_owned(), "café bleu".to_owned()],
+                &merged,
+                1.5,
+                keep_last,
+            );
+            assert_eq!(cut.commit_text, "Au\t café");
+            assert_eq!(cut.commit_through_sec, Some(0.8));
+            assert_eq!(cut.partial_tail.as_deref(), Some("blanc"));
+        }
+    }
+
+    #[test]
+    fn local_agreement_segment_cuts_require_complete_words_and_current_segments() {
+        for (previous, current) in [
+            ("helloworld tail", "hello"),
+            ("hello tail", "helloworld"),
+            ("hello? tail", "hello!"),
+            ("hello tail", "Hello"),
+            ("你好世界", "你好"),
+            ("日本語", "日本"),
+            ("ภาษาไทย", "ภาษา"),
+            ("ພາສາລາວ", "ພາສາ"),
+            ("မြန်မာ", "မြန်"),
+            ("廣東話", "廣東"),
+        ] {
+            let out = output(&[(0.0, 0.5, current), (0.5, 1.0, "new tail")], &[]);
+            let cut = local_agreement_segment_step(&[previous.to_owned()], &out, 1.0, false);
+            assert!(cut.commit_text.is_empty(), "{previous:?} vs {current:?}");
+            assert_eq!(cut.commit_through_sec, None);
+        }
+
+        let inside_segment = output(&[(0.0, 1.0, "hello world")], &[]);
+        let cut =
+            local_agreement_segment_step(&["hello there".to_owned()], &inside_segment, 1.0, false);
+        assert!(cut.commit_text.is_empty(), "no timing for the shared word");
+
+        // Whitespace and empty segment placement are not lexical evidence.
+        // The complete current Unicode token still has an authoritative end.
+        let out = output(
+            &[(0.0, 0.0, ""), (0.0, 0.5, "你好世界"), (0.5, 1.0, "新尾巴")],
+            &[],
+        );
+        let cut = local_agreement_segment_step(
+            &["  ".to_owned(), "你好世界\t 旧尾巴".to_owned()],
+            &out,
+            1.0,
+            false,
+        );
+        assert_eq!(cut.commit_text, "你好世界");
+        assert_eq!(cut.commit_through_sec, Some(0.5));
+        assert_eq!(cut.partial_tail.as_deref(), Some("新尾巴"));
+    }
+
+    #[test]
+    fn local_agreement_segment_cuts_reject_unsafe_audio_geometry() {
+        let current = output(&[(0.0, 0.5, "hello"), (0.5, 1.0, "new tail")], &[]);
+        let previous = ["hello old tail".to_owned()];
+        for slice_sec in [0.0, -1.0, f64::NAN, f64::INFINITY, 0.4] {
+            assert!(
+                local_agreement_segment_step(&previous, &current, slice_sec, false)
+                    .commit_text
+                    .is_empty(),
+                "invalid slice {slice_sec}"
+            );
+        }
+        for (index, start, end) in [
+            (0, None, Some(0.5)),
+            (0, Some(0.0), None),
+            (0, Some(f64::NAN), Some(0.5)),
+            (0, Some(0.0), Some(f64::INFINITY)),
+            (0, Some(-0.1), Some(0.5)),
+            (0, Some(0.4), Some(0.3)),
+            // Even the disagreeing tail must not overlap committed audio.
+            (1, Some(0.4), Some(1.0)),
+        ] {
+            let mut malformed = current.clone();
+            malformed.segments[index].start_sec = start;
+            malformed.segments[index].end_sec = end;
+            assert!(
+                local_agreement_segment_step(&previous, &malformed, 1.0, false)
+                    .commit_text
+                    .is_empty(),
+                "segment {index}: {start:?}..{end:?}"
+            );
+        }
+
+        let zero = output(&[(0.0, 0.0, "hello"), (0.0, 1.0, "world")], &[]);
+        assert!(
+            local_agreement_segment_step(&["hello there".to_owned()], &zero, 1.0, false)
+                .commit_text
+                .is_empty()
+        );
+        let cut = local_agreement_segment_step(&["hello world".to_owned()], &zero, 1.0, false);
+        assert_eq!(cut.commit_text, "hello world");
+        assert_eq!(cut.commit_through_sec, Some(1.0));
+
+        let padded = output(&[(0.0, 0.5, "hello"), (0.5, 1.1, "world")], &[]);
+        for keep_last in [false, true] {
+            let cut =
+                local_agreement_segment_step(&["hello world".to_owned()], &padded, 1.0, keep_last);
+            assert_eq!(cut.commit_text, "hello");
+            assert_eq!(cut.commit_through_sec, Some(0.5));
+            assert_eq!(cut.partial_tail.as_deref(), Some("world"));
+        }
     }
 
     #[test]
