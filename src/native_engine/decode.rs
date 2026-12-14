@@ -442,12 +442,14 @@ pub struct DecodeParams {
     /// private request leaves neither its audio/results nor its phrases in
     /// the model's request caches.
     pub bypass_transcript_cache: bool,
-    /// Keep this request's partial transcripts out of the process-global
-    /// [`crate::native_engine::plat::set_segment_hook`] callback. Default
-    /// `false` preserves the shared host feed. Private embedding requests
-    /// set this to `true`; their scoped [`WindowHook`] still receives the
-    /// request's windows, and an unrelated global hook cannot force their
-    /// otherwise independent windows onto the sequential decode path.
+    /// Keep this request's partial transcripts and token diagnostics out of
+    /// process-global sinks: the
+    /// [`crate::native_engine::plat::set_segment_hook`] callback, token-attention
+    /// trace events, and the `PROBE_DUMP_TOKENS` stderr dump. Default `false`
+    /// preserves these host diagnostics. Private embedding requests set this
+    /// to `true`; their scoped [`WindowHook`] and returned attention taps remain
+    /// available, and an unrelated global hook cannot force their otherwise
+    /// independent windows onto the sequential decode path.
     pub suppress_global_segment_hook: bool,
     /// Record each selected token's alignment-head cross-attention argmax
     /// frame into [`WindowStats::token_attn`] (bd-rt-attn-tap-dfti; feeds
@@ -3492,9 +3494,19 @@ struct TokenAttentionRecorder<'a> {
     tokenizer: &'a Tokenizer,
     heads: Vec<(usize, usize)>,
     include_text: bool,
+    emit_token_diagnostics: bool,
 }
 
-impl TokenAttentionRecorder<'_> {
+impl<'a> TokenAttentionRecorder<'a> {
+    fn new(tokenizer: &'a Tokenizer, heads: Vec<(usize, usize)>, params: &DecodeParams) -> Self {
+        Self {
+            tokenizer,
+            heads,
+            include_text: params.record_token_attn_text,
+            emit_token_diagnostics: !params.suppress_global_segment_hook,
+        }
+    }
+
     fn record(
         &self,
         st: &DecoderState,
@@ -3509,13 +3521,15 @@ impl TokenAttentionRecorder<'_> {
             n_head,
             st.enc_frames(),
         ) {
-            tracing::trace!(
-                token_index = i,
-                token_id = tok,
-                attn_frame = frame,
-                enc_frames = st.enc_frames(),
-                "token attention tap"
-            );
+            if self.emit_token_diagnostics {
+                tracing::trace!(
+                    token_index = i,
+                    token_id = tok,
+                    attn_frame = frame,
+                    enc_frames = st.enc_frames(),
+                    "token attention tap"
+                );
+            }
             taps.push(TokenAttn {
                 token_index: i as u32,
                 attn_frame: frame,
@@ -3957,11 +3971,9 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     } else {
         1 // All attempts sample at positive temperatures; beams are never used.
     };
-    let attention_recorder = params.record_token_attn.then(|| TokenAttentionRecorder {
-        tokenizer: tk,
-        heads: align_heads.clone(),
-        include_text: params.record_token_attn_text,
-    });
+    let attention_recorder = params
+        .record_token_attn
+        .then(|| TokenAttentionRecorder::new(tk, align_heads.clone(), params));
 
     // Long no-context jobs have no cross-window dependency: timestamp tokens
     // are masked (fixed 30 s seek), the language is already known, prompt carry
@@ -4668,8 +4680,11 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 let result_tokens = &decoded[..take];
                 // Debug hook (`PROBE_DUMP_TOKENS=1`): emit this window's raw token ids
                 // to stderr for offline analysis (e.g. prompt-lookup/n-gram speculation
-                // accept-rate simulation). Off by default, zero cost when unset.
-                if std::env::var_os("PROBE_DUMP_TOKENS").is_some() {
+                // accept-rate simulation). Private requests suppress this sink
+                // even when the process enables it for other requests.
+                if !params.suppress_global_segment_hook
+                    && std::env::var_os("PROBE_DUMP_TOKENS").is_some()
+                {
                     use std::fmt::Write as _;
                     let mut line = String::from("TOKENS>>>");
                     for (i, &t) in result_tokens.iter().enumerate() {
@@ -9940,11 +9955,14 @@ mod tests {
         let mut prompt_state = DecoderState::new(&weights, &enc).unwrap();
         decoder::forward_step(&weights, &mut prompt_state, &[1, 4], &noop).unwrap();
         let tk = synth_tokenizer();
-        let recorder = TokenAttentionRecorder {
-            tokenizer: &tk,
-            heads: vec![(0, 0), (1, 1)],
-            include_text: true,
-        };
+        let recorder = TokenAttentionRecorder::new(
+            &tk,
+            vec![(0, 0), (1, 1)],
+            &DecodeParams {
+                record_token_attn_text: true,
+                ..Default::default()
+            },
+        );
 
         // Compare the winner replay to the actual per-token cross-attention
         // recorded by the existing generation path with the same carried prompt.
@@ -9974,6 +9992,97 @@ mod tests {
                 Err(FwError::Cancelled("stop replay".to_owned()))
             });
         assert!(matches!(cancelled, Err(FwError::Cancelled(_))));
+    }
+
+    #[test]
+    fn private_attention_taps_suppress_token_trace_without_changing_returned_data() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TokenTraceCounter(Arc<AtomicUsize>);
+
+        impl tracing::Subscriber for TokenTraceCounter {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+                Some(tracing::level_filters::LevelFilter::TRACE)
+            }
+
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().fields().field("token_id").is_some() {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            fn enter(&self, _: &tracing::span::Id) {}
+
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let weights = decoder::tests::synthetic_weights(0xD1A6);
+        let enc = super::super::Mat::from_vec(
+            6,
+            8,
+            (0..48)
+                .map(|i| ((13 * i % 19) as f32 - 9.0) / 8.0)
+                .collect(),
+        );
+        let mut state = DecoderState::new(&weights, &enc).unwrap();
+        state.record_cross_attn = true;
+        decoder::forward_step(&weights, &mut state, &[2], &noop).unwrap();
+        let tk = synth_tokenizer();
+        let public = DecodeParams {
+            record_token_attn: true,
+            record_token_attn_text: true,
+            ..Default::default()
+        };
+        let private = DecodeParams {
+            suppress_global_segment_hook: true,
+            ..public.clone()
+        };
+        let events = Arc::new(AtomicUsize::new(0));
+        tracing::subscriber::with_default(TokenTraceCounter(Arc::clone(&events)), || {
+            let record = |params| {
+                let recorder = TokenAttentionRecorder::new(&tk, vec![(0, 0), (1, 1)], params);
+                let mut taps = Vec::new();
+                recorder.record(&state, weights.n_head(), 0, 2, &mut taps);
+                taps
+            };
+            let public_taps = record(&public);
+            assert_eq!(
+                events.load(Ordering::SeqCst),
+                1,
+                "public trace reaches the subscriber"
+            );
+            let private_taps = record(&private);
+            assert_eq!(
+                events.load(Ordering::SeqCst),
+                1,
+                "private token never reaches the subscriber"
+            );
+            assert_eq!(private_taps, public_taps);
+            assert_eq!(private_taps.len(), 1);
+            assert!(
+                !private_taps[0].text_bytes.is_empty(),
+                "caller still receives requested BPE bytes"
+            );
+            assert_eq!(record(&public), public_taps);
+            assert_eq!(
+                events.load(Ordering::SeqCst),
+                2,
+                "suppression stays local to the private request"
+            );
+        });
     }
 
     #[test]

@@ -816,6 +816,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the pinned tiny.en artifact in FW_MODEL_STORE_TINY_EN"]
+    fn real_tiny_en_admission_matches_private_native_decode_across_worker_grants() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("FW_MODEL_STORE_TINY_EN")
+                .expect("set FW_MODEL_STORE_TINY_EN to the pinned ggml-tiny.en.bin"),
+        );
+        let source: Arc<[u8]> = std::fs::read(&path).expect("read admitted artifact").into();
+        let digest = Sha256::digest(&source)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            digest, "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+            "the parity fixture must use the independently pinned model"
+        );
+        let samples =
+            decode::read_wav_16k_mono(include_bytes!("../../tests/fixtures/native/jfk_cut8.bin"))
+                .expect("read the checked-in speech fixture");
+        assert_eq!(samples.len(), 128_000, "eight seconds of real speech");
+        let params = DecodeParams {
+            n_threads: 1,
+            timestamps: true,
+            no_gpu: true,
+            bypass_transcript_cache: true,
+            suppress_global_segment_hook: true,
+            ..DecodeParams::default()
+        };
+        // Drop the ordinary model before loading the admitted model, keeping
+        // the comparison's peak ownership to one set of inference weights.
+        let ordinary = super::super::with_compute_policy(1, ComputeDevicePolicy::CpuOnly, || {
+            let loaded = LoadedModel::from_ggml(GgmlModel::load(&path)?)?;
+            decode::transcribe_samples(&loaded, &samples, &params, &|| Ok(()))
+        })
+        .expect("ordinary CPU pool")
+        .expect("ordinary native transcription");
+        assert!(!ordinary.segments.is_empty(), "speech must produce text");
+        assert!(ordinary.work.encoder_calls > 0);
+        let expected = serde_json::to_value(&ordinary.segments).expect("ordinary segments");
+        let omissions = |output: &DecodeOutput| {
+            output
+                .dropped_windows
+                .iter()
+                .map(|window| {
+                    (
+                        window.start_sec.to_bits(),
+                        window.end_sec.to_bits(),
+                        window.reason.to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut limit = limits(&source);
+        limit.max_source_bytes = source.len();
+        limit.max_resident_bytes = 512 * 1024 * 1024;
+        limit.max_workers = 4;
+        limit.max_read_bytes = 64 * 1024;
+        let grant = ModelAdmission::new(identity(&source), limit).expect("real model grant");
+        let model = AdmittedModel::load(source, Arc::clone(&grant), || Ok(()))
+            .expect("authenticated native weights");
+        // The repeated width also verifies warm inference really executes;
+        // returning a cached transcript must not satisfy this comparison.
+        for workers in [1, 2, 4, 1] {
+            let request = DecodeParams {
+                n_threads: workers,
+                ..params.clone()
+            };
+            let actual = model
+                .transcribe(audio(&samples), &request, &|| Ok(()))
+                .expect("admitted real speech");
+            assert!(actual.output.work.encoder_calls > 0);
+            assert_eq!(actual.output.language, ordinary.language);
+            assert_eq!(
+                serde_json::to_value(&actual.output.segments).expect("admitted segments"),
+                expected,
+                "requested worker grant {workers} must preserve exact segments"
+            );
+            assert_eq!(omissions(&actual.output), omissions(&ordinary));
+            assert_eq!(actual.output.speaker_turns_ms, ordinary.speaker_turns_ms);
+            assert_eq!(grant.snapshot().active_workers, 0);
+        }
+        grant.revoke();
+        drop(model);
+        assert!(grant.wait_for_quiescence(Duration::from_secs(1)));
+    }
+
+    #[test]
     fn worker_grants_bound_nested_pools_and_exclude_competing_operations() {
         let bytes = bytes();
         for workers in 1..=8 {

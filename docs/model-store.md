@@ -29,8 +29,10 @@ cache and tokenizer's custom-vocabulary cache are bypassed: request audio,
 transcripts and vocabulary tries are not retained by the model. Returned
 transcripts are owned by the caller. Process-global transcript hooks are also
 suppressed, including their effect on parallel-window scheduling; another
-embedded consumer's hook cannot receive this request's text. The normal
-non-admitted API keeps its existing cache and hook behavior.
+embedded consumer's hook cannot receive this request's text. Raw token dumps
+and token-attention diagnostics are suppressed as well. Caller-returned
+attention taps remain available. The normal non-admitted API keeps its existing
+cache, hook and diagnostic behavior.
 
 Cloning an `AdmittedModel` deliberately shares its weights and authority. To
 separate authorities or preprocessing revisions, create separate admissions.
@@ -106,6 +108,20 @@ cargo test --locked --lib native_engine::model_store::tests
 cargo test --locked --lib resident_memory
 cargo test --locked --lib resident_bytes
 cargo test --locked --lib compiled_vocabulary
+```
+
+An explicit real-speech parity gate uses the checked-in eight-second JFK WAV
+and the independently pinned `tiny.en` SHA-256 below. It compares ordinary
+private CPU decoding with admitted decoding at requested worker widths 1, 2
+and 4, repeats a warm decode, and requires real encoder work on every call.
+The test fails if explicitly run without its model; it never treats a missing
+artifact as a successful comparison.
+
+```sh
+# Expected model SHA-256:
+# 921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f
+FW_MODEL_STORE_TINY_EN=/path/to/ggml-tiny.en.bin \
+  cargo test --locked --lib real_tiny_en_admission -- --ignored --test-threads=1
 ```
 
 Synthetic silence and lifecycle checks establish API behavior, not recognition
