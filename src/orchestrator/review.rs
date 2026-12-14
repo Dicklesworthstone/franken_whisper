@@ -588,7 +588,7 @@ mod tests {
         assert!(retained.events.iter().any(|event| {
             event.code == "review.asr_reused" && event.payload == lineage.payload
         }));
-        let reopened = store
+        let mut reopened = store
             .load_speaker_review_for_correction(&revised.run_id)
             .unwrap()
             .unwrap();
@@ -609,6 +609,89 @@ mod tests {
                 .queries
         );
         assert_eq!(store.list_recent_runs(10).unwrap().len(), 2);
+        reopened.retracted_query_ids = vec![reopened.queries[0].query_id_sha256.clone()];
+        let retraction = reopened.clone();
+        let withdrawn = engine
+            .apply_speaker_review(SpeakerReviewRevisionRequest {
+                source_run_id: revised.run_id.clone(),
+                review: reopened,
+                input_override: None,
+                db_path: source.request.db_path.clone(),
+                timeout_ms: Some(60_000),
+            })
+            .expect("retraction-only revision reruns real acoustic diarization");
+        assert_ne!(withdrawn.run_id, revised.run_id);
+        original.validate_reused_asr(&withdrawn.result).unwrap();
+        let withdrawn_request = withdrawn
+            .request
+            .backend_params
+            .acoustic_diarization
+            .as_ref()
+            .unwrap();
+        assert!(withdrawn_request.known_intervals.is_empty());
+        assert_eq!(withdrawn_request.speaker_review.as_ref(), Some(&retraction));
+        let withdrawn_report = withdrawn.result.diarization.as_ref().unwrap();
+        assert_eq!(withdrawn_report.implementation, "native-acoustic-v2");
+        assert!(withdrawn_report.hint_document_sha256.is_none());
+        assert!(withdrawn_report.hint_evidence.is_empty());
+        assert!(withdrawn_report.profiles.iter().all(|profile| {
+            !profile.anchored
+                && !matches!(
+                    profile.speaker_ref.as_str(),
+                    "earlier-speaker" | "corrected-speaker"
+                )
+        }));
+        assert!(withdrawn_report.turns.iter().all(|turn| {
+            !turn.hard_hint_attributed
+                && !matches!(
+                    turn.speaker_ref.as_deref(),
+                    Some("earlier-speaker" | "corrected-speaker")
+                )
+        }));
+        withdrawn_report
+            .validate_against_request(withdrawn_request, Some(6_000))
+            .expect("zero current hints retain a valid audited acoustic report");
+        let withdrawn_lineage = withdrawn
+            .events
+            .iter()
+            .find(|event| event.code == "review.asr_reused")
+            .unwrap();
+        assert_eq!(withdrawn_lineage.payload["source_run_id"], revised.run_id);
+        assert_eq!(
+            withdrawn_lineage.payload["source_hint_document_sha256"],
+            serde_json::to_value(&diarization.hint_document_sha256).unwrap()
+        );
+        assert_eq!(
+            withdrawn_lineage.payload["revised_hint_document_sha256"],
+            crate::model::speaker_hint_document_sha256(withdrawn_request)
+        );
+        let persisted = store
+            .load_speaker_review_source(&withdrawn.run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted
+                .request
+                .backend_params
+                .acoustic_diarization
+                .as_ref(),
+            Some(withdrawn_request)
+        );
+        assert_eq!(persisted.result.diarization.as_ref(), Some(withdrawn_report));
+        let unchanged_corrected = store
+            .load_speaker_review_source(&revised.run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value((
+                &unchanged_corrected.request,
+                &unchanged_corrected.result,
+                &unchanged_corrected.replay,
+            ))
+            .unwrap(),
+            serde_json::to_value((&revised.request, &revised.result, &revised.replay)).unwrap()
+        );
+        assert_eq!(store.list_recent_runs(10).unwrap().len(), 3);
         assert!(
             PipelineConfig::new(vec![
                 PipelineStage::Ingest,

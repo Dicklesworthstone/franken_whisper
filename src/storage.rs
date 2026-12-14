@@ -5142,7 +5142,147 @@ mod tests {
     }
 
     #[test]
-    fn speaker_review_v1_and_v2_semantics_survive_persistence_sync_and_index_rebuild() {
+    fn final_answer_retraction_survives_persistence_sync_and_index_rebuild() {
+        fn assert_retained_retraction(
+            store: &RunStore,
+            original: &RunReport,
+            withdrawn: &RunReport,
+        ) {
+            for expected in [original, withdrawn] {
+                let loaded = store
+                    .load_speaker_review_source(&expected.run_id)
+                    .expect("read durable reviewed source")
+                    .expect("source exists");
+                assert_eq!(
+                    serde_json::to_value((&loaded.request, &loaded.result, &loaded.replay)).unwrap(),
+                    serde_json::to_value((&expected.request, &expected.result, &expected.replay))
+                        .unwrap(),
+                    "both the original evidence and the complete retraction audit survive"
+                );
+            }
+            let loaded = store
+                .load_speaker_review_source(&withdrawn.run_id)
+                .unwrap()
+                .unwrap();
+            let request = loaded
+                .request
+                .backend_params
+                .acoustic_diarization
+                .as_ref()
+                .unwrap();
+            request
+                .validate(6_000)
+                .expect("replay empty current enrollment");
+            assert!(request.known_intervals.is_empty());
+            let review = request.speaker_review.as_ref().unwrap();
+            assert_eq!(
+                review.schema_version,
+                crate::model::SPEAKER_REVIEW_SCHEMA_VERSION
+            );
+            assert!(review.answers.is_empty());
+            assert_eq!(review.known_intervals.len(), 1);
+            assert_eq!(
+                review.retracted_query_ids,
+                vec![review.queries[0].query_id_sha256.clone()]
+            );
+            assert!(review.compile_intervals().unwrap().is_empty());
+            let report = loaded.result.diarization.as_ref().unwrap();
+            assert!(report.hint_document_sha256.is_none());
+            assert!(report.hint_evidence.is_empty());
+            report
+                .validate_against_request(request, Some(6_000))
+                .unwrap();
+            let hint_rows = store
+                .connection
+                .query_with_params(
+                    "SELECT speaker_ref FROM speaker_hints WHERE run_id = ?1",
+                    &[SqliteValue::Text(withdrawn.run_id.clone().into())],
+                )
+                .expect("read current hint index");
+            assert!(
+                hint_rows.is_empty(),
+                "rebuilding cannot resurrect retracted hints"
+            );
+            let reopened = store
+                .load_speaker_review_for_correction(&withdrawn.run_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(reopened.queries, review.queries);
+            assert!(reopened.known_intervals.is_empty());
+            assert!(reopened.answers.is_empty());
+            assert!(reopened.retracted_query_ids.is_empty());
+        }
+
+        let directory = tempdir().expect("temporary retraction history");
+        let db_path = directory.path().join("speaker-retraction.sqlite3");
+        let mut source = crate::review::tests::reviewed_source_fixture();
+        source.request.db_path = db_path.clone();
+        let mut original = minimal_report(&source.run_id, &db_path);
+        original.request = source.request.clone();
+        original.result = source.result.clone();
+        original.replay = source.replay.clone();
+        original.warnings = source.warnings.clone();
+        let mut options = crate::review::tests::revision_options(&source);
+        options.db_path = db_path.clone();
+        options.review = source.reopen_review().unwrap();
+        options.review.retracted_query_ids = vec![options.review.queries[0].query_id_sha256.clone()];
+        let prepared = source
+            .prepare_revision(&options)
+            .expect("compile final-answer retraction");
+        let mut withdrawn = minimal_report("review-retraction", &db_path);
+        withdrawn.request = prepared.request;
+        // This fixture exercises persistence of a validated unhinted report;
+        // the orchestration test separately runs actual acoustic inference.
+        withdrawn.result = crate::review::tests::source_fixture().result;
+        withdrawn.result.artifact_paths.clear();
+        withdrawn.replay = prepared.replay;
+        withdrawn.warnings = prepared.warnings;
+        source.validate_reused_asr(&withdrawn.result).unwrap();
+        let store = RunStore::open(&db_path).expect("open retraction history");
+        store
+            .persist_report(&original)
+            .expect("persist original answer");
+        store
+            .persist_report(&withdrawn)
+            .expect("persist complete retraction audit");
+        drop(store);
+
+        let store = RunStore::open(&db_path).expect("reopen retraction history");
+        assert_retained_retraction(&store, &original, &withdrawn);
+        store
+            .connection
+            .execute("DELETE FROM speaker_hints;")
+            .unwrap();
+        store
+            .rebuild_diarization_index()
+            .expect("rebuild retracted evidence");
+        assert_eq!(table_row_count(&store, "speaker_hints"), 1);
+        assert_retained_retraction(&store, &original, &withdrawn);
+        drop(store);
+
+        let export_dir = directory.path().join("export");
+        let state = directory.path().join("sync-state");
+        let imported_db = directory.path().join("imported.sqlite3");
+        crate::sync::export(&db_path, &export_dir, &state).expect("export retraction history");
+        crate::sync::import(
+            &imported_db,
+            &export_dir,
+            &state,
+            crate::sync::ConflictPolicy::Reject,
+        )
+        .expect("import canonical retraction actions");
+        let imported = RunStore::open(&imported_db).expect("open imported retractions");
+        assert_eq!(table_row_count(&imported, "diarization_reports"), 2);
+        assert_retained_retraction(&imported, &original, &withdrawn);
+        imported
+            .rebuild_diarization_index()
+            .expect("rebuild imported retractions");
+        assert_eq!(table_row_count(&imported, "speaker_hints"), 1);
+        assert_retained_retraction(&imported, &original, &withdrawn);
+    }
+
+    #[test]
+    fn speaker_review_v1_v2_and_v3_semantics_survive_persistence_sync_and_index_rebuild() {
         use crate::model::{
             SPEAKER_REVIEW_SCHEMA_VERSION, SpeakerAttributionQuery, SpeakerAttributionQueryReason,
             SpeakerQueryAnswer, SpeakerReviewDocument,
@@ -5185,7 +5325,10 @@ mod tests {
                 let expected_refs = if review.schema_version == "speaker-review-v1" {
                     vec!["speaker_a", "corrected-reference", "original-reference"]
                 } else {
-                    assert_eq!(review.schema_version, SPEAKER_REVIEW_SCHEMA_VERSION);
+                    assert!(matches!(
+                        review.schema_version.as_str(),
+                        "speaker-review-v2" | SPEAKER_REVIEW_SCHEMA_VERSION
+                    ));
                     vec!["speaker_a", "corrected-reference"]
                 };
                 assert_eq!(
@@ -5195,7 +5338,7 @@ mod tests {
                         .map(|hint| hint.speaker_ref.as_str())
                         .collect::<Vec<_>>(),
                     expected_refs,
-                    "v1 keeps both soft answers; v2 uses only the corrected answer"
+                    "v1 keeps both soft answers; v2 and v3 use only the corrected answer"
                 );
 
                 let loaded = store
@@ -5216,6 +5359,7 @@ mod tests {
                     SPEAKER_REVIEW_SCHEMA_VERSION
                 );
                 assert!(exported_review.answers.is_empty());
+                assert!(exported_review.retracted_query_ids.is_empty());
                 assert_eq!(exported_review.known_intervals, request.known_intervals);
 
                 let hint_rows = store
@@ -5275,6 +5419,7 @@ mod tests {
                 .unwrap()
                 .known_intervals
                 .clone(),
+            retracted_query_ids: Vec::new(),
         };
         // A genuine old review retains its first compiled soft answer before
         // receiving a changed answer for that same query. Merely relabeling a
@@ -5288,7 +5433,8 @@ mod tests {
         let mut expected = Vec::new();
         for (run_id, schema) in [
             ("review-v1", "speaker-review-v1"),
-            ("review-v2", SPEAKER_REVIEW_SCHEMA_VERSION),
+            ("review-v2", "speaker-review-v2"),
+            ("review-v3", SPEAKER_REVIEW_SCHEMA_VERSION),
         ] {
             let mut report = base.clone();
             report.run_id = run_id.to_owned();
@@ -5358,23 +5504,23 @@ mod tests {
         assert_eq!(table_row_count(&store, "speaker_hints"), 0);
         store
             .rebuild_diarization_index()
-            .expect("rebuild both schema versions from their canonical requests");
-        assert_eq!(table_row_count(&store, "speaker_hints"), 5);
+            .expect("rebuild all schema versions from their canonical requests");
+        assert_eq!(table_row_count(&store, "speaker_hints"), 7);
         assert_replayed_reviews(&store, &expected);
 
         let export_dir = directory.path().join("export");
         let state = directory.path().join("sync-state");
         let imported_db = directory.path().join("imported.sqlite3");
-        crate::sync::export(&db_path, &export_dir, &state).expect("export both review versions");
+        crate::sync::export(&db_path, &export_dir, &state).expect("export all review versions");
         crate::sync::import(
             &imported_db,
             &export_dir,
             &state,
             crate::sync::ConflictPolicy::Reject,
         )
-        .expect("import both reviews without changing historical compilation semantics");
+        .expect("import all reviews without changing historical compilation semantics");
         let imported = RunStore::open(&imported_db).expect("open imported history");
-        assert_eq!(table_row_count(&imported, "diarization_reports"), 2);
+        assert_eq!(table_row_count(&imported, "diarization_reports"), 3);
         assert_replayed_reviews(&imported, &expected);
         imported
             .rebuild_diarization_index()

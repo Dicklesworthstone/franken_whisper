@@ -72,7 +72,7 @@ pub fn default_db_path() -> PathBuf {
 fn parse_speaker_hints(bytes: &[u8]) -> FwResult<LoadedSpeakerHints> {
     let parsed: SpeakerHintsFile = serde_json::from_slice(bytes).map_err(|_| {
         FwError::InvalidRequest(
-            "speaker hints must be valid speaker-hints-v1, speaker-review-v1, or speaker-review-v2 JSON without trailing data".to_owned(),
+            "speaker hints must be valid speaker-hints-v1 or speaker-review-v1/v2/v3 JSON without trailing data".to_owned(),
         )
     })?;
     let (known_intervals, speaker_review) = match parsed {
@@ -522,7 +522,7 @@ pub struct SortformerDiarizeArgs {
     #[arg(long, requires = "receipt")]
     pub package: Option<PathBuf>,
 
-    /// Speaker-hints-v1 or recording-bound speaker-review-v1/v2 JSON for lane mapping.
+    /// Speaker-hints-v1 or recording-bound speaker-review-v1/v2/v3 JSON for lane mapping.
     #[arg(long)]
     pub speaker_hints: Option<PathBuf>,
 }
@@ -1051,7 +1051,7 @@ pub struct YoutubeArgs {
     #[arg(long, conflicts_with = "diarize")]
     pub no_diarize: bool,
 
-    /// Apply a speaker-hints-v1 or recording-bound speaker-review-v1/v2 file to
+    /// Apply a speaker-hints-v1 or recording-bound speaker-review-v1/v2/v3 file to
     /// this exact video ID. Repeat for other videos in the same batch.
     #[arg(
         long = "speaker-hints-for",
@@ -1924,14 +1924,14 @@ pub struct TranscribeArgs {
     #[arg(long, value_enum, default_value_t = DiarizationFallbackPolicy::Acoustic)]
     pub diarization_fallback: DiarizationFallbackPolicy,
 
-    /// Speaker-hints-v1 or answered speaker-review-v1/v2 JSON; its source path is not retained.
+    /// Speaker-hints-v1 or speaker-review-v1/v2/v3 JSON; its source path is not retained.
     ///
     /// Parsed hint fields become part of the request and may be persisted with
     /// the run unless `--no-persist` is used.
     #[arg(long)]
     pub speaker_hints: Option<PathBuf>,
 
-    /// Batch mode: bind a speaker-hints-v1 or answered speaker-review-v1/v2
+    /// Batch mode: bind a speaker-hints-v1 or speaker-review-v1/v2/v3
     /// file to one input recording. Repeat the flag for other recordings.
     #[arg(long, value_names = ["RECORDING", "HINTS"], num_args = 2,
         conflicts_with_all = ["speaker_hints", "no_diarize", "stdin", "mic"])]
@@ -2261,11 +2261,11 @@ pub enum ReviewOutputFormat {
 
 #[derive(Debug, Args)]
 pub struct ReviewArgs {
-    /// Source run ID. The source remains intact; answers create a new run.
+    /// Source run ID. The source remains intact; review actions create a new run.
     #[arg(long)]
     pub id: String,
 
-    /// Recording-bound speaker-review-v1/v2 JSON with explicit answers.
+    /// Recording-bound speaker-review-v1/v2/v3 JSON with explicit answers or v3 retractions.
     #[arg(long)]
     pub answers: PathBuf,
 
@@ -2292,7 +2292,7 @@ impl ReviewArgs {
         let loaded = read_speaker_hints(&self.answers)?;
         let review = loaded.speaker_review.ok_or_else(|| {
             FwError::InvalidRequest(
-                "--answers requires an answered speaker-review-v1 or speaker-review-v2 document exported from the source run".to_owned(),
+                "--answers requires a speaker-review-v1/v2/v3 document with explicit answers or v3 retractions, exported from the source run".to_owned(),
             )
         })?;
         Ok(crate::review::SpeakerReviewRevisionRequest {
@@ -4250,6 +4250,7 @@ mod tests {
             }],
             queries: vec![query],
             known_intervals: Vec::new(),
+            retracted_query_ids: Vec::new(),
         };
         review.known_intervals = review.compile_intervals().expect("original answer");
         review.answers[0].speaker_ref = "corrected-speaker".to_owned();
@@ -6125,7 +6126,40 @@ mod tests {
             "fw", "review", "--id", "stored-source", "--answers", answers.to_str().unwrap(),
         ]).unwrap();
         let Command::Review(args) = cli.command else { panic!("expected review"); };
-        assert!(args.into_request().unwrap_err().to_string().contains("--answers requires an answered"));
+        assert!(args.into_request().unwrap_err().to_string().contains("--answers requires a speaker-review"));
+    }
+
+    #[test]
+    fn speaker_review_command_accepts_retractions_without_replacement_answers() {
+        let mut review = crate::review::tests::revision_options(
+            &crate::review::tests::source_fixture(),
+        )
+        .review;
+        review.known_intervals = review.compile_intervals().unwrap();
+        review.retracted_query_ids = review
+            .answers
+            .iter()
+            .map(|answer| answer.query_id_sha256.clone())
+            .collect();
+        review.answers.clear();
+        let expected = review.compile_intervals().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("withdrawn.json");
+        std::fs::write(&path, serde_json::to_vec(&review).unwrap()).unwrap();
+        let cli = Cli::try_parse_from([
+            "fw", "review", "--id", "reviewed-run", "--answers", path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Command::Review(args) = cli.command else {
+            panic!("expected review");
+        };
+        let request = args.into_request().unwrap();
+        assert_eq!(request.review, review);
+        assert!(request.review.answers.is_empty());
+        assert!(!request.review.retracted_query_ids.is_empty());
+        let loaded = read_speaker_hints(&path).unwrap();
+        assert_eq!(loaded.known_intervals, expected);
+        assert_eq!(loaded.speaker_review, Some(review));
     }
 
     #[test]

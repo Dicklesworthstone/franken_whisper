@@ -2424,6 +2424,7 @@ mod tests {
             queries: vec![query],
             answers: vec![answer],
             known_intervals: Vec::new(),
+            retracted_query_ids: Vec::new(),
         };
         let request = DiarizationRequest {
             known_intervals: review.compile_intervals().unwrap(),

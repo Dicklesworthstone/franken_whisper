@@ -335,7 +335,7 @@ impl DiarizationRequest {
         validate_speaker_count_request(&self.speaker_count)?;
         if let Some(review) = &self.speaker_review {
             review
-                .validate_compiled_intervals(&self.known_intervals)
+                .validate_compiled_intervals(&self.known_intervals, audio_duration_ms)
                 .map_err(|error| DiarizationValidationError {
                     code: DiarizationValidationCode::InvalidSpeakerReview,
                     message: error.to_string(),
@@ -1590,6 +1590,16 @@ impl DiarizationReport {
             .known_intervals
             .iter()
             .map(|hint| hint.end_ms)
+            // A v3 withdrawal may leave no current hints or speech turns.
+            // Its retained baseline still bounds the original recording when
+            // replay has no measured duration; actual durations remain checked.
+            .chain(
+                request
+                    .speaker_review
+                    .iter()
+                    .filter(|review| !review.retracted_query_ids.is_empty())
+                    .flat_map(|review| review.known_intervals.iter().map(|hint| hint.end_ms)),
+            )
             .chain(self.turns.iter().map(|turn| turn.end_ms))
             .chain(self.speaker_queries.iter().map(|query| query.end_ms))
             .max()
@@ -7324,6 +7334,7 @@ mod tests {
         assert_eq!(review.queries, report.speaker_queries);
         assert!(review.answers.is_empty());
         assert!(review.known_intervals.is_empty());
+        assert!(review.retracted_query_ids.is_empty());
         assert_eq!(
             review
                 .compile_intervals()

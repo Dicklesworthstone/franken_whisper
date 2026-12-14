@@ -2387,6 +2387,10 @@ pub fn capabilities_value() -> serde_json::Value {
         ],
         "batch": batch_capability_value(),
         "speaker_review": {
+            "schema_version": crate::model::SPEAKER_REVIEW_SCHEMA_VERSION,
+            "accepted_schemas": ["speaker-review-v1", "speaker-review-v2", "speaker-review-v3"],
+            "actions": ["answer", "replace_answer", "retract_answer"],
+            "retraction_field": "retracted_query_ids",
             "export": "fw runs --id RUN_ID --speaker-review",
             "reopen": "fw runs --id RUN_ID --reopen-speaker-review",
             "apply": "fw review --id RUN_ID --answers FILE",

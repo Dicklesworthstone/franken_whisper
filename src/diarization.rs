@@ -27108,6 +27108,7 @@ mod tests {
             }],
             queries: vec![query],
             known_intervals: Vec::new(),
+            retracted_query_ids: Vec::new(),
         };
         review.known_intervals = review.compile_intervals().expect("original review");
         review.answers[0].speaker_ref = "corrected-reference".to_owned();

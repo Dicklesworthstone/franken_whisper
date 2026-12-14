@@ -966,15 +966,15 @@ Export the stored run's questions into a recording-bound review document.
 fw runs --id RUN_ID --speaker-review > review.json
 ```
 
-The `speaker-review-v2` document contains the normalized recording's SHA-256,
+The `speaker-review-v3` document contains the normalized recording's SHA-256,
 the emitted `queries`, any existing caller `known_intervals`, and an initially
 empty `answers` array. The exporter reads the original request and result
 together and verifies their agreement. Add an answer
 for each interval you can identify, copying its `query_id_sha256` from the
 corresponding query. Each answer supplies `speaker_ref`, `confidence`, and an
 explicit `policy` such as `soft_enrollment`. The interval comes from the query.
-Unanswered queries may remain in the document. An empty answer set is rejected
-when used as supervision.
+Unanswered queries may remain in the document. Applying a review requires at
+least one explicit answer or retraction.
 
 To correct an earlier answer to the same query, change its `speaker_ref`,
 `confidence`, or `policy` in `answers`. Compilation replaces only retained
@@ -989,10 +989,27 @@ that contradicts a separate hard constraint still fails atomically. Retained
 evidence with invalid fields or mismatched query bounds cannot be hidden by a
 replacement answer.
 
+To withdraw an answer without assigning a replacement identity, add its exact
+query ID to the v3 document's `retracted_query_ids` array and remove that query
+from `answers`. A retraction-only transaction has `"answers": []`. Each ID must
+identify a query in the document and retained evidence with that query's exact
+provenance and bounds. Unknown or duplicate IDs, unanswered queries, and a query
+appearing in both action arrays fail before any evidence is changed. A mixed
+transaction may answer one question and retract another.
+
+Retractions remove both soft enrollment and hard assignments owned by the
+selected question. They preserve independent hints, even hints on the same
+interval with the same speaker reference. The original `known_intervals` stay
+in the audit document. Withdrawing the last active hint is valid: the revised
+acoustic report has no hint evidence or hint digest, while revision lineage
+still binds the canonical empty interval document. Explicitly answering the
+question in a later review can enroll it again.
+
 Previously stored or submitted `speaker-review-v1` documents remain readable
 with their original append-and-deduplicate interpretation. This preserves the
 derived intervals against which existing runs are validated during replay and
-import. New exports use v2; use v2 when preparing a corrected answer.
+import. V2 retains replacement semantics. V1 and v2 reject nonempty retractions;
+new exports use v3 for both replacements and retractions.
 
 ```json
 {
@@ -1045,7 +1062,7 @@ fw review --id REVISED_RUN_ID --answers correction.json --format json
 
 Cancellation or validation failure before the new persistence transaction
 commits cannot publish a partial revision. Speaker-review-v1 retains its
-historical additive semantics; use an exported v2 document for replacements.
+historical additive semantics; use an exported v3 document for review actions.
 
 The existing transcription entry point still accepts the document when a full
 ASR rerun is desired. Use the original audio and preprocessing options:

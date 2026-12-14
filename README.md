@@ -2000,9 +2000,17 @@ fw runs --id NEW_RUN_ID --reopen-speaker-review > correction.json
 fw review --id NEW_RUN_ID --answers correction.json --format json
 ```
 
-The reopened document retains current hints and starts with no answers.
-Speaker-review-v2 replaces evidence belonging to the corrected query while
-preserving independent hints. Stale retained hints or mismatched recording
+The reopened document uses `speaker-review-v3`, retains current hints, and starts
+with no actions. Add replacement answers to `answers`, or withdraw an earlier
+answer by adding its query ID to `retracted_query_ids`. A retraction-only review
+uses an empty `answers` array. Each retraction removes evidence from that exact
+question, including a previous hard assignment; independent hints remain.
+Withdrawing the final answer returns speaker inference to its acoustic evidence.
+The prior answer and the explicit retraction remain in the new run's audit input.
+The same question cannot be both answered and retracted in one document.
+
+Speaker-review-v1 retains its additive semantics and v2 retains replacement
+semantics; retractions require v3. Stale retained hints or mismatched recording
 hashes fail before a new revision is committed. Projection uses the saved
 segments: a corrected short interval can update the acoustic timeline while
 a long mixed-speaker segment remains unlabeled. The command preserves its

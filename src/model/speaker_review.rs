@@ -1,6 +1,6 @@
 //! Recording-bound answers to emitted speaker-attribution queries.
 //!
-//! A review retains the original queries and the caller's explicit answers.
+//! A review retains the original queries and the caller's explicit actions.
 //! The ordinary diarization request carries both the review and its derived
 //! enrollment intervals, so replay and storage validation can check the same
 //! authority that the inference boundary checked.
@@ -15,7 +15,7 @@ use super::{
     known_speaker_policy_rank, lowercase_sha256, validate_speaker_queries,
 };
 
-pub const SPEAKER_REVIEW_SCHEMA_VERSION: &str = "speaker-review-v2";
+pub const SPEAKER_REVIEW_SCHEMA_VERSION: &str = "speaker-review-v3";
 
 /// One caller-supplied attribution for the exact interval of an emitted query.
 ///
@@ -35,10 +35,11 @@ pub struct SpeakerQueryAnswer {
 ///
 /// `known_intervals` retains any earlier caller supervision. Answers derive
 /// their time bounds from the original query and retain its ID as provenance.
-/// In v2, re-answering that exact query replaces its earlier compiled evidence;
+/// From v2, re-answering that exact query replaces its earlier compiled evidence;
 /// unrelated caller intervals remain authoritative. The retained intervals
 /// are never mutated, so the request preserves the prior answer for audit.
 /// Persisted v1 documents keep their original append-and-deduplicate semantics.
+/// V3 also permits explicitly retracting an earlier answer by its query ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeakerReviewDocument {
@@ -48,6 +49,10 @@ pub struct SpeakerReviewDocument {
     pub answers: Vec<SpeakerQueryAnswer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_intervals: Vec<KnownSpeakerInterval>,
+    /// V3-only removals of retained evidence from these exact queries. A query
+    /// cannot be both answered and retracted in the same review transaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retracted_query_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +65,12 @@ pub enum SpeakerReviewValidationCode {
     TooManyAnswers,
     UnknownQuery,
     DuplicateAnswer,
+    UnsupportedRetractions,
+    TooManyRetractions,
+    UnknownRetraction,
+    DuplicateRetraction,
+    ConflictingActions,
+    MissingRetainedAnswer,
     InvalidRetainedAnswer,
     InvalidIntervals,
     ConflictingAnswers,
@@ -79,6 +90,12 @@ impl SpeakerReviewValidationCode {
             Self::TooManyAnswers => "speaker_review.too_many_answers",
             Self::UnknownQuery => "speaker_review.unknown_query",
             Self::DuplicateAnswer => "speaker_review.duplicate_answer",
+            Self::UnsupportedRetractions => "speaker_review.unsupported_retractions",
+            Self::TooManyRetractions => "speaker_review.too_many_retractions",
+            Self::UnknownRetraction => "speaker_review.unknown_retraction",
+            Self::DuplicateRetraction => "speaker_review.duplicate_retraction",
+            Self::ConflictingActions => "speaker_review.conflicting_actions",
+            Self::MissingRetainedAnswer => "speaker_review.missing_retained_answer",
             Self::InvalidRetainedAnswer => "speaker_review.invalid_retained_answer",
             Self::InvalidIntervals => "speaker_review.invalid_intervals",
             Self::ConflictingAnswers => "speaker_review.conflicting_answers",
@@ -91,16 +108,28 @@ impl SpeakerReviewValidationCode {
     const fn message(self) -> &'static str {
         match self {
             Self::InvalidSchema => {
-                "review document must use speaker-review-v1 or speaker-review-v2"
+                "review document must use speaker-review-v1, speaker-review-v2, or speaker-review-v3"
             }
             Self::InvalidRecordingHash => "review recording hash must be lowercase SHA-256",
             Self::InvalidQuery => {
                 "review queries must be valid, ordered, unique, and content-bound"
             }
-            Self::EmptyAnswers => "review document requires at least one explicit answer",
+            Self::EmptyAnswers => {
+                "review document requires at least one explicit answer or retraction"
+            }
             Self::TooManyAnswers => "review answers exceed the 32-query limit",
             Self::UnknownQuery => "review answer does not identify a query in this document",
             Self::DuplicateAnswer => "review document answers the same query more than once",
+            Self::UnsupportedRetractions => "answer retractions require speaker-review-v3",
+            Self::TooManyRetractions => "review retractions exceed the 32-query limit",
+            Self::UnknownRetraction => {
+                "review retraction does not identify a query in this document"
+            }
+            Self::DuplicateRetraction => "review document retracts the same query more than once",
+            Self::ConflictingActions => "review document both answers and retracts the same query",
+            Self::MissingRetainedAnswer => {
+                "review retraction requires retained evidence from that query"
+            }
             Self::InvalidRetainedAnswer => {
                 "retained answer geometry does not match its original query"
             }
@@ -153,26 +182,32 @@ impl SpeakerReviewDocument {
             queries: report.speaker_queries.clone(),
             answers: Vec::new(),
             known_intervals: Vec::new(),
+            retracted_query_ids: Vec::new(),
         })
     }
 
     /// Compile the complete review transaction before any profile is changed.
     /// Output order is independent of answer order. Time bounds always come
     /// from the query, and hard-constraint contradictions fail atomically.
-    /// A v2 correction supersedes only retained evidence carrying the same query
+    /// A v2 or v3 correction supersedes only evidence carrying the same query
     /// ID and exact bounds. Changing a soft answer must not train two profiles
     /// from one answer, and a hard correction must not conflict with itself.
+    /// V3 retractions remove only that query's retained evidence and require an
+    /// existing answer. Unrelated hints and the immutable audit baseline remain.
     pub fn compile_intervals(
         &self,
     ) -> Result<Vec<KnownSpeakerInterval>, SpeakerReviewValidationError> {
         self.validate_header()?;
         validate_speaker_queries(&self.normalized_input_sha256, &self.queries)
             .map_err(|_| SpeakerReviewValidationCode::InvalidQuery)?;
-        if self.answers.is_empty() {
+        if self.answers.is_empty() && self.retracted_query_ids.is_empty() {
             return Err(SpeakerReviewValidationCode::EmptyAnswers.into());
         }
         if self.answers.len() > MAX_SPEAKER_QUERIES {
             return Err(SpeakerReviewValidationCode::TooManyAnswers.into());
+        }
+        if self.retracted_query_ids.len() > MAX_SPEAKER_QUERIES {
+            return Err(SpeakerReviewValidationCode::TooManyRetractions.into());
         }
         if self.known_intervals.len() > MAX_KNOWN_SPEAKER_INTERVALS {
             return Err(SpeakerReviewValidationCode::InvalidIntervals.into());
@@ -183,7 +218,7 @@ impl SpeakerReviewDocument {
             .iter()
             .map(|query| (query.query_id_sha256.as_str(), query))
             .collect::<BTreeMap<_, _>>();
-        let replaces_retained_answers = self.schema_version == SPEAKER_REVIEW_SCHEMA_VERSION;
+        let replaces_retained_answers = self.schema_version != "speaker-review-v1";
         if replaces_retained_answers {
             // Validate the retained source before applying corrections. Invalid
             // input must not become acceptable merely because an answer hides it.
@@ -207,20 +242,39 @@ impl SpeakerReviewDocument {
                 provenance: Some(query.query_id_sha256.clone()),
             });
         }
+        let mut retracted = BTreeSet::new();
+        for query_id in &self.retracted_query_ids {
+            if !queries.contains_key(query_id.as_str()) {
+                return Err(SpeakerReviewValidationCode::UnknownRetraction.into());
+            }
+            if !retracted.insert(query_id.as_str()) {
+                return Err(SpeakerReviewValidationCode::DuplicateRetraction.into());
+            }
+            if answered.contains(query_id.as_str()) {
+                return Err(SpeakerReviewValidationCode::ConflictingActions.into());
+            }
+        }
+        let mut retained_retractions = BTreeSet::new();
         for retained in &self.known_intervals {
             if replaces_retained_answers
                 && let Some(query_id) = retained.provenance.as_deref()
-                && answered.contains(query_id)
+                && (answered.contains(query_id) || retracted.contains(query_id))
             {
                 let query = queries[query_id];
                 if retained.start_ms != query.start_ms || retained.end_ms != query.end_ms {
                     return Err(SpeakerReviewValidationCode::InvalidRetainedAnswer.into());
                 }
-                // The explicit answer is the sole current evidence for this
-                // query. Its previous value stays in self.known_intervals.
+                if retracted.contains(query_id) {
+                    retained_retractions.insert(query_id);
+                }
+                // This action supersedes only evidence from its exact query.
+                // The previous value stays in self.known_intervals for audit.
                 continue;
             }
             intervals.push(retained.clone());
+        }
+        if retained_retractions != retracted {
+            return Err(SpeakerReviewValidationCode::MissingRetainedAnswer.into());
         }
         intervals.sort_by(|left, right| {
             left.start_ms
@@ -258,9 +312,20 @@ impl SpeakerReviewDocument {
     pub(super) fn validate_compiled_intervals(
         &self,
         intervals: &[KnownSpeakerInterval],
+        audio_duration_ms: u64,
     ) -> Result<(), SpeakerReviewValidationError> {
         if self.compile_intervals()? != intervals {
             return Err(SpeakerReviewValidationCode::DerivedIntervalsMismatch.into());
+        }
+        if !self.retracted_query_ids.is_empty()
+            && self
+                .known_intervals
+                .iter()
+                .any(|hint| hint.end_ms > audio_duration_ms)
+        {
+            // Retraction must not hide prior evidence that never fit this
+            // recording. V1/v2 have no removal action and keep their semantics.
+            return Err(SpeakerReviewValidationCode::InvalidIntervals.into());
         }
         Ok(())
     }
@@ -268,9 +333,14 @@ impl SpeakerReviewDocument {
     fn validate_header(&self) -> Result<(), SpeakerReviewValidationError> {
         if !matches!(
             self.schema_version.as_str(),
-            "speaker-review-v1" | SPEAKER_REVIEW_SCHEMA_VERSION
+            "speaker-review-v1" | "speaker-review-v2" | SPEAKER_REVIEW_SCHEMA_VERSION
         ) {
             return Err(SpeakerReviewValidationCode::InvalidSchema.into());
+        }
+        if self.schema_version != SPEAKER_REVIEW_SCHEMA_VERSION
+            && !self.retracted_query_ids.is_empty()
+        {
+            return Err(SpeakerReviewValidationCode::UnsupportedRetractions.into());
         }
         if !lowercase_sha256(&self.normalized_input_sha256) {
             return Err(SpeakerReviewValidationCode::InvalidRecordingHash.into());
@@ -332,6 +402,7 @@ mod tests {
             queries,
             answers,
             known_intervals: Vec::new(),
+            retracted_query_ids: Vec::new(),
         }
     }
 
@@ -524,11 +595,231 @@ mod tests {
             .validate(1_000)
             .expect("persisted v1 remains valid");
 
+        for schema in ["speaker-review-v2", SPEAKER_REVIEW_SCHEMA_VERSION] {
+            document.schema_version = schema.to_owned();
+            let corrected = document.compile_intervals().unwrap();
+            assert_eq!(corrected.len(), 2, "v2 and v3 replace the answered query");
+            assert_eq!(corrected[0].speaker_ref, "amended-reference");
+            assert_eq!(corrected[1].start_ms, 600);
+        }
+    }
+
+    #[test]
+    fn retractions_remove_only_the_exact_query_evidence_and_preserve_the_audit() {
+        for policy in [
+            KnownSpeakerPolicy::SoftEnrollment,
+            KnownSpeakerPolicy::HardMustLink,
+        ] {
+            let mut document = review();
+            document.answers[0].policy = policy;
+            let original = document.compile_intervals().unwrap();
+            document.known_intervals = original.clone();
+            let mut independent = original[0].clone();
+            independent.provenance = Some("independent-caller-evidence".to_owned());
+            document.known_intervals.push(independent.clone());
+            let mut without_provenance = original[0].clone();
+            without_provenance.provenance = None;
+            document.known_intervals.push(without_provenance.clone());
+            document.answers.clear();
+            document.retracted_query_ids = vec![document.queries[0].query_id_sha256.clone()];
+            let before = document.clone();
+
+            let compiled = document.compile_intervals().expect("withdraw one answer");
+            assert_eq!(document, before, "the full baseline remains auditable");
+            assert_eq!(compiled.len(), 3);
+            assert!(
+                compiled.contains(&original[1]),
+                "unanswered evidence survives"
+            );
+            assert!(compiled.contains(&independent));
+            assert!(compiled.contains(&without_provenance));
+            assert!(!compiled.contains(&original[0]));
+            let request = DiarizationRequest {
+                known_intervals: compiled,
+                speaker_review: Some(document),
+                ..DiarizationRequest::default()
+            };
+            let restored: DiarizationRequest =
+                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+            restored
+                .validate(1_000)
+                .expect("audited retraction replays");
+            assert_eq!(restored.speaker_review.unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn retractions_remove_legacy_query_evidence_and_allow_other_answers_atomically() {
+        let mut document = review();
+        document.schema_version = "speaker-review-v1".to_owned();
+        document.known_intervals = document.compile_intervals().unwrap();
+        document.answers[0].speaker_ref = "amended-reference".to_owned();
+        document.known_intervals = document.compile_intervals().unwrap();
+        assert_eq!(document.known_intervals.len(), 3);
+
         document.schema_version = SPEAKER_REVIEW_SCHEMA_VERSION.to_owned();
-        let corrected = document.compile_intervals().unwrap();
-        assert_eq!(corrected.len(), 2, "v2 replaces only the answered query");
-        assert_eq!(corrected[0].speaker_ref, "amended-reference");
-        assert_eq!(corrected[1].start_ms, 600);
+        document.retracted_query_ids = vec![document.queries[0].query_id_sha256.clone()];
+        document.answers.remove(0);
+        document.answers[0].speaker_ref = "second-corrected-reference".to_owned();
+        document.answers[0].policy = KnownSpeakerPolicy::HardMustLink;
+        let compiled = document.compile_intervals().expect("mixed review actions");
+        assert_eq!(compiled.len(), 1);
+        assert_eq!(compiled[0].speaker_ref, "second-corrected-reference");
+        assert_eq!(compiled[0].policy, KnownSpeakerPolicy::HardMustLink);
+        assert_eq!(compiled[0].start_ms, 600);
+        assert_eq!(compiled[0].end_ms, 900);
+        assert_eq!(
+            compiled[0].provenance.as_deref(),
+            Some(document.queries[1].query_id_sha256.as_str())
+        );
+        assert_eq!(document.known_intervals.len(), 3);
+    }
+
+    #[test]
+    fn retractions_can_withdraw_the_final_answer_and_later_restore_it_explicitly() {
+        let mut document = review();
+        document.answers.truncate(1);
+        let original_answers = document.answers.clone();
+        let original = document.compile_intervals().unwrap();
+        document.known_intervals = original.clone();
+        document.answers.clear();
+        document.retracted_query_ids = vec![document.queries[0].query_id_sha256.clone()];
+        assert!(document.compile_intervals().unwrap().is_empty());
+
+        let mut request = DiarizationRequest {
+            known_intervals: Vec::new(),
+            speaker_review: Some(document.clone()),
+            ..DiarizationRequest::default()
+        };
+        request
+            .validate(1_000)
+            .expect("zero current hints are valid");
+        request.known_intervals = original.clone();
+        assert_eq!(
+            request.validate(1_000).unwrap_err().code,
+            DiarizationValidationCode::InvalidSpeakerReview,
+            "replay cannot resurrect withdrawn evidence"
+        );
+
+        document.known_intervals.clear();
+        document.retracted_query_ids.clear();
+        document.answers = original_answers;
+        assert_eq!(document.compile_intervals().unwrap(), original);
+    }
+
+    #[test]
+    fn retractions_reject_unknown_duplicate_conflicting_or_unanswered_queries() {
+        let mut baseline = review();
+        baseline.known_intervals = baseline.compile_intervals().unwrap();
+        let first_answer = baseline.answers[0].clone();
+        baseline.answers.clear();
+        baseline.retracted_query_ids = vec![baseline.queries[0].query_id_sha256.clone()];
+
+        let mut cases = Vec::new();
+        let mut document = baseline.clone();
+        document.retracted_query_ids[0] = "private-unknown-query".to_owned();
+        cases.push((document, SpeakerReviewValidationCode::UnknownRetraction));
+        let mut document = baseline.clone();
+        document.retracted_query_ids[0] = query(&"b".repeat(64), 100, 500).query_id_sha256;
+        cases.push((document, SpeakerReviewValidationCode::UnknownRetraction));
+        let mut document = baseline.clone();
+        document
+            .retracted_query_ids
+            .push(document.retracted_query_ids[0].clone());
+        cases.push((document, SpeakerReviewValidationCode::DuplicateRetraction));
+        let mut document = baseline.clone();
+        document.answers.push(first_answer);
+        cases.push((document, SpeakerReviewValidationCode::ConflictingActions));
+        let mut document = baseline.clone();
+        document.known_intervals.remove(0);
+        cases.push((document, SpeakerReviewValidationCode::MissingRetainedAnswer));
+        let mut document = baseline.clone();
+        document.known_intervals[0].provenance = None;
+        cases.push((document, SpeakerReviewValidationCode::MissingRetainedAnswer));
+        let mut document = baseline.clone();
+        document.retracted_query_ids =
+            vec![document.retracted_query_ids[0].clone(); MAX_SPEAKER_QUERIES + 1];
+        cases.push((document, SpeakerReviewValidationCode::TooManyRetractions));
+        for (document, expected) in cases {
+            let before = document.clone();
+            let error = document.compile_intervals().unwrap_err();
+            assert_eq!(error.code, expected);
+            assert_eq!(
+                document, before,
+                "failed actions cannot mutate the baseline"
+            );
+            for private in [
+                "private-unknown-query",
+                "caller-reference",
+                document.normalized_input_sha256.as_str(),
+                baseline.queries[0].query_id_sha256.as_str(),
+            ] {
+                assert!(!error.to_string().contains(private));
+            }
+        }
+    }
+
+    #[test]
+    fn retractions_cannot_hide_invalid_or_misbound_retained_evidence() {
+        let mut document = review();
+        document.known_intervals = document.compile_intervals().unwrap();
+        document.answers.clear();
+        document.retracted_query_ids = vec![document.queries[0].query_id_sha256.clone()];
+        let mut misbound = document.known_intervals[0].clone();
+        misbound.end_ms += 1;
+        document.known_intervals.push(misbound);
+        assert_eq!(
+            document.compile_intervals().unwrap_err().code,
+            SpeakerReviewValidationCode::InvalidRetainedAnswer,
+            "one matching interval cannot conceal another misbound interval"
+        );
+        document.known_intervals.pop();
+        document.known_intervals[0].confidence = f64::NAN;
+        assert_eq!(
+            document.compile_intervals().unwrap_err().code,
+            SpeakerReviewValidationCode::InvalidIntervals
+        );
+        document.known_intervals[0].confidence = 1.0;
+        document.known_intervals[0].policy = KnownSpeakerPolicy::HardMustLink;
+        let mut conflicting = document.known_intervals[0].clone();
+        conflicting.speaker_ref = "independent-conflicting-reference".to_owned();
+        conflicting.provenance = None;
+        document.known_intervals.push(conflicting);
+        assert_eq!(
+            document.compile_intervals().unwrap_err().code,
+            SpeakerReviewValidationCode::ConflictingAnswers,
+            "the retained baseline must validate before any evidence is removed"
+        );
+    }
+
+    #[test]
+    fn retractions_are_explicitly_versioned_and_empty_actions_preserve_legacy_json() {
+        for schema in ["speaker-review-v1", "speaker-review-v2"] {
+            let mut document = review();
+            document.schema_version = schema.to_owned();
+            document.known_intervals = document.compile_intervals().unwrap();
+            let encoded = serde_json::to_value(&document).unwrap();
+            assert!(encoded.get("retracted_query_ids").is_none());
+            let restored: SpeakerReviewDocument = serde_json::from_value(encoded).unwrap();
+            assert!(restored.retracted_query_ids.is_empty());
+            assert_eq!(
+                restored.compile_intervals().unwrap(),
+                document.known_intervals
+            );
+
+            document.retracted_query_ids = vec![document.queries[0].query_id_sha256.clone()];
+            assert_eq!(
+                document.compile_intervals().unwrap_err().code,
+                SpeakerReviewValidationCode::UnsupportedRetractions
+            );
+            assert_eq!(
+                document
+                    .validate_recording_input(&document.normalized_input_sha256)
+                    .unwrap_err()
+                    .code,
+                SpeakerReviewValidationCode::UnsupportedRetractions
+            );
+        }
     }
 
     #[test]
@@ -606,7 +897,7 @@ mod tests {
         );
 
         let mut document = review();
-        document.schema_version = "speaker-review-v3".to_owned();
+        document.schema_version = "speaker-review-v4".to_owned();
         assert_eq!(
             document.compile_intervals().unwrap_err().code,
             SpeakerReviewValidationCode::InvalidSchema

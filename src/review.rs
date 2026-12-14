@@ -1,4 +1,4 @@
-//! Reuse a stored transcript while applying recording-bound speaker answers.
+//! Reuse a stored transcript while applying recording-bound speaker review actions.
 //!
 //! The source snapshot remains immutable. A revision reruns audio preparation
 //! and diarization, preserves the completed ASR output, and becomes a new run.
@@ -14,7 +14,7 @@ use crate::model::{
     SpeakerReviewDocument, TranscribeRequest, TranscriptionResult,
 };
 
-/// Apply explicit answers to an existing run without executing its ASR backend.
+/// Apply explicit answers or retractions without executing the stored run's ASR backend.
 /// The revision is always persisted as a new run in `db_path`. No transcript
 /// artifacts are overwritten; they can be exported from the resulting run.
 #[derive(Debug, Clone)]
@@ -124,6 +124,9 @@ pub(crate) struct SpeakerReviewRevisionLineage {
     pub normalized_input_sha256: String,
     pub source_asr_output_sha256: Option<String>,
     pub source_hint_document_sha256: Option<String>,
+    /// Always binds the compiled interval document, including an empty one after
+    /// all answers are retracted. The acoustic report itself has no hint digest
+    /// when there is no current enrollment evidence.
     pub revised_hint_document_sha256: String,
     pub projection_basis: &'static str,
 }
@@ -175,7 +178,7 @@ impl StoredSpeakerReviewSource {
 
     /// Reopen the questions retained by the previous explicit review, even if
     /// successful answers removed those questions from the latest report.
-    /// Answers start empty so reopening never silently changes v1 evidence.
+    /// Actions start empty so reopening never silently changes prior evidence.
     pub fn reopen_review(&self) -> FwResult<SpeakerReviewDocument> {
         self.validate()?;
         let request = self.diarization_request();
@@ -189,6 +192,7 @@ impl StoredSpeakerReviewSource {
             queries: previous.queries.clone(),
             answers: Vec::new(),
             known_intervals: request.known_intervals,
+            retracted_query_ids: Vec::new(),
         })
     }
 
@@ -482,6 +486,7 @@ pub(crate) mod tests {
                 }],
                 queries: vec![query],
                 known_intervals: source.diarization_request().known_intervals,
+                retracted_query_ids: Vec::new(),
             },
             input_override: None,
             db_path: PathBuf::from("current.sqlite3"),
@@ -727,6 +732,7 @@ pub(crate) mod tests {
         );
         assert_eq!(reopened.known_intervals, original.known_intervals);
         assert!(reopened.answers.is_empty());
+        assert!(reopened.retracted_query_ids.is_empty());
         reopened.answers = original.speaker_review.as_ref().unwrap().answers.clone();
         reopened.answers[0].speaker_ref = "corrected-speaker".to_owned();
         let options = SpeakerReviewRevisionRequest {
@@ -757,9 +763,199 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn revision_can_retract_the_last_hint_without_losing_audit_or_asr_authority() {
+        let source = reviewed_source_fixture();
+        let original = source.diarization_request();
+        let mut review = source.reopen_review().unwrap();
+        review.retracted_query_ids = vec![review.queries[0].query_id_sha256.clone()];
+        let options = SpeakerReviewRevisionRequest {
+            review: review.clone(),
+            ..revision_options(&source)
+        };
+        let prepared = source
+            .prepare_revision(&options)
+            .expect("retraction-only revision");
+        let request = prepared
+            .request
+            .backend_params
+            .acoustic_diarization
+            .as_ref()
+            .unwrap();
+        request
+            .validate(6_000)
+            .expect("valid empty current enrollment");
+        assert!(request.known_intervals.is_empty());
+        assert_eq!(request.speaker_review.as_ref(), Some(&review));
+        assert_eq!(review.known_intervals, original.known_intervals);
+        assert!(review.answers.is_empty());
+        assert_eq!(
+            prepared.lineage.source_hint_document_sha256,
+            source
+                .result
+                .diarization
+                .as_ref()
+                .unwrap()
+                .hint_document_sha256
+        );
+        assert_eq!(
+            prepared.lineage.revised_hint_document_sha256,
+            crate::model::speaker_hint_document_sha256(request)
+        );
+        assert_ne!(
+            prepared.lineage.source_hint_document_sha256.as_deref(),
+            Some(prepared.lineage.revised_hint_document_sha256.as_str())
+        );
+        source.validate_reused_asr(&prepared.result).unwrap();
+        prepared
+            .validate_prepared_audio(Some(&"a".repeat(64)))
+            .unwrap();
+
+        let unhinted_result = source_fixture().result;
+        let report = unhinted_result.diarization.as_ref().unwrap();
+        assert!(report.hint_document_sha256.is_none());
+        assert!(report.hint_evidence.is_empty());
+        report
+            .validate_against_request(request, Some(6_000))
+            .expect("audit-only review does not require current acoustic hint evidence");
+        assert!(
+            source
+                .result
+                .diarization
+                .as_ref()
+                .unwrap()
+                .validate_against_request(request, Some(6_000))
+                .is_err(),
+            "the old report cannot retain withdrawn hint evidence"
+        );
+        source.validate_reused_asr(&unhinted_result).unwrap();
+
+        let withdrawn = StoredSpeakerReviewSource {
+            run_id: "withdrawn-source".to_owned(),
+            request: prepared.request,
+            result: unhinted_result,
+            replay: prepared.replay,
+            warnings: prepared.warnings,
+        };
+        withdrawn
+            .validate()
+            .expect("durable retraction-only source");
+        let mut reopened = withdrawn.reopen_review().unwrap();
+        assert_eq!(reopened.queries, review.queries);
+        assert!(reopened.known_intervals.is_empty());
+        assert!(reopened.answers.is_empty());
+        assert!(reopened.retracted_query_ids.is_empty());
+        reopened.answers = original.speaker_review.as_ref().unwrap().answers.clone();
+        let restored = withdrawn
+            .prepare_revision(&SpeakerReviewRevisionRequest {
+                review: reopened,
+                ..revision_options(&withdrawn)
+            })
+            .expect("explicitly restore the earlier answer");
+        assert_eq!(
+            restored
+                .request
+                .backend_params
+                .acoustic_diarization
+                .unwrap()
+                .known_intervals,
+            original.known_intervals
+        );
+        assert_eq!(
+            source.diarization_request(),
+            original,
+            "source remains immutable"
+        );
+
+        let mut stale = options;
+        stale.review.known_intervals.clear();
+        assert!(
+            source
+                .prepare_revision(&stale)
+                .unwrap_err()
+                .to_string()
+                .contains("speaker_review.stale_baseline"),
+            "retraction does not authorize omitting the source baseline"
+        );
+    }
+
+    #[test]
+    fn revision_retraction_preserves_empty_report_replay_and_audio_bounds() {
+        let source = reviewed_source_fixture();
+        let mut review = source.reopen_review().unwrap();
+        review.retracted_query_ids = vec![review.queries[0].query_id_sha256.clone()];
+        let prepared = source
+            .prepare_revision(&SpeakerReviewRevisionRequest {
+                review,
+                ..revision_options(&source)
+            })
+            .unwrap();
+        let request = prepared
+            .request
+            .backend_params
+            .acoustic_diarization
+            .as_ref()
+            .unwrap();
+        let error = request.validate(5_999).unwrap_err();
+        assert_eq!(
+            error.code,
+            crate::model::DiarizationValidationCode::InvalidSpeakerReview
+        );
+        assert!(error.message.contains("speaker_review.invalid_intervals"));
+        request
+            .validate(6_000)
+            .expect("retained evidence fits the actual recording");
+
+        let mut silent_result = source_fixture().result;
+        let report = silent_result.diarization.as_mut().unwrap();
+        report.turns.clear();
+        report.profiles.clear();
+        report.speaker_count.supported_speaker_count = 0;
+        report.speaker_count.active_speaker_refs.clear();
+        report.speaker_count.speaker_evidence.clear();
+        report.speaker_count.dominant_speaker_share = 0.0;
+        report.speaker_count.unknown_voiced_share = 0.0;
+        report.speaker_count.reasons = vec![SpeakerCountOutcomeReason::NoSupportedSpeakers];
+        report
+            .validate()
+            .expect("valid native report with no active speech");
+        report
+            .validate_against_request(request, None)
+            .expect("replay infers its duration bound from the retained audit");
+        report
+            .validate_against_request(request, Some(6_000))
+            .unwrap();
+        assert!(
+            report
+                .validate_against_request(request, Some(5_999))
+                .is_err()
+        );
+        let silent_source = StoredSpeakerReviewSource {
+            run_id: "withdrawn-silent-source".to_owned(),
+            request: prepared.request,
+            result: silent_result,
+            replay: prepared.replay,
+            warnings: prepared.warnings,
+        };
+        silent_source
+            .validate()
+            .expect("empty-turn revisions remain loadable");
+        assert!(
+            silent_source
+                .reopen_review()
+                .unwrap()
+                .known_intervals
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn revision_preserves_explicit_review_schema_semantics() {
         let source = source_fixture();
-        for schema in ["speaker-review-v1", SPEAKER_REVIEW_SCHEMA_VERSION] {
+        for schema in [
+            "speaker-review-v1",
+            "speaker-review-v2",
+            SPEAKER_REVIEW_SCHEMA_VERSION,
+        ] {
             let mut options = revision_options(&source);
             options.review.schema_version = schema.to_owned();
             let expected = options.review.compile_intervals().unwrap();
