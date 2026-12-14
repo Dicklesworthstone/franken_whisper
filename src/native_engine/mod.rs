@@ -35,6 +35,8 @@ pub mod dtw;
 pub mod encoder;
 pub mod ggml;
 pub mod mel;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod model_store;
 pub mod nn;
 pub mod plat;
 pub mod tokenizer;
@@ -3329,7 +3331,7 @@ mod tests {
 
     /// Memoised `~1.7 MB` synthetic model blob (built once, shared by every
     /// test that needs a loadable model — see [`build_full_synthetic_model`]).
-    fn synthetic_model_bytes() -> &'static [u8] {
+    pub(super) fn synthetic_model_bytes() -> &'static [u8] {
         static BLOB: OnceLock<Vec<u8>> = OnceLock::new();
         BLOB.get_or_init(build_full_synthetic_model)
     }
