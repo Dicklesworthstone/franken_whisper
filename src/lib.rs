@@ -34,6 +34,7 @@ pub mod orchestrator;
 pub mod process;
 pub mod public_corpus;
 pub mod replay_pack;
+pub mod review;
 pub mod robot;
 pub mod separate;
 #[cfg(not(target_arch = "wasm32"))]

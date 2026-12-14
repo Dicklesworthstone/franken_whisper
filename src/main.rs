@@ -10,8 +10,8 @@ use clap::Parser;
 use franken_whisper::cli;
 use franken_whisper::cli::{
     Cli, Command, ControlFrameKind, DifferentialOracleCommand, PublicCorpusCommand, PullModelArg,
-    RobotCommand, RobotDocsCommand, RunsOutputFormat, ShutdownController, SyncCommand,
-    TtyAudioCommand, TtyAudioControlCommand, TuiCommand,
+    ReviewOutputFormat, RobotCommand, RobotDocsCommand, RunsOutputFormat, ShutdownController,
+    SyncCommand, TtyAudioCommand, TtyAudioControlCommand, TuiCommand,
 };
 use franken_whisper::model::{StoredRunDetails, StreamedRunEvent};
 use franken_whisper::robot::{
@@ -180,6 +180,7 @@ fn command_uses_machine_output(command: &Command) -> bool {
     match command {
         Command::Robot { .. } => true,
         Command::Transcribe(args) => args.json,
+        Command::Review(args) => args.format != ReviewOutputFormat::Text,
         Command::TtyAudio {
             command: TtyAudioCommand::DecodeTranscript,
         } => true,
@@ -866,8 +867,68 @@ fn forward_robot_events(
     Ok(())
 }
 
+fn run_speaker_review(args: cli::ReviewArgs) -> FwResult<()> {
+    let format = args.format;
+    let outcome = (|| {
+        if format == ReviewOutputFormat::Ndjson {
+            emit_robot_start(serde_json::json!({
+                "operation": "speaker_review",
+                "source_run_id": &args.id,
+            }))?;
+        }
+        let request = args.into_request()?;
+        if format != ReviewOutputFormat::Ndjson {
+            return FrankenWhisperEngine::new()?.apply_speaker_review(request);
+        }
+        let (event_tx, event_rx) = mpsc::channel();
+        let cancel = RunCancel::new();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                FrankenWhisperEngine::new()?
+                    .apply_speaker_review_with_stream_cancellable(request, event_tx, cancel)
+            });
+            if let Err(stdout_error) = forward_robot_events(&event_rx, &|| worker.is_finished()) {
+                cancel.cancel();
+                let _ = worker.join();
+                return Err(stdout_error);
+            }
+            worker.join().unwrap_or_else(|_| {
+                Err(FwError::ContractViolation(
+                    "speaker review worker thread panicked".to_owned(),
+                ))
+            })
+        })
+    })();
+    let report = match outcome {
+        Ok(report) => report,
+        Err(error) => {
+            match format {
+                ReviewOutputFormat::Text => {
+                    write_human_recovery(&mut std::io::stdout().lock(), &error, None)?;
+                }
+                ReviewOutputFormat::Json => emit_event_value(&run_error_value_from_fw(&error))?,
+                ReviewOutputFormat::Ndjson => emit_robot_error_from_fw(&error)?,
+            }
+            return Err(error);
+        }
+    };
+    match format {
+        ReviewOutputFormat::Text => {
+            println!("Speaker review saved as run {}", report.run_id);
+            print!(
+                "{}",
+                franken_whisper::export::render_console_transcript(&report.result)
+            );
+            Ok(())
+        }
+        ReviewOutputFormat::Json => emit_pretty_run_report(report),
+        ReviewOutputFormat::Ndjson => emit_robot_complete(&report),
+    }
+}
+
 fn run(cli: Cli) -> FwResult<()> {
     match cli.command {
+        Command::Review(args) => run_speaker_review(args),
         Command::Transcribe(args) => {
             if args.is_batch() {
                 return run_transcribe_batch(*args);
@@ -1151,8 +1212,13 @@ fn run(cli: Cli) -> FwResult<()> {
                     }
                     return Ok(());
                 }
-                if args.speaker_review {
-                    let review = store.load_speaker_review(run_id)?.ok_or_else(|| {
+                if args.speaker_review || args.reopen_speaker_review {
+                    let review = if args.reopen_speaker_review {
+                        store.load_speaker_review_for_correction(run_id)?
+                    } else {
+                        store.load_speaker_review(run_id)?
+                    }
+                    .ok_or_else(|| {
                         FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
                     })?;
                     println!("{}", serde_json::to_string_pretty(&review)?);
@@ -2033,6 +2099,7 @@ mod tests {
                 until: None,
                 offset: 0,
                 speaker_review: false,
+                reopen_speaker_review: false,
                 live_speaker_labels: false,
                 export: vec![OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
                 output_prefix: Some(prefix.clone()),
@@ -2090,6 +2157,7 @@ mod tests {
                 until: None,
                 offset: 0,
                 speaker_review: false,
+                reopen_speaker_review: false,
                 live_speaker_labels: false,
                 export: vec![franken_whisper::model::OutputFormat::Txt],
                 output_prefix: Some(prefix.clone()),

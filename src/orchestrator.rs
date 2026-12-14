@@ -33,6 +33,8 @@ use crate::model::{
 };
 use crate::storage::RunStore;
 
+mod review;
+
 struct EcapaModelCache {
     model: OnceLock<Arc<EcapaModel>>,
     load_lock: Mutex<()>,
@@ -6944,12 +6946,43 @@ impl DiarizationWaveform {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DiarizationProjectionBasis {
+    DecodedUnits,
+    StoredSegments,
+}
+
+impl DiarizationProjectionBasis {
+    fn word_aligned(self, raw_output: &Value) -> bool {
+        matches!(self, Self::DecodedUnits) && has_canonical_word_alignment(raw_output)
+    }
+}
+
 async fn execute_diarize(
     pcx: &mut PipelineCx,
     log: &mut EventLog,
     request: &TranscribeRequest,
     stage_budgets: StageBudgetPolicy,
     inter: &mut PipelineIntermediate,
+) -> FwResult<()> {
+    execute_diarize_with_projection_basis(
+        pcx,
+        log,
+        request,
+        stage_budgets,
+        inter,
+        DiarizationProjectionBasis::DecodedUnits,
+    )
+    .await
+}
+
+async fn execute_diarize_with_projection_basis(
+    pcx: &mut PipelineCx,
+    log: &mut EventLog,
+    request: &TranscribeRequest,
+    stage_budgets: StageBudgetPolicy,
+    inter: &mut PipelineIntermediate,
+    projection_basis: DiarizationProjectionBasis,
 ) -> FwResult<()> {
     let mut result = inter.result.take().ok_or_else(|| {
         FwError::InvalidRequest("Diarize requires Backend to have run first".to_owned())
@@ -7044,7 +7077,7 @@ async fn execute_diarize(
                     acoustic_request
                         .validate_recording_input(&normalized_input_sha256)
                         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
-                    let word_aligned = has_canonical_word_alignment(&result.raw_output);
+                    let word_aligned = projection_basis.word_aligned(&result.raw_output);
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
                     } else {
@@ -7143,7 +7176,7 @@ async fn execute_diarize(
                     acoustic_request
                         .validate_recording_input(&normalized_input_sha256)
                         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
-                    let word_aligned = has_canonical_word_alignment(&result.raw_output);
+                    let word_aligned = projection_basis.word_aligned(&result.raw_output);
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
                     } else {
@@ -7334,7 +7367,7 @@ async fn execute_diarize(
                     acoustic_request
                         .validate_recording_input(&normalized_input_sha256)
                         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
-                    let word_aligned = has_canonical_word_alignment(&result.raw_output);
+                    let word_aligned = projection_basis.word_aligned(&result.raw_output);
                     let word_boundaries_ms = if word_aligned {
                         transcript_boundaries_ms(&result.segments)
                     } else {

@@ -1129,6 +1129,66 @@ impl RunStore {
         Ok(Some(review))
     }
 
+    /// Read the complete authority for a speaker revision from one row. A
+    /// concurrent overwrite import cannot mix one request with another result.
+    pub fn load_speaker_review_source(
+        &self,
+        run_id: &str,
+    ) -> FwResult<Option<crate::review::StoredSpeakerReviewSource>> {
+        use crate::review::{SpeakerReviewRevisionError, StoredSpeakerReviewSource};
+
+        let replay_expr = if self.table_has_column("runs", "replay_json")? {
+            "replay_json"
+        } else {
+            "'{}' AS replay_json"
+        };
+        let rows = self
+            .connection
+            .query_with_params(
+                &format!(
+                    "SELECT id, backend, request_json, result_json, {replay_expr}, warnings_json \
+                     FROM runs WHERE id = ?1 LIMIT 1"
+                ),
+                &[SqliteValue::Text(run_id.to_owned().into())],
+            )
+            .map_err(|error| FwError::Storage(error.to_string()))?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let backend = value_to_string(row.get(1));
+        if backend == BackendKind::NativeListen.as_str() {
+            return Err(SpeakerReviewRevisionError::UnsupportedSource.into());
+        }
+        let source = StoredSpeakerReviewSource {
+            run_id: value_to_string(row.get(0)),
+            request: serde_json::from_str(&value_to_string(row.get(2)))
+                .map_err(|_| SpeakerReviewRevisionError::InvalidSource)?,
+            result: serde_json::from_str(&value_to_string(row.get(3)))
+                .map_err(|_| SpeakerReviewRevisionError::InvalidSource)?,
+            replay: serde_json::from_str(&value_to_string(row.get(4)))
+                .map_err(|_| SpeakerReviewRevisionError::InvalidSource)?,
+            warnings: serde_json::from_str(&value_to_string(row.get(5)))
+                .map_err(|_| SpeakerReviewRevisionError::InvalidSource)?,
+        };
+        validate_stored_backend_coherence(run_id, &backend, source.result.backend)
+            .map_err(|_| SpeakerReviewRevisionError::InvalidSource)?;
+        stored_projection_timeline(&source.result.raw_output, run_id)
+            .map_err(|_| SpeakerReviewRevisionError::InvalidSource)?;
+        source.validate()?;
+        Ok(Some(source))
+    }
+
+    /// Export earlier answered questions against the source's current hints.
+    /// This reopens resolved questions without recreating or changing their IDs.
+    pub fn load_speaker_review_for_correction(
+        &self,
+        run_id: &str,
+    ) -> FwResult<Option<crate::model::SpeakerReviewDocument>> {
+        self.load_speaker_review_source(run_id)?
+            .map(|source| source.reopen_review())
+            .transpose()
+    }
+
     #[cfg(test)]
     fn load_run_details_with_after_run_row(
         &self,
@@ -4984,6 +5044,100 @@ mod tests {
                 .expect_err("reject mismatched source")
                 .to_string()
                 .contains("speaker_review.source_request_mismatch")
+        );
+    }
+
+    #[test]
+    fn speaker_revision_snapshot_and_reopened_questions_retain_one_source_authority() {
+        let directory = tempdir().expect("temporary revision history");
+        let db_path = directory.path().join("revision-source.sqlite3");
+        let store = RunStore::open(&db_path).expect("revision history");
+        let mut source = crate::review::tests::reviewed_source_fixture();
+        source.request.db_path = db_path.clone();
+        let mut report = minimal_report(&source.run_id, &db_path);
+        report.request = source.request.clone();
+        report.result = source.result.clone();
+        report.replay = source.replay.clone();
+        report.warnings = source.warnings.clone();
+        store
+            .persist_report(&report)
+            .expect("persist reviewed source");
+        let loaded = store
+            .load_speaker_review_source(&source.run_id)
+            .expect("read complete source")
+            .expect("source row");
+        assert_eq!(
+            serde_json::to_value((&loaded.request, &loaded.result, &loaded.replay)).unwrap(),
+            serde_json::to_value((&source.request, &source.result, &source.replay)).unwrap()
+        );
+        assert!(
+            loaded
+                .result
+                .diarization
+                .as_ref()
+                .unwrap()
+                .speaker_queries
+                .is_empty()
+        );
+        let reopened = store
+            .load_speaker_review_for_correction(&source.run_id)
+            .expect("reopen previous review")
+            .expect("source row");
+        let request = source
+            .request
+            .backend_params
+            .acoustic_diarization
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            reopened.queries,
+            request.speaker_review.as_ref().unwrap().queries
+        );
+        assert_eq!(reopened.known_intervals, request.known_intervals);
+        assert!(reopened.answers.is_empty());
+        assert!(store.load_speaker_review_source("absent").unwrap().is_none());
+        assert!(
+            store
+                .load_speaker_review_for_correction("absent")
+                .unwrap()
+                .is_none()
+        );
+
+        let mut wrong_replay = source.replay.clone();
+        wrong_replay.input_content_hash = Some("f".repeat(64));
+        store
+            .connection
+            .execute_with_params(
+                "UPDATE runs SET replay_json = ?1 WHERE id = ?2",
+                &[
+                    SqliteValue::Text(serde_json::to_string(&wrong_replay).unwrap().into()),
+                    SqliteValue::Text(source.run_id.clone().into()),
+                ],
+            )
+            .expect("corrupt replay binding");
+        assert!(
+            store
+                .load_speaker_review_source(&source.run_id)
+                .unwrap_err()
+                .to_string()
+                .contains("speaker_review.invalid_source")
+        );
+
+        // Live request JSON has another shape and cannot be replayed. Reject
+        // its backend before parsing it as a file-transcription request.
+        store
+            .connection
+            .execute_with_params(
+                "UPDATE runs SET backend = 'native-listen', request_json = '{}' WHERE id = ?1",
+                &[SqliteValue::Text(source.run_id.into())],
+            )
+            .expect("replace source with live envelope");
+        assert!(
+            store
+                .load_speaker_review_source("stored-source")
+                .unwrap_err()
+                .to_string()
+                .contains("speaker_review.unsupported_source")
         );
     }
 

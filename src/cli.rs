@@ -366,6 +366,8 @@ pub enum Command {
     },
     /// Query persisted transcription runs or regenerate their output artifacts.
     Runs(RunsArgs),
+    /// Apply answered speaker review to a saved run without repeating ASR.
+    Review(ReviewArgs),
     /// Export or import the SQLite state as an auditable JSONL snapshot.
     Sync {
         #[command(subcommand)]
@@ -2250,6 +2252,59 @@ pub struct TranscribeArgs {
     pub always_correct: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReviewOutputFormat {
+    Text,
+    Json,
+    Ndjson,
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewArgs {
+    /// Source run ID. The source remains intact; answers create a new run.
+    #[arg(long)]
+    pub id: String,
+
+    /// Recording-bound speaker-review-v1/v2 JSON with explicit answers.
+    #[arg(long)]
+    pub answers: PathBuf,
+
+    /// Replacement location of the original audio, required for stdin/mic runs.
+    /// The prepared audio must match the source run's recording hash.
+    #[arg(long)]
+    pub input: Option<PathBuf>,
+
+    /// Database containing the source run and receiving its new revision.
+    #[arg(long, env = "FRANKEN_WHISPER_DB", default_value_os_t = default_db_path())]
+    pub db: PathBuf,
+
+    /// Independent time budget for audio preparation, diarization, and storage.
+    #[arg(long)]
+    pub timeout_ms: Option<u64>,
+
+    /// Text transcript, complete JSON report, or streamed NDJSON stage events.
+    #[arg(long, value_enum, default_value_t = ReviewOutputFormat::Text)]
+    pub format: ReviewOutputFormat,
+}
+
+impl ReviewArgs {
+    pub fn into_request(self) -> FwResult<crate::review::SpeakerReviewRevisionRequest> {
+        let loaded = read_speaker_hints(&self.answers)?;
+        let review = loaded.speaker_review.ok_or_else(|| {
+            FwError::InvalidRequest(
+                "--answers requires an answered speaker-review-v1 or speaker-review-v2 document exported from the source run".to_owned(),
+            )
+        })?;
+        Ok(crate::review::SpeakerReviewRevisionRequest {
+            source_run_id: self.id,
+            review,
+            input_override: self.input,
+            db_path: self.db,
+            timeout_ms: self.timeout_ms,
+        })
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct RunsArgs {
     /// Path to frankensqlite database file.
@@ -2286,10 +2341,15 @@ pub struct RunsArgs {
 
     /// Export this run's recording-bound speaker review as editable JSON.
     ///
-    /// Fill answers and pass the document to transcribe --speaker-hints with
-    /// the same audio and preprocessing options. Speaker refs are local labels.
-    #[arg(long, requires = "id")]
+    /// Fill answers and pass it to `review --id RUN_ID --answers FILE`.
+    /// Speaker refs are local labels.
+    #[arg(long, requires = "id", conflicts_with = "reopen_speaker_review")]
     pub speaker_review: bool,
+
+    /// Reopen previously answered questions, retaining the current source hints.
+    /// Use this to correct an answer even after its question was resolved.
+    #[arg(long, requires = "id", conflicts_with = "speaker_review")]
+    pub reopen_speaker_review: bool,
 
     /// Regenerate artifact formats from a stored result without rerunning inference.
     #[arg(
@@ -2298,7 +2358,7 @@ pub struct RunsArgs {
         value_delimiter = ',',
         num_args = 1..,
         requires_all = ["id", "output_prefix"],
-        conflicts_with = "speaker_review"
+        conflicts_with_all = ["speaker_review", "reopen_speaker_review"]
     )]
     pub export: Vec<OutputFormat>,
 
@@ -3368,7 +3428,7 @@ mod tests {
                     command: RobotCommand::Listen(args),
                 }
                 | Command::Tui {
-                    command: TuiCommand::Listen(args),
+                    command: Some(TuiCommand::Listen(args)),
                 } => args,
                 _ => panic!("expected listen"),
             };
@@ -3417,7 +3477,7 @@ mod tests {
                     command: RobotCommand::Listen(args),
                 }
                 | Command::Tui {
-                    command: TuiCommand::Listen(args),
+                    command: Some(TuiCommand::Listen(args)),
                 } => args,
                 _ => panic!("expected live listen"),
             };
@@ -6036,6 +6096,55 @@ mod tests {
     }
 
     #[test]
+    fn speaker_review_command_loads_answers_and_revision_options() {
+        let directory = tempfile::tempdir().unwrap();
+        let answers = directory.path().join("answers.json");
+        let options = crate::review::tests::revision_options(&crate::review::tests::source_fixture());
+        std::fs::write(&answers, serde_json::to_vec(&options.review).unwrap()).unwrap();
+        for (format, expected) in [
+            ("text", ReviewOutputFormat::Text),
+            ("json", ReviewOutputFormat::Json),
+            ("ndjson", ReviewOutputFormat::Ndjson),
+        ] {
+            let cli = Cli::try_parse_from([
+                "fw", "review", "--id", "stored-source", "--answers", answers.to_str().unwrap(),
+                "--input", "moved.wav", "--db", "selected.sqlite3", "--timeout-ms", "3000",
+                "--format", format,
+            ]).unwrap();
+            let Command::Review(args) = cli.command else { panic!("expected review"); };
+            assert_eq!(args.format, expected);
+            let request = args.into_request().unwrap();
+            assert_eq!(request.source_run_id, "stored-source");
+            assert_eq!(request.review, options.review);
+            assert_eq!(request.input_override, Some(PathBuf::from("moved.wav")));
+            assert_eq!(request.db_path, PathBuf::from("selected.sqlite3"));
+            assert_eq!(request.timeout_ms, Some(3000));
+        }
+        std::fs::write(&answers, b"[]").unwrap();
+        let cli = Cli::try_parse_from([
+            "fw", "review", "--id", "stored-source", "--answers", answers.to_str().unwrap(),
+        ]).unwrap();
+        let Command::Review(args) = cli.command else { panic!("expected review"); };
+        assert!(args.into_request().unwrap_err().to_string().contains("--answers requires an answered"));
+    }
+
+    #[test]
+    fn reopening_speaker_review_requires_one_source_and_no_artifact_export() {
+        let cli = Cli::try_parse_from(["fw", "runs", "--id", "source", "--reopen-speaker-review"])
+            .unwrap();
+        let Command::Runs(args) = cli.command else { panic!("expected runs"); };
+        assert!(args.reopen_speaker_review);
+        assert!(!args.speaker_review);
+        for args in [
+            vec!["fw", "runs", "--reopen-speaker-review"],
+            vec!["fw", "runs", "--id", "source", "--speaker-review", "--reopen-speaker-review"],
+            vec!["fw", "runs", "--id", "source", "--reopen-speaker-review", "--export", "txt", "--output-prefix", "out"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
     fn runs_output_format_variants_are_distinct_and_parseable() {
         assert_ne!(RunsOutputFormat::Plain, RunsOutputFormat::Json);
         assert_ne!(RunsOutputFormat::Plain, RunsOutputFormat::Ndjson);
@@ -6540,7 +6649,7 @@ mod tests {
                     command: RobotCommand::Listen(args),
                 }
                 | Command::Tui {
-                    command: TuiCommand::Listen(args),
+                    command: Some(TuiCommand::Listen(args)),
                 } => args,
                 _ => panic!("expected live listen"),
             };

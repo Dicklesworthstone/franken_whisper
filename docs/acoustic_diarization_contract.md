@@ -1003,8 +1003,52 @@ import. New exports use v2; use v2 when preparing a corrected answer.
 }
 ```
 
-Submit the completed document through the existing transcription entry point.
-Use the original audio and the same normalization and separation options.
+Apply the completed document to its saved source without rerunning ASR:
+
+```sh
+fw review --id RUN_ID --answers review.json --format json
+```
+
+The command loads the source request, result, and replay metadata from one
+database snapshot, verifies the review's retained hints against that source,
+then repeats its original audio preparation and diarization. The fresh
+post-separation waveform must match the source and review recording hashes.
+An explicit `--input AUDIO` can relocate the recording; it is required for
+sources originally read from stdin or a microphone. `--db` selects the source
+and destination store, and `--timeout-ms` is the revision's independent budget.
+`--format ndjson` streams normal stage events, including `review.asr_reused`,
+`review.recording_verified`, and `review.revised`.
+
+The revision is a new run. The source remains intact; existing artifacts are
+not overwritten. Completed ASR text, timing, confidence, language, and backend
+metadata are preserved. The revision retains the original ASR output hash as
+reused provenance and records its source snapshot, recording, and hint digests.
+It uses conservative stored-segment projection because finalized native runs
+may already have regrouped word units into longer segments. No word timings
+are reconstructed from an old `word_aligned_safe` marker. A corrected interval
+can update acoustic turns while a long mixed-speaker segment remains unlabeled.
+This path reruns diarization; it does not claim incremental acoustic inference.
+Live-listen sources are rejected because their retained PCM provenance differs
+from replayable batch recordings. The source's diarization settings are reused.
+External diarization or external fallback is rejected because it cannot enforce
+the caller's immutable hint identities. Soft answers to an `auto` or `sortformer`
+source require its acoustic fallback policy. Compatible native diarization
+artifacts must still be available for the repeated speaker inference.
+
+Reopen questions from an earlier answered document when correcting a resolved
+answer. The export uses current retained hints and an empty answer set:
+
+```sh
+fw runs --id REVISED_RUN_ID --reopen-speaker-review > correction.json
+fw review --id REVISED_RUN_ID --answers correction.json --format json
+```
+
+Cancellation or validation failure before the new persistence transaction
+commits cannot publish a partial revision. Speaker-review-v1 retains its
+historical additive semantics; use an exported v2 document for replacements.
+
+The existing transcription entry point still accepts the document when a full
+ASR rerun is desired. Use the original audio and preprocessing options:
 
 ```sh
 fw transcribe --input recording.wav --speaker-hints review.json

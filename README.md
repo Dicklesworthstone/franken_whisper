@@ -1954,13 +1954,59 @@ The example writes `meeting.txt`, `meeting.srt`, `meeting.vtt`, and
 `meeting.json_full`. Plain output lists the completed paths; JSON and NDJSON
 return an object with `run_id` and `artifact_paths`. The full JSON artifact records
 the new export paths, while the saved run remains unchanged. Export cannot be
-combined with `--speaker-review`. All formats are staged before publication as
+combined with `--speaker-review` or `--reopen-speaker-review`. All formats are staged before publication as
 described in [Output Format Reference](#output-format-reference); an export
 failure returns an error instead of a successful receipt.
 Before staging any format, saved-run export rejects destinations that would
 replace the active history database, the recorded source, or the normalized
 recording, including hard-link aliases. Choose another output prefix if one
 of these files would collide.
+
+### Apply speaker corrections without repeating ASR
+
+Export questions from a saved batch transcription, fill the review document's
+`answers`, then apply them to that run:
+
+```sh
+fw runs --id RUN_ID --speaker-review > review.json
+# Edit review.json to answer the intervals you recognize.
+fw review --id RUN_ID --answers review.json --format json
+```
+
+`review` reuses the saved transcript, segment times, ASR confidence, language,
+and backend provenance. It repeats the original audio preparation and speaker
+diarization, verifies that the prepared audio matches the source recording,
+and saves a new run with lineage back to the source. The original run stays
+intact. No speech-recognition model is executed, and prior output artifacts are
+not overwritten. Export captions or RTTM from the new run with `fw runs --id
+NEW_RUN_ID --export ... --output-prefix ...`.
+
+If the audio moved, add `--input /new/path/recording.wav`. This override is
+required for sources originally captured from stdin or a microphone. Select
+the history store with `--db`; `--timeout-ms` sets a new revision budget.
+`--format ndjson` streams stage events and finishes with the new run report.
+The command requires a saved batch run with a valid diarization report and
+retains its diarization settings. Native diarization is required; external
+diarization or external fallback cannot enforce the review's hints. Soft
+answers to an `auto` or `sortformer` source require its acoustic fallback
+policy. Live listen sessions cannot be revised through this path.
+
+To correct an earlier answer, reopen its original questions from the latest
+revision, even if those questions no longer appear among unresolved intervals:
+
+```sh
+fw runs --id NEW_RUN_ID --reopen-speaker-review > correction.json
+# Add the corrected answer to correction.json.
+fw review --id NEW_RUN_ID --answers correction.json --format json
+```
+
+The reopened document retains current hints and starts with no answers.
+Speaker-review-v2 replaces evidence belonging to the corrected query while
+preserving independent hints. Stale retained hints or mismatched recording
+hashes fail before a new revision is committed. Projection uses the saved
+segments: a corrected short interval can update the acoustic timeline while
+a long mixed-speaker segment remains unlabeled. The command preserves its
+original text and timing instead of inventing word timestamps.
 
 When transcription completes but a requested artifact cannot be exported, the
 pipeline saves its result before returning an error. That error identifies the
