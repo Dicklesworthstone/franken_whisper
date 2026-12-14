@@ -966,7 +966,7 @@ Export the stored run's questions into a recording-bound review document.
 fw runs --id RUN_ID --speaker-review > review.json
 ```
 
-The `speaker-review-v1` document contains the normalized recording's SHA-256,
+The `speaker-review-v2` document contains the normalized recording's SHA-256,
 the emitted `queries`, any existing caller `known_intervals`, and an initially
 empty `answers` array. The exporter reads the original request and result
 together and verifies their agreement. Add an answer
@@ -975,6 +975,24 @@ corresponding query. Each answer supplies `speaker_ref`, `confidence`, and an
 explicit `policy` such as `soft_enrollment`. The interval comes from the query.
 Unanswered queries may remain in the document. An empty answer set is rejected
 when used as supervision.
+
+To correct an earlier answer to the same query, change its `speaker_ref`,
+`confidence`, or `policy` in `answers`. Compilation replaces only retained
+evidence whose provenance is that exact query ID and whose bounds match the
+original query. The corrected answer supplies one current enrollment interval;
+it does not train both the old and new identities. This also permits changing
+a hard assignment without conflicting with its own previous value, and a
+one-for-one correction remains possible at the interval limit. The document's
+original `known_intervals` remain intact for audit. Unanswered queries and
+independent caller intervals keep their existing supervision, so a correction
+that contradicts a separate hard constraint still fails atomically. Retained
+evidence with invalid fields or mismatched query bounds cannot be hidden by a
+replacement answer.
+
+Previously stored or submitted `speaker-review-v1` documents remain readable
+with their original append-and-deduplicate interpretation. This preserves the
+derived intervals against which existing runs are validated during replay and
+import. New exports use v2; use v2 when preparing a corrected answer.
 
 ```json
 {

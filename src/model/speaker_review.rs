@@ -15,7 +15,7 @@ use super::{
     known_speaker_policy_rank, lowercase_sha256, validate_speaker_queries,
 };
 
-pub const SPEAKER_REVIEW_SCHEMA_VERSION: &str = "speaker-review-v1";
+pub const SPEAKER_REVIEW_SCHEMA_VERSION: &str = "speaker-review-v2";
 
 /// One caller-supplied attribution for the exact interval of an emitted query.
 ///
@@ -35,6 +35,10 @@ pub struct SpeakerQueryAnswer {
 ///
 /// `known_intervals` retains any earlier caller supervision. Answers derive
 /// their time bounds from the original query and retain its ID as provenance.
+/// In v2, re-answering that exact query replaces its earlier compiled evidence;
+/// unrelated caller intervals remain authoritative. The retained intervals
+/// are never mutated, so the request preserves the prior answer for audit.
+/// Persisted v1 documents keep their original append-and-deduplicate semantics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeakerReviewDocument {
@@ -56,6 +60,7 @@ pub enum SpeakerReviewValidationCode {
     TooManyAnswers,
     UnknownQuery,
     DuplicateAnswer,
+    InvalidRetainedAnswer,
     InvalidIntervals,
     ConflictingAnswers,
     DerivedIntervalsMismatch,
@@ -74,6 +79,7 @@ impl SpeakerReviewValidationCode {
             Self::TooManyAnswers => "speaker_review.too_many_answers",
             Self::UnknownQuery => "speaker_review.unknown_query",
             Self::DuplicateAnswer => "speaker_review.duplicate_answer",
+            Self::InvalidRetainedAnswer => "speaker_review.invalid_retained_answer",
             Self::InvalidIntervals => "speaker_review.invalid_intervals",
             Self::ConflictingAnswers => "speaker_review.conflicting_answers",
             Self::DerivedIntervalsMismatch => "speaker_review.derived_intervals_mismatch",
@@ -84,7 +90,9 @@ impl SpeakerReviewValidationCode {
 
     const fn message(self) -> &'static str {
         match self {
-            Self::InvalidSchema => "review document must use speaker-review-v1",
+            Self::InvalidSchema => {
+                "review document must use speaker-review-v1 or speaker-review-v2"
+            }
             Self::InvalidRecordingHash => "review recording hash must be lowercase SHA-256",
             Self::InvalidQuery => {
                 "review queries must be valid, ordered, unique, and content-bound"
@@ -93,6 +101,9 @@ impl SpeakerReviewValidationCode {
             Self::TooManyAnswers => "review answers exceed the 32-query limit",
             Self::UnknownQuery => "review answer does not identify a query in this document",
             Self::DuplicateAnswer => "review document answers the same query more than once",
+            Self::InvalidRetainedAnswer => {
+                "retained answer geometry does not match its original query"
+            }
             Self::InvalidIntervals => {
                 "review enrollment intervals violate the speaker-hints contract"
             }
@@ -148,6 +159,9 @@ impl SpeakerReviewDocument {
     /// Compile the complete review transaction before any profile is changed.
     /// Output order is independent of answer order. Time bounds always come
     /// from the query, and hard-constraint contradictions fail atomically.
+    /// A v2 correction supersedes only retained evidence carrying the same query
+    /// ID and exact bounds. Changing a soft answer must not train two profiles
+    /// from one answer, and a hard correction must not conflict with itself.
     pub fn compile_intervals(
         &self,
     ) -> Result<Vec<KnownSpeakerInterval>, SpeakerReviewValidationError> {
@@ -169,8 +183,14 @@ impl SpeakerReviewDocument {
             .iter()
             .map(|query| (query.query_id_sha256.as_str(), query))
             .collect::<BTreeMap<_, _>>();
+        let replaces_retained_answers = self.schema_version == SPEAKER_REVIEW_SCHEMA_VERSION;
+        if replaces_retained_answers {
+            // Validate the retained source before applying corrections. Invalid
+            // input must not become acceptable merely because an answer hides it.
+            validate_intervals(self.known_intervals.clone())?;
+        }
         let mut answered = BTreeSet::new();
-        let mut intervals = self.known_intervals.clone();
+        let mut intervals = Vec::with_capacity(self.known_intervals.len() + self.answers.len());
         for answer in &self.answers {
             let query = queries
                 .get(answer.query_id_sha256.as_str())
@@ -186,6 +206,21 @@ impl SpeakerReviewDocument {
                 policy: answer.policy,
                 provenance: Some(query.query_id_sha256.clone()),
             });
+        }
+        for retained in &self.known_intervals {
+            if replaces_retained_answers
+                && let Some(query_id) = retained.provenance.as_deref()
+                && answered.contains(query_id)
+            {
+                let query = queries[query_id];
+                if retained.start_ms != query.start_ms || retained.end_ms != query.end_ms {
+                    return Err(SpeakerReviewValidationCode::InvalidRetainedAnswer.into());
+                }
+                // The explicit answer is the sole current evidence for this
+                // query. Its previous value stays in self.known_intervals.
+                continue;
+            }
+            intervals.push(retained.clone());
         }
         intervals.sort_by(|left, right| {
             left.start_ms
@@ -203,18 +238,7 @@ impl SpeakerReviewDocument {
         // Validate the final unique count after deduplication so a review at
         // the interval cap can still confirm an existing answer unchanged.
         intervals.dedup();
-        let request = DiarizationRequest {
-            known_intervals: intervals,
-            ..DiarizationRequest::default()
-        };
-        request.validate(u64::MAX).map_err(|error| {
-            if error.code == DiarizationValidationCode::ContradictoryHardHints {
-                SpeakerReviewValidationCode::ConflictingAnswers
-            } else {
-                SpeakerReviewValidationCode::InvalidIntervals
-            }
-        })?;
-        Ok(request.known_intervals)
+        validate_intervals(intervals)
     }
 
     /// Check the actual audio hash at the inference boundary. This check also
@@ -242,7 +266,10 @@ impl SpeakerReviewDocument {
     }
 
     fn validate_header(&self) -> Result<(), SpeakerReviewValidationError> {
-        if self.schema_version != SPEAKER_REVIEW_SCHEMA_VERSION {
+        if !matches!(
+            self.schema_version.as_str(),
+            "speaker-review-v1" | SPEAKER_REVIEW_SCHEMA_VERSION
+        ) {
             return Err(SpeakerReviewValidationCode::InvalidSchema.into());
         }
         if !lowercase_sha256(&self.normalized_input_sha256) {
@@ -250,6 +277,23 @@ impl SpeakerReviewDocument {
         }
         Ok(())
     }
+}
+
+fn validate_intervals(
+    intervals: Vec<KnownSpeakerInterval>,
+) -> Result<Vec<KnownSpeakerInterval>, SpeakerReviewValidationError> {
+    let request = DiarizationRequest {
+        known_intervals: intervals,
+        ..DiarizationRequest::default()
+    };
+    request.validate(u64::MAX).map_err(|error| {
+        if error.code == DiarizationValidationCode::ContradictoryHardHints {
+            SpeakerReviewValidationCode::ConflictingAnswers
+        } else {
+            SpeakerReviewValidationCode::InvalidIntervals
+        }
+    })?;
+    Ok(request.known_intervals)
 }
 
 #[cfg(test)]
@@ -347,10 +391,144 @@ mod tests {
             document.known_intervals
         );
         document.answers[0].speaker_ref = "new-reference".to_owned();
+        let corrected = document.compile_intervals().expect("correction at cap");
+        assert_eq!(corrected.len(), MAX_KNOWN_SPEAKER_INTERVALS);
+        assert_eq!(corrected[0].speaker_ref, "new-reference");
+        assert_eq!(&corrected[1..], &document.known_intervals[1..]);
+
+        // A genuinely additional query still consumes an interval slot. A
+        // correction used to append another copy and wrongly failed here too.
+        let extra = query(&document.normalized_input_sha256, 910, 950);
+        document.answers.push(SpeakerQueryAnswer {
+            query_id_sha256: extra.query_id_sha256.clone(),
+            speaker_ref: "additional-reference".to_owned(),
+            confidence: 0.9,
+            policy: KnownSpeakerPolicy::SoftEnrollment,
+        });
+        document.queries.push(extra);
         assert_eq!(
             document.compile_intervals().unwrap_err().code,
             SpeakerReviewValidationCode::InvalidIntervals
         );
+    }
+
+    #[test]
+    fn corrected_answers_replace_only_their_own_evidence_and_can_be_undone() {
+        for policy in [
+            KnownSpeakerPolicy::HardMustLink,
+            KnownSpeakerPolicy::SoftEnrollment,
+        ] {
+            let mut document = review();
+            document.answers[0].policy = policy;
+            let original_answers = document.answers.clone();
+            let original = document.compile_intervals().expect("initial answers");
+            document.known_intervals = original.clone();
+            document.answers.truncate(1);
+            document.answers[0].speaker_ref = "corrected-reference".to_owned();
+            document.answers[0].confidence = 0.95;
+            document.answers[0].policy = KnownSpeakerPolicy::HardMustLink;
+            let retained_document = document.clone();
+
+            let corrected = document.compile_intervals().expect("corrected answer");
+            assert_eq!(document, retained_document, "compilation is transactional");
+            assert_eq!(corrected.len(), 2, "one answer cannot train two profiles");
+            assert_eq!(corrected[0].speaker_ref, "corrected-reference");
+            assert_eq!(corrected[0].confidence, 0.95);
+            assert_eq!(corrected[0].policy, KnownSpeakerPolicy::HardMustLink);
+            assert_eq!(corrected[0].start_ms, original[0].start_ms);
+            assert_eq!(corrected[0].end_ms, original[0].end_ms);
+            assert_eq!(corrected[0].provenance, original[0].provenance);
+            assert_eq!(corrected[1], original[1], "unanswered evidence survives");
+
+            document.known_intervals = corrected.clone();
+            document = serde_json::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
+            assert_eq!(document.compile_intervals().unwrap(), corrected);
+            document.answers = original_answers;
+            assert_eq!(document.compile_intervals().unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn corrections_preserve_independent_hints_and_fail_atomically_on_conflict() {
+        let mut document = review();
+        document.answers[0].policy = KnownSpeakerPolicy::HardMustLink;
+        document.known_intervals = document.compile_intervals().unwrap();
+        let mut independent = document.known_intervals[0].clone();
+        independent.provenance = Some("independent-caller-evidence".to_owned());
+        document.known_intervals.push(independent.clone());
+        document.answers[0].speaker_ref = "corrected-reference".to_owned();
+        let before = document.clone();
+        assert_eq!(
+            document.compile_intervals().unwrap_err().code,
+            SpeakerReviewValidationCode::ConflictingAnswers
+        );
+        assert_eq!(document, before);
+
+        document.answers[0].policy = KnownSpeakerPolicy::SoftEnrollment;
+        let corrected = document.compile_intervals().unwrap();
+        assert_eq!(corrected.len(), 3);
+        assert!(corrected.contains(&independent));
+        assert!(corrected.iter().any(|interval| {
+            interval.speaker_ref == "corrected-reference"
+                && interval.policy == KnownSpeakerPolicy::SoftEnrollment
+        }));
+    }
+
+    #[test]
+    fn corrections_reject_misbound_or_invalid_retained_evidence() {
+        let mut document = review();
+        document.known_intervals = document.compile_intervals().unwrap();
+        document.known_intervals[0].end_ms += 1;
+        let error = document.compile_intervals().unwrap_err();
+        assert_eq!(
+            error.code,
+            SpeakerReviewValidationCode::InvalidRetainedAnswer
+        );
+        assert_eq!(
+            error.code.as_str(),
+            "speaker_review.invalid_retained_answer"
+        );
+        assert!(!error.to_string().contains("caller-reference"));
+        assert!(
+            !error
+                .to_string()
+                .contains(&document.normalized_input_sha256)
+        );
+
+        document.known_intervals[0].end_ms -= 1;
+        document.known_intervals[0].confidence = f64::NAN;
+        assert_eq!(
+            document.compile_intervals().unwrap_err().code,
+            SpeakerReviewValidationCode::InvalidIntervals
+        );
+    }
+
+    #[test]
+    fn persisted_v1_answers_keep_their_original_compilation_semantics() {
+        let mut document = review();
+        document.schema_version = "speaker-review-v1".to_owned();
+        document.known_intervals = document.compile_intervals().unwrap();
+        document.answers[0].speaker_ref = "amended-reference".to_owned();
+        let compiled = document.compile_intervals().unwrap();
+        assert_eq!(compiled.len(), 3, "v1 appended changed soft answers");
+        assert_eq!(compiled[0].speaker_ref, "amended-reference");
+        assert_eq!(compiled[1].speaker_ref, "caller-reference");
+        let request = DiarizationRequest {
+            known_intervals: compiled,
+            speaker_review: Some(document.clone()),
+            ..DiarizationRequest::default()
+        };
+        let restored: DiarizationRequest =
+            serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        restored
+            .validate(1_000)
+            .expect("persisted v1 remains valid");
+
+        document.schema_version = SPEAKER_REVIEW_SCHEMA_VERSION.to_owned();
+        let corrected = document.compile_intervals().unwrap();
+        assert_eq!(corrected.len(), 2, "v2 replaces only the answered query");
+        assert_eq!(corrected[0].speaker_ref, "amended-reference");
+        assert_eq!(corrected[1].start_ms, 600);
     }
 
     #[test]
@@ -428,7 +606,7 @@ mod tests {
         );
 
         let mut document = review();
-        document.schema_version = "speaker-review-v2".to_owned();
+        document.schema_version = "speaker-review-v3".to_owned();
         assert_eq!(
             document.compile_intervals().unwrap_err().code,
             SpeakerReviewValidationCode::InvalidSchema
@@ -443,7 +621,9 @@ mod tests {
 
     #[test]
     fn review_request_round_trip_retains_recording_and_derived_interval_authority() {
-        let document = review();
+        let mut document = review();
+        document.known_intervals = document.compile_intervals().expect("prior review answers");
+        document.answers[0].speaker_ref = "corrected-reference".to_owned();
         let request = DiarizationRequest {
             known_intervals: document.compile_intervals().expect("review intervals"),
             speaker_review: Some(document),
@@ -453,6 +633,15 @@ mod tests {
         let mut restored: DiarizationRequest =
             serde_json::from_slice(&encoded).expect("round trip");
         restored.validate(1_000).expect("restored request");
+        assert_eq!(restored.known_intervals.len(), 2);
+        assert_eq!(
+            restored.known_intervals[0].speaker_ref,
+            "corrected-reference"
+        );
+        assert_eq!(
+            restored.speaker_review.as_ref().unwrap().known_intervals[0].speaker_ref,
+            "caller-reference"
+        );
         restored
             .validate_recording_input(&"a".repeat(64))
             .expect("same recording");

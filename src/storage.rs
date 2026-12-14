@@ -917,7 +917,11 @@ impl RunStore {
         saved
             .map(|(result, live_rttm)| {
                 crate::export::write_artifacts_from_snapshot(
-                    formats, &result, output_prefix, &[], live_rttm,
+                    formats,
+                    &result,
+                    output_prefix,
+                    &[],
+                    live_rttm,
                 )
             })
             .transpose()
@@ -4981,6 +4985,247 @@ mod tests {
                 .to_string()
                 .contains("speaker_review.source_request_mismatch")
         );
+    }
+
+    #[test]
+    fn speaker_review_v1_and_v2_semantics_survive_persistence_sync_and_index_rebuild() {
+        use crate::model::{
+            SPEAKER_REVIEW_SCHEMA_VERSION, SpeakerAttributionQuery, SpeakerAttributionQueryReason,
+            SpeakerQueryAnswer, SpeakerReviewDocument,
+        };
+
+        fn assert_replayed_reviews(store: &RunStore, expected: &[RunReport]) {
+            for original in expected {
+                let stored_request = store
+                    .stored_request_json(&original.run_id)
+                    .expect("read canonical request")
+                    .expect("stored request");
+                let replayed: TranscribeRequest =
+                    serde_json::from_str(&stored_request).expect("decode persisted request");
+                assert_eq!(
+                    serde_json::to_value(&replayed).unwrap(),
+                    serde_json::to_value(&original.request).unwrap(),
+                    "persistence must retain the review schema and full correction audit"
+                );
+                let request = replayed
+                    .backend_params
+                    .acoustic_diarization
+                    .as_ref()
+                    .expect("replayed diarization request");
+                request.validate(1_000).expect("validate replayed review");
+                let review = request.speaker_review.as_ref().expect("retained review");
+                assert_eq!(review.answers.len(), 1);
+                assert_eq!(review.answers[0].speaker_ref, "corrected-reference");
+                assert!(review.known_intervals.iter().any(|hint| {
+                    hint.speaker_ref == "original-reference"
+                        && hint.policy == KnownSpeakerPolicy::SoftEnrollment
+                        && hint.provenance.as_deref()
+                            == Some(review.answers[0].query_id_sha256.as_str())
+                }));
+                assert_eq!(
+                    review
+                        .compile_intervals()
+                        .expect("replay review compilation"),
+                    request.known_intervals
+                );
+                let expected_refs = if review.schema_version == "speaker-review-v1" {
+                    vec!["speaker_a", "corrected-reference", "original-reference"]
+                } else {
+                    assert_eq!(review.schema_version, SPEAKER_REVIEW_SCHEMA_VERSION);
+                    vec!["speaker_a", "corrected-reference"]
+                };
+                assert_eq!(
+                    request
+                        .known_intervals
+                        .iter()
+                        .map(|hint| hint.speaker_ref.as_str())
+                        .collect::<Vec<_>>(),
+                    expected_refs,
+                    "v1 keeps both soft answers; v2 uses only the corrected answer"
+                );
+
+                let loaded = store
+                    .load_run_details(&original.run_id)
+                    .expect("load persisted run")
+                    .expect("run exists");
+                let diarization = loaded.diarization.expect("persisted diarization report");
+                assert_eq!(diarization, *original.result.diarization.as_ref().unwrap());
+                diarization
+                    .validate_against_request(request, Some(1_000))
+                    .expect("replayed report matches its exact reviewed request");
+                let exported_review = store
+                    .load_speaker_review(&original.run_id)
+                    .expect("export a new review template")
+                    .expect("review source exists");
+                assert_eq!(
+                    exported_review.schema_version,
+                    SPEAKER_REVIEW_SCHEMA_VERSION
+                );
+                assert!(exported_review.answers.is_empty());
+                assert_eq!(exported_review.known_intervals, request.known_intervals);
+
+                let hint_rows = store
+                    .connection
+                    .query_with_params(
+                        "SELECT speaker_ref, provenance FROM speaker_hints WHERE run_id = ?1 ORDER BY idx",
+                        &[SqliteValue::Text(original.run_id.clone().into())],
+                    )
+                    .expect("read derived hint index");
+                assert_eq!(hint_rows.len(), request.known_intervals.len());
+                for (row, hint) in hint_rows.iter().zip(&request.known_intervals) {
+                    assert_eq!(value_to_string(row.get(0)), hint.speaker_ref);
+                    assert_eq!(
+                        value_to_string(row.get(1)),
+                        hint.provenance.as_deref().unwrap_or_default()
+                    );
+                }
+            }
+        }
+
+        let directory = tempdir().expect("temporary versioned review history");
+        let db_path = directory.path().join("speaker-review-versions.sqlite3");
+        let store = RunStore::open(&db_path).expect("open review history");
+        let mut base = minimal_report("review-source", &db_path);
+        attach_synthetic_diarization(&mut base, false);
+        let input_hash = base
+            .result
+            .diarization
+            .as_ref()
+            .unwrap()
+            .normalized_input_sha256
+            .clone();
+        let mut query = SpeakerAttributionQuery {
+            query_id_sha256: String::new(),
+            start_ms: 100,
+            end_ms: 500,
+            reason: SpeakerAttributionQueryReason::UnknownAttribution,
+            candidate_speaker_refs: Vec::new(),
+            suggested_policy: KnownSpeakerPolicy::SoftEnrollment,
+        };
+        query.query_id_sha256 = crate::model::speaker_attribution_query_sha256(&input_hash, &query);
+        let mut corrected_review = SpeakerReviewDocument {
+            schema_version: "speaker-review-v1".to_owned(),
+            normalized_input_sha256: input_hash,
+            answers: vec![SpeakerQueryAnswer {
+                query_id_sha256: query.query_id_sha256.clone(),
+                speaker_ref: "original-reference".to_owned(),
+                confidence: 0.8,
+                policy: KnownSpeakerPolicy::SoftEnrollment,
+            }],
+            queries: vec![query],
+            known_intervals: base
+                .request
+                .backend_params
+                .acoustic_diarization
+                .as_ref()
+                .unwrap()
+                .known_intervals
+                .clone(),
+        };
+        // A genuine old review retains its first compiled soft answer before
+        // receiving a changed answer for that same query. Merely relabeling a
+        // v2 document without retained evidence would miss the replay regression.
+        corrected_review.known_intervals = corrected_review
+            .compile_intervals()
+            .expect("compile original v1 answer");
+        corrected_review.answers[0].speaker_ref = "corrected-reference".to_owned();
+        corrected_review.answers[0].confidence = 0.95;
+
+        let mut expected = Vec::new();
+        for (run_id, schema) in [
+            ("review-v1", "speaker-review-v1"),
+            ("review-v2", SPEAKER_REVIEW_SCHEMA_VERSION),
+        ] {
+            let mut report = base.clone();
+            report.run_id = run_id.to_owned();
+            let mut review = corrected_review.clone();
+            review.schema_version = schema.to_owned();
+            let request = report
+                .request
+                .backend_params
+                .acoustic_diarization
+                .as_mut()
+                .unwrap();
+            request.known_intervals = review
+                .compile_intervals()
+                .expect("compile reviewed request");
+            request.speaker_review = Some(review);
+            let diarization = report.result.diarization.as_mut().unwrap();
+            diarization.hint_document_sha256 =
+                Some(crate::model::speaker_hint_document_sha256(request));
+            let hard_evidence = diarization.hint_evidence[0].clone();
+            diarization.hint_evidence = request
+                .known_intervals
+                .iter()
+                .enumerate()
+                .map(|(index, hint)| {
+                    let hint_index = u64::try_from(index).expect("fixture hint index");
+                    if hint.policy == KnownSpeakerPolicy::HardMustLink {
+                        SpeakerHintEvidenceSummary {
+                            hint_index,
+                            ..hard_evidence.clone()
+                        }
+                    } else {
+                        // These soft intervals supplied no usable enrollment
+                        // tracklets; the unrelated hard attribution stays intact.
+                        SpeakerHintEvidenceSummary {
+                            hint_index,
+                            speaker_ref: hint.speaker_ref.clone(),
+                            policy: hint.policy,
+                            disposition: SpeakerHintDisposition::NoUsableTracklets,
+                            usable_tracklet_count: 0,
+                            accepted_tracklet_count: 0,
+                            rejected_tracklet_count: 0,
+                            profile_accepted_tracklet_count: 0,
+                            profile_downweighted_tracklet_count: 0,
+                            profile_quarantined_tracklet_count: 0,
+                            applied_weight: 0.0,
+                            contradiction_score: None,
+                        }
+                    }
+                })
+                .collect();
+            diarization
+                .validate_against_request(request, Some(1_000))
+                .expect("consistent reviewed request and report fixture");
+            store
+                .persist_report(&report)
+                .expect("persist versioned review");
+            expected.push(report);
+        }
+        drop(store);
+
+        let store = RunStore::open(&db_path).expect("reopen persisted review history");
+        assert_replayed_reviews(&store, &expected);
+        store
+            .connection
+            .execute("DELETE FROM speaker_hints;")
+            .expect("clear only the disposable hint index");
+        assert_eq!(table_row_count(&store, "speaker_hints"), 0);
+        store
+            .rebuild_diarization_index()
+            .expect("rebuild both schema versions from their canonical requests");
+        assert_eq!(table_row_count(&store, "speaker_hints"), 5);
+        assert_replayed_reviews(&store, &expected);
+
+        let export_dir = directory.path().join("export");
+        let state = directory.path().join("sync-state");
+        let imported_db = directory.path().join("imported.sqlite3");
+        crate::sync::export(&db_path, &export_dir, &state).expect("export both review versions");
+        crate::sync::import(
+            &imported_db,
+            &export_dir,
+            &state,
+            crate::sync::ConflictPolicy::Reject,
+        )
+        .expect("import both reviews without changing historical compilation semantics");
+        let imported = RunStore::open(&imported_db).expect("open imported history");
+        assert_eq!(table_row_count(&imported, "diarization_reports"), 2);
+        assert_replayed_reviews(&imported, &expected);
+        imported
+            .rebuild_diarization_index()
+            .expect("rebuild imported review indexes");
+        assert_replayed_reviews(&imported, &expected);
     }
 
     #[test]

@@ -27097,7 +27097,7 @@ mod tests {
             suggested_policy: KnownSpeakerPolicy::SoftEnrollment,
         };
         query.query_id_sha256 = crate::model::speaker_attribution_query_sha256(&input_hash, &query);
-        let review = crate::model::SpeakerReviewDocument {
+        let mut review = crate::model::SpeakerReviewDocument {
             schema_version: crate::model::SPEAKER_REVIEW_SCHEMA_VERSION.to_owned(),
             normalized_input_sha256: input_hash.clone(),
             answers: vec![crate::model::SpeakerQueryAnswer {
@@ -27109,14 +27109,33 @@ mod tests {
             queries: vec![query],
             known_intervals: Vec::new(),
         };
+        review.known_intervals = review.compile_intervals().expect("original review");
+        review.answers[0].speaker_ref = "corrected-reference".to_owned();
+        review.answers[0].confidence = 0.95;
         let request = DiarizationRequest {
             engine: DiarizationEngine::Acoustic,
-            known_intervals: review.compile_intervals().expect("valid review"),
+            known_intervals: review.compile_intervals().expect("corrected review"),
             speaker_review: Some(review),
+            enrollment_edge_guard_ms: 0,
             ..DiarizationRequest::default()
         };
+        assert_eq!(request.known_intervals.len(), 1);
+        assert_eq!(request.known_intervals[0].speaker_ref, "corrected-reference");
+        assert_eq!(request.known_intervals[0].confidence, 0.95);
+        assert_eq!(
+            request.known_intervals[0].policy,
+            KnownSpeakerPolicy::SoftEnrollment
+        );
+        assert_eq!(
+            request.speaker_review.as_ref().unwrap().known_intervals[0].speaker_ref,
+            "caller-reference",
+            "the earlier answer remains in the audit input, not current enrollment"
+        );
         let samples = sine_wave(120.0, 0.5, 0.35);
-        let boundaries = AcousticBoundaryHints::default();
+        let boundaries = AcousticBoundaryHints {
+            speech_regions_ms: vec![(0, 500)],
+            ..AcousticBoundaryHints::default()
+        };
         let other_hash = "b".repeat(64);
         let error = diarize_acoustic_pcm(
             AcousticDiarizationInput {
@@ -27150,6 +27169,22 @@ mod tests {
         report
             .validate_against_request(&request, Some(500))
             .expect("bound report");
+        assert_eq!(report.hint_evidence.len(), 1);
+        assert_eq!(report.hint_evidence[0].hint_index, 0);
+        assert_eq!(report.hint_evidence[0].speaker_ref, "corrected-reference");
+        assert_eq!(
+            report.hint_evidence[0].policy,
+            KnownSpeakerPolicy::SoftEnrollment
+        );
+        assert!(report.hint_evidence[0].profile_accepted_tracklet_count > 0);
+        assert!(report.hint_evidence[0].applied_weight > 0.0);
+        assert!(
+            report
+                .profiles
+                .iter()
+                .all(|profile| profile.speaker_ref != "caller-reference"),
+            "correcting an answer must not train or retain the earlier speaker profile"
+        );
         report.normalized_input_sha256 = other_hash;
         for query in &mut report.speaker_queries {
             query.query_id_sha256 = crate::model::speaker_attribution_query_sha256(

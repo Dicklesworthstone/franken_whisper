@@ -72,7 +72,7 @@ pub fn default_db_path() -> PathBuf {
 fn parse_speaker_hints(bytes: &[u8]) -> FwResult<LoadedSpeakerHints> {
     let parsed: SpeakerHintsFile = serde_json::from_slice(bytes).map_err(|_| {
         FwError::InvalidRequest(
-            "speaker hints must be valid speaker-hints-v1 or speaker-review-v1 JSON without trailing data".to_owned(),
+            "speaker hints must be valid speaker-hints-v1, speaker-review-v1, or speaker-review-v2 JSON without trailing data".to_owned(),
         )
     })?;
     let (known_intervals, speaker_review) = match parsed {
@@ -520,7 +520,7 @@ pub struct SortformerDiarizeArgs {
     #[arg(long, requires = "receipt")]
     pub package: Option<PathBuf>,
 
-    /// Speaker-hints-v1 or recording-bound speaker-review-v1 JSON for lane mapping.
+    /// Speaker-hints-v1 or recording-bound speaker-review-v1/v2 JSON for lane mapping.
     #[arg(long)]
     pub speaker_hints: Option<PathBuf>,
 }
@@ -1049,7 +1049,7 @@ pub struct YoutubeArgs {
     #[arg(long, conflicts_with = "diarize")]
     pub no_diarize: bool,
 
-    /// Apply a speaker-hints-v1 or recording-bound speaker-review-v1 file to
+    /// Apply a speaker-hints-v1 or recording-bound speaker-review-v1/v2 file to
     /// this exact video ID. Repeat for other videos in the same batch.
     #[arg(
         long = "speaker-hints-for",
@@ -1896,14 +1896,14 @@ pub struct TranscribeArgs {
     #[arg(long, value_enum, default_value_t = DiarizationFallbackPolicy::Acoustic)]
     pub diarization_fallback: DiarizationFallbackPolicy,
 
-    /// Speaker-hints-v1 or answered speaker-review-v1 JSON; its source path is not retained.
+    /// Speaker-hints-v1 or answered speaker-review-v1/v2 JSON; its source path is not retained.
     ///
     /// Parsed hint fields become part of the request and may be persisted with
     /// the run unless `--no-persist` is used.
     #[arg(long)]
     pub speaker_hints: Option<PathBuf>,
 
-    /// Batch mode: bind a speaker-hints-v1 or answered speaker-review-v1
+    /// Batch mode: bind a speaker-hints-v1 or answered speaker-review-v1/v2
     /// file to one input recording. Repeat the flag for other recordings.
     #[arg(long, value_names = ["RECORDING", "HINTS"], num_args = 2,
         conflicts_with_all = ["speaker_hints", "no_diarize", "stdin", "mic"])]
@@ -4139,8 +4139,8 @@ mod tests {
     #[test]
     fn speaker_review_file_reaches_transcription_and_standalone_diarization() {
         use crate::model::{
-            KnownSpeakerPolicy, SpeakerAttributionQuery, SpeakerAttributionQueryReason,
-            SpeakerQueryAnswer, speaker_attribution_query_sha256,
+            KnownSpeakerPolicy, SPEAKER_REVIEW_SCHEMA_VERSION, SpeakerAttributionQuery,
+            SpeakerAttributionQueryReason, SpeakerQueryAnswer, speaker_attribution_query_sha256,
         };
 
         let input_hash = "a".repeat(64);
@@ -4153,8 +4153,8 @@ mod tests {
             suggested_policy: KnownSpeakerPolicy::SoftEnrollment,
         };
         query.query_id_sha256 = speaker_attribution_query_sha256(&input_hash, &query);
-        let review = SpeakerReviewDocument {
-            schema_version: "speaker-review-v1".to_owned(),
+        let mut review = SpeakerReviewDocument {
+            schema_version: SPEAKER_REVIEW_SCHEMA_VERSION.to_owned(),
             normalized_input_sha256: input_hash.clone(),
             answers: vec![SpeakerQueryAnswer {
                 query_id_sha256: query.query_id_sha256.clone(),
@@ -4165,6 +4165,9 @@ mod tests {
             queries: vec![query],
             known_intervals: Vec::new(),
         };
+        review.known_intervals = review.compile_intervals().expect("original answer");
+        review.answers[0].speaker_ref = "corrected-speaker".to_owned();
+        review.answers[0].policy = KnownSpeakerPolicy::HardMustLink;
         let directory = tempfile::tempdir().expect("review directory");
         let path = directory.path().join("review.json");
         std::fs::write(&path, serde_json::to_vec(&review).expect("review JSON"))
@@ -4176,6 +4179,16 @@ mod tests {
         let request = args.into_request().expect("reviewed transcription");
         let diarization = request.backend_params.acoustic_diarization.unwrap();
         assert_eq!(diarization.speaker_review.as_ref(), Some(&review));
+        assert_eq!(diarization.known_intervals.len(), 1);
+        assert_eq!(
+            diarization.known_intervals[0].speaker_ref,
+            "corrected-speaker"
+        );
+        assert_eq!(
+            diarization.known_intervals[0].policy,
+            KnownSpeakerPolicy::HardMustLink
+        );
+        assert_eq!(review.known_intervals[0].speaker_ref, "reviewed-speaker");
         assert_eq!(diarization.known_intervals[0].start_ms, 100);
         assert_eq!(diarization.known_intervals[0].end_ms, 900);
         diarization.validate(1_000).expect("valid reviewed request");
@@ -4352,10 +4365,24 @@ mod tests {
 
     #[test]
     fn live_speaker_labels_require_a_saved_export() {
-        assert!(Cli::try_parse_from(["fw", "runs", "--id", "saved", "--live-speaker-labels"]).is_err());
-        let cli = Cli::try_parse_from(["fw", "runs", "--id", "saved", "--export", "srt,rttm",
-            "--output-prefix", "out", "--live-speaker-labels"]).unwrap();
-        let Command::Runs(args) = cli.command else { panic!("expected runs command") };
+        assert!(
+            Cli::try_parse_from(["fw", "runs", "--id", "saved", "--live-speaker-labels"]).is_err()
+        );
+        let cli = Cli::try_parse_from([
+            "fw",
+            "runs",
+            "--id",
+            "saved",
+            "--export",
+            "srt,rttm",
+            "--output-prefix",
+            "out",
+            "--live-speaker-labels",
+        ])
+        .unwrap();
+        let Command::Runs(args) = cli.command else {
+            panic!("expected runs command")
+        };
         assert!(args.live_speaker_labels);
     }
 
