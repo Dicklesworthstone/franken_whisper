@@ -5,10 +5,11 @@
 //! comparison gate is satisfied; this module alone does not authorize Auto
 //! routing or a broad accuracy claim.
 //!
-//! Whole-file ingestion retains its complete `[128, T]` feature matrix. The
-//! opt-in [`SortformerStreamingSession`] instead preserves frontend continuity
-//! and the same fixed-profile recurrent state in bounded buffers. This API is
-//! not a new accuracy certification or a promotion of the live route.
+//! Finite recordings are read from resident PCM and hold the features of one
+//! model chunk at a time. The opt-in [`SortformerStreamingSession`] accepts PCM
+//! as it arrives, keeping the same fixed-profile recurrent state in bounded
+//! buffers. This API is not a new accuracy certification or a promotion of the
+//! live route.
 
 use std::collections::VecDeque;
 use std::fmt;
