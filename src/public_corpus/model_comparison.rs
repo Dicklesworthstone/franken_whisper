@@ -3254,8 +3254,8 @@ where
     }
 }
 
-fn checked_sortformer_timestamp_ms(seconds: f32, duration_ms: u64) -> FwResult<u64> {
-    let milliseconds = f64::from(seconds) * 1_000.0;
+fn checked_sortformer_timestamp_ms(seconds: f64, duration_ms: u64) -> FwResult<u64> {
+    let milliseconds = seconds * 1_000.0;
     if !milliseconds.is_finite() || milliseconds < 0.0 || milliseconds > u64::MAX as f64 {
         return Err(model_comparison_error(
             "native_sortformer_timestamp",
@@ -5168,7 +5168,7 @@ mod tests {
     fn native_sortformer_timestamps_fail_closed_before_clamping() {
         assert_eq!(checked_sortformer_timestamp_ms(0.000_5, 10).unwrap(), 1);
         assert_eq!(checked_sortformer_timestamp_ms(2.0, 10).unwrap(), 10);
-        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.001] {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.001] {
             let error = checked_sortformer_timestamp_ms(invalid, 10)
                 .expect_err("invalid model timestamps must fail closed");
             assert!(error.to_string().contains("native_sortformer_timestamp"));

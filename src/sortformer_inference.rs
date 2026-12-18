@@ -27,7 +27,10 @@ use crate::sortformer_conformance::{
 
 pub const SORTFORMER_SAMPLE_RATE_HZ: usize = 16_000;
 pub const SORTFORMER_CHANNELS: usize = 1;
-pub const SORTFORMER_MAX_AUDIO_SECONDS: usize = 2 * 60 * 60;
+/// Longest finite recording admitted. Features are computed one model chunk at
+/// a time, so memory beyond the caller's own PCM stays small at any duration;
+/// this bounds that resident PCM (about 230 MB per hour as `f32`).
+pub const SORTFORMER_MAX_AUDIO_SECONDS: usize = 8 * 60 * 60;
 pub const SORTFORMER_MAX_AUDIO_SAMPLES: usize =
     SORTFORMER_SAMPLE_RATE_HZ * SORTFORMER_MAX_AUDIO_SECONDS;
 pub const SORTFORMER_WINDOW_SAMPLES: usize = 400;
@@ -307,8 +310,9 @@ impl SortformerFrontend {
 
     /// Compute the pinned evaluation frontend for finite mono 16 kHz PCM.
     ///
-    /// This initial whole-file seam accepts at most two hours and materializes
-    /// the complete mel tensor. It is not a live-streaming API.
+    /// This materializes the complete mel tensor (about 180 MB per hour) for
+    /// parity probes. Recordings are diarized through [`Self::time_major_frames`]
+    /// instead, one chunk at a time.
     pub fn compute(&self, pcm: SortformerPcm<'_>) -> FwResult<SortformerFrontendOutput> {
         self.compute_with_checkpoint(pcm, &|| Ok(()))
     }
@@ -333,20 +337,7 @@ impl SortformerFrontend {
         let mut data = zeroed_output_buffer(value_count, checkpoint)?;
         for frame in 0..physical_frames {
             frontend_checkpoint(checkpoint)?;
-            let frame_hop = frame
-                .checked_mul(SORTFORMER_HOP_SAMPLES)
-                .ok_or_else(|| frontend_error("frame_offset", "STFT frame offset overflows"))?;
-            let mut emphasized = [0.0_f32; SORTFORMER_WINDOW_SAMPLES];
-            for (window_index, sample) in emphasized.iter_mut().enumerate() {
-                let centered = frame_hop.checked_add(window_index).ok_or_else(|| {
-                    frontend_error("frame_offset", "STFT sample offset overflows")
-                })?;
-                *sample = centered
-                    .checked_sub(WINDOW_CENTER)
-                    .and_then(|source| preemphasized_sample(samples, source))
-                    .unwrap_or(0.0);
-            }
-            let features = self.compute_emphasized_frame(&emphasized)?;
+            let features = self.compute_pcm_frame(samples, frame)?;
             for (mel, log_mel) in features.into_iter().enumerate() {
                 if frame < valid_frames {
                     data[mel * valid_frames + frame] = log_mel;
@@ -360,6 +351,52 @@ impl SortformerFrontend {
             valid_frames,
             data,
         })
+    }
+
+    /// Compute one range of frames as time-major `[frames, 128]` model input.
+    /// Every frame depends only on its own sample window, so any chunking gives
+    /// exactly the values of the complete tensor. The caller validates the PCM.
+    fn time_major_frames(
+        &self,
+        samples: &[f32],
+        frames: std::ops::Range<usize>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Vec<f32>> {
+        let value_count = frames
+            .len()
+            .checked_mul(SORTFORMER_MEL_BINS)
+            .ok_or_else(|| frontend_error("output_size", "feature chunk size overflows"))?;
+        let mut time_major = Vec::new();
+        time_major
+            .try_reserve_exact(value_count)
+            .map_err(|_| frontend_error("output_allocation", "feature chunk allocation failed"))?;
+        for frame in frames {
+            frontend_checkpoint(checkpoint)?;
+            time_major.extend_from_slice(&self.compute_pcm_frame(samples, frame)?);
+        }
+        Ok(time_major)
+    }
+
+    /// Compute one centered, zero-padded frame directly from the recording.
+    fn compute_pcm_frame(
+        &self,
+        samples: &[f32],
+        frame: usize,
+    ) -> FwResult<[f32; SORTFORMER_MEL_BINS]> {
+        let frame_hop = frame
+            .checked_mul(SORTFORMER_HOP_SAMPLES)
+            .ok_or_else(|| frontend_error("frame_offset", "STFT frame offset overflows"))?;
+        let mut emphasized = [0.0_f32; SORTFORMER_WINDOW_SAMPLES];
+        for (window_index, sample) in emphasized.iter_mut().enumerate() {
+            let centered = frame_hop
+                .checked_add(window_index)
+                .ok_or_else(|| frontend_error("frame_offset", "STFT sample offset overflows"))?;
+            *sample = centered
+                .checked_sub(WINDOW_CENTER)
+                .and_then(|source| preemphasized_sample(samples, source))
+                .unwrap_or(0.0);
+        }
+        self.compute_emphasized_frame(&emphasized)
     }
 
     /// Shared arithmetic for the finite and incremental frontends. The caller
@@ -483,10 +520,13 @@ pub struct SortformerActivityOutput {
 }
 
 /// One post-processed Sortformer speaker interval.
+///
+/// Times are `f64` because `f32` seconds stop resolving single milliseconds at
+/// 16,384 s (4 h 33 min), which would move long-recording turn boundaries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SortformerSpeakerTurn {
-    pub start_seconds: f32,
-    pub end_seconds: f32,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
     pub speaker: usize,
 }
 
@@ -1180,7 +1220,9 @@ pub fn sortformer_speaker_turns(
 ) -> FwResult<Vec<SortformerSpeakerTurn>> {
     let _ = sortformer_activity_output(probabilities, frames)?;
     const REPEATS: usize = 8;
-    const TEN_MS_SECONDS: f64 = 0.01;
+    // Dividing gives the closest f64 to each 10 ms tick, and narrows to the
+    // same f32 the pinned L8 fixtures record.
+    let seconds = |ten_ms_frame: usize| ten_ms_frame as f64 / 100.0;
     let repeated_frames = frames
         .checked_mul(REPEATS)
         .ok_or_else(|| reference_error("l8_shape", "L8 repeated frame count overflows"))?;
@@ -1195,8 +1237,8 @@ pub fn sortformer_speaker_turns(
                         reference_error("l8_state", "L8 active start disappeared")
                     })?;
                     turns.push(SortformerSpeakerTurn {
-                        start_seconds: (start as f64 * TEN_MS_SECONDS) as f32,
-                        end_seconds: ((frame * REPEATS) as f64 * TEN_MS_SECONDS) as f32,
+                        start_seconds: seconds(start),
+                        end_seconds: seconds(frame * REPEATS),
                         speaker,
                     });
                 }
@@ -1206,8 +1248,8 @@ pub fn sortformer_speaker_turns(
         }
         if let Some(start) = active_start {
             turns.push(SortformerSpeakerTurn {
-                start_seconds: (start as f64 * TEN_MS_SECONDS) as f32,
-                end_seconds: ((repeated_frames - 1) as f64 * TEN_MS_SECONDS) as f32,
+                start_seconds: seconds(start),
+                end_seconds: seconds(repeated_frames - 1),
                 speaker,
             });
         }
@@ -1223,7 +1265,7 @@ pub fn sortformer_speaker_turns(
 
 fn clamp_sortformer_turns_to_duration(
     turns: &mut Vec<SortformerSpeakerTurn>,
-    duration_seconds: f32,
+    duration_seconds: f64,
 ) {
     turns.retain_mut(|turn| {
         turn.start_seconds = turn.start_seconds.min(duration_seconds);
@@ -2501,66 +2543,18 @@ impl SortformerSession {
         // the floored bound when the true duration carries a fractional
         // millisecond of 0.5 or more (e.g. 97_919 samples = 6119.9375 ms).
         let duration_ms = (pcm.samples.len() as u128 * 1_000) / pcm.sample_rate_hz.max(1) as u128;
-        let duration_seconds = (duration_ms as f64 / 1_000.0) as f32;
-        let features = self.frontend.compute_with_checkpoint(pcm, checkpoint)?;
-        const CENTRAL_FEATURE_FRAMES: usize =
-            SORTFORMER_CHUNK_FRAMES * SORTFORMER_SUBSAMPLING_FACTOR;
-        let expected_output_frames = features
-            .valid_frames
-            .div_ceil(SORTFORMER_SUBSAMPLING_FACTOR);
-        let expected_values = expected_output_frames
-            .checked_mul(SORTFORMER_SPEAKER_LANES)
-            .ok_or_else(|| reference_error("stream_shape", "output probability size overflows"))?;
-        let mut probabilities = Vec::new();
-        probabilities
-            .try_reserve_exact(expected_values)
-            .map_err(|_| reference_error("allocation", "output probability allocation failed"))?;
-        let mut state = SortformerStreamingState::new();
-        let mut central_start = 0usize;
-        while central_start < features.valid_frames {
-            frontend_checkpoint(checkpoint)?;
-            let left = if central_start == 0 {
-                0
-            } else {
-                SORTFORMER_LEFT_CONTEXT_FRAMES * SORTFORMER_SUBSAMPLING_FACTOR
-            };
-            let central_end = central_start
-                .checked_add(CENTRAL_FEATURE_FRAMES)
-                .map_or(features.valid_frames, |end| end.min(features.valid_frames));
-            let right = (features.valid_frames - central_end)
-                .min(SORTFORMER_RIGHT_CONTEXT_FRAMES * SORTFORMER_SUBSAMPLING_FACTOR);
-            let chunk_start = central_start - left;
-            let chunk_end = central_end + right;
-            let feature_frames = chunk_end - chunk_start;
-            let feature_values = feature_frames
-                .checked_mul(SORTFORMER_MEL_BINS)
-                .ok_or_else(|| reference_error("stream_shape", "feature chunk size overflows"))?;
-            let mut time_major = Vec::new();
-            time_major
-                .try_reserve_exact(feature_values)
-                .map_err(|_| reference_error("allocation", "feature chunk allocation failed"))?;
-            for frame in chunk_start..chunk_end {
-                for mel in 0..SORTFORMER_MEL_BINS {
-                    time_major.push(features.data[mel * features.valid_frames + frame]);
-                }
-            }
-            probabilities.extend(self.graph.forward_streaming_chunk_with_checkpoint(
-                &mut state,
-                &time_major,
-                feature_frames,
-                left,
-                right,
-                checkpoint,
-            )?);
-            central_start = central_end;
-        }
+        let duration_seconds = duration_ms as f64 / 1_000.0;
+        let probabilities = infer_finite_recording(
+            &self.frontend,
+            pcm,
+            checkpoint,
+            &mut |state, features, frames, left, right, checkpoint| {
+                self.graph.forward_streaming_chunk_with_checkpoint(
+                    state, features, frames, left, right, checkpoint,
+                )
+            },
+        )?;
         let frames = probabilities.len() / SORTFORMER_SPEAKER_LANES;
-        if frames != expected_output_frames || probabilities.len() != expected_values {
-            return Err(reference_error(
-                "stream_shape",
-                "native stream produced an unexpected probability length",
-            ));
-        }
         let activity = sortformer_activity_output(&probabilities, frames)?;
         let mut turns = sortformer_speaker_turns(&probabilities, frames)?;
         clamp_sortformer_turns_to_duration(&mut turns, duration_seconds);
@@ -2571,6 +2565,58 @@ impl SortformerSession {
             turns,
         })
     }
+}
+
+/// Run the frozen streaming profile over one finite recording, holding the
+/// features of a single chunk at a time, and return every lane probability.
+fn infer_finite_recording(
+    frontend: &SortformerFrontend,
+    pcm: SortformerPcm<'_>,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    infer: &mut StreamingChunkInference<'_>,
+) -> FwResult<Vec<f32>> {
+    validate_pcm(pcm, checkpoint)?;
+    let (valid_frames, _) = frame_geometry(pcm.samples.len())?;
+    let expected_values = valid_frames
+        .div_ceil(SORTFORMER_SUBSAMPLING_FACTOR)
+        .checked_mul(SORTFORMER_SPEAKER_LANES)
+        .ok_or_else(|| reference_error("stream_shape", "output probability size overflows"))?;
+    let mut probabilities = Vec::new();
+    probabilities
+        .try_reserve_exact(expected_values)
+        .map_err(|_| reference_error("allocation", "output probability allocation failed"))?;
+    let mut state = SortformerStreamingState::new();
+    let mut central_start = 0usize;
+    while central_start < valid_frames {
+        let left = if central_start == 0 {
+            0
+        } else {
+            STREAM_LEFT_FEATURE_FRAMES
+        };
+        let central_end = central_start
+            .checked_add(STREAM_CENTRAL_FEATURE_FRAMES)
+            .map_or(valid_frames, |end| end.min(valid_frames));
+        let right = (valid_frames - central_end).min(STREAM_RIGHT_FEATURE_FRAMES);
+        let chunk = central_start - left..central_end + right;
+        let feature_frames = chunk.len();
+        let features = frontend.time_major_frames(pcm.samples, chunk, checkpoint)?;
+        probabilities.extend(infer(
+            &mut state,
+            &features,
+            feature_frames,
+            left,
+            right,
+            checkpoint,
+        )?);
+        central_start = central_end;
+    }
+    if probabilities.len() != expected_values {
+        return Err(reference_error(
+            "stream_shape",
+            "native stream produced an unexpected probability length",
+        ));
+    }
+    Ok(probabilities)
 }
 
 struct Affine {
@@ -5725,7 +5771,7 @@ fn validate_pcm_contract(
     if sample_count > SORTFORMER_MAX_AUDIO_SAMPLES {
         return Err(frontend_error(
             "pcm_duration",
-            "whole-file frontend PCM exceeds the two-hour resource ceiling",
+            "recording exceeds the eight-hour native Sortformer limit",
         ));
     }
     Ok(())
@@ -6939,21 +6985,81 @@ mod tests {
     }
 
     #[test]
-    fn whole_file_resource_ceiling_accepts_two_hours_and_rejects_one_more_sample() {
-        // Exercise the checked contract without allocating a 439 MiB PCM test
-        // vector. Value scanning is covered independently by the PCM tests.
+    fn finite_recording_chunks_match_the_complete_mel_tensor_bit_for_bit() {
+        let frontend = synthetic_frontend();
+        for frames in [
+            1,
+            STREAM_CENTRAL_FEATURE_FRAMES,
+            STREAM_CENTRAL_FEATURE_FRAMES + 1,
+            2 * STREAM_CENTRAL_FEATURE_FRAMES + STREAM_RIGHT_FEATURE_FRAMES + 17,
+        ] {
+            let samples: Vec<f32> = (0..frames * SORTFORMER_HOP_SAMPLES + 7)
+                .map(|index| ((index % 211) as f32 - 105.0) / 128.0)
+                .collect();
+            let pcm = SortformerPcm::mono_16khz(&samples);
+            let whole = frontend.compute(pcm).expect("complete mel tensor");
+            assert_eq!(whole.valid_frames, frames);
+            let mut central_start = 0;
+            let probabilities = infer_finite_recording(
+                &frontend,
+                pcm,
+                &|| Ok(()),
+                &mut |state, features, chunk_frames, left, right, checkpoint| {
+                    assert_eq!(
+                        left,
+                        if central_start == 0 {
+                            0
+                        } else {
+                            STREAM_LEFT_FEATURE_FRAMES
+                        }
+                    );
+                    assert!(chunk_frames <= STREAM_MAX_FEATURE_FRAMES);
+                    let first = central_start - left;
+                    let expected = (first..first + chunk_frames)
+                        .flat_map(|frame| {
+                            let whole = &whole;
+                            (0..SORTFORMER_MEL_BINS)
+                                .map(move |mel| whole.data[mel * frames + frame].to_bits())
+                        })
+                        .collect::<Vec<_>>();
+                    let observed = features.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert!(observed == expected, "frames={frames}, first={first}");
+                    central_start += chunk_frames - left - right;
+                    synthetic_stream_inference(
+                        state,
+                        features,
+                        chunk_frames,
+                        left,
+                        right,
+                        checkpoint,
+                    )
+                },
+            )
+            .expect("chunked inference");
+            assert_eq!(central_start, frames, "every frame is central exactly once");
+            assert_eq!(
+                probabilities.len(),
+                frames.div_ceil(SORTFORMER_SUBSAMPLING_FACTOR) * SORTFORMER_SPEAKER_LANES
+            );
+        }
+    }
+
+    #[test]
+    fn duration_limit_accepts_eight_hours_and_rejects_one_more_sample() {
+        // Exercise the checked contract without allocating eight hours of PCM.
+        // Value scanning is covered independently by the PCM tests.
         validate_pcm_contract(
             SORTFORMER_MAX_AUDIO_SAMPLES,
             SORTFORMER_SAMPLE_RATE_HZ,
             SORTFORMER_CHANNELS,
         )
-        .expect("exact two-hour ceiling");
+        .expect("exact eight-hour limit");
         let error = validate_pcm_contract(
             SORTFORMER_MAX_AUDIO_SAMPLES + 1,
             SORTFORMER_SAMPLE_RATE_HZ,
             SORTFORMER_CHANNELS,
         )
-        .expect_err("one sample beyond resource ceiling");
+        .expect_err("one sample beyond the limit");
         assert!(error.to_string().contains("pcm_duration"));
     }
 
@@ -7493,10 +7599,30 @@ mod tests {
             turns,
             vec![SortformerSpeakerTurn {
                 start_seconds: 0.08,
-                end_seconds: (23.0_f64 * 0.01) as f32,
+                end_seconds: 0.23,
                 speaker: 0,
             }]
         );
+    }
+
+    #[test]
+    fn l8_turn_times_stay_millisecond_exact_up_to_the_duration_limit() {
+        // f32 seconds lose single milliseconds from 16,384 s onward.
+        let frames = SORTFORMER_MAX_AUDIO_SECONDS * 100 / SORTFORMER_SUBSAMPLING_FACTOR;
+        let mut probabilities = vec![0.0; frames * SORTFORMER_SPEAKER_LANES];
+        for frame in (1..frames).step_by(2) {
+            probabilities[frame * SORTFORMER_SPEAKER_LANES] = 1.0;
+        }
+        let turns = sortformer_speaker_turns(&probabilities, frames).expect("long L8 input");
+        assert_eq!(turns.len(), frames / 2);
+        let milliseconds = |seconds: f64| (seconds * 1_000.0).round() as usize;
+        for (index, turn) in turns.iter().enumerate() {
+            let start = (2 * index + 1) * 80;
+            assert_eq!(milliseconds(turn.start_seconds), start);
+            // The last active frame closes one 10 ms tick early, as in NeMo.
+            let end = (start + 80).min(frames * 80 - 10);
+            assert_eq!(milliseconds(turn.end_seconds), end);
+        }
     }
 
     #[test]
@@ -7587,7 +7713,13 @@ mod tests {
                 .expect("public L8 post-processing");
             let flattened = turns
                 .iter()
-                .flat_map(|turn| [turn.start_seconds, turn.end_seconds, turn.speaker as f32])
+                .flat_map(|turn| {
+                    [
+                        turn.start_seconds as f32,
+                        turn.end_seconds as f32,
+                        turn.speaker as f32,
+                    ]
+                })
                 .collect::<Vec<_>>();
             let metrics = compare_public_f32_probe(
                 &activations,
@@ -7683,7 +7815,13 @@ mod tests {
             .expect("raw production L8 postprocessing");
         let turns = raw_turns
             .iter()
-            .flat_map(|turn| [turn.start_seconds, turn.end_seconds, turn.speaker as f32])
+            .flat_map(|turn| {
+                [
+                    turn.start_seconds as f32,
+                    turn.end_seconds as f32,
+                    turn.speaker as f32,
+                ]
+            })
             .collect::<Vec<_>>();
         assert!(
             compare_public_f32_probe(
@@ -7701,7 +7839,7 @@ mod tests {
             output
                 .turns
                 .iter()
-                .all(|turn| f64::from(turn.end_seconds) <= audio_seconds)
+                .all(|turn| turn.end_seconds <= audio_seconds)
         );
         let clip_duration_ms = fixture
             .sample_count
@@ -7725,10 +7863,9 @@ mod tests {
             .turns
             .iter()
             .filter_map(|turn| {
-                let start_ms = ((f64::from(turn.start_seconds) * 1_000.0).round() as u64)
-                    .min(clip_duration_ms);
-                let end_ms =
-                    ((f64::from(turn.end_seconds) * 1_000.0).round() as u64).min(clip_duration_ms);
+                let start_ms =
+                    ((turn.start_seconds * 1_000.0).round() as u64).min(clip_duration_ms);
+                let end_ms = ((turn.end_seconds * 1_000.0).round() as u64).min(clip_duration_ms);
                 (start_ms < end_ms).then(|| crate::diarization::EvaluationTurn {
                     start_ms,
                     end_ms,
@@ -8480,7 +8617,13 @@ mod tests {
                 .expect("chained public L8 post-processing");
             let flattened_turns = turns
                 .iter()
-                .flat_map(|turn| [turn.start_seconds, turn.end_seconds, turn.speaker as f32])
+                .flat_map(|turn| {
+                    [
+                        turn.start_seconds as f32,
+                        turn.end_seconds as f32,
+                        turn.speaker as f32,
+                    ]
+                })
                 .collect::<Vec<_>>();
             assert!(
                 compare_public_f32_probe(

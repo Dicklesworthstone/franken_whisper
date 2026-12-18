@@ -1039,6 +1039,8 @@ struct StageBudgetPolicy {
     align_ms: u64,
     punctuate_ms: u64,
     diarize_ms: u64,
+    /// No valid override was supplied, so `diarize_ms` may grow with the audio.
+    diarize_ms_is_default: bool,
     persist_ms: u64,
     /// Bounded cleanup budget per pipeline stage (bd-38c.4).
     /// When a stage is cancelled, its finalizers must complete within this budget.
@@ -1094,10 +1096,30 @@ impl StageBudgetPolicy {
             // Native Sortformer runs at a small fraction of real time on the
             // reference desktop, but an hour-long recording still needs
             // minutes rather than seconds. Keep the stage bounded while
-            // allowing normal long-form jobs to finish by default.
+            // allowing normal long-form jobs to finish by default; recordings
+            // over an hour get more through `scale_default_diarize_budget`.
             diarize_ms: budget_from_source(&mut source, STAGE_BUDGET_DIARIZE_ENV, 900_000),
+            diarize_ms_is_default: budget_from_source(&mut source, STAGE_BUDGET_DIARIZE_ENV, 0)
+                == 0,
             persist_ms: budget_from_source(&mut source, STAGE_BUDGET_PERSIST_ENV, 20_000),
             cleanup_budget_ms: budget_from_source(&mut source, STAGE_BUDGET_CLEANUP_ENV, 5_000),
+        }
+    }
+
+    /// Keep the default diarize budget at 15 minutes per hour of audio, with
+    /// one hour as the floor. A timeout here discards a finished transcript's
+    /// run, so a multi-hour recording must not inherit a one-hour allowance.
+    /// An explicit override is used exactly as given.
+    fn scale_default_diarize_budget(&mut self, audio_duration_sec: Option<f64>) {
+        const HOUR_MS: u64 = 3_600_000;
+        let Some((_, audio_ms)) =
+            audio_duration_sec.and_then(|seconds| finite_seconds_interval_to_ms(0.0, seconds))
+        else {
+            return;
+        };
+        if self.diarize_ms_is_default && audio_ms > HOUR_MS {
+            let scaled = u128::from(self.diarize_ms) * u128::from(audio_ms) / u128::from(HOUR_MS);
+            self.diarize_ms = u64::try_from(scaled).unwrap_or(u64::MAX);
         }
     }
 
@@ -2484,7 +2506,7 @@ async fn run_pipeline_body(
     log: &mut EventLog,
     request: &TranscribeRequest,
     run_tmp_dir: &tempfile::TempDir,
-    stage_budgets: StageBudgetPolicy,
+    mut stage_budgets: StageBudgetPolicy,
     run_id: &str,
     trace_id_str: &str,
     started_at: &str,
@@ -2595,6 +2617,7 @@ async fn run_pipeline_body(
                 execute_punctuate(pcx, log, request, stage_budgets, &mut inter).await
             }
             PipelineStage::Diarize => {
+                stage_budgets.scale_default_diarize_budget(inter.normalized_duration);
                 execute_diarize(pcx, log, request, stage_budgets, &mut inter).await
             }
             PipelineStage::Persist => {
@@ -7116,12 +7139,15 @@ async fn execute_diarize_with_projection_basis(
                                 .to_owned(),
                         ))
                     };
+                    let mut fallback_reason = None;
                     let (diarization_report, projection) = match sortformer_attempt {
                         Ok(output) => output,
                         Err(error)
                             if fallback_policy == DiarizationFallbackPolicy::Acoustic
                                 && sortformer_acoustic_fallback_eligible(&error) =>
                         {
+                            fallback_reason =
+                                Some(sortformer_fallback_reason(&error, samples.len()));
                             run_native_acoustic_fallback(
                                 diarization::AcousticDiarizationInput {
                                     samples: &samples,
@@ -7137,7 +7163,8 @@ async fn execute_diarize_with_projection_basis(
                         }
                         Err(error) => return Err(error),
                     };
-                    let notes = diarization_report.diagnostics.clone();
+                    let mut notes = diarization_report.diagnostics.clone();
+                    notes.extend(fallback_reason.map(str::to_owned));
                     let speakers_detected =
                         usize::try_from(diarization_report.speaker_count.supported_speaker_count)
                             .map_err(|_| {
@@ -7848,6 +7875,27 @@ fn sortformer_acoustic_fallback_eligible(error: &FwError) -> bool {
         error,
         FwError::MissingArtifact(_) | FwError::BackendUnavailable(_) | FwError::InvalidRequest(_)
     )
+}
+
+/// How every run warning from `sortformer_fallback_reason` starts, so a CLI can
+/// show it without repeating warnings that already reach the user another way.
+pub const SORTFORMER_FALLBACK_WARNING_PREFIX: &str = "Sortformer speaker labels unavailable: ";
+
+/// Run warning saying why speaker labels did not come from Sortformer. These
+/// are path-free sentences; the paired `native_acoustic_fallback` diagnostic is
+/// the stable machine-readable code.
+fn sortformer_fallback_reason(error: &FwError, sample_count: usize) -> &'static str {
+    if sample_count > crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES {
+        return "Sortformer speaker labels unavailable: the recording is over the 8-hour limit; used the less accurate acoustic method";
+    }
+    match error {
+        FwError::MissingArtifact(_) | FwError::BackendUnavailable(_) => {
+            "Sortformer speaker labels unavailable: the model could not be loaded (try `fw pull sortformer`); used the less accurate acoustic method"
+        }
+        _ => {
+            "Sortformer speaker labels unavailable: it could not run for this request; used the less accurate acoustic method"
+        }
+    }
 }
 
 /// Residency key for the verified native Sortformer session.
@@ -10390,6 +10438,7 @@ mod tests {
         ];
 
         let budgets = StageBudgetPolicy {
+            diarize_ms_is_default: false,
             ingest_ms: 100,
             normalize_ms: 400,
             probe_ms: 8_000,
@@ -10435,6 +10484,7 @@ mod tests {
             ),
         ];
         let budgets = StageBudgetPolicy {
+            diarize_ms_is_default: false,
             ingest_ms: 1_000,
             normalize_ms: 180_000,
             probe_ms: 8_000,
@@ -13894,6 +13944,7 @@ mod tests {
     #[test]
     fn stage_budget_ms_unknown_stage_returns_none() {
         let budgets = StageBudgetPolicy {
+            diarize_ms_is_default: false,
             ingest_ms: 100,
             normalize_ms: 200,
             probe_ms: 300,
@@ -13999,6 +14050,7 @@ mod tests {
     #[test]
     fn stage_latency_profile_empty_events_returns_zero_observed() {
         let budgets = StageBudgetPolicy {
+            diarize_ms_is_default: false,
             ingest_ms: 5_000,
             normalize_ms: 10_000,
             probe_ms: 8_000,
@@ -17382,6 +17434,7 @@ mod tests {
     #[test]
     fn stage_budget_ms_returns_align_budget() {
         let budgets = StageBudgetPolicy {
+            diarize_ms_is_default: false,
             ingest_ms: 100,
             normalize_ms: 200,
             probe_ms: 300,
@@ -19624,6 +19677,46 @@ mod tests {
     }
 
     #[test]
+    fn sortformer_fallback_reasons_are_specific_and_path_free() {
+        let limit = crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES;
+        let refused = FwError::InvalidRequest("sortformer.frontend_pcm_duration".to_owned());
+        let missing = FwError::MissingArtifact("/private/model.safetensors".into());
+        for (error, samples, expected) in [
+            (&refused, limit + 1, "over the 8-hour limit"),
+            (&missing, limit, "fw pull sortformer"),
+            (&refused, limit, "could not run for this request"),
+        ] {
+            let reason = super::sortformer_fallback_reason(error, samples);
+            assert!(reason.starts_with(super::SORTFORMER_FALLBACK_WARNING_PREFIX));
+            assert!(reason.contains(expected), "{reason}");
+            assert!(!reason.contains("/private"), "{reason}");
+        }
+        assert_eq!(limit, 8 * 3_600 * 16_000, "keep the stated limit in step");
+    }
+
+    #[test]
+    fn default_diarize_budget_grows_with_recordings_over_an_hour() {
+        let scaled = |source: Option<&str>, duration| {
+            let mut budgets = StageBudgetPolicy::from_source(|key| {
+                (key == super::STAGE_BUDGET_DIARIZE_ENV)
+                    .then(|| source.map(str::to_owned))
+                    .flatten()
+            });
+            budgets.scale_default_diarize_budget(duration);
+            budgets.diarize_ms
+        };
+        for short in [None, Some(f64::NAN), Some(0.0), Some(60.0), Some(3_600.0)] {
+            assert_eq!(scaled(None, short), 900_000, "{short:?}");
+        }
+        assert_eq!(scaled(None, Some(4.0 * 3_600.0)), 3_600_000);
+        // An ignored override keeps the default; a valid one is a hard limit,
+        // even when it spells out the default value.
+        assert_eq!(scaled(Some("soon"), Some(7_200.0)), 1_800_000);
+        assert_eq!(scaled(Some("900000"), Some(7_200.0)), 900_000);
+        assert_eq!(scaled(Some("5000"), Some(7_200.0)), 5_000);
+    }
+
+    #[test]
     fn diarize_report_includes_heuristic_note() {
         let token = CancellationToken::no_deadline(); // ubs:ignore — cancellation token is not a secret
         let mut segments = vec![make_segment(0.0, 1.0, "test")];
@@ -21513,6 +21606,7 @@ mod tests {
             ts_rfc3339: "2026-01-01T00:00:05Z".to_owned(),
         }];
         let budgets = StageBudgetPolicy {
+            diarize_ms_is_default: false,
             ingest_ms: 5_000,
             normalize_ms: 10_000,
             probe_ms: 8_000,
@@ -21630,6 +21724,7 @@ mod tests {
             },
         ];
         let budgets = StageBudgetPolicy {
+            diarize_ms_is_default: false,
             ingest_ms: 1_000,
             normalize_ms: 1_000,
             probe_ms: 1_000,

@@ -349,8 +349,8 @@ fn validate_turns(
         if index.is_multiple_of(1_024) {
             checkpoint()?;
         }
-        let start = f64::from(turn.start_seconds);
-        let end = f64::from(turn.end_seconds);
+        let start = turn.start_seconds;
+        let end = turn.end_seconds;
         if !start.is_finite()
             || !end.is_finite()
             || start < 0.0
@@ -588,8 +588,8 @@ fn lane_support(
         if turn_index.is_multiple_of(1_024) {
             checkpoint()?;
         }
-        let start_ms = f64::from(turn.start_seconds) * 1_000.0;
-        let end_ms = f64::from(turn.end_seconds) * 1_000.0;
+        let start_ms = turn.start_seconds * 1_000.0;
+        let end_ms = turn.end_seconds * 1_000.0;
         for &(hint_start_ms, hint_end_ms, confidence) in &envelope {
             let overlap =
                 (end_ms.min(hint_end_ms as f64) - start_ms.max(hint_start_ms as f64)).max(0.0);
@@ -681,7 +681,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn turn(start: f32, end: f32, speaker: usize) -> SortformerSpeakerTurn {
+    fn turn(start: f64, end: f64, speaker: usize) -> SortformerSpeakerTurn {
         SortformerSpeakerTurn {
             start_seconds: start,
             end_seconds: end,

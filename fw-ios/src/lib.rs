@@ -1365,7 +1365,7 @@ fn run_fused(engine: &mut FwEngine, opts: &RunOptions) -> FwResult<String> {
     let mut mixed_indices = Vec::new();
     let mut overlap_indices = Vec::new();
     // Populated when the diarize stage fails for a non-cancellation reason
-    // (e.g. Sortformer's two-hour capacity): the finished transcript is worth
+    // (e.g. Sortformer's eight-hour limit): the finished transcript is worth
     // minutes of battery, so it degrades to speakerless output with a named
     // reason instead of being discarded.
     let mut diarization_error: Option<String> = None;

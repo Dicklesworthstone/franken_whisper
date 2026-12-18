@@ -2153,7 +2153,7 @@ Built on the [FrankenTUI](https://github.com/Dicklesworthstone/frankentui) frame
 | `FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY` | `1` | In bridge-only mode, allow recoverable bridge failures to fall back to native engines |
 | `FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE` | `sole` | Native engine rollout stage (see below) |
 | `FRANKEN_WHISPER_MODEL_DIR` | `~/.cache/franken_whisper/models` | Shared root for native Whisper, Sortformer, auxiliary discovery, and `fw pull all`; overrides must be absolute |
-| `FRANKEN_WHISPER_STAGE_BUDGET_DIARIZE_MS` | `900000` | Bounded native diarization budget (15 minutes); raise for multi-hour recordings on slower hosts |
+| `FRANKEN_WHISPER_STAGE_BUDGET_DIARIZE_MS` | `900000` | Bounded native diarization budget: 15 minutes, growing by 15 minutes per hour of audio past the first. Setting it fixes the budget at that value. Sortformer accepts recordings up to 8 hours; beyond that, or when it cannot run, `transcribe` warns on stderr and uses the acoustic fallback |
 | `XDG_STATE_HOME` | `$HOME/.local/state` | Base for auto-provisioned ffmpeg + per-user tool state |
 | `RUST_LOG` | `franken_whisper=warn` | tracing filter (e.g. `info` for per-stage and routing diagnostics, `franken_whisper=debug`) |
 
@@ -5717,7 +5717,7 @@ Watch the `orchestration.latency_profile` event. Stages tagged `decrease_budget_
 | Long audio on a slow CPU | raise `BACKEND_MS` to 1800000 (30 min) |
 | Microphone capture of 10+ minutes | raise `INGEST_MS` to 60000 |
 | Cold-start with large models | raise `BACKEND_MS` to absorb model load time |
-| Diarization whose processing time may exceed 15 minutes | raise `DIARIZE_MS` to 1800000 (30 min) |
+| Diarization that may take longer than 15 minutes per hour of audio | raise `DIARIZE_MS` to 1800000 (30 min) or more; a set value no longer grows with duration |
 | Container with strict CPU limits | raise everything except `CLEANUP_MS` 2–3× |
 
 ### 2. Backend selection

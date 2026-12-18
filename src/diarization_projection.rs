@@ -1348,8 +1348,8 @@ pub fn sortformer_output_to_diarization_turns(
             checkpoint()?;
         }
         let (start_ms, end_ms) = finite_seconds_interval_to_ms(
-            f64::from(turn.start_seconds),
-            f64::from(turn.end_seconds),
+            turn.start_seconds,
+            turn.end_seconds,
         )
         .ok_or_else(|| {
             FwError::ContractViolation(

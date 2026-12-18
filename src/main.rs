@@ -539,6 +539,17 @@ fn warn_if_threads_clamped(request: &TranscribeRequest) {
     }
 }
 
+/// Tell a CLI user that Sortformer did not label the speakers. The run still
+/// succeeds, so without this only the JSON report shows the weaker method.
+/// Robot runs already carry the same warning in `run_complete`.
+fn warn_if_sortformer_fell_back(report: &RunReport) {
+    for warning in &report.warnings {
+        if warning.starts_with(franken_whisper::orchestrator::SORTFORMER_FALLBACK_WARNING_PREFIX) {
+            eprintln!("warning: {warning}");
+        }
+    }
+}
+
 /// Present recoverable text without implying that postprocessing or storage
 /// completed. The caller still returns the original pipeline failure.
 fn write_human_recovery(
@@ -697,6 +708,7 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
         })? {
             Ok((report, reused)) => {
                 tally.succeeded += 1;
+                warn_if_sortformer_fell_back(&report);
                 if json {
                     let mut record = batch_result_value(&item, report)?;
                     if reused {
@@ -951,6 +963,7 @@ fn run(cli: Cli) -> FwResult<()> {
                     return Err(error);
                 }
             };
+            warn_if_sortformer_fell_back(&report);
 
             if json {
                 emit_pretty_run_report(report)?;

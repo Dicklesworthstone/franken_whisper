@@ -503,13 +503,14 @@ its window periodicity, padding, transform length, logarithm, clamping, and
 normalization semantics differ. Every frontend fact must still be captured by
 numeric fixtures rather than accepted from source inspection alone.
 
-The initial Rust L1 implementation is deliberately whole-file and bounded to
-115,200,000 samples (two hours at 16 kHz), which includes the 90-minute target
-class. It materializes the complete `[128, T]` log-mel tensor, although
-pre-emphasis is computed on demand rather than stored in a second waveform
-buffer. L10 must measure peak RSS on a 90-minute public or synthetic input.
-True incremental pre-emphasis, STFT overlap continuity, and concatenation parity
-are separate seams; this bound certifies no live-streaming frontend.
+Finite recordings are admitted up to 460,800,000 samples (eight hours at
+16 kHz). Diarization computes the log-mel features of one model chunk at a time
+(at most 3,048 frames) from the resident PCM, so feature memory does not grow
+with duration. Each frame depends only on its own sample window, and a unit test
+requires the chunks to equal the complete `[128, T]` tensor bit for bit. The
+complete tensor is still materialized by the parity probes. L10 must measure
+peak RSS on a 90-minute public or synthetic input. This certifies neither
+accuracy on multi-hour recordings nor a live-streaming frontend.
 
 ### 5.2 FastConformer encoder
 

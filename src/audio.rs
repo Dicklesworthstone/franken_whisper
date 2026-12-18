@@ -712,8 +712,8 @@ pub(crate) fn open_regular_wav(path: &Path) -> FwResult<std::fs::File> {
 
 /// Read raw diarization input and hash the exact container bytes decoded.
 ///
-/// Acoustic/ECAPA callers have no two-hour model limit; Sortformer's own
-/// admission still enforces its duration ceiling before model execution.
+/// Acoustic/ECAPA callers have no duration limit; Sortformer's own admission
+/// still enforces its eight-hour ceiling before model execution.
 /// The initial file size bounds this read, so a growing input cannot keep
 /// extending an in-flight stage. No optional denoiser changes the waveform.
 pub fn read_normalized_wav_16k_mono_with_hash_and_checkpoint(
@@ -748,7 +748,7 @@ fn read_normalized_wav_bytes_with_checkpoint(
     let file_bytes = metadata.len();
     if maximum_bytes.is_some_and(|maximum| file_bytes > maximum) {
         return Err(FwError::InvalidRequest(
-            "normalized WAV exceeds the native Sortformer two-hour byte ceiling".to_owned(),
+            "normalized WAV exceeds the native Sortformer eight-hour byte ceiling".to_owned(),
         ));
     }
     let bytes = read_normalized_wav_snapshot(&mut file, file_bytes, checkpoint, on_chunk)?;
@@ -6370,7 +6370,7 @@ exit {status}
         let pcm_bytes = u64::try_from(
             crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES * std::mem::size_of::<i16>(),
         )
-        .expect("two-hour PCM payload fits u64")
+        .expect("maximum PCM payload fits u64")
             + 2 * 1024 * 1024;
         use std::io::{Seek, SeekFrom, Write};
         file.seek(SeekFrom::Start(4)).unwrap();
@@ -6529,7 +6529,7 @@ exit {status}
         let pcm_bytes = u64::try_from(
             crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES * std::mem::size_of::<i16>(),
         )
-        .expect("two-hour PCM payload fits u64");
+        .expect("maximum PCM payload fits u64");
         file.set_len(pcm_bytes + 1024 * 1024 + 1)
             .expect("extend sparse WAV placeholder");
         let checkpoints = AtomicUsize::new(0);
@@ -6555,11 +6555,11 @@ exit {status}
         let pcm_bytes = u64::try_from(
             crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES * std::mem::size_of::<i16>(),
         )
-        .expect("two-hour PCM payload fits u64");
+        .expect("maximum PCM payload fits u64");
         file.set_len(pcm_bytes + 1024 * 1024 + 1)
             .expect("extend sparse WAV placeholder");
         let error = super::read_normalized_wav_16k_mono(&path)
             .expect_err("oversized normalized WAV must fail before payload read");
-        assert!(error.to_string().contains("two-hour byte ceiling"));
+        assert!(error.to_string().contains("eight-hour byte ceiling"));
     }
 }
