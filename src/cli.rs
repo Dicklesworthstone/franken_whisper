@@ -2064,33 +2064,33 @@ pub struct TranscribeArgs {
 
     /// VAD model path: official 16 kHz Silero .safetensors for native speech-region
     /// decoding, or a GGML VAD model with explicitly selected external whisper.cpp.
-    #[arg(long)]
+    #[arg(long, requires = "vad")]
     pub vad_model: Option<PathBuf>,
 
     /// Learned speech probability threshold in [0, 1]. Native execution requires
     /// --vad-model; this is never interpreted as an audio-amplitude threshold.
-    #[arg(long)]
+    #[arg(long, requires = "vad")]
     pub vad_threshold: Option<f32>,
 
     /// VAD minimum speech duration in ms.
-    #[arg(long)]
+    #[arg(long, requires = "vad")]
     pub vad_min_speech_ms: Option<u32>,
 
     /// VAD minimum silence duration in ms.
-    #[arg(long)]
+    #[arg(long, requires = "vad")]
     pub vad_min_silence_ms: Option<u32>,
 
     /// VAD maximum speech-region duration in seconds. Native Silero regions
     /// are decoded separately while retaining timestamps in the original audio.
-    #[arg(long)]
+    #[arg(long, requires = "vad")]
     pub vad_max_speech_s: Option<f32>,
 
     /// VAD speech padding in ms.
-    #[arg(long)]
+    #[arg(long, requires = "vad")]
     pub vad_speech_pad_ms: Option<u32>,
 
     /// VAD samples overlap factor (external whisper.cpp only; native accepts zero).
-    #[arg(long)]
+    #[arg(long, requires = "vad")]
     pub vad_samples_overlap: Option<f32>,
 
     // -- Phase 4: whisper.cpp threading, GPU, prompt, audio windowing --
@@ -5286,15 +5286,30 @@ mod tests {
         assert_eq!(summary["db"], "/tmp/test.sqlite3");
     }
 
+    /// A model or threshold given without `--vad` used to run with no voice
+    /// detection and no message (bd-m0nc).
     #[test]
-    fn vad_params_without_vad_flag_are_ignored() {
-        let mut args = minimal_args();
-        // Set VAD params but don't set --vad flag.
-        args.vad_threshold = Some(0.5);
-        args.vad_min_speech_ms = Some(200);
-        let request = args.to_request().expect("should succeed");
-        // Without --vad flag, vad params should be None.
-        assert!(request.backend_params.vad.is_none());
+    fn vad_options_without_the_vad_flag_are_refused() {
+        for command in [vec!["fw", "transcribe"], vec!["fw", "robot", "run"]] {
+            for (option, value) in [
+                ("--vad-model", "silero.safetensors"),
+                ("--vad-threshold", "0.5"),
+                ("--vad-min-speech-ms", "200"),
+                ("--vad-min-silence-ms", "100"),
+                ("--vad-max-speech-s", "30"),
+                ("--vad-speech-pad-ms", "50"),
+                ("--vad-samples-overlap", "0.1"),
+            ] {
+                let mut args = command.clone();
+                args.extend(["--input", "a.wav", option, value]);
+                let error = Cli::try_parse_from(args.clone())
+                    .expect_err(option)
+                    .to_string();
+                assert!(error.contains("--vad\n"), "{option}: {error}");
+                args.push("--vad");
+                assert!(Cli::try_parse_from(args).is_ok(), "{option}");
+            }
+        }
     }
 
     #[test]

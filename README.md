@@ -1532,7 +1532,7 @@ Word-level timestamp *extraction* (max-len, token-threshold, token-sum-threshold
 
 | Flag | Description |
 |------|-------------|
-| `--vad` | Enable voice detection; the existing energy detector is used unless a model is selected |
+| `--vad` | Enable voice detection; the existing energy detector is used unless a model is selected. Every option below needs it |
 | `--vad-model <PATH>` | Official 16 kHz Silero `.safetensors` for native speech-region decoding, or GGML VAD with explicitly selected external whisper.cpp |
 | `--vad-threshold <F>` | Learned speech probability in `[0, 1]` (native Silero default `0.5`); native execution requires a model |
 | `--vad-min-speech-ms <N>` | Minimum speech duration (ms) |
