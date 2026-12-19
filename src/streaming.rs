@@ -44,7 +44,7 @@ pub struct SpeculativeConfig {
 impl Default for SpeculativeConfig {
     fn default() -> Self {
         Self {
-            window_size_ms: 3000,
+            window_size_ms: crate::model::SpeculativeRequest::DEFAULT_WINDOW_MS,
             overlap_ms: 500,
             fast_model_name: "whisper-tiny".to_owned(),
             quality_model_name: "whisper-large".to_owned(),
@@ -1391,7 +1391,11 @@ mod tests {
     #[test]
     fn speculative_config_defaults() {
         let cfg = SpeculativeConfig::default();
-        assert_eq!(cfg.window_size_ms, 3000);
+        assert_eq!(
+            cfg.window_size_ms,
+            crate::model::SpeculativeRequest::default().window_size_ms,
+            "embedding and CLI callers get the same window"
+        );
         assert_eq!(cfg.overlap_ms, 500);
         assert_eq!(cfg.fast_model_name, "whisper-tiny");
         assert_eq!(cfg.quality_model_name, "whisper-large");
@@ -1610,7 +1614,10 @@ mod tests {
         assert!((stats.mean_fast_latency_ms - 0.0).abs() < 1e-9);
         assert!((stats.mean_quality_latency_ms - 0.0).abs() < 1e-9);
         assert!((stats.mean_drift_wer - 0.0).abs() < 1e-9);
-        assert_eq!(stats.current_window_size_ms, 3000);
+        assert_eq!(
+            stats.current_window_size_ms,
+            SpeculativeConfig::default().window_size_ms
+        );
     }
 
     #[test]
@@ -1633,7 +1640,10 @@ mod tests {
 
         // correction_tracker() and window_manager() accessors are consistent.
         assert_eq!(pipeline.correction_tracker().stats().windows_processed, 1);
-        assert_eq!(pipeline.window_manager().current_window_size(), 3000);
+        assert_eq!(
+            pipeline.window_manager().current_window_size(),
+            SpeculativeConfig::default().window_size_ms
+        );
     }
 
     #[test]
@@ -1828,7 +1838,10 @@ mod tests {
     #[test]
     fn no_checkpoint_multiple_windows_all_processed() {
         let mut pipeline = SpeculativeStreamingPipeline::new(
-            SpeculativeConfig::default(),
+            SpeculativeConfig {
+                window_size_ms: 3000,
+                ..SpeculativeConfig::default()
+            },
             "test-multi-nc".to_owned(),
         );
 
@@ -1920,7 +1933,10 @@ mod tests {
     #[test]
     fn checkpoint_error_on_second_iteration_stops_after_first_window() {
         let mut pipeline = SpeculativeStreamingPipeline::new(
-            SpeculativeConfig::default(),
+            SpeculativeConfig {
+                window_size_ms: 3000,
+                ..SpeculativeConfig::default()
+            },
             "test-cancel2".to_owned(),
         );
 
@@ -2096,8 +2112,13 @@ mod tests {
             (5_550, vec![(0, 3_000), (2_500, 5_550)]),
             (7_999, vec![(0, 3_000), (2_500, 7_999)]),
         ] {
-            let mut pipeline =
-                SpeculativeStreamingPipeline::new(SpeculativeConfig::default(), "tail".to_owned());
+            let mut pipeline = SpeculativeStreamingPipeline::new(
+                SpeculativeConfig {
+                    window_size_ms: 3_000,
+                    ..SpeculativeConfig::default()
+                },
+                "tail".to_owned(),
+            );
             let mut bounds = Vec::new();
             pipeline
                 .process_duration_with_models_no_checkpoint(total_ms, "h", |start, end| {
@@ -2180,13 +2201,14 @@ mod tests {
     fn event_seq_is_positional_index_across_multiple_windows() {
         let mut pipeline = SpeculativeStreamingPipeline::new(
             SpeculativeConfig {
+                window_size_ms: 3000,
                 emit_events: true,
                 ..SpeculativeConfig::default()
             },
             "test-seq-index".to_owned(),
         );
 
-        // Process two windows (total 6000ms with default 3000ms window, 500ms overlap).
+        // Process two windows (6000ms in 3000ms windows that overlap by 500ms).
         let _result = pipeline
             .process_duration_with_models_no_checkpoint(6000, "h", |_start, _end| {
                 Ok((
@@ -2418,6 +2440,7 @@ mod tests {
     fn correction_tracker_all_resolved_after_duration_loop() {
         let mut pipeline = SpeculativeStreamingPipeline::new(
             SpeculativeConfig {
+                window_size_ms: 3000,
                 emit_events: false,
                 ..SpeculativeConfig::default()
             },
@@ -2441,6 +2464,7 @@ mod tests {
     fn window_manager_resolved_count_matches_stats_windows_processed() {
         let mut pipeline = SpeculativeStreamingPipeline::new(
             SpeculativeConfig {
+                window_size_ms: 3000,
                 emit_events: false,
                 ..SpeculativeConfig::default()
             },
@@ -2590,7 +2614,10 @@ mod tests {
     #[test]
     fn adaptive_pipeline_keeps_the_configured_window_after_many_confirmations() {
         let mut pipeline = SpeculativeStreamingPipeline::new(
-            SpeculativeConfig::default(),
+            SpeculativeConfig {
+                window_size_ms: 3000,
+                ..SpeculativeConfig::default()
+            },
             "test-adapt".to_owned(),
         );
 
@@ -3084,7 +3111,10 @@ mod tests {
         assert!((stats.correction_rate - 0.0).abs() < f64::EPSILON);
         assert!((stats.mean_fast_latency_ms - 0.0).abs() < f64::EPSILON);
         assert!((stats.mean_quality_latency_ms - 0.0).abs() < f64::EPSILON);
-        assert_eq!(stats.current_window_size_ms, 3000); // default
+        assert_eq!(
+            stats.current_window_size_ms,
+            SpeculativeConfig::default().window_size_ms
+        );
         assert!((stats.mean_drift_wer - 0.0).abs() < f64::EPSILON);
     }
 

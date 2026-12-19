@@ -3227,7 +3227,9 @@ impl TranscribeArgs {
             return Ok(None);
         }
 
-        let window_size_ms = self.speculative_window_ms.unwrap_or(3000);
+        let window_size_ms = self
+            .speculative_window_ms
+            .unwrap_or(crate::model::SpeculativeRequest::DEFAULT_WINDOW_MS);
         let overlap_ms = self.speculative_overlap_ms.unwrap_or(500);
         if window_size_ms == 0 {
             return Err(FwError::InvalidRequest(
@@ -5805,7 +5807,10 @@ mod tests {
             .to_speculative_config()
             .expect("geometry should be valid")
             .expect("should build config");
-        assert_eq!(config.window_size_ms, 3000);
+        assert_eq!(
+            config.window_size_ms,
+            crate::model::SpeculativeRequest::DEFAULT_WINDOW_MS
+        );
         assert_eq!(config.overlap_ms, 500);
         assert!(config.adaptive);
         assert!(!config.tolerance.always_correct);

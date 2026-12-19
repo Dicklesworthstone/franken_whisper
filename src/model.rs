@@ -4109,12 +4109,14 @@ impl SpeculativeRequest {
     pub const AUTO_FAST: &str = "auto-fast";
     /// Names no model: the orchestrator picks the quality lane's.
     pub const AUTO_QUALITY: &str = "auto-quality";
+    /// The default speculation window.
+    pub const DEFAULT_WINDOW_MS: u64 = 3_000;
 }
 
 impl Default for SpeculativeRequest {
     fn default() -> Self {
         Self {
-            window_size_ms: 3000,
+            window_size_ms: Self::DEFAULT_WINDOW_MS,
             overlap_ms: 500,
             fast_model_name: Self::AUTO_FAST.to_owned(),
             quality_model_name: Self::AUTO_QUALITY.to_owned(),
