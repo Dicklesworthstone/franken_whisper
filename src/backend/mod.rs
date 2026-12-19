@@ -9,7 +9,7 @@ mod whisper_diarization;
 mod whisper_diarization_native;
 
 pub(crate) use vad_regions::{NativeSpeechRegions, execute_native_speech_regions};
-pub(crate) use whisper_cpp_native::{DIARIZATION_WORD_UNITS_KEY, DiarizationWordUnitPlan};
+pub(crate) use whisper_cpp_native::{DIARIZATION_WORD_UNITS_KEY, DiarizationWordUnitPlan, Phrase};
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -1644,17 +1644,27 @@ pub(crate) fn native_language_detection_result(
 #[must_use]
 pub(crate) fn native_ignored_option_warnings(
     request: &TranscribeRequest,
-    _resolved: BackendKind,
+    resolved: BackendKind,
 ) -> Vec<String> {
-    let backend_params = &request.backend_params;
-    let mut ignored = Vec::new();
-    if backend_params.word_threshold.is_some() {
-        ignored.push("--word-threshold");
-    }
-    ignored
-        .into_iter()
-        .map(|option| format!("native engine ignored unsupported option {option}"))
-        .collect()
+    let params = &request.backend_params;
+    [
+        ("--word-threshold", params.word_threshold.is_some()),
+        ("--processors", params.processors.is_some_and(|n| n > 1)),
+        (
+            "--batch-size",
+            params.batch_size.is_some() && resolved != BackendKind::InsanelyFast,
+        ),
+        ("--gpu-device", params.gpu_device.is_some()),
+        ("--flash-attention", params.flash_attention == Some(true)),
+        (
+            "--transcript-path",
+            params.insanely_fast_transcript_path.is_some(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, ignored)| *ignored)
+    .map(|(option, _)| format!("native engine ignored unsupported option {option}"))
+    .collect()
 }
 
 /// Add the native TinyDiarize observation contract only when requested.
@@ -1861,13 +1871,7 @@ pub(crate) fn punctuation_uses_word_units(request: &TranscribeRequest) -> bool {
 /// segments, split where the attributed speaker changes. Returns the number of
 /// word units collapsed, or `None` when the result carries no applicable plan.
 pub(crate) fn regroup_diarization_word_units(result: &mut TranscriptionResult) -> Option<usize> {
-    let plan = result
-        .raw_output
-        .get(whisper_cpp_native::DIARIZATION_WORD_UNITS_KEY)
-        .cloned()
-        .and_then(|plan| {
-            serde_json::from_value::<whisper_cpp_native::DiarizationWordUnitPlan>(plan).ok()
-        })?;
+    let plan = DiarizationWordUnitPlan::recorded(&result.raw_output)?;
     let segments = plan.regroup(&result.segments)?;
     let units = result.segments.len();
     // Recover the raw values on the final segment basis before normalizing

@@ -172,6 +172,12 @@ pub(crate) struct EngineSegmentUnits {
 }
 
 impl DiarizationWordUnitPlan {
+    /// The plan a native backend recorded in its `raw_output`, if any.
+    pub(crate) fn recorded(raw_output: &Value) -> Option<Self> {
+        let plan = raw_output.get(DIARIZATION_WORD_UNITS_KEY)?;
+        serde_json::from_value(plan.clone()).ok()
+    }
+
     /// Plan from the engine segments and each unit's source segment index;
     /// `None` if an index does not name an engine segment.
     fn new(
@@ -213,14 +219,7 @@ impl DiarizationWordUnitPlan {
         &self,
         units: &[TranscriptionSegment],
     ) -> Option<Vec<TranscriptionSegment>> {
-        let mut expected_start = 0;
-        for segment in &self.segments {
-            if segment.unit_start != expected_start || segment.unit_end <= segment.unit_start {
-                return None;
-            }
-            expected_start = segment.unit_end;
-        }
-        if expected_start != self.units || units.len() != self.units {
+        if !self.describes(units) {
             return None;
         }
 
@@ -265,6 +264,129 @@ impl DiarizationWordUnitPlan {
             }
         }
         Some(regrouped)
+    }
+
+    /// Whether the segments' ranges tile exactly these units.
+    fn describes(&self, units: &[TranscriptionSegment]) -> bool {
+        let mut expected_start = 0;
+        for segment in &self.segments {
+            if segment.unit_start != expected_start || segment.unit_end <= segment.unit_start {
+                return false;
+            }
+            expected_start = segment.unit_end;
+        }
+        expected_start == self.units && units.len() == self.units
+    }
+
+    /// The engine's segments cut to the words `owned` accepts, for a caller
+    /// that decodes overlapping windows. Each keeps the engine's text between
+    /// its first and last remaining word, and those words' outer times.
+    ///
+    /// Returns `None` when `units` no longer has the shape this plan describes.
+    pub(crate) fn owned_phrases(
+        &self,
+        units: &[TranscriptionSegment],
+        owned: impl Fn(&TranscriptionSegment) -> bool,
+    ) -> Option<Vec<Phrase>> {
+        if !self.describes(units) {
+            return None;
+        }
+        let mut phrases = Vec::with_capacity(self.segments.len());
+        for segment in &self.segments {
+            let words = &units[segment.unit_start..segment.unit_end];
+            let starts =
+                word_byte_starts(&segment.text, words.iter().map(|word| word.text.as_str()))?;
+            let (Some(first), Some(last)) = (
+                words.iter().position(&owned),
+                words.iter().rposition(&owned),
+            ) else {
+                continue;
+            };
+            let text = segment.text[starts[first]..starts[last + 1]].trim_end();
+            let words = words[first..=last].to_vec();
+            let confidences: Vec<f64> = words.iter().filter_map(|word| word.confidence).collect();
+            phrases.push(Phrase {
+                segment: TranscriptionSegment {
+                    start_sec: words[0].start_sec,
+                    end_sec: words[words.len() - 1].end_sec,
+                    text: text.to_owned(),
+                    speaker: None,
+                    confidence: run_confidence(&confidences),
+                },
+                words,
+            });
+        }
+        Some(phrases)
+    }
+
+    /// The word units of `segments`, and the plan that collapses them back,
+    /// so that speakers can be assigned word by word. Words come from
+    /// `phrases`, which are in the same order but may include some that are
+    /// gone from `segments`. A segment without its words is its own unit.
+    pub(crate) fn from_phrases(
+        segments: &[TranscriptionSegment],
+        phrases: &[Phrase],
+    ) -> (Vec<TranscriptionSegment>, Self) {
+        let mut units = Vec::new();
+        let mut planned = Vec::with_capacity(segments.len());
+        let mut remaining = phrases;
+        for segment in segments {
+            let unit_start = units.len();
+            let found = remaining
+                .iter()
+                .enumerate()
+                .find_map(|(index, phrase)| Some((index, phrase.words_of(segment)?)));
+            if let Some((index, words)) = found {
+                units.extend_from_slice(words);
+                remaining = &remaining[index + 1..];
+            } else {
+                units.push(segment.clone());
+            }
+            planned.push(EngineSegmentUnits {
+                unit_start,
+                unit_end: units.len(),
+                start_sec: segment.start_sec,
+                end_sec: segment.end_sec,
+                text: segment.text.clone(),
+            });
+        }
+        let plan = Self {
+            units: units.len(),
+            segments: planned,
+        };
+        (units, plan)
+    }
+}
+
+/// A segment and the word units it covers; no words when the backend gave none.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Phrase {
+    pub(crate) segment: TranscriptionSegment,
+    pub(crate) words: Vec<TranscriptionSegment>,
+}
+
+impl From<TranscriptionSegment> for Phrase {
+    fn from(segment: TranscriptionSegment) -> Self {
+        Self {
+            segment,
+            words: Vec::new(),
+        }
+    }
+}
+
+impl Phrase {
+    /// The words of `segment` if it is this phrase, possibly without leading
+    /// words that repeated the end of the previous window.
+    fn words_of(&self, segment: &TranscriptionSegment) -> Option<&[TranscriptionSegment]> {
+        if self.words.is_empty() || segment.end_sec != self.segment.end_sec {
+            return None;
+        }
+        let removed = self.segment.text.strip_suffix(segment.text.as_str())?.len();
+        let words = self.words.iter().map(|word| word.text.as_str());
+        let first = word_byte_starts(&self.segment.text, words)?
+            .iter()
+            .position(|&start| start == removed)?;
+        self.words.get(first..).filter(|words| !words.is_empty())
     }
 }
 
@@ -3522,6 +3644,42 @@ mod tests {
         assert!(torn.regroup(&units).is_none(), "ranges must tile the units");
         // An index that names no engine segment cannot form a plan.
         assert!(DiarizationWordUnitPlan::new(&[], &[0]).is_none());
+        assert!(plan.owned_phrases(&units[..6], |_| true).is_none());
+    }
+
+    #[test]
+    fn phrases_cut_at_window_seams_keep_their_words_for_the_diarizer() {
+        fn texts(segments: &[TranscriptionSegment]) -> Vec<&str> {
+            segments.iter().map(|s| s.text.trim()).collect()
+        }
+        let (units, plan) = diarization_units();
+        let phrases = plan
+            .owned_phrases(&units, |word| {
+                word.start_sec >= Some(0.5) && word.start_sec < Some(3.5)
+            })
+            .expect("phrases");
+        let mut segments: Vec<_> = phrases.iter().map(|p| p.segment.clone()).collect();
+        assert_eq!(texts(&segments), ["not what your country", "can"]);
+        assert_eq!(
+            (segments[0].start_sec, segments[0].end_sec),
+            (units[1].start_sec, units[4].end_sec)
+        );
+        assert_eq!(plan.owned_phrases(&units, |_| false), Some(Vec::new()));
+
+        // The merge dropped a word the previous window also heard, and added a
+        // segment that never had words.
+        segments[0].text = "what your country".to_owned();
+        segments.push(engine_segment(3.6, 4.0, "again"));
+        let (mut units, plan) = DiarizationWordUnitPlan::from_phrases(&segments, &phrases);
+        assert_eq!(texts(&units), ["what", "your", "country", "can", "again"]);
+        let (a, b) = (Some("SPEAKER_00"), Some("SPEAKER_01"));
+        label(&mut units, &[a, b, b, b, b]);
+        let regrouped = plan.regroup(&units).expect("regroup");
+        assert_eq!(texts(&regrouped), ["what", "your country", "can", "again"]);
+
+        // A whole segment the merge removed does not shift its neighbours' words.
+        let (units, _) = DiarizationWordUnitPlan::from_phrases(&segments[1..2], &phrases);
+        assert_eq!(texts(&units), ["can"]);
     }
 
     #[test]

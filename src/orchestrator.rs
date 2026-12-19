@@ -3814,19 +3814,46 @@ async fn execute_backend_speculative(
                         overlap_ms,
                         source_range.start,
                     )?;
-                let mut segments = slice
-                    .window
-                    .localize_segments(overlap_ms, execution.result.segments);
+                let result = execution.result;
+                // Word units made only for the diarizer become phrases again
+                // here, so live events and seam repair work on phrases. Each
+                // word is still owned by one window.
+                let mut phrases = backend::DiarizationWordUnitPlan::recorded(&result.raw_output)
+                    .and_then(|plan| {
+                        let mut units = result.segments.clone();
+                        crate::streaming::shift_segments(&mut units, slice.window.start_ms);
+                        plan.owned_phrases(&units, |unit| slice.window.owns(overlap_ms, unit))
+                    })
+                    .unwrap_or_else(|| {
+                        slice
+                            .window
+                            .localize_segments(overlap_ms, result.segments)
+                            .into_iter()
+                            .map(backend::Phrase::from)
+                            .collect()
+                    });
                 // Ownership is relative to the selected interval: its first
                 // window must keep its full leading edge even when the source
                 // offset is nonzero. Rebase only AFTER overlap ownership, and
                 // before either lane publishes partial/correction events.
                 if source_range.start > 0 {
-                    let offset_sec = source_range.start as f64 / 1000.0;
-                    for segment in &mut segments {
-                        segment.start_sec = segment.start_sec.map(|value| value + offset_sec);
-                        segment.end_sec = segment.end_sec.map(|value| value + offset_sec);
-                    }
+                    crate::streaming::shift_segments(
+                        phrases.iter_mut().flat_map(|phrase| {
+                            std::iter::once(&mut phrase.segment).chain(&mut phrase.words)
+                        }),
+                        source_range.start,
+                    );
+                }
+                let segments = phrases
+                    .iter()
+                    .map(|phrase| phrase.segment.clone())
+                    .collect();
+                if lane == SpeculativeLane::Quality {
+                    telemetry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .quality_phrases
+                        .extend(phrases);
                 }
                 Ok(segments)
             };
@@ -3902,6 +3929,17 @@ async fn execute_backend_speculative(
                     telemetry.quality_languages.iter().cloned().collect::<Vec<_>>().join(", ")
                 ));
             }
+            if telemetry
+                .quality_implementations
+                .contains(backend::BackendImplementation::Native.as_str())
+            {
+                inter
+                    .warnings
+                    .extend(backend::native_ignored_option_warnings(
+                        request,
+                        resolved_backend,
+                    ));
+            }
             let transcript = merged
                 .iter()
                 .map(|seg| seg.text.as_str())
@@ -3956,11 +3994,28 @@ async fn execute_backend_speculative(
             });
             telemetry.annotate_raw_output(&mut raw_output);
             backend::tag_audio_window(&mut raw_output, audio_window, stats.windows_processed == 0);
+            // Hand the diarizer words, as a single decode does; the plan
+            // collapses them into phrases again once speakers are assigned.
+            let segments = if telemetry
+                .quality_phrases
+                .iter()
+                .any(|phrase| !phrase.words.is_empty())
+            {
+                let (mut units, plan) = backend::DiarizationWordUnitPlan::from_phrases(
+                    &merged,
+                    &telemetry.quality_phrases,
+                );
+                crate::streaming::repair_seam_overlaps(&mut units);
+                raw_output[backend::DIARIZATION_WORD_UNITS_KEY] = serde_json::to_value(plan)?;
+                units
+            } else {
+                merged
+            };
             inter.result = Some(crate::model::TranscriptionResult {
                 backend: resolved_backend,
                 transcript,
                 language,
-                segments: merged,
+                segments,
                 acceleration: None,
                 diarization: None,
                 raw_output,
@@ -4155,6 +4210,8 @@ struct SpeculativeLaneTelemetry {
     quality_authoritative_timing_windows: u64,
     quality_timing_sources: BTreeSet<&'static str>,
     quality_dropped_windows: Vec<Value>,
+    /// Every quality segment in window order, with the words the diarizer needs.
+    quality_phrases: Vec<backend::Phrase>,
     quality_prompt_reset_retries: u64,
     quality_temperature_fallback_retries: u64,
     quality_runtime: Option<backend::BackendRuntimeMetadata>,

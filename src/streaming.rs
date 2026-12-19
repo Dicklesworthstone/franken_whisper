@@ -158,29 +158,40 @@ impl LaneWindow {
     pub fn localize_segments(
         &self,
         overlap_ms: u64,
-        segments: Vec<TranscriptionSegment>,
+        mut segments: Vec<TranscriptionSegment>,
     ) -> Vec<TranscriptionSegment> {
-        let offset_sec = self.start_ms as f64 / 1000.0;
-        let (owned_start_ms, owned_end_ms) = self.owned_range_ms(overlap_ms);
+        shift_segments(&mut segments, self.start_ms);
+        segments.retain(|segment| self.owns(overlap_ms, segment));
         segments
-            .into_iter()
-            .filter_map(|mut segment| {
-                segment.start_sec = segment.start_sec.map(|value| value + offset_sec);
-                segment.end_sec = segment.end_sec.map(|value| value + offset_sec);
-                let anchor_sec = match (segment.start_sec, segment.end_sec) {
-                    (Some(start), Some(end)) => Some((start + end) / 2.0),
-                    (Some(only), None) | (None, Some(only)) => Some(only),
-                    (None, None) => None,
-                };
-                let Some(anchor_sec) = anchor_sec.filter(|value| value.is_finite()) else {
-                    return Some(segment);
-                };
-                let anchor_ms = anchor_sec * 1000.0;
-                let owned = anchor_ms >= owned_start_ms as f64
-                    && (owned_end_ms == u64::MAX || anchor_ms < owned_end_ms as f64);
-                owned.then_some(segment)
-            })
-            .collect()
+    }
+
+    /// Whether this window is the one that reports `segment`, whose timestamps
+    /// are already absolute (see [`Self::localize_segments`]).
+    pub(crate) fn owns(&self, overlap_ms: u64, segment: &TranscriptionSegment) -> bool {
+        let anchor_sec = match (segment.start_sec, segment.end_sec) {
+            (Some(start), Some(end)) => Some((start + end) / 2.0),
+            (Some(only), None) | (None, Some(only)) => Some(only),
+            (None, None) => None,
+        };
+        let Some(anchor_sec) = anchor_sec.filter(|value| value.is_finite()) else {
+            return true;
+        };
+        let anchor_ms = anchor_sec * 1000.0;
+        let (owned_start_ms, owned_end_ms) = self.owned_range_ms(overlap_ms);
+        anchor_ms >= owned_start_ms as f64
+            && (owned_end_ms == u64::MAX || anchor_ms < owned_end_ms as f64)
+    }
+}
+
+/// Move every timestamp `offset_ms` later.
+pub(crate) fn shift_segments<'a>(
+    segments: impl IntoIterator<Item = &'a mut TranscriptionSegment>,
+    offset_ms: u64,
+) {
+    let offset_sec = offset_ms as f64 / 1000.0;
+    for segment in segments {
+        segment.start_sec = segment.start_sec.map(|value| value + offset_sec);
+        segment.end_sec = segment.end_sec.map(|value| value + offset_sec);
     }
 }
 

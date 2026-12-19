@@ -1463,7 +1463,6 @@ fn jfk_report_and_model_loads(args: &[&str]) -> (Value, usize) {
         wav.to_str().expect("utf8"),
         "--backend",
         "whisper-cpp",
-        "--no-diarize",
         "--no-persist",
         "--json",
     ];
@@ -1488,14 +1487,21 @@ fn gated_speculative_windows_share_one_model_load() {
         eprintln!("SKIP gated_speculative_windows_share_one_model_load: tiny.en model missing");
         return;
     }
-    let (report, loads) =
-        jfk_report_and_model_loads(&["--speculative", "--language", "en", "--model", "tiny.en"]);
+    let (report, loads) = jfk_report_and_model_loads(&[
+        "--no-diarize",
+        "--speculative",
+        "--language",
+        "en",
+        "--model",
+        "tiny.en",
+    ]);
     let windows = report["events"]
         .as_array()
         .expect("events")
         .iter()
-        .filter(|event| event["code"] == "transcript.partial")
-        .count();
+        .find(|event| event["code"] == "backend.ok")
+        .and_then(|event| event["payload"]["windows_processed"].as_u64())
+        .expect("window count");
     assert!(
         windows >= 3,
         "the clip spans several windows, got {windows}"
@@ -1503,15 +1509,61 @@ fn gated_speculative_windows_share_one_model_load() {
     assert_eq!(loads, 1, "one load for {windows} windows in two lanes");
 }
 
-/// bd-euu7: the same for the speech intervals of the learned detector.
+/// bd-n91r: the native backend gives the diarizer one segment per word. A
+/// speculative run used to return those words as its segments and captions.
+#[test]
+fn gated_speculative_diarization_returns_phrases() {
+    if !tiny_en_available() {
+        eprintln!("SKIP gated_speculative_diarization_returns_phrases: tiny.en model missing");
+        return;
+    }
+    let (report, _) = jfk_report_and_model_loads(&[
+        "--diarize",
+        "--diarization-engine",
+        "acoustic",
+        "--speculative",
+        "--language",
+        "en",
+        "--model",
+        "tiny.en",
+    ]);
+    let result = &report["result"];
+    assert!(result["diarization"].is_object(), "diarization must run");
+    let segments: Vec<&str> = result["segments"]
+        .as_array()
+        .expect("segments")
+        .iter()
+        .map(|segment| segment["text"].as_str().expect("text").trim())
+        .collect();
+    let words = segments.join(" ").split_whitespace().count();
+    assert!(
+        words >= 2 * segments.len(),
+        "{words} words in {} segments: {segments:?}",
+        segments.len()
+    );
+    assert_eq!(
+        segments.join(" "),
+        result["transcript"].as_str().expect("transcript").trim(),
+        "rejoining words must neither repeat nor lose any"
+    );
+}
+
+/// bd-euu7: one model load serves every speech interval of the learned
+/// detector.
 #[test]
 #[ignore = "requires pinned official model; set FW_TEST_SILERO_VAD_WEIGHTS"]
 fn silero_speech_intervals_share_one_model_load() {
     let weights = std::env::var("FW_TEST_SILERO_VAD_WEIGHTS")
         .expect("FW_TEST_SILERO_VAD_WEIGHTS must point to the official safetensors checkpoint");
     assert!(tiny_en_available(), "tiny.en model missing");
-    let (report, loads) =
-        jfk_report_and_model_loads(&["--model", "tiny.en", "--vad", "--vad-model", &weights]);
+    let (report, loads) = jfk_report_and_model_loads(&[
+        "--no-diarize",
+        "--model",
+        "tiny.en",
+        "--vad",
+        "--vad-model",
+        &weights,
+    ]);
     let intervals = report["result"]["raw_output"]["vad_speech_regions"]["decoded_regions"]
         .as_u64()
         .expect("decoded interval count");

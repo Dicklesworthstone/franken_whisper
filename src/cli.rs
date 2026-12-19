@@ -2015,7 +2015,8 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub best_of: Option<u32>,
 
-    /// Beam search width (whisper.cpp).
+    /// Beam search width (default: 1, greedy, on the native engine; 5 on
+    /// external whisper.cpp).
     #[arg(long)]
     pub beam_size: Option<u32>,
 
@@ -2096,7 +2097,7 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub threads: Option<u32>,
 
-    /// Number of processors for parallel processing (whisper.cpp).
+    /// Number of processors for parallel processing (external whisper.cpp only).
     #[arg(long)]
     pub processors: Option<u32>,
 
@@ -2144,7 +2145,7 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub audio_ctx: Option<i32>,
 
-    /// Word timestamp probability threshold (whisper.cpp).
+    /// Word timestamp probability threshold (external whisper.cpp only).
     #[arg(long)]
     pub word_threshold: Option<f32>,
 
@@ -2153,7 +2154,7 @@ pub struct TranscribeArgs {
     pub suppress_regex: Option<String>,
 
     // -- Phase 3: insanely-fast-whisper controls --
-    /// Batch size for parallel inference (insanely-fast, diarization).
+    /// Batch size for parallel inference (insanely-fast; external diarization).
     #[arg(long)]
     pub batch_size: Option<u32>,
 
@@ -2185,11 +2186,12 @@ pub struct TranscribeArgs {
     )]
     pub speaker_count_prior: Option<String>,
 
-    /// GPU device identifier, e.g. "0" or "mps" (insanely-fast, diarization).
+    /// GPU device identifier, e.g. "0" or "mps" (external insanely-fast and
+    /// diarization only).
     #[arg(long)]
     pub gpu_device: Option<String>,
 
-    /// Enable Flash Attention 2 (insanely-fast).
+    /// Enable Flash Attention 2 (external insanely-fast only).
     #[arg(long)]
     pub flash_attention: bool,
 
@@ -2197,7 +2199,7 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub hf_token: Option<String>,
 
-    /// Output transcript artifact path override for insanely-fast backend.
+    /// Where the external insanely-fast tool writes its transcript.
     #[arg(long)]
     pub transcript_path: Option<PathBuf>,
 

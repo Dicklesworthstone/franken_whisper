@@ -1494,10 +1494,10 @@ franken_whisper transcribe [OPTIONS]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--threads <N>` | `RAYON_NUM_THREADS`, else every logical CPU on a host with at most 32, else the physical core count but at least 32 | Compute threads: the whole run (model load, mel, encoder/decoder kernels, diarization) computes on one pool of the effective width, reused across a batch's inputs; the process adds at most 12 fixed non-compute threads (6 in a plain single-input run). All width sources, including environment and direct library calls, are clamped to the CPUs the process may use (affinity mask, cgroup CPU quota). An explicit oversized N emits a `warning:` on stderr (robot mode: an `orchestration.threads_clamped` stage event and a `run_complete` warning). Completed runs retain at most one idle pool per width and four idle pools in total; active runs keep their isolated workers |
-| `--processors <N>` | 1 | Parallel processors |
+| `--processors <N>` | 1 | Parallel processors (external whisper.cpp only; use `--threads` with the native engine) |
 | `--no-gpu` | `false` | Force CPU-only native inference, including native source separation and speaker diarization; preserve the existing bridge flag behavior |
-| `--beam-size <N>` | 5 | Beam search width |
-| `--best-of <N>` | 5 | Sampling candidates |
+| `--beam-size <N>` | native 1 (greedy), external 5 | Beam search width; the native engine accepts 1 through 8 |
+| `--best-of <N>` | 5 | Candidates per sampled attempt. The native engine samples only at a nonzero temperature or when fallback is on; passing this turns fallback on |
 | `--temperature <F>` | 0.0 | Sampling temperature |
 | `--temperature-increment <F>` | — | Temperature fallback increment |
 | `--entropy-threshold <F>` | — | Entropy threshold for fallback |
@@ -1524,8 +1524,8 @@ franken_whisper transcribe [OPTIONS]
 | `--offset-ms <N>` | 0 | Start transcription at offset (ms); honored by every native backend, the whisper.cpp bridge (`-ot`), and both lanes of speculative mode. Emitted timestamps stay in source-file time; VAD and diarization still cover the whole clip |
 | `--duration-ms <N>` | — | Transcribe only this duration (ms); zero means the remaining audio. Speculative mode schedules only the selected interval and applies the window once. Non-speculative bridges that cannot honor the window (insanely-fast-whisper, whisper-diarization) record it in `warnings` |
 | `--audio-ctx <N>` | — | Encoder audio context in frames (0 = full 30 s window); the native engine maps N > 0 to a fixed encoder context |
-| `--word-threshold <F>` | — | Per-word confidence threshold (drop words below) |
-| `--suppress-regex <REGEX>` | — | Suppress tokens matching regex |
+| `--word-threshold <F>` | — | Per-word confidence threshold (drop words below; external whisper.cpp only) |
+| `--suppress-regex <REGEX>` | — | Suppress every token the whole of which matches. A token usually starts with its space: `' ?country'` |
 
 Word-level timestamp *extraction* (max-len, token-threshold, token-sum-threshold) is exposed through the `WordTimestampParams` struct via the library API; the bridge parser already extracts nested `words` arrays from `whisper.cpp` output when those parameters are set programmatically.
 
@@ -1555,7 +1555,7 @@ links the pinned official model and checksum. Timestamps remain relative to the
 original recording, and `--offset-ms` / `--duration-ms` restrict which speech
 intervals are decoded. Each interval takes at least one full encoder window,
 however short it is, and the defaults end an interval at any 100 ms pause.
-Conversation therefore decodes several times slower than without voice
+Conversation therefore takes about two to three times as long as without voice
 detection; `--vad-min-silence-ms 2000` keeps ordinary pauses inside one
 interval and avoids most of that cost. Decoder context resets between
 intervals; this is an explicit transcription policy, with no claim of
@@ -1567,14 +1567,16 @@ retains its existing energy detection and silence-skip behavior.
 
 **Batching (insanely-fast-whisper):**
 
+The native engine warns when a run asks for an option it does not use.
+
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--batch-size <N>` | 24 | Parallel inference batch size |
-| `--gpu-device <DEV>` | auto | GPU device (`0`, `cuda:0`, `mps`) |
-| `--flash-attention` | `false` | Enable Flash Attention 2 |
+| `--batch-size <N>` | 24 | Parallel inference batch size, native or external |
+| `--gpu-device <DEV>` | auto | GPU device (`0`, `cuda:0`, `mps`); external only. `--no-gpu` keeps the native engine on the CPU |
+| `--flash-attention` | `false` | Enable Flash Attention 2; external only |
 | `--hf-token <TOKEN>` | env | HuggingFace token for diarization |
 | `--timestamp-level` | `chunk` | `chunk` or `word` granularity (`word` emits one segment per word) |
-| `--transcript-path <PATH>` | — | Override transcript output path |
+| `--transcript-path <PATH>` | — | Where the external tool writes its transcript; external only |
 
 **Diarization:**
 
@@ -3110,15 +3112,16 @@ Quality-lane timing evidence also survives merging. When every quality window su
 - **Calibration:** sliding window of 20 prediction-outcome pairs with Brier score tracking
 - **Fallback trigger:** Brier score > 0.25 with ≥ 10 observations
 
-The controller adjusts window size based on correction patterns:
+The controller moves the window size by 500 ms at a time, within 1,000–30,000 ms. It grows windows when the models disagree, because more context helps the fast model, and shrinks them when they agree, because shorter windows deliver partials sooner:
 
-| Pattern | Action | Rationale |
-|---------|--------|-----------|
-| High correction rate (> 25%) | Shrink window by `step_ms` | Smaller windows reduce correction latency |
-| Low correction rate (< 6.25%) | Grow window by `step_ms` | Larger windows reduce overhead |
-| Runaway corrections (> 75%) | Force minimum window size | Bound correction churn |
-| 20 consecutive zero corrections | Shrink (counterintuitive) | May be over-tolerant; tighten to validate |
-| High WER (> 12.5%) | Shrink window | Fast model consistently wrong at this scale |
+| Pattern | Action |
+|---------|--------|
+| Fewer than 5 windows seen | Hold |
+| Brier score > 0.25 with ≥ 10 observations | Return to the configured size |
+| Correction rate > 75% | Grow |
+| 20 confirmations in a row | Shrink |
+| Correction rate > 25% and mean WER > 12.5%, after 10 windows | Grow |
+| Correction rate < 6.25%, after more than 10 windows | Shrink |
 
 **ConcurrentTwoLaneExecutor.** Runs both models in parallel lanes with independent timeout budgets. Results are collected asynchronously, and the faster result (always the fast model by design) is emitted immediately while the quality result triggers correction logic when it arrives. Thread panics in either lane are propagated as `FwError`s rather than silently hanging the pipeline, and mutex poisoning is recovered gracefully.
 
@@ -3406,14 +3409,14 @@ Skipped stages still emit `*.skip` events to the NDJSON stream so agents can dis
 
 ### Word-Level Timestamps
 
-`franken_whisper` supports word-level timestamps through `WordTimestampParams` (`enabled`, `max_len`, `token_threshold`, `token_sum_threshold`) on the library API. The CLI exposes `--word-threshold` as a per-word confidence filter (drop words below the threshold); the deeper `WordTimestampParams` fields are configured programmatically via the `TranscribeRequest::word_timestamps` slot.
+`franken_whisper` supports word-level timestamps through `WordTimestampParams` (`enabled`, `max_len`, `token_threshold`, `token_sum_threshold`) on the library API. The CLI exposes `--word-threshold` as a per-word confidence filter for external whisper.cpp (drop words below the threshold; the native engine reports it as ignored); the deeper `WordTimestampParams` fields are configured programmatically via the `TranscribeRequest::word_timestamps` slot.
 
 When word-level timestamps are enabled:
 
 - The `whisper.cpp` backend is invoked with the appropriate word-timestamp flags (`-ml`, `-wt`, `-wtps`).
 - Word arrays are extracted from each segment in the backend's JSON output.
 - The extraction loop honors the pipeline's cancellation token so an in-flight word extraction can be interrupted mid-segment rather than only after the entire backend invocation completes.
-- Each word receives a `confidence` score (filtered by `--word-threshold` if set) and `start`/`end` timestamps inside its parent segment.
+- Each word receives a `confidence` score and `start`/`end` timestamps inside its parent segment.
 - Native engine pilots are required to match bridge word-level output to the 50 ms canonical tolerance before they can be promoted past the `validated` rollout stage.
 
 ### Evidence Ledger & Routing History
@@ -5053,7 +5056,8 @@ If link quality is poor (frame_loss_rate > 10%) the encoder pre-emptively duplic
    if brier > 0.25 and observations >= 10:
        use deterministic fallback (fixed window_ms)
    else:
-       adjust window_ms by ±step_ms based on correction rate pattern
+       grow window_ms by step_ms when corrections are frequent,
+       shrink it by step_ms when they are rare
 
 7. periodic emit speculation.stats {
        windows_processed, corrections_emitted, confirmations_emitted,
@@ -5742,8 +5746,9 @@ Force-pick when you know better than the router:
 # Always use whisper.cpp on Apple Silicon (Metal is fast, batching doesn't help)
 franken_whisper transcribe --input a.mp3 --backend whisper-cpp --model large-v3
 
-# Always use insanely-fast-whisper on a CUDA box doing batch jobs
-franken_whisper transcribe --input a.mp3 --backend insanely-fast --batch-size 24 --flash-attention
+# Always use the external insanely-fast-whisper on a CUDA box doing batch jobs
+FRANKEN_WHISPER_NATIVE_EXECUTION=0 franken_whisper transcribe --input a.mp3 \
+  --backend insanely-fast --batch-size 24 --flash-attention
 ```
 
 If you want adaptive behavior but want to seed the posteriors, run a small calibration corpus through `--backend auto` once. The router will absorb the empirical success rates into its Beta distributions and route accordingly going forward.
@@ -5754,7 +5759,7 @@ If you control the audio pipeline upstream, pre-normalize to 16 kHz mono WAV. Th
 
 ### Speculative streaming
 
-`--speculative` is a latency tool, not an accuracy tool. Use it when you need partial transcripts for a live UI; don't use it for batch processing (the dual-model overhead reduces throughput vs. running the quality model alone). Tune `--speculative-window-ms` based on your UI's update tolerance: smaller windows = lower partial latency but more corrections; larger windows = higher latency but fewer retractions.
+`--speculative` is a latency tool, not an accuracy tool. Use it when you need partial transcripts for a live UI; don't use it for batch processing (the dual-model overhead reduces throughput vs. running the quality model alone). Tune `--speculative-window-ms` based on your UI's update tolerance: smaller windows = lower partial latency but more corrections; larger windows = higher latency but fewer retractions. Every window costs both models a full 30-second encoder pass, however short it is, so short windows also cost the most compute per minute of audio. The backend stage's default time limit allows for the shortest windows the run may use.
 
 ### When to disable persistence
 

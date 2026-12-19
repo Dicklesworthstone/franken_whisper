@@ -881,6 +881,31 @@ mod tests {
             assert!(!warnings.iter().any(|w| w.contains("--max-segment-length")));
             assert!(!warnings.iter().any(|w| w.contains("--timestamp-level")));
         }
+
+        // Options only an external engine reads.
+        let mut req = request();
+        req.backend_params.processors = Some(1);
+        req.backend_params.batch_size = Some(8);
+        assert!(
+            super::super::native_ignored_option_warnings(&req, BackendKind::InsanelyFast)
+                .is_empty(),
+            "one processor is what the engine does, and this backend batches"
+        );
+        req.backend_params.processors = Some(2);
+        req.backend_params.gpu_device = Some("0".to_owned());
+        req.backend_params.flash_attention = Some(true);
+        req.backend_params.insanely_fast_transcript_path = Some("out.json".into());
+        assert_eq!(
+            warnings_for(&req),
+            [
+                "--processors",
+                "--batch-size",
+                "--gpu-device",
+                "--flash-attention",
+                "--transcript-path",
+            ]
+            .map(|option| format!("native engine ignored unsupported option {option}"))
+        );
     }
 
     fn write_pcm16_mono_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
