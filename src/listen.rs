@@ -1559,16 +1559,27 @@ enum ListenDecodePhase {
 }
 
 impl ListenDecodePhase {
-    fn configure_alignment(
+    fn configure(
         self,
         params: &mut crate::native_engine::decode::DecodeParams,
         record_token_attn: bool,
         word_timestamps: bool,
     ) {
+        use crate::native_engine::decode::AudioCtxPolicy;
+
+        let open = self == Self::Step;
+        // Auto ends the encoder window with the speech. That makes a step cheap,
+        // but tiny.en then writes some sentences twice. A later step corrects
+        // that; the text of a closed utterance stays (bd-ncwi).
+        params.audio_ctx = if open {
+            AudioCtxPolicy::Auto
+        } else {
+            AudioCtxPolicy::Full
+        };
         // Only an open utterance needs admission evidence. Once audio closes,
         // every policy finalizes the decoded text without a tap. Word times
         // still locate the part of it that has already been committed.
-        params.record_token_attn = self == Self::Step && record_token_attn;
+        params.record_token_attn = open && record_token_attn;
         params.word_timestamps = word_timestamps;
         params.record_token_attn_text = params.word_timestamps && params.record_token_attn;
     }
@@ -1639,19 +1650,21 @@ impl ListenLatencySummary {
 }
 
 /// Use recent step costs so a long-running session adapts to its current
-/// model and load. The median is robust to one anomalously slow step.
+/// model and load. The median is robust to one anomalously slow step. The close
+/// encodes the full 1,500 frames, up to three times as many as a step does, so
+/// six medians leave it twice the time it should need.
 fn endpoint_flush_budget_ms(step_latencies_ms: &[f64]) -> u64 {
     let recent = &step_latencies_ms[step_latencies_ms.len().saturating_sub(31)..];
     let mut samples = [0.0; 31];
     let samples = &mut samples[..recent.len()];
     samples.copy_from_slice(recent);
     samples.sort_unstable_by(f64::total_cmp);
-    let twice_median = match samples.len() {
+    let median = match samples.len() {
         0 => 0.0,
-        n if n.is_multiple_of(2) => samples[n / 2 - 1] + samples[n / 2],
-        n => 2.0 * samples[n / 2],
+        n if n.is_multiple_of(2) => f64::midpoint(samples[n / 2 - 1], samples[n / 2]),
+        n => samples[n / 2],
     };
-    (twice_median.ceil() as u64).max(1_000)
+    ((6.0 * median).ceil() as u64).max(1_000)
 }
 
 /// A deadline stops expensive inference at its next native checkpoint. A
@@ -4305,7 +4318,7 @@ fn run_prepared_listen_session(
     prepared: PreparedListenSession,
     decode_audio: &mut ListenFastDecoder<'_>,
 ) -> FwResult<bool> {
-    use crate::native_engine::decode::{AudioCtxPolicy, DecodeParams};
+    use crate::native_engine::decode::DecodeParams;
     let PreparedListenSession {
         capture: (mut capture, capture_backend, device_label, capture_warning),
         mut resampler,
@@ -4705,9 +4718,6 @@ fn run_prepared_listen_session(
         let mut fast_params = DecodeParams {
             translate: config.translate,
             timestamps: true,
-            // Auto tracks Full's text on JFK slices with a smaller encoder
-            // context (see audio_ctx_auto_probe and bd-rt-audio-ctx-auto-empty-4c2i).
-            audio_ctx: AudioCtxPolicy::Auto,
             // Suppress bracketed noise markers on trailing silence in live captions.
             suppress_nst: true,
             bypass_transcript_cache: true,
@@ -4723,7 +4733,7 @@ fn run_prepared_listen_session(
                                     check: &(dyn Fn() -> FwResult<()> + Sync)|
          -> FwResult<DecodedListenWindow> {
             fast_params.language.clone_from(pinned_language);
-            phase.configure_alignment(&mut fast_params, record_token_attn, word_timestamps);
+            phase.configure(&mut fast_params, record_token_attn, word_timestamps);
             decode_listen_window(buffer, from_sec, through_sec, |samples| {
                 decode_audio(samples, &fast_params, check)
             })
@@ -9666,7 +9676,7 @@ mod tests {
         for _ in 0..31 {
             history.record(600.5);
         }
-        assert_eq!(history.endpoint_budget_ms(), 1_201);
+        assert_eq!(history.endpoint_budget_ms(), 3_603);
         assert_eq!(history.rolling_percentiles_ms(), Some((10_000.0, 10_000.0)));
     }
 
@@ -9745,10 +9755,10 @@ mod tests {
     fn endpoint_flush_budget_tracks_recent_step_costs_with_a_one_second_floor() {
         assert_eq!(endpoint_flush_budget_ms(&[]), 1_000);
         assert_eq!(endpoint_flush_budget_ms(&[100.0, 125.0, 12_000.0]), 1_000);
-        assert_eq!(endpoint_flush_budget_ms(&[500.0, 800.0]), 1_300);
+        assert_eq!(endpoint_flush_budget_ms(&[500.0, 800.0]), 3_900);
         let mut costs = vec![10_000.0; 32];
         costs.extend([600.5; 31]);
-        assert_eq!(endpoint_flush_budget_ms(&costs), 1_201);
+        assert_eq!(endpoint_flush_budget_ms(&costs), 3_603);
     }
 
     #[test]
@@ -9780,8 +9790,8 @@ mod tests {
     }
 
     #[test]
-    fn closed_utterances_skip_live_attention_but_keep_word_times() {
-        use crate::native_engine::decode::DecodeParams;
+    fn closed_utterances_get_the_full_window_and_skip_live_attention() {
+        use crate::native_engine::decode::{AudioCtxPolicy, DecodeParams};
 
         for (attention, words) in [(false, false), (true, false), (true, true), (false, true)] {
             let mut params = DecodeParams::default();
@@ -9792,8 +9802,14 @@ mod tests {
                 ListenDecodePhase::SessionEnd,
                 ListenDecodePhase::CaptureGap,
             ] {
-                phase.configure_alignment(&mut params, attention, words);
+                phase.configure(&mut params, attention, words);
                 let live = phase == ListenDecodePhase::Step;
+                let window = if live {
+                    AudioCtxPolicy::Auto
+                } else {
+                    AudioCtxPolicy::Full
+                };
+                assert_eq!(params.audio_ctx, window);
                 assert_eq!(params.record_token_attn, live && attention);
                 assert_eq!(params.record_token_attn_text, live && words && attention);
                 assert_eq!(params.word_timestamps, words);

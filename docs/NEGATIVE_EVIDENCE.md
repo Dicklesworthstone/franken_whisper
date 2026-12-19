@@ -9,20 +9,20 @@ evidence. It exists to prevent stale optimism from being reused as proof.
 When a window ended in one unpaired timestamp, the decoder moved on to the end
 of its 30 s, as whisper.cpp does. The model also ends that way in mid-speech.
 
-**Measurement.** A 3 h 46 min two-person call, large-v3-turbo, greedy, the
-sequential engine (`--backend whisper-cpp`). There is no reference text, so
-speech means what the run's own speaker detection marked, and the words come
-from another run of the same recording.
+**Measurement.** A 3 h 46 min two-person call, large-v3-turbo, greedy. There is
+no reference text, so speech means what the run's own speaker detection marked,
+and the words come from another run of the same recording.
 
 | | Windows | Moved on over 2 s or more without text | Speech in there | Words there in the other run |
 |---|---|---|---|---|
-| before | 489 | 12 times, 118 s | 109 s | 402 |
-| after | 506 | 2 times, 5 s | 3 s | 9 |
+| sequential engine, before | 489 | 12 times, 118 s | 109 s | 402 |
+| sequential engine, after | 506 | 2 times, 5 s | 3 s | 9 |
+| parallel engine (the default), after | 512 | 6 times, 15 s | 7 s | 6 |
 
-The later run also has bd-or79's change. Both of its remaining gaps end where the
-model itself put the next timestamp, so the decoder skipped nothing. The one with
-speech is a false start of eight words. Nowhere else is a run of more than seven
-words missing that the other transcript has.
+The later runs also have bd-or79's change. The remaining gaps end where the model
+itself put the next timestamp, so the decoder skipped nothing. One of them, in the
+sequential run, holds 2 s or more of speech: a false start of eight words. Nowhere
+else does that run miss more than seven words in a row that the other one has.
 
 Six LibriSpeech test-clean readers, 1,677 words: tiny.en 5.7% before and after,
 large-v3-turbo 2.6% before and after (43 and 44 errors). The readers hardly pause,

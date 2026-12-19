@@ -250,8 +250,9 @@ drain releases queued audio and cancels active quality inference at its next
 checkpoint. The `confirm_drain_timeout` detail records which drain ran
 (`"drain": "bounded" | "until_idle"`).
 
-The fast lane gives the last decode of a live utterance twice the median
-latency of its most recent 31 step decodes, with a one-second minimum.
+The fast lane gives the last decode of a live utterance six times the median
+latency of its most recent 31 step decodes, with a one-second minimum. That
+decode uses the full encoder window, up to three times the work of a step.
 When inference reaches a checkpoint after the deadline, the stream emits
 `endpoint_flush_timeout` and closes the utterance with the words committed
 so far. The quality lane can still review the complete buffered utterance.
