@@ -718,6 +718,11 @@ in flight, which is every CLI single-input run), and it is omitted where one
 value would be false (no forward, or several routes), as other fields already
 are on the silence path.
 
+A correction like this one, which only stops a field from stating something
+false, does not bump the version, and must be recorded in this section. Readers
+must therefore treat every field below that is marked *(optional)* as one that
+can be absent, `encoder_route` included (bd-q2g7).
+
 ### 9.1 Full result (model was run)
 
 | Field | Type | Meaning |

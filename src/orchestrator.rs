@@ -2619,7 +2619,8 @@ async fn run_pipeline_body(
             // the same NDJSON stream. Single-backend execution remains the
             // default path when no speculative config is present.
             PipelineStage::Backend => {
-                if request.backend_params.speculative.is_some() {
+                let gpu_failures_before = metal_command_buffer_failures();
+                let outcome = if request.backend_params.speculative.is_some() {
                     execute_backend_speculative(
                         pcx,
                         log,
@@ -2640,7 +2641,14 @@ async fn run_pipeline_body(
                         request.diarize && pipeline_config.has_stage(PipelineStage::Diarize),
                     )
                     .await
-                }
+                };
+                surface_gpu_failures(
+                    pcx,
+                    log,
+                    metal_command_buffer_failures() - gpu_failures_before,
+                    &mut inter,
+                );
+                outcome
             }
             PipelineStage::Accelerate => {
                 execute_accelerate(pcx, log, request, stage_budgets, trace_id_str, &mut inter).await
@@ -3459,6 +3467,45 @@ fn surface_dropped_window_diagnostics(
             "total_dropped_sec": total_sec,
             "windows": dropped,
         }),
+    );
+}
+
+/// How many Metal command buffers have failed in this process so far; always
+/// zero off macOS.
+fn metal_command_buffer_failures() -> u64 {
+    #[cfg(target_os = "macos")]
+    let failures = ft_kernel_metal::command_buffer_failures();
+    #[cfg(not(target_os = "macos"))]
+    let failures = 0;
+    failures
+}
+
+/// Report Metal command buffers that failed while this run was decoding. The
+/// encoder route alone cannot show it: a forward that had to be re-run names
+/// the same route as a clean one. The count covers the whole process, so runs
+/// decoding at the same time each report it.
+fn surface_gpu_failures(
+    pcx: &mut PipelineCx,
+    log: &mut EventLog,
+    failures: u64,
+    inter: &mut PipelineIntermediate,
+) {
+    if failures == 0 {
+        return;
+    }
+    inter.warnings.push(format!(
+        "the GPU failed {failures} Metal command buffer(s) while this run was decoding; \
+         the affected work was run again on the GPU or on the CPU"
+    ));
+    pcx.record_evidence_values(&[json!({
+        "kind": "metal_command_buffer_failures",
+        "count": failures,
+    })]);
+    log.push(
+        "backend",
+        "backend.gpu_failures",
+        "Metal command buffers failed and their work was run again",
+        json!({ "count": failures }),
     );
 }
 
@@ -13086,6 +13133,21 @@ mod tests {
             (log.events[1].payload["total_dropped_sec"].as_f64().unwrap() - 2.5).abs() < 1e-9,
             "overlapping slices must not double-count missing audio"
         );
+    }
+
+    #[test]
+    fn gpu_failures_are_reported_and_a_clean_run_stays_silent() {
+        let mut pcx = PipelineCx::new(None);
+        let mut log = EventLog::new("run".to_owned(), "trace".to_owned(), None);
+        let mut inter = super::PipelineIntermediate::new();
+        super::surface_gpu_failures(&mut pcx, &mut log, 0, &mut inter);
+        assert!(log.events.is_empty() && inter.warnings.is_empty() && pcx.evidence().is_empty());
+
+        super::surface_gpu_failures(&mut pcx, &mut log, 3, &mut inter);
+        assert_eq!(log.events[0].code, "backend.gpu_failures");
+        assert_eq!(log.events[0].payload["count"], 3);
+        assert_eq!(pcx.evidence()[0]["count"], 3);
+        assert!(inter.warnings[0].contains("failed 3 Metal command buffer(s)"));
     }
 
     #[test]
