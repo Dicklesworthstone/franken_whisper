@@ -539,17 +539,6 @@ fn warn_if_threads_clamped(request: &TranscribeRequest) {
     }
 }
 
-/// Tell a CLI user that Sortformer did not label the speakers. The run still
-/// succeeds, so without this only the JSON report shows the weaker method.
-/// Robot runs already carry the same warning in `run_complete`.
-fn warn_if_sortformer_fell_back(report: &RunReport) {
-    for warning in &report.warnings {
-        if warning.starts_with(franken_whisper::orchestrator::SORTFORMER_FALLBACK_WARNING_PREFIX) {
-            eprintln!("warning: {warning}");
-        }
-    }
-}
-
 /// Present recoverable text without implying that postprocessing or storage
 /// completed. The caller still returns the original pipeline failure.
 fn write_human_recovery(
@@ -708,7 +697,6 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
         })? {
             Ok((report, reused)) => {
                 tally.succeeded += 1;
-                warn_if_sortformer_fell_back(&report);
                 if json {
                     let mut record = batch_result_value(&item, report)?;
                     if reused {
@@ -963,7 +951,6 @@ fn run(cli: Cli) -> FwResult<()> {
                     return Err(error);
                 }
             };
-            warn_if_sortformer_fell_back(&report);
 
             if json {
                 emit_pretty_run_report(report)?;
@@ -1848,7 +1835,10 @@ fn run(cli: Cli) -> FwResult<()> {
                             eprintln!("  failed {}: {} — {}", f.id, f.title, f.error);
                         }
                         for source in &summary.failed_sources {
-                            eprintln!("  failed {} {}: {}", source.kind, source.input, source.error);
+                            eprintln!(
+                                "  failed {} {}: {}",
+                                source.kind, source.input, source.error
+                            );
                         }
                         use franken_whisper::youtube::pipeline::PartialTranscriptOutput;
                         for (id, output) in &summary.partial_transcripts {
@@ -1875,7 +1865,8 @@ fn run(cli: Cli) -> FwResult<()> {
                 {
                     return Err(FwError::Unsupported(format!(
                         "{} youtube video(s) failed, {} input source(s) failed",
-                        summary.failed.len(), summary.failed_sources.len()
+                        summary.failed.len(),
+                        summary.failed_sources.len()
                     )));
                 }
                 Ok(())

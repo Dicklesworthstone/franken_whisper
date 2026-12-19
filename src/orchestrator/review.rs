@@ -97,7 +97,7 @@ async fn run_speaker_review_body(
     run_tmp_dir: &tempfile::TempDir,
     pcx: &mut PipelineCx,
     log: &mut EventLog,
-    stage_budgets: StageBudgetPolicy,
+    mut stage_budgets: StageBudgetPolicy,
     run_id: &str,
     trace_id: &str,
     started_at: &str,
@@ -182,6 +182,7 @@ async fn run_speaker_review_body(
             }
             PipelineStage::Normalize => {
                 execute_normalize(pcx, log, stage_budgets, run_tmp_dir, &mut inter).await?;
+                stage_budgets = stage_budgets.for_recording(inter.normalized_duration);
             }
             PipelineStage::Vad => {
                 execute_vad(pcx, log, &prepared.request, stage_budgets, &mut inter).await?;
@@ -677,7 +678,10 @@ mod tests {
                 .as_ref(),
             Some(withdrawn_request)
         );
-        assert_eq!(persisted.result.diarization.as_ref(), Some(withdrawn_report));
+        assert_eq!(
+            persisted.result.diarization.as_ref(),
+            Some(withdrawn_report)
+        );
         let unchanged_corrected = store
             .load_speaker_review_source(&revised.run_id)
             .unwrap()

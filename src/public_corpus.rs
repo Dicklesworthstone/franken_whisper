@@ -7438,7 +7438,7 @@ fn public_sidecar_promotion_gate(
     if policy.require_speaker_count_non_regression
         && (!exact_speaker_count_rate_delta.is_some_and(|delta| delta >= 0.0)
             || !mean_absolute_speaker_count_error_delta.is_some_and(|delta| delta <= 0.0)
-            || !dominant_collapse_count_delta.is_some_and(|delta| delta <= 0))
+            || dominant_collapse_count_delta.is_none_or(|delta| delta > 0))
     {
         failures.push(PublicCorpusSidecarGateFailure::SpeakerCountRegression);
     }

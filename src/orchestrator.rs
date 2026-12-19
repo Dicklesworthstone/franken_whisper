@@ -1039,12 +1039,21 @@ struct StageBudgetPolicy {
     align_ms: u64,
     punctuate_ms: u64,
     diarize_ms: u64,
-    /// No valid override was supplied, so `diarize_ms` may grow with the audio.
-    diarize_ms_is_default: bool,
     persist_ms: u64,
     /// Bounded cleanup budget per pipeline stage (bd-38c.4).
     /// When a stage is cancelled, its finalizers must complete within this budget.
     cleanup_budget_ms: u64,
+    per_audio_hour: PerAudioHour,
+}
+
+/// Which budgets are still per-hour defaults, because no valid override was
+/// given. These stages take time in proportion to the recording.
+#[derive(Debug, Clone, Copy, Default)]
+struct PerAudioHour {
+    vad: bool,
+    separate: bool,
+    backend: bool,
+    diarize: bool,
 }
 
 const STAGE_BUDGET_INGEST_ENV: &str = "FRANKEN_WHISPER_STAGE_BUDGET_INGEST_MS";
@@ -1083,44 +1092,65 @@ impl StageBudgetPolicy {
     where
         F: FnMut(&str) -> Option<String>,
     {
+        // These four defaults are allowances for one hour of audio;
+        // `for_recording` raises them for longer recordings. They are several
+        // times what a desktop needs: on an M-series Mac an hour takes about
+        // 11 s of Silero VAD, two minutes of DTLN separation, and five minutes
+        // each of large-v3-turbo decoding and Sortformer diarization.
+        let mut per_hour = |key, default_ms| match budget_from_source(&mut source, key, 0) {
+            0 => (default_ms, true),
+            override_ms => (override_ms, false),
+        };
+        let (vad_ms, vad) = per_hour(STAGE_BUDGET_VAD_ENV, 120_000);
+        let (separate_ms, separate) = per_hour(STAGE_BUDGET_SEPARATE_ENV, 600_000);
+        let (backend_ms, backend) = per_hour(STAGE_BUDGET_BACKEND_ENV, 900_000);
+        let (diarize_ms, diarize) = per_hour(STAGE_BUDGET_DIARIZE_ENV, 900_000);
         Self {
             ingest_ms: budget_from_source(&mut source, STAGE_BUDGET_INGEST_ENV, 15_000),
             normalize_ms: budget_from_source(&mut source, STAGE_BUDGET_NORMALIZE_ENV, 180_000),
             probe_ms: budget_from_source(&mut source, STAGE_BUDGET_PROBE_ENV, 8_000),
-            vad_ms: budget_from_source(&mut source, STAGE_BUDGET_VAD_ENV, 10_000),
-            separate_ms: budget_from_source(&mut source, STAGE_BUDGET_SEPARATE_ENV, 30_000),
-            backend_ms: budget_from_source(&mut source, STAGE_BUDGET_BACKEND_ENV, 900_000),
+            vad_ms,
+            separate_ms,
+            backend_ms,
             acceleration_ms: budget_from_source(&mut source, STAGE_BUDGET_ACCELERATION_ENV, 20_000),
             align_ms: budget_from_source(&mut source, STAGE_BUDGET_ALIGN_ENV, 30_000),
             punctuate_ms: budget_from_source(&mut source, STAGE_BUDGET_PUNCTUATE_ENV, 10_000),
-            // Native Sortformer runs at a small fraction of real time on the
-            // reference desktop, but an hour-long recording still needs
-            // minutes rather than seconds. Keep the stage bounded while
-            // allowing normal long-form jobs to finish by default; recordings
-            // over an hour get more through `scale_default_diarize_budget`.
-            diarize_ms: budget_from_source(&mut source, STAGE_BUDGET_DIARIZE_ENV, 900_000),
-            diarize_ms_is_default: budget_from_source(&mut source, STAGE_BUDGET_DIARIZE_ENV, 0)
-                == 0,
+            diarize_ms,
             persist_ms: budget_from_source(&mut source, STAGE_BUDGET_PERSIST_ENV, 20_000),
             cleanup_budget_ms: budget_from_source(&mut source, STAGE_BUDGET_CLEANUP_ENV, 5_000),
+            per_audio_hour: PerAudioHour {
+                vad,
+                separate,
+                backend,
+                diarize,
+            },
         }
     }
 
-    /// Keep the default diarize budget at 15 minutes per hour of audio, with
-    /// one hour as the floor. A timeout here discards a finished transcript's
-    /// run, so a multi-hour recording must not inherit a one-hour allowance.
-    /// An explicit override is used exactly as given.
-    fn scale_default_diarize_budget(&mut self, audio_duration_sec: Option<f64>) {
+    /// Settle the per-hour defaults for a recording of this length, with one
+    /// hour as the floor. A stage timeout fails the whole run, so a multi-hour
+    /// recording must not inherit a one-hour allowance. An explicit override
+    /// is used exactly as given, and settling twice changes nothing.
+    fn for_recording(mut self, audio_duration_sec: Option<f64>) -> Self {
         const HOUR_MS: u64 = 3_600_000;
         let Some((_, audio_ms)) =
             audio_duration_sec.and_then(|seconds| finite_seconds_interval_to_ms(0.0, seconds))
         else {
-            return;
+            return self;
         };
-        if self.diarize_ms_is_default && audio_ms > HOUR_MS {
-            let scaled = u128::from(self.diarize_ms) * u128::from(audio_ms) / u128::from(HOUR_MS);
-            self.diarize_ms = u64::try_from(scaled).unwrap_or(u64::MAX);
+        let per_hour = std::mem::take(&mut self.per_audio_hour);
+        for (is_default, budget_ms) in [
+            (per_hour.vad, &mut self.vad_ms),
+            (per_hour.separate, &mut self.separate_ms),
+            (per_hour.backend, &mut self.backend_ms),
+            (per_hour.diarize, &mut self.diarize_ms),
+        ] {
+            if is_default && audio_ms > HOUR_MS {
+                let scaled = u128::from(*budget_ms) * u128::from(audio_ms) / u128::from(HOUR_MS);
+                *budget_ms = u64::try_from(scaled).unwrap_or(u64::MAX);
+            }
         }
+        self
     }
 
     fn as_json(self) -> Value {
@@ -2427,7 +2457,7 @@ fn export_requested_artifacts(
         attempted.push(*format);
         match crate::export::write_artifacts(std::slice::from_ref(format), result, prefix) {
             Ok(published) => {
-                paths.extend(published.into_iter().map(|path| path.display().to_string()))
+                paths.extend(published.into_iter().map(|path| path.display().to_string()));
             }
             Err(error) => {
                 missing.push(*format);
@@ -2443,7 +2473,7 @@ fn export_requested_artifacts(
             &paths,
         ) {
             Ok(published) => {
-                paths.extend(published.into_iter().map(|path| path.display().to_string()))
+                paths.extend(published.into_iter().map(|path| path.display().to_string()));
             }
             Err(error) => {
                 missing.push(crate::model::OutputFormat::JsonFull);
@@ -2572,7 +2602,10 @@ async fn run_pipeline_body(
                 execute_ingest(pcx, log, request, run_tmp_dir, stage_budgets, &mut inter).await
             }
             PipelineStage::Normalize => {
-                execute_normalize(pcx, log, stage_budgets, run_tmp_dir, &mut inter).await
+                let outcome =
+                    execute_normalize(pcx, log, stage_budgets, run_tmp_dir, &mut inter).await;
+                stage_budgets = stage_budgets.for_recording(inter.normalized_duration);
+                outcome
             }
             PipelineStage::Vad => execute_vad(pcx, log, request, stage_budgets, &mut inter).await,
             PipelineStage::Separate => {
@@ -2617,7 +2650,6 @@ async fn run_pipeline_body(
                 execute_punctuate(pcx, log, request, stage_budgets, &mut inter).await
             }
             PipelineStage::Diarize => {
-                stage_budgets.scale_default_diarize_budget(inter.normalized_duration);
                 execute_diarize(pcx, log, request, stage_budgets, &mut inter).await
             }
             PipelineStage::Persist => {
@@ -6331,11 +6363,9 @@ fn punctuate_transcription_result(
     } else if word_output || result.segments.is_empty() {
         let start = source.len() - source.trim_start().len();
         let end = source.trim_end().len();
-        if start < end {
-            vec![start..end]
-        } else {
-            Vec::new()
-        }
+        std::iter::once(start..end)
+            .filter(|span| !span.is_empty())
+            .collect()
     } else {
         unit_spans
             .iter()
@@ -7164,7 +7194,12 @@ async fn execute_diarize_with_projection_basis(
                         Err(error) => return Err(error),
                     };
                     let mut notes = diarization_report.diagnostics.clone();
-                    notes.extend(fallback_reason.map(str::to_owned));
+                    if let Some(reason) = fallback_reason {
+                        // The run still succeeds, so say it on stderr for
+                        // every command as well as in the report's warnings.
+                        tracing::warn!("{reason}");
+                        notes.push(reason.to_owned());
+                    }
                     let speakers_detected =
                         usize::try_from(diarization_report.speaker_count.supported_speaker_count)
                             .map_err(|_| {
@@ -7876,10 +7911,6 @@ fn sortformer_acoustic_fallback_eligible(error: &FwError) -> bool {
         FwError::MissingArtifact(_) | FwError::BackendUnavailable(_) | FwError::InvalidRequest(_)
     )
 }
-
-/// How every run warning from `sortformer_fallback_reason` starts, so a CLI can
-/// show it without repeating warnings that already reach the user another way.
-pub const SORTFORMER_FALLBACK_WARNING_PREFIX: &str = "Sortformer speaker labels unavailable: ";
 
 /// Run warning saying why speaker labels did not come from Sortformer. These
 /// are path-free sentences; the paired `native_acoustic_fallback` diagnostic is
@@ -10438,7 +10469,7 @@ mod tests {
         ];
 
         let budgets = StageBudgetPolicy {
-            diarize_ms_is_default: false,
+            per_audio_hour: super::PerAudioHour::default(),
             ingest_ms: 100,
             normalize_ms: 400,
             probe_ms: 8_000,
@@ -10484,7 +10515,7 @@ mod tests {
             ),
         ];
         let budgets = StageBudgetPolicy {
-            diarize_ms_is_default: false,
+            per_audio_hour: super::PerAudioHour::default(),
             ingest_ms: 1_000,
             normalize_ms: 180_000,
             probe_ms: 8_000,
@@ -11907,8 +11938,8 @@ mod tests {
         assert_eq!(j["ingest_ms"], 15_000);
         assert_eq!(j["normalize_ms"], 180_000);
         assert_eq!(j["probe_ms"], 8_000);
-        assert_eq!(j["vad_ms"], 10_000);
-        assert_eq!(j["separate_ms"], 30_000);
+        assert_eq!(j["vad_ms"], 120_000);
+        assert_eq!(j["separate_ms"], 600_000);
         assert_eq!(j["backend_ms"], 900_000);
         assert_eq!(j["acceleration_ms"], 20_000);
         assert_eq!(j["align_ms"], 30_000);
@@ -13944,7 +13975,7 @@ mod tests {
     #[test]
     fn stage_budget_ms_unknown_stage_returns_none() {
         let budgets = StageBudgetPolicy {
-            diarize_ms_is_default: false,
+            per_audio_hour: super::PerAudioHour::default(),
             ingest_ms: 100,
             normalize_ms: 200,
             probe_ms: 300,
@@ -14050,7 +14081,7 @@ mod tests {
     #[test]
     fn stage_latency_profile_empty_events_returns_zero_observed() {
         let budgets = StageBudgetPolicy {
-            diarize_ms_is_default: false,
+            per_audio_hour: super::PerAudioHour::default(),
             ingest_ms: 5_000,
             normalize_ms: 10_000,
             probe_ms: 8_000,
@@ -15172,16 +15203,20 @@ mod tests {
                     turn.end_ms,
                     turn.speaker_ref.as_deref().unwrap(),
                     turn.hard_hint_attributed,
+                    turn.overlap_suspected,
                 )
             })
             .collect();
+        // Only the 400 ms both lanes share is marked as overlap.
         assert_eq!(
             turns,
             [
-                (0, 400, "SPEAKER_01", false),
-                (400, 1000, "SPEAKER_01", true),
-                (1000, 2000, "SPEAKER_01", false),
-                (1600, 4000, "SPEAKER_04", false)
+                (0, 400, "SPEAKER_01", false, false),
+                (400, 1000, "SPEAKER_01", true, false),
+                (1000, 1600, "SPEAKER_01", false, false),
+                (1600, 2000, "SPEAKER_01", false, true),
+                (1600, 2000, "SPEAKER_04", false, true),
+                (2000, 4000, "SPEAKER_04", false, false),
             ]
         );
         assert_eq!(report.turns[1].speaker_confidence, Some(1.0));
@@ -17434,7 +17469,7 @@ mod tests {
     #[test]
     fn stage_budget_ms_returns_align_budget() {
         let budgets = StageBudgetPolicy {
-            diarize_ms_is_default: false,
+            per_audio_hour: super::PerAudioHour::default(),
             ingest_ms: 100,
             normalize_ms: 200,
             probe_ms: 300,
@@ -18189,7 +18224,7 @@ mod tests {
     #[test]
     fn stage_budget_ms_returns_vad_budget() {
         let budgets = StageBudgetPolicy::from_source(|_| None);
-        assert_eq!(stage_budget_ms("vad", budgets), Some(10_000));
+        assert_eq!(stage_budget_ms("vad", budgets), Some(120_000));
     }
 
     // -----------------------------------------------------------------------
@@ -18941,7 +18976,7 @@ mod tests {
     #[test]
     fn stage_budget_ms_returns_separate_budget() {
         let budgets = StageBudgetPolicy::from_source(|_| None);
-        assert_eq!(stage_budget_ms("separate", budgets), Some(30_000));
+        assert_eq!(stage_budget_ms("separate", budgets), Some(600_000));
     }
 
     // -----------------------------------------------------------------------
@@ -19687,7 +19722,7 @@ mod tests {
             (&refused, limit, "could not run for this request"),
         ] {
             let reason = super::sortformer_fallback_reason(error, samples);
-            assert!(reason.starts_with(super::SORTFORMER_FALLBACK_WARNING_PREFIX));
+            assert!(reason.starts_with("Sortformer speaker labels unavailable: "));
             assert!(reason.contains(expected), "{reason}");
             assert!(!reason.contains("/private"), "{reason}");
         }
@@ -19695,25 +19730,44 @@ mod tests {
     }
 
     #[test]
-    fn default_diarize_budget_grows_with_recordings_over_an_hour() {
-        let scaled = |source: Option<&str>, duration| {
-            let mut budgets = StageBudgetPolicy::from_source(|key| {
-                (key == super::STAGE_BUDGET_DIARIZE_ENV)
-                    .then(|| source.map(str::to_owned))
-                    .flatten()
-            });
-            budgets.scale_default_diarize_budget(duration);
-            budgets.diarize_ms
+    fn per_hour_stage_budgets_grow_with_recordings_over_an_hour() {
+        let stages = |budgets: StageBudgetPolicy| {
+            ["vad", "separate", "backend", "diarize"]
+                .map(|stage| stage_budget_ms(stage, budgets).unwrap())
         };
+        let one_hour = [120_000, 600_000, 900_000, 900_000];
+        let defaults = StageBudgetPolicy::from_source(|_| None);
         for short in [None, Some(f64::NAN), Some(0.0), Some(60.0), Some(3_600.0)] {
-            assert_eq!(scaled(None, short), 900_000, "{short:?}");
+            assert_eq!(stages(defaults.for_recording(short)), one_hour, "{short:?}");
         }
-        assert_eq!(scaled(None, Some(4.0 * 3_600.0)), 3_600_000);
+        let four_hours = defaults.for_recording(Some(4.0 * 3_600.0));
+        assert_eq!(stages(four_hours), one_hour.map(|budget_ms| budget_ms * 4));
+        assert_eq!(
+            stages(four_hours.for_recording(Some(4.0 * 3_600.0))),
+            stages(four_hours),
+            "a settled budget must not grow again"
+        );
+        assert_eq!(four_hours.normalize_ms, defaults.normalize_ms);
+        assert_eq!(four_hours.align_ms, defaults.align_ms);
+
         // An ignored override keeps the default; a valid one is a hard limit,
         // even when it spells out the default value.
-        assert_eq!(scaled(Some("soon"), Some(7_200.0)), 1_800_000);
-        assert_eq!(scaled(Some("900000"), Some(7_200.0)), 900_000);
-        assert_eq!(scaled(Some("5000"), Some(7_200.0)), 5_000);
+        for (key, stage, default_ms) in [
+            (super::STAGE_BUDGET_VAD_ENV, "vad", 120_000_u64),
+            (super::STAGE_BUDGET_SEPARATE_ENV, "separate", 600_000),
+            (super::STAGE_BUDGET_BACKEND_ENV, "backend", 900_000),
+            (super::STAGE_BUDGET_DIARIZE_ENV, "diarize", 900_000),
+        ] {
+            let two_hours = |value: String| {
+                let budgets = StageBudgetPolicy::from_source(|candidate| {
+                    (candidate == key).then(|| value.clone())
+                });
+                stage_budget_ms(stage, budgets.for_recording(Some(7_200.0))).unwrap()
+            };
+            assert_eq!(two_hours("soon".to_owned()), default_ms * 2, "{stage}");
+            assert_eq!(two_hours(default_ms.to_string()), default_ms, "{stage}");
+            assert_eq!(two_hours("5000".to_owned()), 5_000, "{stage}");
+        }
     }
 
     #[test]
@@ -21606,7 +21660,7 @@ mod tests {
             ts_rfc3339: "2026-01-01T00:00:05Z".to_owned(),
         }];
         let budgets = StageBudgetPolicy {
-            diarize_ms_is_default: false,
+            per_audio_hour: super::PerAudioHour::default(),
             ingest_ms: 5_000,
             normalize_ms: 10_000,
             probe_ms: 8_000,
@@ -21724,7 +21778,7 @@ mod tests {
             },
         ];
         let budgets = StageBudgetPolicy {
-            diarize_ms_is_default: false,
+            per_audio_hour: super::PerAudioHour::default(),
             ingest_ms: 1_000,
             normalize_ms: 1_000,
             probe_ms: 1_000,

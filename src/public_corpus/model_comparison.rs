@@ -4756,9 +4756,9 @@ fn validate_resource_evidence(
             != (resources.peak_rss_authority == ModelComparisonResourceAuthority::Measured)
                 .then_some(MODEL_COMPARISON_PROCESS_TREE_RSS_MINIMUM_SAMPLE_INTERVAL_MS)
         || resources.cancellation_latency_authority != ModelComparisonResourceAuthority::Measured
-        || !resources
+        || resources
             .maximum_cancellation_latency_ms
-            .is_some_and(|value| value > 0)
+            .is_none_or(|value| value == 0)
         || resources.hard_timeout_seconds
             != Some(PUBLIC_MODEL_COMPARISON_ATTEMPT_TIMEOUT_SECONDS)
         || resources.real_time_factor_cap_millionths != expected_rtf_cap

@@ -2153,7 +2153,7 @@ Built on the [FrankenTUI](https://github.com/Dicklesworthstone/frankentui) frame
 | `FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY` | `1` | In bridge-only mode, allow recoverable bridge failures to fall back to native engines |
 | `FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE` | `sole` | Native engine rollout stage (see below) |
 | `FRANKEN_WHISPER_MODEL_DIR` | `~/.cache/franken_whisper/models` | Shared root for native Whisper, Sortformer, auxiliary discovery, and `fw pull all`; overrides must be absolute |
-| `FRANKEN_WHISPER_STAGE_BUDGET_DIARIZE_MS` | `900000` | Bounded native diarization budget: 15 minutes, growing by 15 minutes per hour of audio past the first. Setting it fixes the budget at that value. Sortformer accepts recordings up to 8 hours; beyond that, or when it cannot run, `transcribe` warns on stderr and uses the acoustic fallback |
+| `FRANKEN_WHISPER_STAGE_BUDGET_DIARIZE_MS` | `900000` per hour of audio | Native diarization budget, at least 15 minutes. Setting it fixes the budget at that value. Sortformer accepts recordings up to 8 hours; beyond that, or when it cannot run, the command warns on stderr and uses the acoustic fallback |
 | `XDG_STATE_HOME` | `$HOME/.local/state` | Base for auto-provisioned ffmpeg + per-user tool state |
 | `RUST_LOG` | `franken_whisper=warn` | tracing filter (e.g. `info` for per-stage and routing diagnostics, `franken_whisper=debug`) |
 
@@ -2372,18 +2372,20 @@ Each stage runs under an independent millisecond budget. Defaults:
 |--------------|--------|-----------|
 | Ingest | 15 s | File I/O or mic capture |
 | Normalize | 180 s | Audio decode + resample |
-| VAD | 10 s | Lightweight energy detection |
-| Source Separate | 30 s | Demucs-style vocal isolation |
-| Backend | 900 s (15 min) | Full inference (long audio on CPU) |
+| VAD | 2 min per hour of audio | Energy detection, or learned Silero detection with `--vad-model` |
+| Source Separate | 10 min per hour of audio | DTLN vocal isolation |
+| Backend | 15 min per hour of audio | Full Whisper inference |
 | Acceleration | 20 s | CPU confidence mass normalization |
 | Align | 30 s | CTC forced alignment |
 | Punctuate | 10 s | Punctuation model inference |
-| Diarize | 900 s (15 min) | Speaker diarization (native Sortformer / acoustic) |
+| Diarize | 15 min per hour of audio | Speaker diarization (native Sortformer / acoustic) |
 | Persist | 20 s | SQLite transaction |
 | Probe *(internal)* | 8 s | Backend / ffmpeg / database probing before pipeline starts |
 | Cleanup *(internal)* | 5 s | Finalizer total budget |
 
-All 12 budgets are overridable via `FRANKEN_WHISPER_STAGE_BUDGET_<NAME>_MS`. For example, `FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=1800000` extends the backend stage to 30 minutes. `Probe` and `Cleanup` are tunable knobs without user-visible `PipelineStage` enum variants; they govern pre-pipeline health checks and post-pipeline finalizer execution respectively.
+The four per-hour budgets never drop below the one-hour amount, so a 4-hour recording gets 60 minutes for the backend stage and a 5-minute clip still gets 15. The `orchestration.budgets` event shows the one-hour amounts; each stage's `*.start` event shows the budget it actually runs under.
+
+All 12 budgets are overridable via `FRANKEN_WHISPER_STAGE_BUDGET_<NAME>_MS`. An override is used exactly as given and does not grow with the recording: `FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=1800000` sets the backend stage to 30 minutes, which is less than the default for anything over 2 hours. `Probe` and `Cleanup` are tunable knobs without user-visible `PipelineStage` enum variants; they govern pre-pipeline health checks and post-pipeline finalizer execution respectively.
 
 **Automatic Latency Profiling.** After each run, the orchestrator emits an `orchestration.latency_profile` stage event with per-stage timing decomposition. Each stage gets a utilization ratio (`service_ms / budget_ms`) and a tuning recommendation:
 
@@ -4269,8 +4271,8 @@ The backend took longer than the allowed duration:
 # increase the overall pipeline timeout (seconds)
 franken_whisper transcribe --input long_audio.mp3 --timeout 600 --json
 
-# or raise the per-stage backend budget
-FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=1800000 \
+# or set the backend stage's budget; the default is 15 minutes per hour of audio
+FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=7200000 \
   franken_whisper transcribe --input long_audio.mp3 --json
 ```
 
@@ -4447,7 +4449,7 @@ Step by step, when you run `franken_whisper transcribe --input meeting.mp3 --jso
      - Write normalized_16k_mono.wav
    emit: stage { code: "normalize.ok", payload: { method: "builtin", duration_ms: 260 } }
 
-7. BACKEND STAGE (budget: 900s)
+7. BACKEND STAGE (budget: 900s per hour of audio)
    emit: stage { code: "backend.routing.decision_contract" }
    Bayesian router evaluates:
      - Probe availability: whisper_cpp=true, insanely_fast=false, diarization=false
@@ -4470,7 +4472,7 @@ Step by step, when you run `franken_whisper transcribe --input meeting.mp3 --jso
    Divide each positive finite value by their total mass
    Record pre_mass=34.2, post_mass=1.0 in AccelerationReport
 
-9. DIARIZE STAGE (budget: 900s)
+9. DIARIZE STAGE (budget: 900s per hour of audio)
    Verify and load the pinned native Sortformer package
    Infer anonymous activity lanes and overlap, then project turns onto segments
    If the package or request is capacity-ineligible, use the explicit acoustic fallback
@@ -5714,10 +5716,10 @@ Watch the `orchestration.latency_profile` event. Stages tagged `decrease_budget_
 
 | Situation | Tuning |
 |-----------|--------|
-| Long audio on a slow CPU | raise `BACKEND_MS` to 1800000 (30 min) |
+| Transcription slower than 15 minutes per hour of audio (large model on a slow CPU) | set `BACKEND_MS` to the whole time the recording needs; a set value no longer grows with duration |
 | Microphone capture of 10+ minutes | raise `INGEST_MS` to 60000 |
 | Cold-start with large models | raise `BACKEND_MS` to absorb model load time |
-| Diarization that may take longer than 15 minutes per hour of audio | raise `DIARIZE_MS` to 1800000 (30 min) or more; a set value no longer grows with duration |
+| Diarization slower than 15 minutes per hour of audio | set `DIARIZE_MS` the same way |
 | Container with strict CPU limits | raise everything except `CLEANUP_MS` 2–3× |
 
 ### 2. Backend selection
@@ -5968,7 +5970,7 @@ clustering. The Rust acoustic engine does not invoke Demucs or Python.
 - Real-time pipelines where the +5–15 s/min of Demucs latency is unacceptable.
 - Memory-constrained environments (Demucs is the biggest single memory user in the pipeline).
 
-The Source Separate stage has its own budget (`FRANKEN_WHISPER_STAGE_BUDGET_SEPARATE_MS`, default 30 s); raise it for long audio or lower it to fail fast on resource-constrained hosts.
+The Source Separate stage has its own budget (`FRANKEN_WHISPER_STAGE_BUDGET_SEPARATE_MS`, default 10 minutes per hour of audio); lower it to fail fast on resource-constrained hosts.
 
 ---
 
@@ -5981,7 +5983,7 @@ Before deploying `franken_whisper` to a production workflow, walk through:
 - [ ] **Pinned ECAPA package installed** (only if using `ecapa` or `ecapa-fused`). Verify the filename, auxiliary-model directory, and SHA-256 from Prerequisites; no HF token is needed.
 - [ ] **ffmpeg accessible** (if you'll transcribe video or use mic capture). Either system-installed, manually placed, or auto-provisioned. Verify with `franken_whisper robot health` → `ffmpeg.available=true`.
 - [ ] **State directory writable.** `FRANKEN_WHISPER_STATE_DIR` (or default `.franken_whisper/`) is on a partition with enough free space for your expected DB growth.
-- [ ] **Stage budgets sized.** The limits apply to processing wall time, not audio duration. Raise `FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS` or `FRANKEN_WHISPER_STAGE_BUDGET_DIARIZE_MS` only when the target host may need more than the configured stage budget.
+- [ ] **Stage budgets sized.** The limits apply to processing wall time. The defaults for transcription and diarization allow 15 minutes per hour of audio. Set `FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS` or `FRANKEN_WHISPER_STAGE_BUDGET_DIARIZE_MS` only when the target host may need more.
 - [ ] **Backup strategy.** Schedule periodic `sync export-jsonl` + off-host copy. Test the restore path at least once.
 - [ ] **Concurrent agent expectations documented.** If multiple processes will write to the same DB, all must use `RunStore::begin_concurrent_session()` (or accept SQLITE_BUSY retries on conflict).
 - [ ] **Native rollout stage chosen.** Default `sole` is the all-native product path. Set another stage only when you deliberately want bridge compatibility behavior.
@@ -6105,8 +6107,8 @@ franken_whisper transcribe --input fixtures/canary.wav --backend whisper-cpp --j
 
 ```bash
 cat > /etc/franken_whisper.env <<EOF
-FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=1800000
-FRANKEN_WHISPER_STAGE_BUDGET_DIARIZE_MS=1800000
+FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=7200000
+FRANKEN_WHISPER_STAGE_BUDGET_DIARIZE_MS=7200000
 FRANKEN_WHISPER_STAGE_BUDGET_NORMALIZE_MS=300000
 EOF
 env $(cat /etc/franken_whisper.env | xargs) franken_whisper transcribe --input long.mp3 --json
