@@ -566,8 +566,8 @@ use the established single-space separator. Batch and incremental projection
 share the same grouping, including groups carried across decode windows.
 Canonical normalization enforces positive, ordered intervals inside the parent
 segment. Opt-in live word grain accepts these same complete UTF-8 groups for
-AlignAtt and library LocalAgreement. DTW geometry and exact text matching still
-guard every audio cut; AlignAtt additionally requires contiguous safe attention
+AlignAtt and LocalAgreement. DTW geometry and exact text matching still
+guard every committed word; AlignAtt additionally requires contiguous safe attention
 taps. The final group remains mutable. Missing or malformed alignment retains
 the segment fallback. A whitespace boundary in the current transcript still
 requires a complete word in the comparison prefix, including English output

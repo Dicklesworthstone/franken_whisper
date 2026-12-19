@@ -42,7 +42,8 @@ pub struct LivePolicyDecision {
     pub partial_tail: Option<String>,
     /// Policy work counter: BPE text taps for word-grain step commits;
     /// word count for word-grain LocalAgreement, or segment count for
-    /// segment grain, its fallback, and finalization.
+    /// segment grain, its fallback, and finalization. `CommittedWords`
+    /// replaces it with the number of words (or characters) it releases.
     pub commit_tokens: u64,
     pub commit_confidence: Option<f64>,
     pub holdback: bool,
@@ -53,7 +54,8 @@ pub struct LivePolicyDecision {
     pub continuation_separator: Option<String>,
 }
 
-fn decision(out: &DecodeOutput, committable: usize) -> LivePolicyDecision {
+/// Commit the first `committable` segments; the rest is the mutable tail.
+pub(crate) fn decision(out: &DecodeOutput, committable: usize) -> LivePolicyDecision {
     let mut result = LivePolicyDecision::default();
     let count = committable.min(out.segments.len());
     let fresh = &out.segments[..count];
@@ -493,6 +495,168 @@ pub fn finalize(out: &DecodeOutput) -> LivePolicyDecision {
     decision(out, out.segments.len())
 }
 
+/// What an open utterance has committed so far, for a host that decodes that
+/// utterance from its start at every step.
+///
+/// Word commits cannot cut the audio they came from: the next decode would
+/// hear a fraction of a second with nothing before it, and Whisper fills such
+/// clips with invented words (bd-ncwi). Each decode is lined up with the
+/// committed words instead, and only what follows them is released.
+#[derive(Debug, Clone, Default)]
+pub struct CommittedWords {
+    /// The committed stretch as the latest committing decode spelled it.
+    units: Vec<String>,
+    /// Where that stretch ends, relative to the utterance start.
+    through_sec: f64,
+}
+
+impl CommittedWords {
+    /// Reduce a decision about the whole utterance to what is new in it.
+    /// `decision` must come from `out`, with its commit a prefix of the text.
+    #[must_use]
+    pub fn release(
+        &mut self,
+        out: &DecodeOutput,
+        mut decision: LivePolicyDecision,
+    ) -> LivePolicyDecision {
+        let mut text = String::new();
+        let mut segments = Vec::new();
+        for segment in &out.segments {
+            let source = segment.text.trim();
+            if !source.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                let start = text.len();
+                text.push_str(source);
+                segments.push((start..text.len(), segment.confidence));
+            }
+        }
+        let units = comparable_units(&text, out.language.as_deref());
+        let words = aligned_words(out).map(|(_, words)| words);
+        let restated = self.restated(&units, words.as_deref());
+        let offset = |count: usize| count.checked_sub(1).map_or(0, |last| units[last].1);
+        let committed_bytes = decision.commit_text.len();
+        let released = restated
+            + units[restated..]
+                .iter()
+                .take_while(|(_, end)| *end <= committed_bytes)
+                .count();
+        let start = offset(restated);
+        // Punctuation that stands alone goes with the word after it, or with
+        // the end of the utterance.
+        let end = if committed_bytes == text.len() && released > restated {
+            text.len()
+        } else {
+            offset(released)
+        };
+        let remaining = &text[end..];
+        let tail = remaining.trim();
+        decision.partial_tail = (!tail.is_empty()).then(|| tail.to_owned());
+        decision.commit_text = text[start..end].trim().to_owned();
+        decision.commit_tokens = (released - restated) as u64;
+        if released == restated {
+            decision.commit_through_sec = None;
+            decision.commit_confidence = None;
+            decision.continuation_separator = None;
+            return decision;
+        }
+        let spoken_sec = words
+            .as_deref()
+            .and_then(|words| word_end_sec(words, end))
+            .or(decision.commit_through_sec)
+            .unwrap_or_default();
+        self.through_sec = self.through_sec.max(spoken_sec);
+        decision.commit_through_sec = Some(self.through_sec);
+        if decision.continuation_separator.is_some() {
+            decision.continuation_separator = (!tail.is_empty())
+                .then(|| remaining[..remaining.len() - remaining.trim_start().len()].to_owned());
+        }
+        let confidences: Vec<f64> = segments
+            .iter()
+            .filter(|(span, _)| span.end > start && span.start < end)
+            .filter_map(|(_, confidence)| *confidence)
+            .collect();
+        decision.commit_confidence = (!confidences.is_empty())
+            .then(|| confidences.iter().sum::<f64>() / confidences.len() as f64);
+        self.units = units
+            .into_iter()
+            .take(released)
+            .map(|(unit, _)| unit)
+            .collect();
+        decision
+    }
+
+    /// How many leading units of a decode restate the committed ones: the
+    /// prefix with the fewest word edits between the two. When several tie,
+    /// take the one that ends nearest in time to the last commit, or without
+    /// word times the one nearest in length.
+    fn restated(&self, units: &[(String, usize)], words: Option<&[AlignedWord<'_>]>) -> usize {
+        let mut edits: Vec<usize> = (0..=units.len()).collect();
+        for committed in &self.units {
+            let mut diagonal = edits[0];
+            edits[0] += 1;
+            for (index, (unit, _)) in units.iter().enumerate() {
+                let substituted = diagonal + usize::from(unit != committed);
+                diagonal = edits[index + 1];
+                edits[index + 1] = substituted.min(diagonal + 1).min(edits[index] + 1);
+            }
+        }
+        let distance = |count: usize| match words {
+            Some(words) => {
+                let end = count.checked_sub(1).map_or(0, |last| units[last].1);
+                (word_end_sec(words, end).unwrap_or_default() - self.through_sec).abs()
+            }
+            None => count.abs_diff(self.units.len()) as f64,
+        };
+        (0..edits.len())
+            .min_by(|&a, &b| {
+                edits[a]
+                    .cmp(&edits[b])
+                    .then_with(|| distance(a).total_cmp(&distance(b)))
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// When the last word that ends within the first `end` bytes was spoken.
+fn word_end_sec(words: &[AlignedWord<'_>], end: usize) -> Option<f64> {
+    words
+        .iter()
+        .take_while(|word| word.text_end <= end)
+        .last()
+        .map(|word| word.end_sec)
+}
+
+/// The words of `text`, or its characters in a script written without spaces,
+/// each with the byte offset where it ends. Case and punctuation are left out
+/// because they change between decodes of the same speech; punctuation that
+/// touches a unit's end is inside its offset.
+fn comparable_units(text: &str, language: Option<&str>) -> Vec<(String, usize)> {
+    let unspaced = crate::native_engine::dtw::uses_unicode_word_units(language);
+    let mut units: Vec<(String, usize)> = Vec::new();
+    // Whether the last unit still touches the current character.
+    let mut open = false;
+    for (index, ch) in text.char_indices() {
+        let end = index + ch.len_utf8();
+        if ch.is_whitespace() {
+            open = false;
+        } else if let Some((unit, unit_end)) = units.last_mut()
+            && open
+            && !(unspaced && ch.is_alphanumeric())
+        {
+            if ch.is_alphanumeric() {
+                unit.extend(ch.to_lowercase());
+            }
+            *unit_end = end;
+        } else if ch.is_alphanumeric() {
+            units.push((ch.to_lowercase().collect(), end));
+            open = true;
+        }
+    }
+    units
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +853,146 @@ mod tests {
         assert_eq!(step.commit_tokens, 2);
         assert_eq!(step.partial_tail.as_deref(), Some("gamma"));
         assert_eq!(finalize(&out).commit_text, "alpha beta gamma");
+    }
+
+    /// Words half a second apart, without attention taps.
+    fn spoken(text: &str, language: &str) -> DecodeOutput {
+        let words: Vec<_> = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(index, word)| (index as f64 * 0.5, (index + 1) as f64 * 0.5, word))
+            .collect();
+        let mut out = word_output(text, &words, &[]);
+        out.language = Some(language.to_owned());
+        out
+    }
+
+    #[test]
+    fn committed_words_never_come_back_however_a_later_decode_words_them() {
+        for (later, fresh) in [
+            // The same words, with other casing, punctuation or spacing.
+            ("And so, my Fellow americans ask", "ask"),
+            ("and so my fellow - Americans. Ask", "Ask"),
+            // One word reworded, left out, or added.
+            ("And so my dear Americans ask", "ask"),
+            ("So my fellow Americans ask", "ask"),
+            ("And so to my fellow Americans ask", "ask"),
+            // Nothing new, or less than before.
+            ("And so my fellow Americans", ""),
+            ("And so my", ""),
+            ("", ""),
+        ] {
+            for timed in [true, false] {
+                let mut committed = CommittedWords::default();
+                let first = spoken("And so my fellow Americans", "en");
+                let all = committed.release(&first, finalize(&first));
+                assert_eq!(all.commit_text, "And so my fellow Americans");
+                assert_eq!(all.commit_tokens, 5);
+                assert_eq!(all.commit_through_sec, Some(2.5));
+
+                let mut out = spoken(later, "en");
+                if !timed {
+                    out.word_timings = None;
+                }
+                let held = committed.clone().release(&out, decision(&out, 0));
+                assert!(held.commit_text.is_empty());
+                assert_eq!(held.commit_through_sec, None);
+                assert_eq!(held.partial_tail.as_deref().unwrap_or_default(), fresh);
+                let last = committed.release(&out, finalize(&out));
+                assert_eq!(last.commit_text, fresh, "{later:?}, timed: {timed}");
+                assert_eq!(last.commit_tokens, u64::from(!fresh.is_empty()));
+                assert_eq!(last.partial_tail, None);
+                assert_eq!(last.commit_confidence.is_some(), !fresh.is_empty());
+                let again = committed.release(&out, finalize(&out));
+                assert!(again.commit_text.is_empty(), "{later:?} came back");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_phrases_and_reworded_ends_are_placed_by_word_order_and_time() {
+        let mut committed = CommittedWords::default();
+        let first = spoken("go go go", "en");
+        let _ = committed.release(&first, finalize(&first));
+        let longer = spoken("go go go go go", "en");
+        let more = committed.release(&longer, finalize(&longer));
+        assert_eq!(more.commit_text, "go go");
+        assert_eq!(more.commit_through_sec, Some(2.5));
+
+        // "all", committed at 1.5 s, is gone from the later decode. Whether
+        // it stood for "Americans" or for nothing costs one edit either way;
+        // the time at which "Americans" was spoken decides.
+        for (americans_end, rest) in [(1.5, "ask"), (2.4, "Americans ask")] {
+            let mut committed = CommittedWords::default();
+            let first = spoken("my fellow all", "en");
+            let _ = committed.release(&first, finalize(&first));
+            let later = word_output(
+                "my fellow Americans ask",
+                &[
+                    (0.0, 0.5, "my"),
+                    (0.5, 1.3, "fellow"),
+                    (1.3, americans_end, "Americans"),
+                    (americans_end, 3.0, "ask"),
+                ],
+                &[],
+            );
+            let last = committed.release(&later, finalize(&later));
+            assert_eq!(last.commit_text, rest);
+        }
+    }
+
+    #[test]
+    fn unspaced_text_is_released_by_character_with_its_own_separators() {
+        let groups = |words: &[&str]| {
+            let timed: Vec<_> = words
+                .iter()
+                .enumerate()
+                .map(|(index, word)| (index as f64 * 0.5, (index + 1) as f64 * 0.5, word.trim()))
+                .collect();
+            let mut out = word_output(&words.concat(), &timed, &[]);
+            out.language = Some("zh".to_owned());
+            out
+        };
+        let mut committed = CommittedWords::default();
+        let first = groups(&["你好", "世界"]);
+        let (text, words) = aligned_words(&first).expect("aligned groups");
+        let start = committed.release(&first, word_prefix_decision(&first, &text, &words[..1], 1));
+        assert_eq!(start.commit_text, "你好");
+        assert_eq!(start.continuation_separator.as_deref(), Some(""));
+        assert_eq!(start.partial_tail.as_deref(), Some("世界"));
+
+        // The next decode groups the same characters differently.
+        let second = groups(&["你", "好世", "界", "  Rust"]);
+        let (text, words) = aligned_words(&second).expect("aligned groups");
+        let next = committed.release(
+            &second,
+            word_prefix_decision(&second, &text, &words[..3], 3),
+        );
+        assert_eq!(next.commit_text, "世界");
+        assert_eq!(next.commit_through_sec, Some(1.5));
+        assert_eq!(next.continuation_separator.as_deref(), Some("  "));
+        assert_eq!(next.partial_tail.as_deref(), Some("Rust"));
+        let last = committed.release(&second, finalize(&second));
+        assert_eq!(last.commit_text, "Rust");
+    }
+
+    #[test]
+    fn a_commit_that_ends_before_the_committed_words_releases_nothing() {
+        let mut committed = CommittedWords::default();
+        let first = spoken("alpha beta gamma", "en");
+        let _ = committed.release(&first, finalize(&first));
+        let longer = spoken("alpha beta gamma delta", "en");
+        let (text, words) = aligned_words(&longer).expect("aligned words");
+        let held = committed.release(
+            &longer,
+            word_prefix_decision(&longer, &text, &words[..2], 2),
+        );
+        assert!(held.commit_text.is_empty());
+        assert_eq!(held.commit_through_sec, None);
+        assert_eq!(held.continuation_separator, None);
+        assert_eq!(held.partial_tail.as_deref(), Some("delta"));
+        let last = committed.release(&longer, finalize(&longer));
+        assert_eq!(last.commit_text, "delta");
     }
 
     #[test]

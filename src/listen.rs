@@ -404,6 +404,15 @@ impl SessionBuffer {
         }
         Some(front_truncate_at_word(&assembled, self.cfg.prompt_cap_chars).to_owned())
     }
+
+    /// The prompt as it stood when the open utterance began. A decode that
+    /// covers the utterance from its start must not be told its own words.
+    fn utterance_prompt(&self) -> Option<String> {
+        self.prev_utterance_tail
+            .as_deref()
+            .filter(|tail| self.cfg.prompt_carry && !tail.trim().is_empty())
+            .map(|tail| front_truncate_at_word(tail, self.cfg.prompt_cap_chars).to_owned())
+    }
 }
 
 // -- helpers ----------------------------------------------------------------
@@ -1644,7 +1653,9 @@ pub struct PolicyDecision {
     pub commit_through_sec: Option<f64>,
     /// Mutable tail preview (emitted as transcript.partial when enabled).
     pub partial_tail: Option<String>,
-    /// Token count backing `commit_text` (for the delta event).
+    /// How much `commit_text` holds (the delta event's `tokens`): segments
+    /// under segment-grain AlignAtt, model tokens under endpoint-commit, and
+    /// words, or characters of an unspaced script, under the other policies.
     pub commit_tokens: u64,
     /// Mean confidence proxy for the committed text.
     pub commit_confidence: Option<f64>,
@@ -1671,9 +1682,10 @@ impl ListenDecodePhase {
         word_timestamps: bool,
     ) {
         // Only an open utterance needs admission evidence. Once audio closes,
-        // every policy finalizes the decoded text without a tap or DTW pass.
+        // every policy finalizes the decoded text without a tap. Word times
+        // still locate the part of it that has already been committed.
         params.record_token_attn = self == Self::Step && record_token_attn;
-        params.word_timestamps = self == Self::Step && word_timestamps;
+        params.word_timestamps = word_timestamps;
         params.record_token_attn_text = params.word_timestamps && params.record_token_attn;
     }
 }
@@ -2019,6 +2031,12 @@ pub trait EmissionPolicy: Send {
     fn needs_word_timestamps(&self) -> bool {
         false
     }
+    /// Whether every decode covers the open utterance from its start, so that
+    /// the policy itself leaves out what it has already committed. Otherwise
+    /// a decode starts where the last commit ended.
+    fn decodes_whole_utterance(&self) -> bool {
+        false
+    }
     /// Reset per-utterance state.
     fn reset(&mut self);
     /// Stable policy name for listen.session_start.
@@ -2109,7 +2127,8 @@ impl EmissionPolicy for EndpointCommitPolicy {
 /// whole segments ending before that boundary commit. Segment grain keeps
 /// append-only reconstruction trivial (utterance text == joined committed
 /// segments == joined deltas). Opt-in word grain additionally binds the safe
-/// BPE text prefix to DTW word ends; raw attention peaks never cut the audio.
+/// BPE text prefix to DTW word ends, and decodes the whole utterance at every
+/// step: audio cut at each word is too short to recognize (bd-ncwi).
 ///
 /// A boundary guard also keeps the slice's final segment (or final word in
 /// word mode) mutable even when its attention appears safe; audio closure
@@ -2119,6 +2138,8 @@ pub struct AlignAttPolicy {
     /// Danger-zone width in 20 ms encoder frames (default 10 = 200 ms).
     holdback_frames: u32,
     grain: AlignAttGrain,
+    /// Word grain only.
+    committed: crate::live_policy::CommittedWords,
 }
 
 impl AlignAttPolicy {
@@ -2132,7 +2153,20 @@ impl AlignAttPolicy {
         Self {
             holdback_frames: ((holdback_ms / 20).max(1)) as u32,
             grain,
+            committed: crate::live_policy::CommittedWords::default(),
         }
+    }
+
+    fn release(
+        &mut self,
+        out: &crate::native_engine::decode::DecodeOutput,
+        decision: crate::live_policy::LivePolicyDecision,
+    ) -> PolicyDecision {
+        match self.grain {
+            AlignAttGrain::Segment => decision,
+            AlignAttGrain::Word => self.committed.release(out, decision),
+        }
+        .into()
     }
 }
 
@@ -2163,7 +2197,7 @@ impl EmissionPolicy for AlignAttPolicy {
         // music-only negative fixture; endpoint-commit did not, because it
         // only ever emits VAD-closed utterance text). The tail still flows
         // as a mutable partial; finalize/utterance close is unaffected.
-        let decision = PolicyDecision::from(self.grain.step(out, slice_sec, self.holdback_frames));
+        let decision = self.release(out, self.grain.step(out, slice_sec, self.holdback_frames));
         tracing::debug!(
             slice_sec,
             segments = out.segments.len(),
@@ -2180,10 +2214,17 @@ impl EmissionPolicy for AlignAttPolicy {
         out: &crate::native_engine::decode::DecodeOutput,
         _slice_sec: f64,
     ) -> PolicyDecision {
-        crate::live_policy::finalize(out).into()
+        self.release(out, crate::live_policy::finalize(out))
     }
 
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        self.committed = crate::live_policy::CommittedWords::default();
+    }
+
+    fn decodes_whole_utterance(&self) -> bool {
+        self.grain == AlignAttGrain::Word
+    }
+
     fn set_holdback_frames(&mut self, frames: u32) {
         self.holdback_frames =
             frames.clamp(ADAPTIVE_HOLDBACK_MIN_FRAMES, ADAPTIVE_HOLDBACK_MAX_FRAMES);
@@ -2210,24 +2251,25 @@ impl EmissionPolicy for AlignAttPolicy {
 /// harness WER comparisons stay apples-to-apples).
 ///
 /// The published fallback (whisper_streaming, arXiv 2307.14743), adapted to
-/// this driver's contract: every step decode covers exactly the un-committed
-/// audio since the utterance origin, so two consecutive outputs over the
-/// SAME origin are directly comparable. The longest common word prefix is
-/// compared independently of segment breaks; only complete current segments
-/// within that prefix commit, using their existing audio boundaries. The
-/// disagreeing or partially agreed segment stays a mutable
-/// `transcript.partial`. Any commit advances the driver's slice origin,
-/// which invalidates the stored
-/// previous output (stale-offset reset) — the comparison restarts from the
-/// next decode. Model-agnostic by construction: needs nothing from decoder
-/// internals (no attention tap; `needs_token_attn` is false).
+/// this driver's contract: every step decode covers the open utterance from
+/// its start, so any two consecutive outputs are directly comparable. The
+/// longest common word prefix is compared independently of segment breaks;
+/// only complete current segments within that prefix commit, less the words
+/// already committed. The disagreeing or partially agreed segment stays a
+/// mutable `transcript.partial`. Model-agnostic by construction: needs
+/// nothing from decoder internals (no attention tap; `needs_token_attn` is
+/// false).
+///
+/// Decoding only the audio after the last commit would leave fragments that
+/// Whisper completes with invented words (bd-ncwi).
 #[derive(Debug)]
 pub struct LocalAgreementPolicy {
-    /// Segment texts of the previous step decode over the current origin.
+    /// Segment texts of the previous step decode of this utterance.
     prev_segments: Option<Vec<String>>,
     /// Why `prev_segments` is empty, for the step log.
     reset_cause: &'static str,
     word_grain: bool,
+    committed: crate::live_policy::CommittedWords,
 }
 
 impl LocalAgreementPolicy {
@@ -2237,6 +2279,7 @@ impl LocalAgreementPolicy {
             prev_segments: None,
             reset_cause: "utterance",
             word_grain: false,
+            committed: crate::live_policy::CommittedWords::default(),
         }
     }
 
@@ -2248,42 +2291,11 @@ impl LocalAgreementPolicy {
         }
     }
 
-    /// Shared decision builder: commit the first `agreed` segments, tail
-    /// becomes the partial. Identical text/confidence/through derivation
-    /// to AlignAtt's decision() so event shapes are indistinguishable.
-    fn decision(out: &crate::native_engine::decode::DecodeOutput, agreed: usize) -> PolicyDecision {
-        let mut decision = PolicyDecision::default();
-        let fresh = &out.segments[..agreed.min(out.segments.len())];
-        if !fresh.is_empty() {
-            decision.commit_text = fresh
-                .iter()
-                .map(|segment| segment.text.trim())
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let confidences: Vec<f64> = fresh
-                .iter()
-                .filter_map(|segment| segment.confidence)
-                .collect();
-            decision.commit_confidence = if confidences.is_empty() {
-                None
-            } else {
-                Some(confidences.iter().sum::<f64>() / confidences.len() as f64)
-            };
-            decision.commit_through_sec = fresh
-                .iter()
-                .filter_map(|segment| segment.end_sec)
-                .next_back();
-            decision.commit_tokens = fresh.len() as u64;
-        }
-        let tail = out.segments[agreed.min(out.segments.len())..]
-            .iter()
-            .map(|segment| segment.text.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        decision.partial_tail = if tail.is_empty() { None } else { Some(tail) };
-        decision
+    /// Commit nothing from a decode that cannot be trusted.
+    fn hold(&mut self, out: &crate::native_engine::decode::DecodeOutput) -> PolicyDecision {
+        let mut held = crate::live_policy::decision(out, 0);
+        held.holdback = true;
+        self.committed.release(out, held).into()
     }
 }
 
@@ -2304,9 +2316,7 @@ impl EmissionPolicy for LocalAgreementPolicy {
             // into durable history. A later complete decode starts fresh.
             self.prev_segments = None;
             self.reset_cause = "incomplete_decode";
-            let mut held = Self::decision(out, 0);
-            held.holdback = true;
-            return held;
+            return self.hold(out);
         }
         // Same hallucination gate as AlignAtt: irreversible commits demand
         // a speech-confidence floor even when two decodes agree — two
@@ -2322,8 +2332,6 @@ impl EmissionPolicy for LocalAgreementPolicy {
             .map(|w| w.avg_logprob)
             .fold(0.0_f64, f64::min);
         if no_speech > 0.6 || avg_logprob < -1.0 {
-            let mut decision = Self::decision(out, 0);
-            decision.holdback = true;
             self.prev_segments = None;
             self.reset_cause = "low_confidence";
             tracing::debug!(
@@ -2336,7 +2344,7 @@ impl EmissionPolicy for LocalAgreementPolicy {
                 reset_cause = self.reset_cause,
                 "localagreement step: low-confidence slice, commits held"
             );
-            return decision;
+            return self.hold(out);
         }
 
         let cur: Vec<String> = out
@@ -2372,11 +2380,10 @@ impl EmissionPolicy for LocalAgreementPolicy {
             .and_then(|previous| {
                 crate::live_policy::local_agreement_word_step(previous, out, slice_sec)
             });
-        let decision = PolicyDecision::from(word_decision.unwrap_or(segment_decision));
-        // A commit moves the slice origin and invalidates this hypothesis.
-        self.prev_segments = decision.commit_text.is_empty().then_some(cur);
-        self.reset_cause = "stale_offset";
-        decision
+        self.prev_segments = Some(cur);
+        self.committed
+            .release(out, word_decision.unwrap_or(segment_decision))
+            .into()
     }
 
     fn finalize(
@@ -2385,12 +2392,19 @@ impl EmissionPolicy for LocalAgreementPolicy {
         _slice_sec: f64,
     ) -> PolicyDecision {
         // Audio complete: agreement is moot — commit everything.
-        Self::decision(out, out.segments.len())
+        self.committed
+            .release(out, crate::live_policy::finalize(out))
+            .into()
     }
 
     fn reset(&mut self) {
         self.prev_segments = None;
         self.reset_cause = "utterance";
+        self.committed = crate::live_policy::CommittedWords::default();
+    }
+
+    fn decodes_whole_utterance(&self) -> bool {
+        true
     }
 
     fn name(&self) -> &'static str {
@@ -2708,6 +2722,27 @@ struct CommittedConfidence {
 }
 
 impl CommittedConfidence {
+    /// Record the source of a commit. A decode of the whole utterance covers
+    /// all of its committed text, so it replaces what earlier ones measured.
+    fn observe(
+        &mut self,
+        out: &crate::native_engine::decode::DecodeOutput,
+        decision: &PolicyDecision,
+        whole_utterance: bool,
+    ) {
+        if !whole_utterance || decision.commit_text.is_empty() {
+            return self.observe_commit(&out.segments, &decision.commit_text);
+        }
+        let text = crate::live_policy::finalize(out).commit_text;
+        let committed = decision
+            .partial_tail
+            .as_deref()
+            .and_then(|tail| text.strip_suffix(tail))
+            .unwrap_or(&text);
+        *self = Self::default();
+        self.observe_commit(&out.segments, committed.trim_end());
+    }
+
     fn observe_commit(&mut self, segments: &[crate::model::TranscriptionSegment], committed: &str) {
         if committed.is_empty() {
             return;
@@ -4807,10 +4842,10 @@ fn run_prepared_listen_session(
             }};
         }
 
-        // One decode over the CURRENT UTTERANCE's audio (sliced from the
-        // rolling buffer at the utterance start so previous-utterance
-        // keep-back audio is never re-transcribed; linguistic continuity
-        // comes from the prompt carry instead).
+        // Decodes cover the open utterance from its start, or from the last
+        // commit when the policy commits whole segments. Earlier audio is
+        // never transcribed again; the prompt carries what it said.
+        let whole_utterance = policy.decodes_whole_utterance();
         let mut fast_params = DecodeParams {
             translate: config.translate,
             timestamps: true,
@@ -4832,7 +4867,11 @@ fn run_prepared_listen_session(
                                     check: &(dyn Fn() -> FwResult<()> + Sync)|
          -> FwResult<DecodedListenWindow> {
             fast_params.language.clone_from(pinned_language);
-            fast_params.initial_prompt = buffer.prompt();
+            fast_params.initial_prompt = if whole_utterance {
+                buffer.utterance_prompt()
+            } else {
+                buffer.prompt()
+            };
             phase.configure_alignment(&mut fast_params, record_token_attn, word_timestamps);
             decode_listen_window(buffer, from_sec, through_sec, |samples| {
                 decode_audio(samples, &fast_params, check)
@@ -4843,6 +4882,7 @@ fn run_prepared_listen_session(
         macro_rules! finalize_tail {
         ($through:expr, $phase:expr) => {{
             let from = committed_end_sec;
+            let decode_from = if whole_utterance { utterance_t0 } else { from };
             let phase = $phase;
             // Unpaced replay is an accuracy/evaluation path: host speed must
             // not decide which words make it into a clean replay transcript.
@@ -4860,7 +4900,7 @@ fn run_prepared_listen_session(
                 let draining = capture_drain.deadline.is_some();
                 let check = || if draining { Ok(()) } else { capture_checkpoint() };
                 let result = decode_endpoint_with_budget(budget_ms, || started.elapsed(), &check, |check| {
-                    decode_utterance(&buffer, from, $through, &pinned_language, phase, check)
+                    decode_utterance(&buffer, decode_from, $through, &pinned_language, phase, check)
                 });
                 if !draining && matches!(result, Err(FwError::Cancelled(_))) {
                     // The VAD already consumed the entire read. Finish this
@@ -4877,10 +4917,9 @@ fn run_prepared_listen_session(
                     decoded.pin_language_from_speech(&mut pinned_language);
                     let decision = policy.finalize(&decoded.output, decoded.duration_sec());
                     if confirm_lane.is_some() {
-                        committed_confidence
-                            .observe_commit(&decoded.output.segments, &decision.commit_text);
+                        committed_confidence.observe(&decoded.output, &decision, whole_utterance);
                     }
-                    (decoded.start_sec, decision)
+                    (decoded.start_sec.max(from), decision)
                 }
                 Ok(None) => {
                     emit_seq!(robot::listen_warning_value(
@@ -5426,10 +5465,14 @@ fn run_prepared_listen_session(
                 if let Some(controller) = step_ctrl.as_mut() {
                     controller.begin_step();
                 }
-                let slice_from = committed_end_sec;
+                let decode_from = if whole_utterance {
+                    utterance_t0
+                } else {
+                    committed_end_sec
+                };
                 let decoded = match decode_utterance(
                     &buffer,
-                    slice_from,
+                    decode_from,
                     buffer.session_duration_sec(),
                     &pinned_language,
                     ListenDecodePhase::Step,
@@ -5448,20 +5491,23 @@ fn run_prepared_listen_session(
                 decoded.pin_language_from_speech(&mut pinned_language);
                 let decision = policy.step(&decoded.output, decoded.duration_sec());
                 if confirm_lane.is_some() {
-                    committed_confidence
-                        .observe_commit(&decoded.output.segments, &decision.commit_text);
+                    committed_confidence.observe(&decoded.output, &decision, whole_utterance);
                 }
                 if decision.holdback {
                     stats.policy_holdbacks += 1;
                 }
                 // Incremental commits (AlignAtt): append-only deltas mid-utterance.
-                // Committing ADVANCES the decode-slice origin past the committed
-                // audio (prefix-advancing): later decodes never re-transcribe it,
-                // so append-only holds by construction; linguistic continuity
-                // rides the prompt (append_committed_delta below).
+                // A segment commit ADVANCES the decode-slice origin past the
+                // committed audio (prefix-advancing): later decodes never
+                // re-transcribe it, so append-only holds by construction;
+                // linguistic continuity rides the prompt
+                // (append_committed_delta below). The other policies hear the
+                // utterance again and release only what follows their commits.
                 if !decision.commit_text.is_empty() {
-                    let delta_t0 = decoded.start_sec;
-                    let delta_t1 = decoded.commit_end_sec(decision.commit_through_sec);
+                    let delta_t0 = decoded.start_sec.max(committed_end_sec);
+                    let delta_t1 = decoded
+                        .commit_end_sec(decision.commit_through_sec)
+                        .max(delta_t0);
                     committed_end_sec = delta_t1;
                     let delta_text = append_live_commit(
                         &mut committed_text,
@@ -9875,7 +9921,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_utterances_skip_live_attention_and_dtw_work() {
+    fn closed_utterances_skip_live_attention_but_keep_word_times() {
         use crate::native_engine::decode::DecodeParams;
 
         for (attention, words) in [(false, false), (true, false), (true, true), (false, true)] {
@@ -9891,7 +9937,7 @@ mod tests {
                 let live = phase == ListenDecodePhase::Step;
                 assert_eq!(params.record_token_attn, live && attention);
                 assert_eq!(params.record_token_attn_text, live && words && attention);
-                assert_eq!(params.word_timestamps, live && words);
+                assert_eq!(params.word_timestamps, words);
             }
         }
     }
@@ -9914,7 +9960,7 @@ mod tests {
     }
 
     #[test]
-    fn word_commits_advance_exact_audio_boundaries_and_reconstruct_utf8_deltas() {
+    fn word_commits_rehear_the_utterance_and_reconstruct_utf8_deltas() {
         let mut buffer = SessionBuffer::new(cfg());
         buffer.push(&vec![0.1; SAMPLE_RATE / 2]);
         buffer.push(&vec![0.2; SAMPLE_RATE / 2]);
@@ -9951,24 +9997,27 @@ mod tests {
         .unwrap();
         let first_decision = policy.step(&first.output, first.duration_sec());
         assert_eq!(first_decision.commit_text, "alpha");
-        let second_from = first.start_sec + first_decision.commit_through_sec.unwrap();
-        assert_eq!(second_from, 0.5);
-        let second = decode_listen_window(&buffer, second_from, 1.5, |samples| {
-            assert_eq!(samples.len(), SAMPLE_RATE);
-            assert_eq!(samples.first(), Some(&0.2));
-            Ok(make_output("beta café", &["beta", "café"], &[5, 30]))
+        assert_eq!(first_decision.commit_through_sec, Some(0.5));
+        assert_eq!(first_decision.partial_tail.as_deref(), Some("beta café"));
+        assert!(policy.decodes_whole_utterance());
+        let second = decode_listen_window(&buffer, 0.0, 1.5, |_| {
+            Ok(make_output(
+                "Alpha, beta café",
+                &["Alpha,", "beta", "café"],
+                &[5, 30, 40],
+            ))
         })
         .unwrap();
         let second_decision = policy.step(&second.output, second.duration_sec());
         assert_eq!(second_decision.commit_text, "beta");
-        let final_from = second.start_sec + second_decision.commit_through_sec.unwrap();
-        assert_eq!(final_from, 1.0);
-        let final_decode = decode_listen_window(&buffer, final_from, 1.5, |samples| {
-            assert_eq!(samples, vec![0.3; SAMPLE_RATE / 2]);
-            Ok(live_decode_output(&[(0.0, 0.5, "café")], &[]))
+        assert_eq!(second_decision.commit_through_sec, Some(1.0));
+        assert_eq!(second_decision.partial_tail.as_deref(), Some("café"));
+        let final_decode = decode_listen_window(&buffer, 0.0, 1.5, |_| {
+            Ok(live_decode_output(&[(0.0, 1.5, "Alpha beta café")], &[]))
         })
         .unwrap();
         let final_decision = policy.finalize(&final_decode.output, final_decode.duration_sec());
+        assert_eq!(final_decision.partial_tail, None);
         assert_live_deltas_reconstruct_text(
             [first_decision, second_decision, final_decision],
             policy.name(),
@@ -9978,28 +10027,10 @@ mod tests {
 
     #[test]
     fn unicode_word_policies_preserve_source_separators_through_endpoint_and_prompt() {
-        for (first_text, first_words, second_text, second_words, expected_deltas) in [
-            (
-                "你好",
-                ["你", "好"],
-                "好世界",
-                ["好", "世界"],
-                ["你", "好", "世界"],
-            ),
-            (
-                "你好\t Rust",
-                ["你好", "Rust"],
-                "Rust  世界",
-                ["Rust", "世界"],
-                ["你好", "\t Rust", "  世界"],
-            ),
-            (
-                "你好Rust",
-                ["你好", "Rust"],
-                "Rust世界",
-                ["Rust", "世界"],
-                ["你好", "Rust", "世界"],
-            ),
+        for expected_deltas in [
+            ["你", "好", "世界"],
+            ["你好", "\t Rust", "  世界"],
+            ["你好", "Rust", "世界"],
         ] {
             for local_agreement in [false, true] {
                 let mut policy: Box<dyn EmissionPolicy> = if local_agreement {
@@ -10007,23 +10038,26 @@ mod tests {
                 } else {
                     Box::new(AlignAttPolicy::with_grain(200, AlignAttGrain::Word))
                 };
-                let make_output = |text: &str, words: [&str; 2]| {
-                    let mut out = live_decode_output(&[(0.0, 1.0, text)], &[5, 30]);
+                // One decode of the utterance so far, a word per delta.
+                let make_output = |heard: &[&str]| {
+                    let end = heard.len() as f64 * 0.5;
+                    let frames = &[5, 30, 40][..heard.len()];
+                    let mut out = live_decode_output(&[(0.0, end, &heard.concat())], frames);
                     out.language = Some("zh".to_owned());
                     out.word_timings = Some(vec![
-                        words
+                        heard
                             .iter()
                             .enumerate()
                             .map(|(index, word)| crate::native_engine::dtw::WordTiming {
-                                text: (*word).to_owned(),
+                                text: word.trim().to_owned(),
                                 start_sec: index as f64 * 0.5,
                                 end_sec: (index + 1) as f64 * 0.5,
                             })
                             .collect(),
                     ]);
-                    out.windows[0].token_attn[0].text_bytes = words[0].as_bytes().to_vec();
-                    out.windows[0].token_attn[1].text_bytes =
-                        text.strip_prefix(words[0]).unwrap().as_bytes().to_vec();
+                    for (tap, word) in out.windows[0].token_attn.iter_mut().zip(heard) {
+                        tap.text_bytes = word.as_bytes().to_vec();
+                    }
                     out
                 };
                 let mut buffer = SessionBuffer::new(cfg());
@@ -10031,7 +10065,7 @@ mod tests {
                 buffer.push(&vec![0.2; SAMPLE_RATE / 2]);
                 buffer.push(&vec![0.3; SAMPLE_RATE / 2]);
                 let first = decode_listen_window(&buffer, 0.0, 1.5, |_| {
-                    Ok(make_output(first_text, first_words))
+                    Ok(make_output(&expected_deltas[..2]))
                 })
                 .unwrap();
                 if local_agreement {
@@ -10044,25 +10078,15 @@ mod tests {
                 }
                 let first_decision = policy.step(&first.output, first.duration_sec());
                 assert_eq!(first_decision.commit_through_sec, Some(0.5));
-                let second = decode_listen_window(&buffer, 0.5, 1.5, |samples| {
-                    assert_eq!(samples.len(), SAMPLE_RATE);
-                    assert_eq!(samples.first(), Some(&0.2));
-                    Ok(make_output(second_text, second_words))
-                })
-                .unwrap();
-                if local_agreement {
-                    assert!(
-                        policy
-                            .step(&second.output, second.duration_sec())
-                            .commit_text
-                            .is_empty()
-                    );
-                }
+                let second =
+                    decode_listen_window(&buffer, 0.0, 1.5, |_| Ok(make_output(&expected_deltas)))
+                        .unwrap();
                 let second_decision = policy.step(&second.output, second.duration_sec());
-                assert_eq!(second_decision.commit_through_sec, Some(0.5));
-                let final_decode = decode_listen_window(&buffer, 1.0, 1.5, |samples| {
-                    assert_eq!(samples, vec![0.3; SAMPLE_RATE / 2]);
-                    Ok(live_decode_output(&[(0.0, 0.5, "世界")], &[]))
+                assert_eq!(second_decision.commit_through_sec, Some(1.0));
+                let final_decode = decode_listen_window(&buffer, 0.0, 1.5, |_| {
+                    let mut out = make_output(&expected_deltas);
+                    out.word_timings = None;
+                    Ok(out)
                 })
                 .unwrap();
                 let final_decision =
@@ -12683,18 +12707,22 @@ mod localagreement_tests {
         assert!(d1.commit_text.is_empty());
         assert_eq!(d1.partial_tail.as_deref(), Some("hello"));
 
-        // Step 2 over the SAME origin repeats the segment: agreement.
+        // Step 2 repeats the segment: agreement.
         let d2 = EmissionPolicy::step(&mut policy, &out(&[(0.0, 2.0, "hello")]), 3.0);
         assert_eq!(d2.commit_text, "hello");
         assert_eq!(d2.commit_through_sec, Some(2.0));
-        // Origin advanced -> stored history invalidated for next step.
-        assert_eq!(policy.prev_segments, None);
-        assert_eq!(policy.reset_cause, "stale_offset");
-        let d3 = EmissionPolicy::step(&mut policy, &out(&[(2.0, 4.0, "world")]), 4.0);
-        assert!(
-            d3.commit_text.is_empty(),
-            "post-commit step must restart agreement"
-        );
+        // Later decodes hear the utterance again. What it already committed
+        // stays out of both the delta and the preview.
+        let longer = out(&[(0.0, 2.0, "hello"), (2.0, 4.0, "world")]);
+        let d3 = EmissionPolicy::step(&mut policy, &longer, 4.0);
+        assert!(d3.commit_text.is_empty(), "\"world\" was heard only once");
+        assert_eq!(d3.commit_through_sec, None);
+        assert_eq!(d3.partial_tail.as_deref(), Some("world"));
+        let d4 = EmissionPolicy::step(&mut policy, &longer, 4.5);
+        assert_eq!(d4.commit_text, "world");
+        assert_eq!(d4.commit_through_sec, Some(4.0));
+        assert!(d4.partial_tail.is_none());
+        assert!(policy.finalize(&longer, 4.5).commit_text.is_empty());
     }
 
     #[test]
@@ -12735,8 +12763,12 @@ mod localagreement_tests {
         assert_eq!(delta.commit_through_sec, Some(0.8));
         assert_eq!(delta.commit_tokens, 2);
         assert_eq!(delta.partial_tail.as_deref(), Some("blanc"));
-        assert!(policy.step(&current, 1.5).commit_text.is_empty());
-        assert_eq!(policy.step(&current, 1.5).commit_text, "Au café");
+        for _ in 0..2 {
+            let again = policy.step(&current, 1.5);
+            assert!(again.commit_text.is_empty(), "\"blanc\" can still change");
+            assert_eq!(again.partial_tail.as_deref(), Some("blanc"));
+        }
+        assert_eq!(policy.finalize(&current, 1.5).commit_text, "blanc");
     }
 
     #[test]
@@ -12750,6 +12782,7 @@ mod localagreement_tests {
         assert_eq!(cut.partial_tail.as_deref(), Some("three"));
         for end in [None, Some(0.0), Some(2.0)] {
             current.segments[0].end_sec = end;
+            policy.reset();
             policy.step(&current, 1.0);
             assert!(policy.step(&current, 1.0).commit_text.is_empty());
         }
@@ -12784,12 +12817,19 @@ mod localagreement_tests {
                 assert_eq!(cut.commit_through_sec, Some(0.8));
                 assert_eq!(cut.partial_tail.as_deref(), Some("blanc"));
                 assert_eq!(cut.continuation_separator, None);
-                assert!(
-                    policy.step(&current, 1.5).commit_text.is_empty(),
-                    "committing must invalidate the previous audio origin"
+                let next = policy.step(&current, 1.5).commit_text;
+                assert_eq!(
+                    next,
+                    if word_grain { "" } else { "blanc" },
+                    "a committed word must not come back"
                 );
                 policy.reset();
                 assert!(policy.step(&current, 1.5).commit_text.is_empty());
+                let restarted = policy.step(&current, 1.5).commit_text;
+                assert!(
+                    restarted.starts_with("Au\t café"),
+                    "a new utterance starts with nothing committed"
+                );
             }
         }
     }

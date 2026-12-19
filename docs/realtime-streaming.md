@@ -68,15 +68,22 @@ The final segment stays mutable until audio closes.
 safe BPE-token prefix to real DTW word boundaries, preserving UTF-8 characters
 split across tokens and holding the final word until its continuation is
 known. Every token backing a word must clear the attention holdback; a missing
-tap or unsafe token blocks everything after it. The next decode starts at the
-committed word's DTW end, never at a guessed attention-peak timestamp. If word
-timings are missing, overlap, fall outside their segment, or do not match the
-emitted text, the policy falls back to the existing segment rule. This
-conservative check can also hold valid text when DTW and segment timing
-disagree. Session headers identify this opt-in policy as
-`alignatt-word`; the `transcript.delta` and `utterance_end` schemas are unchanged.
-The existing token counter remains policy-dependent: a word step counts BPE
-text taps; segment fallback and audio-close finalization retain segment counts.
+tap or unsafe token blocks everything after it. If word timings are missing,
+overlap, fall outside their segment, or do not match the emitted text, the
+policy falls back to the existing segment rule. This conservative check can
+also hold valid text when DTW and segment timing disagree. Session headers
+identify this opt-in policy as `alignatt-word`; the `transcript.delta` and
+`utterance_end` schemas are unchanged.
+
+A segment commit moves the start of the next decode past the committed audio.
+A word commit does not: the rest of the audio would often be a fraction of a
+second with nothing before it, and Whisper fills such clips with invented
+words (bd-ncwi). Under word grain and both LocalAgreement policies every
+decode covers the open utterance from its start, prompted only with the
+utterances before it. The policy lines the new words up with those it has
+committed, by the fewest word edits and then by time, and releases what
+follows. Committed text stays as it was first written even when a later
+decode words it differently.
 
 Word grain adds a DTW alignment forward to fast-lane decodes. It enables earlier
 commit boundaries within a segment but is not a measured latency improvement:
@@ -91,10 +98,11 @@ Live Dictation panel. The C ABI accepts `"alignatt_grain":"word"` in
 
 LocalAgreement-2 (`--policy local-agreement`, arXiv 2307.14743, ~3.3 s average
 lag, double decode) ships as model-agnostic insurance and A/B baseline — never
-the default. It needs nothing from decoder internals: two consecutive decodes
-over the same un-committed slice origin are directly comparable, and the
-longest common segment-text prefix commits. Any commit advances the origin,
-invalidating the stored previous output (stale-offset reset).
+the default. It needs nothing from decoder internals: every decode covers the
+open utterance from its start, so two consecutive ones are directly comparable,
+and the complete segments inside their longest common prefix commit.
+`--policy local-agreement-word` commits whole words instead, cut at DTW word
+ends.
 
 `--policy endpoint-commit` is the zero-intelligence control arm the latency
 harness keeps forever: mutable partials every step, one commit at utterance
@@ -159,7 +167,10 @@ The live contract splits the stream instead:
 
 - `transcript.delta` is append-only: concatenating an utterance's deltas IS
   its committed transcript, and committed text is NEVER rewritten. Retraction
-  count is zero by construction (verified in the latency campaign).
+  count is zero by construction (verified in the latency campaign). Its
+  `tokens` field counts what the policy committed: whole segments by default,
+  words under word grain and LocalAgreement (characters in scripts written
+  without spaces), model tokens under `endpoint-commit`.
 - `transcript.partial` is the explicitly mutable preview garnish — safe to
   display, unsafe to persist.
 - `utterance_end` is the act-now signal (the Deepgram `speech_final` /
@@ -518,7 +529,7 @@ options do not apply to framed input.
 | `--fast-model` | auto | fast-lane model override (default tiny.en/tiny per language rule) |
 | `--custom-vocab` | none | existing UTF-8 file, `@FILE`, or comma-separated phrases; shared by fast and quality native decodes without consuming prompt context |
 | `--custom-vocab-bias` | 2 | finite continuation-logit bonus in `[0, 5]`; requires `--custom-vocab` |
-| `--policy` | `alignatt` | `alignatt` \| `endpoint-commit` \| `local-agreement` |
+| `--policy` | `alignatt` | `alignatt` \| `endpoint-commit` \| `local-agreement` \| `local-agreement-word` |
 | `--alignatt-holdback-ms` | 200 | danger-zone width behind the live edge before tokens commit |
 | `--alignatt-grain` | `segment` | `segment` \| `word`; word mode uses additional DTW alignment and requires the AlignAtt policy |
 | `--step-ms` | 300 | step decode cadence |

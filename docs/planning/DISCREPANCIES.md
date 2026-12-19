@@ -344,9 +344,17 @@
   uses the existing NDJSON contract validator. The optional DTW recording pass
   adds compute; no WER, silence-hallucination, or latency improvement is claimed
   without model/corpus measurements.
+- **Corrected 2026-12-19 (`bd-ncwi`):** The word end is still where a delta
+  stops, but the CLI no longer cuts the audio there. Each decode now covers the
+  open utterance from its start and the policy releases only what follows the
+  words it has committed; both LocalAgreement policies do the same. Decoding
+  from the last committed word left clips of a fraction of a second, which
+  Whisper filled with invented words. Measurements are in
+  `docs/NEGATIVE_EVIDENCE.md`. Apple Live keeps its own audio cursor and still
+  cuts at the word end (`bd-cnlf`).
 - **Tracked by:** GitHub issue #21 (word-grain request); `bd-uwhx.2.2` remains open
   for Apple token commits and recoverable quality corrections.
-- **Review date:** 2026-11-30
+- **Review date:** 2026-12-19
 
 ## DISC-014: Incomplete live decodes cannot certify transcript history
 
@@ -543,7 +551,7 @@
   Valid Chinese, Japanese, Thai, Lao, Myanmar, and Cantonese alignments could
   therefore fall back to whole-segment commits. CLI and Apple append helpers
   also inserted a space between every committed chunk.
-- Opt-in AlignAtt and library LocalAgreement word grain now accept native
+- Opt-in AlignAtt and LocalAgreement word grain now accept native
   Unicode-complete units for those six languages. Every cut retains the exact
   text/DTW geometry checks, final-unit holdback, confidence and missing-audio
   gates. AlignAtt also requires safe contiguous BPE attention taps, including
@@ -560,7 +568,7 @@
   Existing character offsets continue to identify complete utterances for
   quality review.
 - Model-free tests cover all six languages, unsafe split UTF-8 taps, attached
-  punctuation, mixed Latin/CJK source separators, successive audio-origin cuts,
+  punctuation, mixed Latin/CJK source separators, successive word commits,
   LocalAgreement, empty held decisions, endpoint flushes, prompt and NDJSON
   reconstruction. Apple tests cover queued boundaries and byte-offset receipts.
   Segment grain remains the default; this is not a latency or model-quality
