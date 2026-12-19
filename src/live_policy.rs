@@ -272,9 +272,11 @@ fn aligned_words(out: &DecodeOutput) -> Option<(String, Vec<AlignedWord<'_>>)> {
 /// The next decode is often clean, but a commit is final, so the second copy has
 /// to wait for it, or for the decode that closes the utterance. People repeat one
 /// or two words all the time; three or more in a row are worth the delay, also
-/// while the second copy is still incomplete.
+/// while the second copy is still incomplete. It can go on in other words: six
+/// that agree are enough.
 fn repeat_start(text: &str, language: Option<&str>) -> Option<usize> {
     const SHORTEST: usize = 3;
+    const CONVINCING: usize = 6;
     let units = comparable_units(text, language);
     (SHORTEST..=units.len().saturating_sub(SHORTEST))
         .find(|&second| {
@@ -282,6 +284,7 @@ fn repeat_start(text: &str, language: Option<&str>) -> Option<usize> {
                 units[second - phrase..second]
                     .iter()
                     .zip(&units[second..])
+                    .take(CONVINCING)
                     .all(|(first, copy)| first.0 == copy.0)
             })
         })
@@ -907,6 +910,15 @@ mod tests {
             (
                 "Why should one halt? Why should one",
                 Some("Why should one halt?"),
+            ),
+            // The second copy goes on in other words.
+            (
+                "The lamps would light up here and there. The lamps would light up here in",
+                Some("The lamps would light up here and there."),
+            ),
+            (
+                "we shall fight on the beaches we shall fight on the fields",
+                None,
             ),
             // Not back to back, or too short to be more than a manner of speaking.
             ("one of the best things is one of the worst", None),
