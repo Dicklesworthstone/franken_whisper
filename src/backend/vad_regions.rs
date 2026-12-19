@@ -41,6 +41,9 @@ pub(crate) struct NativeSpeechRegions<'a> {
 pub(crate) fn execute_native_speech_regions(
     input: NativeSpeechRegions<'_>,
 ) -> FwResult<BackendExecution> {
+    // Each interval is a complete native run. Without a residency each one
+    // would hash and parse the model again, which costs more than decoding it.
+    let _residency = crate::native_engine::ModelResidency::begin();
     // Discovery consumes the same deadline as inference. Return the already
     // capped token; the observed execution must never start a fresh budget.
     let (token, rollout, regions, kind) = super::with_native_timeout(

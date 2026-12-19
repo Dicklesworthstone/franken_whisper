@@ -1553,8 +1553,13 @@ fw transcribe --input meeting.wav --vad \
 The [native VAD contract](docs/native_engine_contract.md#15-learned-voice-detection-and-speech-region-decoding)
 links the pinned official model and checksum. Timestamps remain relative to the
 original recording, and `--offset-ms` / `--duration-ms` restrict which speech
-intervals are decoded. Decoder context resets between intervals; this is an
-explicit transcription policy, with no claim of transcript equivalence to
+intervals are decoded. Each interval takes at least one full encoder window,
+however short it is, and the defaults end an interval at any 100 ms pause.
+Conversation therefore decodes several times slower than without voice
+detection; `--vad-min-silence-ms 2000` keeps ordinary pauses inside one
+interval and avoids most of that cost. Decoder context resets between
+intervals; this is an explicit transcription policy, with no claim of
+transcript equivalence to
 decoding the whole recording. Model loading or inference failures are reported;
 they never switch the request to the energy detector. Native learned VAD cannot
 currently be combined with `--speculative` or bridge-only ASR. Plain `--vad`
@@ -2390,7 +2395,7 @@ Each stage runs under an independent millisecond budget. Defaults:
 | Probe *(internal)* | 8 s | Backend / ffmpeg / database probing before pipeline starts |
 | Cleanup *(internal)* | 5 s | Finalizer total budget |
 
-The four per-hour budgets never drop below the one-hour amount, so a 4-hour recording gets 60 minutes for the backend stage and a 5-minute clip still gets 15. The `orchestration.budgets` event shows the one-hour amounts; each stage's `*.start` event shows the budget it actually runs under.
+The four per-hour budgets never drop below the one-hour amount, so a 4-hour recording gets 60 minutes for the backend stage and a 5-minute clip still gets 15. With `--vad-model`, every speech interval counts as at least 30 seconds of audio in the backend budget, because each one is decoded in its own window. The `orchestration.budgets` event shows the one-hour amounts; each stage's `*.start` event shows the budget it actually runs under.
 
 All 12 budgets are overridable via `FRANKEN_WHISPER_STAGE_BUDGET_<NAME>_MS`. An override is used exactly as given and does not grow with the recording: `FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=1800000` sets the backend stage to 30 minutes, which is less than the default for anything over 2 hours. `Probe` and `Cleanup` are tunable knobs without user-visible `PipelineStage` enum variants; they govern pre-pipeline health checks and post-pipeline finalizer execution respectively.
 

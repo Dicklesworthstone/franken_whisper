@@ -2267,7 +2267,8 @@ fn lock_residency() -> std::sync::MutexGuard<'static, ResidencyState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Keeps native models resident across the runs of one batch.
+/// Keeps native models resident across the runs of one batch, or across the
+/// speech intervals or speculative windows of one run.
 ///
 /// While at least one guard is alive:
 /// - every native Whisper model a run loads stays resident (the guard holds a

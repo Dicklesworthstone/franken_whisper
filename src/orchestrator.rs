@@ -1056,6 +1056,11 @@ struct PerAudioHour {
     diarize: bool,
 }
 
+const VAD_MS_PER_HOUR: u64 = 120_000;
+const SEPARATE_MS_PER_HOUR: u64 = 600_000;
+const BACKEND_MS_PER_HOUR: u64 = 900_000;
+const DIARIZE_MS_PER_HOUR: u64 = 900_000;
+
 const STAGE_BUDGET_INGEST_ENV: &str = "FRANKEN_WHISPER_STAGE_BUDGET_INGEST_MS";
 const STAGE_BUDGET_NORMALIZE_ENV: &str = "FRANKEN_WHISPER_STAGE_BUDGET_NORMALIZE_MS";
 const STAGE_BUDGET_PROBE_ENV: &str = "FRANKEN_WHISPER_STAGE_BUDGET_PROBE_MS";
@@ -1101,10 +1106,10 @@ impl StageBudgetPolicy {
             0 => (default_ms, true),
             override_ms => (override_ms, false),
         };
-        let (vad_ms, vad) = per_hour(STAGE_BUDGET_VAD_ENV, 120_000);
-        let (separate_ms, separate) = per_hour(STAGE_BUDGET_SEPARATE_ENV, 600_000);
-        let (backend_ms, backend) = per_hour(STAGE_BUDGET_BACKEND_ENV, 900_000);
-        let (diarize_ms, diarize) = per_hour(STAGE_BUDGET_DIARIZE_ENV, 900_000);
+        let (vad_ms, vad) = per_hour(STAGE_BUDGET_VAD_ENV, VAD_MS_PER_HOUR);
+        let (separate_ms, separate) = per_hour(STAGE_BUDGET_SEPARATE_ENV, SEPARATE_MS_PER_HOUR);
+        let (backend_ms, backend) = per_hour(STAGE_BUDGET_BACKEND_ENV, BACKEND_MS_PER_HOUR);
+        let (diarize_ms, diarize) = per_hour(STAGE_BUDGET_DIARIZE_ENV, DIARIZE_MS_PER_HOUR);
         Self {
             ingest_ms: budget_from_source(&mut source, STAGE_BUDGET_INGEST_ENV, 15_000),
             normalize_ms: budget_from_source(&mut source, STAGE_BUDGET_NORMALIZE_ENV, 180_000),
@@ -1132,23 +1137,50 @@ impl StageBudgetPolicy {
     /// recording must not inherit a one-hour allowance. An explicit override
     /// is used exactly as given, and settling twice changes nothing.
     fn for_recording(mut self, audio_duration_sec: Option<f64>) -> Self {
-        const HOUR_MS: u64 = 3_600_000;
         let Some((_, audio_ms)) =
             audio_duration_sec.and_then(|seconds| finite_seconds_interval_to_ms(0.0, seconds))
         else {
             return self;
         };
-        let per_hour = std::mem::take(&mut self.per_audio_hour);
-        for (is_default, budget_ms) in [
-            (per_hour.vad, &mut self.vad_ms),
-            (per_hour.separate, &mut self.separate_ms),
-            (per_hour.backend, &mut self.backend_ms),
-            (per_hour.diarize, &mut self.diarize_ms),
+        let is_default = self.per_audio_hour;
+        for (is_default, per_hour_ms, budget_ms) in [
+            (is_default.vad, VAD_MS_PER_HOUR, &mut self.vad_ms),
+            (
+                is_default.separate,
+                SEPARATE_MS_PER_HOUR,
+                &mut self.separate_ms,
+            ),
+            (
+                is_default.backend,
+                BACKEND_MS_PER_HOUR,
+                &mut self.backend_ms,
+            ),
+            (
+                is_default.diarize,
+                DIARIZE_MS_PER_HOUR,
+                &mut self.diarize_ms,
+            ),
         ] {
-            if is_default && audio_ms > HOUR_MS {
-                let scaled = u128::from(*budget_ms) * u128::from(audio_ms) / u128::from(HOUR_MS);
-                *budget_ms = u64::try_from(scaled).unwrap_or(u64::MAX);
+            if is_default {
+                *budget_ms = (*budget_ms).max(budget_for_audio(per_hour_ms, audio_ms));
             }
+        }
+        self
+    }
+
+    /// Allow for decoding each speech interval on its own. The encoder always
+    /// works on a 30-second window, so a one-second interval costs about as
+    /// much as 30 seconds of continuous speech.
+    fn for_speech_intervals(mut self, intervals: &[(f64, f64)]) -> Self {
+        if self.per_audio_hour.backend {
+            let windows = intervals
+                .iter()
+                .map(|(start, end)| ((end - start) / 30.0).ceil().max(1.0) as u64)
+                .fold(0, u64::saturating_add);
+            let window_ms = windows.saturating_mul(30_000);
+            self.backend_ms = self
+                .backend_ms
+                .max(budget_for_audio(BACKEND_MS_PER_HOUR, window_ms));
         }
         self
     }
@@ -1170,6 +1202,12 @@ impl StageBudgetPolicy {
             "overrides": STAGE_BUDGET_OVERRIDE_KEYS,
         })
     }
+}
+
+/// The share of an hourly allowance that `audio_ms` of audio gets.
+fn budget_for_audio(per_hour_ms: u64, audio_ms: u64) -> u64 {
+    let scaled = u128::from(per_hour_ms) * u128::from(audio_ms) / 3_600_000;
+    u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
 fn budget_from_source<F>(source: &mut F, key: &str, fallback_ms: u64) -> u64
@@ -2619,6 +2657,9 @@ async fn run_pipeline_body(
             // the same NDJSON stream. Single-backend execution remains the
             // default path when no speculative config is present.
             PipelineStage::Backend => {
+                if let Some(intervals) = native_speech_intervals(request, &inter) {
+                    stage_budgets = stage_budgets.for_speech_intervals(intervals);
+                }
                 let gpu_failures_before = metal_command_buffer_failures();
                 let outcome = if request.backend_params.speculative.is_some() {
                     execute_backend_speculative(
@@ -3088,6 +3129,16 @@ fn backend_request_for_waveform(
     backend_request
 }
 
+/// The learned detector's speech intervals, which native ASR decodes one by
+/// one. `None` when no VAD model was selected.
+fn native_speech_intervals<'a>(
+    request: &TranscribeRequest,
+    inter: &'a PipelineIntermediate,
+) -> Option<&'a [(f64, f64)]> {
+    request.backend_params.vad.as_ref()?.model_path.as_ref()?;
+    inter.vad_regions.as_deref()
+}
+
 async fn execute_backend(
     pcx: &mut PipelineCx,
     log: &mut EventLog,
@@ -3196,12 +3247,7 @@ async fn execute_backend(
 
     let backend_request =
         backend_request_for_waveform(request, inter.vocal_isolated, inter.vad_regions.is_some());
-    let native_vad_regions = request
-        .backend_params
-        .vad
-        .as_ref()
-        .and_then(|vad| vad.model_path.as_ref())
-        .and_then(|_| inter.vad_regions.clone());
+    let native_vad_regions = native_speech_intervals(request, inter).map(<[_]>::to_vec);
     let vad_input_sha256 = inter.vad_input_sha256.clone();
     let backend_wav = normalized_wav.clone();
     let backend_dir = run_tmp_dir.path().to_path_buf();
@@ -3658,6 +3704,9 @@ async fn execute_backend_speculative(
         move |publish| {
             let tok = cancel_token;
             tok.checkpoint()?;
+            // Each window of each lane is a complete backend run. Load the
+            // native models once for all of them.
+            let _residency = crate::native_engine::ModelResidency::begin();
             let duration_sec = audio::probe_duration_seconds_with_timeout(
                 &normalized_wav,
                 Duration::from_secs(10),
@@ -4989,6 +5038,13 @@ impl VadConfig {
         };
 
         config.model_params = Some(vad.clone());
+        // The learned detector has its own defaults; report those.
+        #[cfg(not(target_arch = "wasm32"))]
+        if vad.model_path.is_some() {
+            config.min_speech_duration_ms = crate::silero_vad::DEFAULT_MIN_SPEECH_MS;
+            config.min_silence_duration_ms = crate::silero_vad::DEFAULT_MIN_SILENCE_MS;
+            config.speech_pad_ms = crate::silero_vad::DEFAULT_SPEECH_PAD_MS;
+        }
         if let Some(min_speech_ms) = vad.min_speech_duration_ms {
             config.min_speech_duration_ms = min_speech_ms;
         }
@@ -19858,6 +19914,28 @@ mod tests {
         assert_eq!(four_hours.normalize_ms, defaults.normalize_ms);
         assert_eq!(four_hours.align_ms, defaults.align_ms);
 
+        // Every speech interval takes at least one 30-second decoder window:
+        // 1,200 short ones cost as much as ten hours of continuous speech.
+        let short = [(0.0, 1.0); 1_200];
+        let [vad, separate, _, diarize] = stages(four_hours);
+        assert_eq!(
+            stages(four_hours.for_speech_intervals(&short)),
+            [vad, separate, 10 * 900_000, diarize]
+        );
+        assert_eq!(
+            stages(defaults.for_speech_intervals(&[(0.0, 31.0), (40.0, 41.0)])),
+            one_hour,
+            "a few windows fit in the one-hour floor"
+        );
+        assert_eq!(
+            stages(four_hours.for_speech_intervals(&[])),
+            stages(four_hours)
+        );
+        let overridden = StageBudgetPolicy::from_source(|key| {
+            (key == super::STAGE_BUDGET_BACKEND_ENV).then(|| "5000".to_owned())
+        });
+        assert_eq!(overridden.for_speech_intervals(&short).backend_ms, 5_000);
+
         // An ignored override keeps the default; a valid one is a hard limit,
         // even when it spells out the default value.
         for (key, stage, default_ms) in [
@@ -22541,6 +22619,17 @@ mod tests {
         assert_eq!(config.min_silence_duration_ms, 200);
         assert_eq!(config.max_speech_duration_ms, Some(5000));
         assert_eq!(config.speech_pad_ms, 50);
+
+        // A selected model brings its own defaults; explicit values still win.
+        request.backend_params.vad = Some(VadParams {
+            model_path: Some(PathBuf::from("silero_vad_16k.safetensors")),
+            min_silence_duration_ms: Some(200),
+            ..VadParams::default()
+        });
+        let learned = VadConfig::from_request(&request);
+        assert_eq!(learned.min_speech_duration_ms, 250);
+        assert_eq!(learned.min_silence_duration_ms, 200);
+        assert_eq!(learned.speech_pad_ms, 30);
     }
 
     #[test]

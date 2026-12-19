@@ -1446,6 +1446,83 @@ fn gated_primary_stage_prefers_native() {
     assert_eq!(payload["native_rollout_stage"], "primary");
 }
 
+/// Transcribe the JFK clip with `args` and count how often the run parsed a
+/// model. `FW_LOAD_DEDUP` keeps two lanes from racing on the first load.
+fn jfk_report_and_model_loads(args: &[&str]) -> (Value, usize) {
+    let state = tempfile::tempdir().expect("tempdir");
+    let wav = jfk_wav();
+    let mut env = vec![
+        ("FRANKEN_WHISPER_NATIVE_EXECUTION", "1"),
+        ("FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE", "sole"),
+        ("FRANKEN_WHISPER_PERF_SPANS", "1"),
+        ("FW_LOAD_DEDUP", "1"),
+    ];
+    env.extend(bridge_bins_missing());
+    let mut full_args = vec![
+        "--input",
+        wav.to_str().expect("utf8"),
+        "--backend",
+        "whisper-cpp",
+        "--no-diarize",
+        "--no-persist",
+        "--json",
+    ];
+    full_args.extend(args);
+    let run = run_transcribe(&full_args, &env, state.path());
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let loads = run.stderr.matches(r#""span":"model_parse""#).count();
+    (run.report(), loads)
+}
+
+/// bd-euu7: each window of each lane is a complete native run, and each one
+/// used to load the model again.
+#[test]
+fn gated_speculative_windows_share_one_model_load() {
+    if !tiny_en_available() {
+        eprintln!("SKIP gated_speculative_windows_share_one_model_load: tiny.en model missing");
+        return;
+    }
+    let (report, loads) = jfk_report_and_model_loads(&[
+        "--speculative",
+        "--fast-model",
+        "tiny.en",
+        "--quality-model",
+        "tiny.en",
+    ]);
+    let windows = report["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["code"] == "transcript.partial")
+        .count();
+    assert!(
+        windows >= 3,
+        "the clip spans several windows, got {windows}"
+    );
+    assert_eq!(loads, 1, "one load for {windows} windows in two lanes");
+}
+
+/// bd-euu7: the same for the speech intervals of the learned detector.
+#[test]
+#[ignore = "requires pinned official model; set FW_TEST_SILERO_VAD_WEIGHTS"]
+fn silero_speech_intervals_share_one_model_load() {
+    let weights = std::env::var("FW_TEST_SILERO_VAD_WEIGHTS")
+        .expect("FW_TEST_SILERO_VAD_WEIGHTS must point to the official safetensors checkpoint");
+    assert!(tiny_en_available(), "tiny.en model missing");
+    let (report, loads) =
+        jfk_report_and_model_loads(&["--model", "tiny.en", "--vad", "--vad-model", &weights]);
+    let intervals = report["result"]["raw_output"]["vad_speech_regions"]["decoded_regions"]
+        .as_u64()
+        .expect("decoded interval count");
+    assert!(intervals >= 2, "the clip has pauses, got {intervals}");
+    assert_eq!(loads, 1, "one load for {intervals} speech intervals");
+}
+
 // ===========================================================================
 // (c) bridge-only honest unavailability: no native, bridge missing -> error.
 // ===========================================================================

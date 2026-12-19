@@ -412,6 +412,11 @@ fn manifest() -> WeightsManifest {
     ])
 }
 
+// Upstream `get_speech_timestamps` defaults.
+pub(crate) const DEFAULT_MIN_SPEECH_MS: u32 = 250;
+pub(crate) const DEFAULT_MIN_SILENCE_MS: u32 = 100;
+pub(crate) const DEFAULT_SPEECH_PAD_MS: u32 = 30;
+
 #[derive(Clone, Copy)]
 struct Settings {
     threshold: f32,
@@ -439,7 +444,7 @@ impl Settings {
             usize::try_from(u64::from(milliseconds) * 16)
                 .map_err(|_| invalid("VAD duration exceeds this platform's sample address range"))
         };
-        let padding = from_ms(params.speech_pad_ms.unwrap_or(30))?;
+        let padding = from_ms(params.speech_pad_ms.unwrap_or(DEFAULT_SPEECH_PAD_MS))?;
         let max_speech = params.max_speech_duration_s.map(|seconds| {
             let samples = f64::from(seconds) * SAMPLE_RATE as f64;
             if !seconds.is_finite() || seconds <= 0.0 || samples >= usize::MAX as f64 {
@@ -454,8 +459,16 @@ impl Settings {
         Ok(Self {
             threshold,
             negative_threshold: (threshold - 0.15).max(0.01),
-            min_speech: from_ms(params.min_speech_duration_ms.unwrap_or(250))?,
-            min_silence: from_ms(params.min_silence_duration_ms.unwrap_or(100))?,
+            min_speech: from_ms(
+                params
+                    .min_speech_duration_ms
+                    .unwrap_or(DEFAULT_MIN_SPEECH_MS),
+            )?,
+            min_silence: from_ms(
+                params
+                    .min_silence_duration_ms
+                    .unwrap_or(DEFAULT_MIN_SILENCE_MS),
+            )?,
             max_speech,
             padding,
         })

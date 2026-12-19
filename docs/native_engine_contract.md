@@ -223,7 +223,9 @@ projection evidence, retry counts, and model/runtime identity. This opt-in
 policy can change recognition compared with whole-recording decoding. Numerical
 VAD conformance does not certify downstream WER, speaker quality, or speed.
 
-One native backend and one timeout/cancellation scope own the complete request.
+One native backend, one loaded model and one timeout/cancellation scope own the
+complete request. The default timeout counts every interval as at least one
+30-second decoder window.
 When an observer is present, accepted decoder windows emit provisional ASR
 segments while each selected speech interval is still running. Preview times
 use the source clock. Completing an interval does not publish a second copy.
