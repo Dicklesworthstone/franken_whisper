@@ -59,32 +59,32 @@ const STORAGE_POLL_STACK_SEGMENT_BYTES: usize = if cfg!(debug_assertions) {
     4 * 1024 * 1024
 };
 
-/// Drive `future` to completion on this thread's runtime.
+/// Drive the future `make` returns to completion on this thread's runtime.
 ///
 /// The runtime is built once per thread rather than once per statement: a
 /// single `persist_report` issues many statements, and the concurrency tests
 /// drive several threads at once.
 ///
-/// The future is boxed before it is polled, which moves the outermost state
-/// machine off the stack, and the poll itself runs with at least
+/// The future is built, boxed and polled with at least
 /// [`STORAGE_POLL_STACK_RED_ZONE_BYTES`] of native stack: on the running stack
 /// when that much is left, otherwise on a fresh heap-allocated segment
 /// (`stacker::maybe_grow`, the mechanism `fsqlite` itself uses for nested view
-/// execution). A storage call therefore works on any thread an embedding
-/// caller (or libtest) runs it on, whatever that thread's stack size; above
-/// the red zone the guard costs one remaining-stack comparison.
-fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, FrankenError> {
+/// execution). `make` is a closure so that no large future is ever a value on
+/// the caller's own stack. A storage call therefore works on any thread an
+/// embedding caller (or libtest) runs it on, whatever that thread's stack
+/// size; above the red zone the guard costs one remaining-stack comparison.
+fn block_on<F: std::future::Future>(make: impl FnOnce() -> F) -> Result<F::Output, FrankenError> {
     thread_local! {
         static RUNTIME: Result<asupersync::runtime::Runtime, String> =
             asupersync::runtime::RuntimeBuilder::current_thread()
                 .build()
                 .map_err(|error| error.to_string());
     }
-    let future = Box::pin(future);
     stacker::maybe_grow(
         STORAGE_POLL_STACK_RED_ZONE_BYTES,
         STORAGE_POLL_STACK_SEGMENT_BYTES,
         || {
+            let future = Box::pin(make());
             RUNTIME.with(|runtime| match runtime {
                 Ok(runtime) => Ok(runtime.block_on(crate::with_caller_cx(future))),
                 Err(error) => Err(FrankenError::Internal(format!(
@@ -110,7 +110,10 @@ fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, FrankenError
 /// the `Connection` inherent methods they wrap, so the call sites in this
 /// module and in [`crate::sync`] keep their existing shape and error mapping.
 pub struct BlockingConnection {
-    inner: Connection,
+    /// Boxed where it is opened: the value is about 16 KB, and a debug build
+    /// copies it in every frame it is returned through, which used up a small
+    /// thread's stack before `block_on` could grow it.
+    inner: Box<Connection>,
 }
 
 impl std::fmt::Debug for BlockingConnection {
@@ -121,11 +124,13 @@ impl std::fmt::Debug for BlockingConnection {
 
 impl BlockingConnection {
     pub fn open(path: impl Into<String>) -> Result<Self, FrankenError> {
-        block_on(Connection::open(path))?.map(|inner| Self { inner })
+        let path = path.into();
+        block_on(|| async { Connection::open(path).await.map(Box::new) })?
+            .map(|inner| Self { inner })
     }
 
     pub fn query(&self, sql: &str) -> Result<Vec<Row>, FrankenError> {
-        block_on(self.inner.query(sql))?
+        block_on(|| self.inner.query(sql))?
     }
 
     pub fn query_with_params(
@@ -133,7 +138,7 @@ impl BlockingConnection {
         sql: &str,
         params: &[SqliteValue],
     ) -> Result<Vec<Row>, FrankenError> {
-        block_on(self.inner.query_with_params(sql, params))?
+        block_on(|| self.inner.query_with_params(sql, params))?
     }
 
     /// Consume rows on the caller's thread. Keep the visitor's original error
@@ -145,12 +150,14 @@ impl BlockingConnection {
         mut visit: impl FnMut(&Row) -> FwResult<()>,
     ) -> FwResult<()> {
         let mut visitor_error = None;
-        let result = block_on(self.inner.query_with_params_for_each(sql, params, |row| {
-            visit(row).map_err(|error| {
-                visitor_error = Some(error);
-                FrankenError::Abort
+        let result = block_on(|| {
+            self.inner.query_with_params_for_each(sql, params, |row| {
+                visit(row).map_err(|error| {
+                    visitor_error = Some(error);
+                    FrankenError::Abort
+                })
             })
-        }))
+        })
         .and_then(|result| result);
         match visitor_error {
             Some(error) => Err(error),
@@ -159,7 +166,7 @@ impl BlockingConnection {
     }
 
     pub fn execute(&self, sql: &str) -> Result<usize, FrankenError> {
-        block_on(self.inner.execute(sql))?
+        block_on(|| self.inner.execute(sql))?
     }
 
     pub fn execute_with_params(
@@ -167,7 +174,7 @@ impl BlockingConnection {
         sql: &str,
         params: &[SqliteValue],
     ) -> Result<usize, FrankenError> {
-        block_on(self.inner.execute_with_params(sql, params))?
+        block_on(|| self.inner.execute_with_params(sql, params))?
     }
 
     pub fn execute_with_params_skip_statement_savepoint_in_explicit_txn(
@@ -175,10 +182,10 @@ impl BlockingConnection {
         sql: &str,
         params: &[SqliteValue],
     ) -> Result<usize, FrankenError> {
-        block_on(
+        block_on(|| {
             self.inner
-                .execute_with_params_skip_statement_savepoint_in_explicit_txn(sql, params),
-        )?
+                .execute_with_params_skip_statement_savepoint_in_explicit_txn(sql, params)
+        })?
     }
 }
 
@@ -4498,7 +4505,7 @@ mod tests {
             let _parent = Cx::set_current(Some(parent.clone()));
             {
                 let _restricted = parent.restrict::<cap::None>().set_current_restricted();
-                super::block_on(async {
+                super::block_on(|| async {
                     let cx = Cx::current().expect("storage kept its caller");
                     assert_eq!(cx.task_id(), parent.task_id());
                     assert_eq!(cx.budget(), parent.budget());
@@ -4533,8 +4540,9 @@ mod tests {
 
     /// bd-c376: storage works on a thread whose stack is far smaller than the
     /// fsqlite statement chain (1.75 MB in a debug build, measured): each
-    /// statement is polled with `STORAGE_POLL_STACK_RED_ZONE_BYTES` of stack,
-    /// on a heap segment when the thread itself is short. Without that guard
+    /// statement is built and polled with `STORAGE_POLL_STACK_RED_ZONE_BYTES`
+    /// of stack, on a heap segment when the thread itself is short, and the
+    /// 16 KB connection is never a value on the caller's stack. Without that
     /// this thread overflows its stack and aborts the test binary.
     #[test]
     fn storage_statements_run_on_a_thread_with_a_small_stack() {

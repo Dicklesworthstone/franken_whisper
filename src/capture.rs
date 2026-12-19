@@ -3698,8 +3698,15 @@ mod tests {
         assert!(!watchdog.observe(&noise));
     }
 
+    /// Held by each test that lists the host's devices. ALSA opens a device to
+    /// list it, so one that another test has open at that moment is missing.
+    static HOST_DEVICES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn device_not_found_error_names_request_and_inventory() {
+        let _devices = HOST_DEVICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let err = device_not_found_error("Imaginary USB Mic 9000");
         assert_eq!(err.error_code(), "FW-INVALID-REQUEST");
         let message = err.to_string();
@@ -3713,6 +3720,9 @@ mod tests {
         // Asserts the ordering contract and that two enumerations agree —
         // and by running in CI at all, that enumeration never blocks on a
         // permission prompt.
+        let _devices = HOST_DEVICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Ok(a) = enumerate_input_devices() else {
             eprintln!("SKIP enumerate: host audio backend unavailable");
             return;

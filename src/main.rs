@@ -732,7 +732,13 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
     // controller), even when Ctrl+C hit the last input; a failed input makes
     // the process exit 1.
     tally.interrupted = ShutdownController::is_shutting_down();
-    tally.outcome()
+    let outcome = tally.outcome();
+    // The records on stdout report each input. `main` prints no error in
+    // `--json` mode, so the batch's own outcome is reported here.
+    if json && let Err(error @ FwError::BatchIncomplete { .. }) = &outcome {
+        eprintln!("error: {error}");
+    }
+    outcome
 }
 
 /// `fw robot run` batch mode: each input streams its own `run_start` (tagged

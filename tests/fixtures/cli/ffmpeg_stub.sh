@@ -30,6 +30,9 @@ if [[ -n "${FRANKEN_WHISPER_TEST_FFMPEG_RELEASE_FILE:-}" ]]; then
 fi
 if [[ -n "$input" && -f "$input" ]]; then
   /bin/cp "$input" "$output"
+elif [[ -n "${FRANKEN_WHISPER_TEST_FFMPEG_CAPTURE:-}" ]]; then
+  # The input is a device or filter graph: this file stands for what it records.
+  /bin/cp "${FRANKEN_WHISPER_TEST_FFMPEG_CAPTURE}" "$output"
 else
   : > "$output"
 fi

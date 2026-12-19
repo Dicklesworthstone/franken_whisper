@@ -39944,7 +39944,14 @@ mod tests {
         let segments = vec![segment(0.5, 1.0), segment(1.0, 1.0), segment(1.0, 1.5)];
         let projection = project_diarization_onto_segments(&segments, &turns, false)
             .expect("Whisper can open and close a segment on one timestamp");
-        assert_eq!(projection.segments[1], segments[1], "time and text survive");
+        assert_eq!(
+            projection.segments[1],
+            crate::model::TranscriptionSegment {
+                speaker: None,
+                ..segments[1].clone()
+            },
+            "time and text survive, the backend's own label does not"
+        );
         assert_eq!(projection.segments[0].speaker.as_deref(), Some("alice"));
         assert_eq!(projection.segments[2].speaker.as_deref(), Some("alice"));
 

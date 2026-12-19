@@ -791,7 +791,7 @@ fn playground_uses_current_wasm_bindgen_initialization_contract() {
     assert!(app.contains("const DENOISER_STALL_MS = 180_000"));
     assert!(app.contains("state.activeStage.startsWith(\"audio:denoise\")"));
     assert!(app.contains("stopUnresponsiveDenoiser()"));
-    assert!(app.contains("Reload cached models"));
+    assert!(app.contains("\"Reload models\""));
 }
 
 #[test]

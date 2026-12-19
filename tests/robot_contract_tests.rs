@@ -22,7 +22,7 @@ use franken_whisper::robot::{
 };
 use serde_json::Value;
 
-const ROBOT_SCHEMA_EVENT_TYPES: [&str; 31] = [
+const ROBOT_SCHEMA_EVENT_TYPES: [&str; 33] = [
     "run_start",
     "stage",
     "run_complete",
@@ -44,7 +44,9 @@ const ROBOT_SCHEMA_EVENT_TYPES: [&str; 31] = [
     "listen.warning",
     "listen.session_stats",
     "listen.controller",
+    "diarization.update",
     "youtube.run_start",
+    "youtube.source_failed",
     "youtube.discovered",
     "youtube.downloading",
     "youtube.downloaded",
@@ -338,7 +340,7 @@ fn schema_has_expected_event_types() {
     let expected: HashSet<&str> = ROBOT_SCHEMA_EVENT_TYPES.into_iter().collect();
     assert_eq!(
         actual, expected,
-        "schema must define the exact 31-event robot contract"
+        "schema must define exactly the events this contract lists"
     );
 }
 

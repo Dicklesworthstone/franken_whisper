@@ -3103,7 +3103,14 @@ pub fn robot_schema_value() -> serde_json::Value {
                     "language": "en",
                     "transcript": "hello world",
                     "segments": [],
-                    "acceleration": {"backend": "none", "normalized_confidences": true},
+                    "acceleration": {
+                        "backend": "none",
+                        "input_values": 0,
+                        "normalized_confidences": false,
+                        "pre_mass": null,
+                        "post_mass": null,
+                        "notes": ["no segments available for acceleration"],
+                    },
                     "diarization": null,
                     "acceleration_context": {
                         "logical_stream_owner_id": "trace:acceleration:none:cpu",

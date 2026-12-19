@@ -1233,18 +1233,23 @@ fn generate_voiced_wav(path: &std::path::Path) {
 
 #[cfg(unix)]
 fn generate_voiced_wav_without_ffmpeg(path: &std::path::Path, duration_ms: u16) {
+    generate_voiced_wav_at(path, duration_ms, 8_000);
+}
+
+#[cfg(unix)]
+fn generate_voiced_wav_at(path: &std::path::Path, duration_ms: u16, sample_rate: u16) {
     use std::f32::consts::TAU;
 
     let spec = hound::WavSpec {
         channels: 1,
-        sample_rate: 8_000,
+        sample_rate: u32::from(sample_rate),
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = hound::WavWriter::create(path, spec).expect("create wav");
-    let total_samples = 8_000usize * usize::from(duration_ms) / 1_000;
+    let total_samples = usize::from(sample_rate) * usize::from(duration_ms) / 1_000;
     for idx in 0..total_samples {
-        let phase = TAU * 440.0 * (idx as f32 / 8_000.0);
+        let phase = TAU * 440.0 * (idx as f32 / f32::from(sample_rate));
         let sample = (phase.sin() * 0.25 * f32::from(i16::MAX)).round() as i16;
         writer.write_sample(sample).expect("write sample");
     }
@@ -4524,7 +4529,9 @@ fn transcribe_file_input_uses_state_dir_provisioned_ffmpeg_when_path_is_missing(
     let provisioned_bin_dir = state_root.join("tools/ffmpeg/bin");
     let ffmpeg_marker = dir.path().join("ffmpeg_invocation.txt");
     let ffprobe_marker = dir.path().join("ffprobe_invocation.txt");
-    generate_voiced_wav_without_ffmpeg(&input_wav, 250);
+    // The stub copies its input, so the input must already be what ffmpeg
+    // would write: 16 kHz mono.
+    generate_voiced_wav_at(&input_wav, 250, 16_000);
     write_provisioned_ffmpeg_stub(&provisioned_bin_dir);
     write_provisioned_ffprobe_stub(&provisioned_bin_dir);
     let ffmpeg_marker_env = ffmpeg_marker
@@ -4584,6 +4591,8 @@ fn transcribe_mic_input_uses_state_dir_provisioned_ffmpeg_when_path_is_missing()
     let provisioned_bin_dir = state_root.join("tools/ffmpeg/bin");
     let ffmpeg_marker = dir.path().join("ffmpeg_invocation_mic.txt");
     let ffprobe_marker = dir.path().join("ffprobe_invocation_mic.txt");
+    let capture = dir.path().join("captured.wav");
+    generate_voiced_wav_at(&capture, 1_000, 16_000);
     write_provisioned_ffmpeg_stub(&provisioned_bin_dir);
     write_provisioned_ffprobe_stub(&provisioned_bin_dir);
     let ffmpeg_marker_env = ffmpeg_marker
@@ -4613,6 +4622,10 @@ fn transcribe_mic_input_uses_state_dir_provisioned_ffmpeg_when_path_is_missing()
         &[
             ("PATH", ""),
             ("FRANKEN_WHISPER_AUTO_PROVISION_FFMPEG", "0"),
+            (
+                "FRANKEN_WHISPER_TEST_FFMPEG_CAPTURE",
+                capture.to_str().expect("utf8"),
+            ),
             ("FRANKEN_WHISPER_TEST_FFMPEG_MARKER", ffmpeg_marker_env),
             ("FRANKEN_WHISPER_TEST_FFPROBE_MARKER", ffprobe_marker_env),
         ],
@@ -4632,8 +4645,8 @@ fn transcribe_mic_input_uses_state_dir_provisioned_ffmpeg_when_path_is_missing()
         "state-dir provisioned ffmpeg should be invoked for mic flow when PATH ffmpeg is unavailable"
     );
     assert!(
-        ffprobe_marker.is_file(),
-        "state-dir provisioned ffprobe should be invoked for mic flow when PATH ffprobe is unavailable"
+        !ffprobe_marker.exists(),
+        "a recorded PCM WAV's duration comes from its header, without spawning ffprobe"
     );
 }
 
@@ -7245,7 +7258,11 @@ fn run_fw_with_stub_env(
 
     let mut cmd = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
     cmd.args(args);
-    cmd.arg("--no-diarize");
+    // Speaker labels are on by default; only a test that names an engine
+    // wants them.
+    if !args.contains(&"--diarization-engine") {
+        cmd.arg("--no-diarize");
+    }
     cmd.env("FRANKEN_WHISPER_WHISPER_CPP_BIN", stub_bin);
     cmd.env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0");
     cmd.env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0");
@@ -7320,6 +7337,8 @@ fn file_batch_speaker_hints_isolate_invalid_documents_on_both_cli_surfaces() {
             args.extend(["--input", clip.to_str().unwrap()]);
         }
         args.extend([
+            "--diarization-engine",
+            "acoustic",
             "--speaker-hints-for",
             clips[1].to_str().unwrap(),
             invalid.to_str().unwrap(),
@@ -7360,8 +7379,6 @@ fn file_batch_speaker_hints_isolate_invalid_documents_on_both_cli_surfaces() {
 #[cfg(unix)]
 #[test]
 fn checkpointed_batches_resume_retry_and_repair_outputs_across_cli_surfaces() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     for mode in ["human", "json", "robot"] {
         let directory = tempdir().unwrap();
         let clips = batch_fixture_clips(directory.path());
@@ -7372,15 +7389,8 @@ fn checkpointed_batches_resume_retry_and_repair_outputs_across_cli_surfaces() {
         let mut header = vec![0_u8; 48];
         header[..4].copy_from_slice(&0x6767_6d6c_u32.to_le_bytes());
         std::fs::write(&model, &header).unwrap();
-        let original_stub = write_whisper_cpp_checksum_stub_binary(directory.path());
-        let stub = directory.path().join("counted-backend.sh");
-        let body = std::fs::read_to_string(original_stub).unwrap();
-        std::fs::write(
-            &stub,
-            format!("#!/bin/bash\nprintf 'attempt\\n' >> \"$FW_CHECKPOINT_TEST_COUNTER\"\n{body}",),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Adds a line to the counter per transcription, not per version probe.
+        let stub = write_whisper_cpp_checksum_stub_binary(directory.path());
         let checkpoint = directory.path().join("progress.json");
         let database = directory.path().join("history.sqlite3");
         let run = |language: &str| {

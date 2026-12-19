@@ -713,6 +713,7 @@ fn open_regular(path: &Path, create_lock: bool, no_symlink: bool) -> FwResult<Fi
 mod tests {
     use super::*;
     use crate::model::{BackendKind, BackendParams, ReplayEnvelope, TranscriptionSegment};
+    use fsqlite_types::value::SqliteValue;
 
     fn fixture() -> (tempfile::TempDir, TranscribeRequest) {
         let directory = tempfile::tempdir().unwrap();
@@ -962,13 +963,23 @@ mod tests {
     fn changed_authoritative_result_invalidates_the_receipt() {
         let (directory, request) = fixture();
         let mut checkpoint = open(directory.path(), &request);
-        let mut replacement = save_completed(&mut checkpoint, &request);
-        replacement.result.transcript = "Changed authoritative result.".to_owned();
-        replacement.result.segments[0].text = replacement.result.transcript.clone();
-        RunStore::open(&request.db_path)
+        let mut changed = save_completed(&mut checkpoint, &request);
+        changed.result.transcript = "Changed authoritative result.".to_owned();
+        changed.result.segments[0].text = changed.result.transcript.clone();
+        // A run id is saved once, so change the saved row itself.
+        let updated = RunStore::open(&request.db_path)
             .unwrap()
-            .persist_report(&replacement)
+            .connection()
+            .execute_with_params(
+                "UPDATE runs SET result_json = ?1, transcript = ?2 WHERE id = ?3",
+                &[
+                    SqliteValue::Text(serde_json::to_string(&changed.result).unwrap().into()),
+                    SqliteValue::Text(changed.result.transcript.clone().into()),
+                    SqliteValue::Text(changed.run_id.clone().into()),
+                ],
+            )
             .unwrap();
+        assert_eq!(updated, 1);
         assert!(
             checkpoint
                 .prepare(&request, &|| Ok(()))

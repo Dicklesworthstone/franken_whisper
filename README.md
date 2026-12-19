@@ -919,9 +919,10 @@ ls narration/*.wav | fw transcribe --inputs-from - --json --no-diarize --no-pers
 where `report` is exactly what single-input `fw transcribe --json` prints, or
 `"status":"error","error":{"code":"FW-...","message":"..."}`. A failed input
 does not stop the batch; the process exits 1 (`FW-BATCH-INCOMPLETE`) if any
-input failed. `fw transcribe --json` prints no summary line, so its exit status
-is the batch outcome: 0 when every input succeeded, 1 when an input failed or
-the whole batch was invalid (then no records are printed and stderr says why),
+input failed. `fw transcribe --json` prints no summary record, so its exit status
+is the batch outcome: 0 when every input succeeded, 1 when an input failed
+(stderr then says how many) or the whole batch was invalid (then the only
+output is one `run_error` record that says why),
 130 when interrupted; the `FW-BATCH-INCOMPLETE` code itself appears only on the
 robot stream below. `--timeout` bounds each input separately, not the batch: an
 input that runs past it fails on its own and the next input starts with a fresh
