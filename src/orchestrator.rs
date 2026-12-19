@@ -2242,6 +2242,11 @@ fn completed_transcript_snapshot(
 ) -> Option<crate::model::RecoverableTranscript> {
     let result = result?;
     let completed_stage = completed_stage?;
+    // Before diarization finishes, the segments may be the word units it
+    // works on. A recovered transcript has the engine's phrases.
+    let segments = backend::DiarizationWordUnitPlan::recorded(&result.raw_output)
+        .and_then(|plan| plan.regroup(&result.segments))
+        .unwrap_or_else(|| result.segments.clone());
     Some(crate::model::RecoverableTranscript {
         schema_version: "franken-whisper-recoverable-transcript-v1",
         status: crate::model::RecoveryStatus::Incomplete,
@@ -2251,7 +2256,7 @@ fn completed_transcript_snapshot(
         backend: result.backend.as_str().to_owned(),
         language: result.language.clone(),
         transcript: result.transcript.clone(),
-        segments: result.segments.clone(),
+        segments,
     })
 }
 
@@ -9894,6 +9899,46 @@ mod tests {
         let encoded = serde_json::to_string(recovered).unwrap();
         assert!(!encoded.contains("must-not-leak"));
         assert!(!encoded.contains("temporary-backend-output"));
+    }
+
+    #[test]
+    fn transcript_recovery_rejoins_the_words_kept_for_diarization() {
+        let word = |text: &str, start: f64, end: f64| TranscriptionSegment {
+            start_sec: Some(start),
+            end_sec: Some(end),
+            text: text.to_owned(),
+            speaker: None,
+            confidence: Some(0.5),
+        };
+        let recovered = |result: &TranscriptionResult| {
+            super::completed_transcript_snapshot(Some(result), Some("align"), "run", "diarize")
+                .expect("snapshot")
+                .segments
+        };
+        let mut result = recovery_transcript_fixture("ask not what");
+        result.segments = vec![
+            word("ask", 0.1, 0.5),
+            word("not", 0.5, 1.0),
+            word("what", 1.2, 1.6),
+        ];
+        // Word output that was asked for has no plan and stays as it is.
+        assert_eq!(recovered(&result), result.segments);
+
+        result.raw_output["diarization_word_units"] = json!({
+            "units": 3,
+            "segments": [
+                {"unit_start": 0, "unit_end": 2, "start_sec": 0.0, "end_sec": 1.0, "text": "ask not"},
+                {"unit_start": 2, "unit_end": 3, "start_sec": 1.2, "end_sec": 1.6, "text": "what"},
+            ],
+        });
+        assert_eq!(
+            recovered(&result),
+            [word("ask not", 0.0, 1.0), word("what", 1.2, 1.6)]
+        );
+
+        // A plan that no longer fits the segments is not applied.
+        result.segments.truncate(2);
+        assert_eq!(recovered(&result), result.segments);
     }
 
     #[test]
