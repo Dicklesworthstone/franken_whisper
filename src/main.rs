@@ -130,7 +130,10 @@ fn parse_cli() -> Cli {
                 "event": "run_error",
                 "schema_version": franken_whisper::robot::ROBOT_SCHEMA_VERSION,
                 "code": "FW-INVALID-REQUEST",
-                "message": "invalid robot command-line arguments; run `fw robot --help` or the selected subcommand with `--help`",
+                "message": format!(
+                    "invalid robot command-line arguments{}; run `fw robot --help` or the selected subcommand with `--help`",
+                    rejected_arguments(&error)
+                ),
                 "clap_error_kind": format!("{:?}", error.kind()),
             });
             if tty_listen_intent {
@@ -164,7 +167,10 @@ fn parse_cli() -> Cli {
                     "certification": franken_whisper::sortformer_conformance::SORTFORMER_CERTIFICATION_STATUS,
                     "status": "error",
                     "code": "FW-INVALID-REQUEST",
-                    "message": "invalid native Sortformer command-line arguments; run `fw sortformer-diarize --help`",
+                    "message": format!(
+                        "invalid native Sortformer command-line arguments{}; run `fw sortformer-diarize --help`",
+                        rejected_arguments(&error)
+                    ),
                     "clap_error_kind": format!("{:?}", error.kind()),
                     "local_paths_emitted": false,
                 }))
@@ -187,7 +193,10 @@ fn parse_cli() -> Cli {
                     "model": null,
                     "status": "error",
                     "code": "FW-INVALID-REQUEST",
-                    "message": "invalid model-pull command-line arguments; run `fw pull --help`",
+                    "message": format!(
+                        "invalid model-pull command-line arguments{}; run `fw pull --help`",
+                        rejected_arguments(&error)
+                    ),
                     "clap_error_kind": format!("{:?}", error.kind()),
                     "local_paths_emitted": false,
                 }))
@@ -197,6 +206,46 @@ fn parse_cli() -> Cli {
         }
         Err(error) => error.exit(),
     }
+}
+
+/// What Clap objected to, in the command's own vocabulary. A value the caller
+/// typed could be a local path, so none is repeated.
+fn rejected_arguments(error: &clap::Error) -> String {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    let listed = |kind| match error.get(kind) {
+        Some(ContextValue::String(value)) => std::slice::from_ref(value),
+        Some(ContextValue::Strings(values)) => values.as_slice(),
+        _ => &[],
+    };
+    let options: Vec<String> = listed(ContextKind::InvalidArg)
+        .iter()
+        .chain(listed(ContextKind::PriorArg))
+        .filter(|name| name.starts_with(['-', '<']) && !name.contains(['/', '\\']))
+        .map(|name| format!("`{name}`"))
+        .collect();
+    if options.is_empty() {
+        return if error.kind() == ErrorKind::UnknownArgument {
+            ": a value was given without its option".to_owned()
+        } else {
+            String::new()
+        };
+    }
+    let problem = match error.kind() {
+        ErrorKind::UnknownArgument => "unknown",
+        ErrorKind::MissingRequiredArgument => "missing",
+        ErrorKind::ArgumentConflict => "conflicting",
+        _ => "invalid value for",
+    };
+    let mut text = format!(": {problem} {}", options.join(", "));
+    let accepted = listed(ContextKind::ValidValue);
+    if !accepted.is_empty() {
+        text.push_str(&format!(" (accepts {})", accepted.join(", ")));
+    }
+    if let [suggestion] = listed(ContextKind::SuggestedArg) {
+        text.push_str(&format!(" (did you mean `{suggestion}`?)"));
+    }
+    text
 }
 
 fn command_uses_machine_output(command: &Command) -> bool {
@@ -1980,6 +2029,30 @@ mod tests {
     };
     use franken_whisper::storage::RunStore;
     use tempfile::tempdir;
+
+    #[test]
+    fn rejected_arguments_name_the_option_but_never_a_typed_value() {
+        use clap::Parser as _;
+
+        for (args, expected) in [
+            (
+                &["listen", "--source", "/private/call.wav"][..],
+                ": invalid value for `--source <SOURCE>` (accepts mic, stdin-pcm, tty-audio, file-replay)",
+            ),
+            (
+                &["run", "--input", "/private/call.wav", "--bogus=/private/x"][..],
+                ": unknown `--bogus`",
+            ),
+            (
+                &["run", "/private/call.wav"][..],
+                ": a value was given without its option",
+            ),
+        ] {
+            let error = super::Cli::try_parse_from(["fw", "robot"].iter().chain(args))
+                .expect_err("rejected");
+            assert_eq!(super::rejected_arguments(&error), expected, "{args:?}");
+        }
+    }
 
     #[test]
     fn human_recovery_labels_incomplete_output_and_preserves_canonical_text() {
