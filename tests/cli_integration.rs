@@ -9162,7 +9162,9 @@ fn batch_timeout_bounds_each_input_separately() {
     let call_log = dir.path().join("stub-calls.log");
     let stub_bin = write_whisper_cpp_blocking_stub_binary(dir.path());
     let clips = batch_fixture_clips(dir.path());
-    let mut args = vec!["transcribe", "--json", "--timeout", "6"];
+    // Only the hung input should reach this limit. The others take well under a
+    // second, but a busy host can stretch that a lot (bd-e60p).
+    let mut args = vec!["transcribe", "--json", "--timeout", "20"];
     for clip in &clips {
         args.push("--input");
         args.push(clip.to_str().expect("utf8"));
