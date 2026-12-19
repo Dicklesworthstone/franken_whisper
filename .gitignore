@@ -119,6 +119,14 @@ storage.sqlite3-shm
 
 # Confidential transcript sidecars must remain outside the repository
 *transcript*.md
+# fw names its output after the recording and writes it to the current
+# directory; .txt and .json are covered by the root-level rules below.
+/*.srt
+/*.vtt
+/*.lrc
+/*.csv
+/*.rttm
+/*.json_full
 
 # Downloaded Sortformer release assets belong in the per-user model cache,
 # never in the source checkout. The small hash-pinned manifest and notice are
