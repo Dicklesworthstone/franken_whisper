@@ -1548,6 +1548,45 @@ fn gated_speculative_diarization_returns_phrases() {
     );
 }
 
+/// bd-6en7: an option only an external engine reads is named on stderr, where a
+/// terminal user sees it, and in the report.
+#[test]
+fn gated_options_the_native_engine_ignores_are_named() {
+    if !tiny_en_available() {
+        eprintln!("SKIP gated_options_the_native_engine_ignores_are_named: tiny.en model missing");
+        return;
+    }
+    let state = tempfile::tempdir().expect("tempdir");
+    let run = run_transcribe(
+        &[
+            "--input",
+            jfk_wav().to_str().expect("utf8"),
+            "--backend",
+            "whisper-cpp",
+            "--model",
+            "tiny.en",
+            "--language",
+            "en",
+            "--processors",
+            "2",
+            "--no-diarize",
+            "--no-persist",
+            "--json",
+        ],
+        &bridge_bins_missing(),
+        state.path(),
+    );
+    assert!(run.status.success(), "stderr:\n{}", run.stderr);
+    let warning = "native engine ignored unsupported option --processors";
+    assert_eq!(
+        run.stderr.matches(warning).count(),
+        1,
+        "stderr:\n{}",
+        run.stderr
+    );
+    assert_eq!(run.report()["warnings"], serde_json::json!([warning]));
+}
+
 /// bd-euu7: one model load serves every speech interval of the learned
 /// detector.
 #[test]

@@ -2229,6 +2229,13 @@ impl PipelineIntermediate {
             vocal_isolated: false,
         }
     }
+
+    /// Add a warning and print it on stderr too: without `--json` a terminal
+    /// user never sees the report's warnings.
+    fn warn_user(&mut self, warning: String) {
+        tracing::warn!("{warning}");
+        self.warnings.push(warning);
+    }
 }
 
 /// Retain only public transcription data before a post-processing stage takes
@@ -3389,12 +3396,9 @@ async fn execute_backend(
         }),
     );
     if execution.implementation == backend::BackendImplementation::Native {
-        inter
-            .warnings
-            .extend(backend::native_ignored_option_warnings(
-                request,
-                execution.result.backend,
-            ));
+        for warning in backend::native_ignored_option_warnings(request, execution.result.backend) {
+            inter.warn_user(warning);
+        }
     }
     let backend_output_sha256 = match sha256_json_value(&execution.result.raw_output) {
         Ok(hash) => Some(hash),
@@ -3463,7 +3467,7 @@ fn surface_backend_result_diagnostics(
     let window_honored = result.backend == BackendKind::WhisperCpp
         || is_native_in_process_result(&result.raw_output);
     if window_requested && !window_honored {
-        inter.warnings.push(format!(
+        inter.warn_user(format!(
             "--offset-ms/--duration-ms are not supported by backend `{}`; the full input was transcribed",
             result.backend.as_str()
         ));
@@ -3929,7 +3933,7 @@ async fn execute_backend_speculative(
         Ok(_) => {
             let language = telemetry.quality_language();
             if telemetry.quality_languages.len() > 1 {
-                inter.warnings.push(format!(
+                inter.warn_user(format!(
                     "speculative quality windows reported multiple languages ({}); the merged language is unknown",
                     telemetry.quality_languages.iter().cloned().collect::<Vec<_>>().join(", ")
                 ));
@@ -3938,12 +3942,9 @@ async fn execute_backend_speculative(
                 .quality_implementations
                 .contains(backend::BackendImplementation::Native.as_str())
             {
-                inter
-                    .warnings
-                    .extend(backend::native_ignored_option_warnings(
-                        request,
-                        resolved_backend,
-                    ));
+                for warning in backend::native_ignored_option_warnings(request, resolved_backend) {
+                    inter.warn_user(warning);
+                }
             }
             let transcript = merged
                 .iter()
