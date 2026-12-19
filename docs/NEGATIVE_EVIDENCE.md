@@ -86,7 +86,7 @@ each, 1,677 words, release build of `270c9903`:
 | Setting | tiny.en | large-v3-turbo |
 |---|---|---|
 | no detector | 5.7%, 11 s | 2.6%, 71 s |
-| 100 ms (old default) | 7.9%, 34 s | 4.3%, 135 s |
+| 100 ms (old default) | 7.9%, 34 s | 3.3%, 135 s |
 | 2,000 ms (new default) | 6.0%, 14 s | 2.8%, 68 s |
 
 **Limits.** No pause in the first texts reaches 2 s, so the new default cuts none of
