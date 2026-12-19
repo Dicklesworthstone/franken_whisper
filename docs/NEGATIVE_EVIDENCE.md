@@ -4,6 +4,28 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-19 - **FIXED — the parallel engine cut words at fixed 30 s marks (bd-mqe2).**
+
+insanely-fast-native, the engine of a plain `fw transcribe` with speaker labels,
+split a recording at multiples of 30 s and decoded each range alone. Neither side
+hears a word that stands on a cut. Each cut now moves to the quietest moment within
+2 s.
+
+**Measurement.** LibriSpeech test-clean, six readers, 1,677 words, and the same
+readers for 48 minutes, 7,355 words. Greedy, no fallback, nothing carried between
+windows in any arm. Cells are word error rate, then words wrong or missing, then
+extra words.
+
+| | tiny.en, 1,677 words | large-v3-turbo, 1,677 words | tiny.en, 48 min | large-v3-turbo, 48 min |
+|---|---|---|---|---|
+| sequential engine | 5.7%, 79, 17 | 2.6%, 38, 6 | 5.5%, 343, 60 | 2.3%, 154, 14 |
+| parallel, cuts at 30 s marks | 7.0%, 95, 23 | 3.1%, 45, 7 | 6.1%, 381, 67 | 2.6%, 171, 23 |
+| parallel, cuts at a quiet moment | 6.1%, 84, 18 | 2.3%, 34, 5 | 5.1%, 319, 56 | 2.1%, 141, 12 |
+
+**Limits.** The bead asks for at most 0.3 points more than the sequential engine on
+the short set. tiny.en misses that by one word (0.36 points). On the long set both
+models do better than the sequential engine. One machine, one run per cell.
+
 ## 2026-12-19 - **FIXED — a lone closing timestamp skipped the speech after it (bd-m1fa, DISC-025).**
 
 When a window ended in one unpaired timestamp, the decoder moved on to the end

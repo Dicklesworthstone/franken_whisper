@@ -8221,10 +8221,9 @@ mod tests {
 
     #[test]
     fn a_few_words_over_many_seconds_are_next_to_nothing() {
-        // The two windows this was measured on, and the sparsest good one.
-        assert!(writes_next_to_nothing(15, 2_614));
-        assert!(writes_next_to_nothing(4, 900));
-        assert!(!writes_next_to_nothing(68, 2_940));
+        // The window this was measured on, and the sparsest good one.
+        assert!(writes_next_to_nothing(6, 2_304));
+        assert!(!writes_next_to_nothing(68, 3_000));
         // Exactly one token a second, and a span too short to judge.
         assert!(!writes_next_to_nothing(5, 500));
         assert!(writes_next_to_nothing(4, 500));
