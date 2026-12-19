@@ -4,6 +4,31 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-19 — cost of `panic = "unwind"` in release builds (bd-release-panic-abort-contract-lpir)
+
+**Result class: SELF-COMPARISON / MAINTENANCE.** No measurable speed cost; a
+larger binary. Commit `8999491c` switched the release profile from
+`panic = "abort"` so that a panic in one input cannot end a batch or a robot
+stream without its terminal event. Its size and speed were not measured then.
+
+`fw` itself refuses to compile with `panic = "abort"`, so the comparison uses
+`examples/e2e_probe.rs`: two release builds of `de1f6a84` for
+`aarch64-apple-darwin`, one with `CARGO_PROFILE_RELEASE_PANIC=abort`. An Apple
+M5 Ultra (macOS 27.0.1, 1-minute load 11–30) ran them interleaved with
+rotating order on the repeated public JFK clip, greedy decoding, transcript
+cache off. A third arm ran the unwind file again as the noise floor.
+
+| Model, audio, rounds | unwind median | abort median | unwind/abort, paired median (range) | unwind/unwind, paired median (range) |
+|---|---:|---:|---:|---:|
+| tiny.en, 220 s, 10 | 1.768 s | 1.760 s | 1.003 (0.751–1.267) | 0.976 (0.773–1.213) |
+| large-v3-turbo, 33 s, 8 | 1.879 s | 1.891 s | 0.996 (0.921–1.052) | 1.000 (0.921–1.044) |
+
+Both differences are inside the noise floor, so this shows no cost larger than
+a few percent, not a cost of zero. Segment and character counts were equal in
+every run. The probe grew from 2,539,136 to 2,952,704 bytes (+16%); the same
+share of the much larger `fw` binary was not measured. No whisper.cpp arm ran,
+so nothing here compares with it.
+
 ## 2026-12-04 — explicit native Silero VAD and source-time ASR regions
 
 **Result class: FUNCTIONAL CONFORMANCE / NO PERFORMANCE VERDICT.** Explicit
