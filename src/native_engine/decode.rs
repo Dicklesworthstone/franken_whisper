@@ -2588,12 +2588,13 @@ fn prefetch_encoder_windows(
 }
 
 /// Decode independent no-context windows concurrently on hosts whose Rayon
-/// pool already spans every physical core. The ordinary loop carries prompt
-/// state and therefore has to remain serial; with `max_context=0`, explicit
-/// language, greedy no-timestamp decode, and no fallback/DTW, each 30-second
-/// window is a pure function of its own mel offset and the shared read-only
-/// weights. Running several token streams at once fills the cores left idle by
-/// the latency-bound parts of a single greedy stream.
+/// pool already spans every physical core. With `max_context` set, each window
+/// needs the text of the one before it, so the loop has to remain serial. With
+/// no context and no prompt, an explicit language, greedy no-timestamp decode,
+/// and no fallback/DTW, each 30-second window is a pure function of its own mel
+/// offset and the shared read-only weights. Running several token streams at
+/// once fills the cores left idle by the latency-bound parts of a single
+/// greedy stream.
 ///
 /// The path is deliberately restricted to long jobs on 32+ physical-core hosts
 /// with a physical-core-sized Rayon pool. Smaller hosts, SMT-sized pools, and
@@ -6207,6 +6208,22 @@ mod tests {
             [1.0, 2.0, 3.0]
         );
         assert_eq!(next, 4.0);
+    }
+
+    fn hp(n_vocab: i32) -> WhisperHParams {
+        WhisperHParams {
+            n_vocab,
+            n_audio_ctx: 1500,
+            n_audio_state: 384,
+            n_audio_head: 6,
+            n_audio_layer: 4,
+            n_text_ctx: 448,
+            n_text_state: 384,
+            n_text_head: 6,
+            n_text_layer: 4,
+            n_mels: 80,
+            ftype: 1,
+        }
     }
 
     /// English-only synthetic vocab (51864) with known special ids:

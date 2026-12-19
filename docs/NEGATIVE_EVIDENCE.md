@@ -4,6 +4,48 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-19 - **REVERSED — carrying decoded text into the next window's prompt; nothing is carried by default now (bd-or79, DISC-027).**
+
+The native engine gave each 30 s window the text decoded before it, with the
+timestamps removed. tiny.en had its own rule and got nothing.
+
+**Cause of bd-r0qd.** A prompt without timestamps teaches the next window to
+write none. Such a window is lost, or decoded again without context by
+`FW_RETRY_FAILED_WINDOW`. bd-r0qd blamed the int8 encoder, but the failure does
+not need it: with the f32 encoder, 98 of tiny.en's 113 windows failed with text
+alone, and none did when the text kept its timestamps.
+
+**Measurement.** Six LibriSpeech test-clean readers, 8 minutes each, 7,355
+words. Same binary for our arms, Apple M5 Ultra, greedy, no fallback,
+timestamps on, one run each. Cells are word error rate, then extra words, then
+windows decoded twice.
+
+| Carried between windows | tiny.en | large-v3-turbo |
+|---|---|---|
+| nothing (new default) | 5.5%, 60, 0 of 109 | 2.5%, 21, 0 of 121 |
+| text only (old default, turbo) | 6.2%, 127, 98 of 113 | 3.4%, 75, 10 of 117 |
+| text with timestamps | 5.0%, 46, 0 of 110 | 3.6%, 106, 2 of 149 |
+| whisper.cpp 1.8.6, `-bs 1 -bo 1 -nf` (text with timestamps) | 5.3%, 57 | 3.9%, 113 |
+| whisper.cpp 1.8.6, the same with `-mc 0` | 5.7%, 60 | 2.3%, 13 |
+
+65 of turbo's 106 extra words in the third row are one passage of about 30 words
+that it wrote three times.
+
+**What it costs.** tiny.en is half a point worse than with timed text. It had no
+context before either, so its default result does not change.
+
+**What it does to older ratios.** `scripts/whisper_cpp_ab.sh` ran whisper.cpp
+with its own context, its fallback and `-nt` against our text-only context, and
+called that matched. On clips of one window the two do the same work. The
+multi-window rows it produced (bd-zk43's 120 s clip) compare different work and
+should not be quoted. The script and `examples/incumbent_ab_darwin.rs` now pass
+`-nf -mc 0`. That makes whisper.cpp do less work, so the change can only make
+our ratio look worse. The Linux harness already pinned `-mc 0` on both sides.
+
+**Limits.** Read speech, one speaker at a time, English. No arm used beam search
+or fallback. Only these two models were measured; base, small, medium and
+large-v3 also lose their context by default.
+
 ## 2026-12-19 - **REVERSED — the learned detector's 100 ms pause default; it is 2,000 ms now (bd-ufjo).**
 
 `--vad-model` decodes each speech interval alone. Upstream's default ends an
