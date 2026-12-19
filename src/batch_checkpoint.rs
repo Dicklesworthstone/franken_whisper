@@ -473,10 +473,14 @@ pub fn retain_checkpoint_result(error: FwError, report: &RunReport) -> FwError {
     })
 }
 
+/// Each selected asset's file, or `None` when it has no identifiable one.
+type AssetPaths = BTreeMap<String, Option<PathBuf>>;
+
+/// The assets a request uses, and why reuse must be disabled, if it must.
 fn resolve_assets(
     request: &TranscribeRequest,
     probe: &dyn Fn(&str) -> Option<PathBuf>,
-) -> FwResult<(BTreeMap<String, Option<PathBuf>>, Option<String>)> {
+) -> FwResult<(AssetPaths, Option<String>)> {
     let model = request
         .model
         .clone()
@@ -529,14 +533,14 @@ fn resolve_assets(
         add_file("denoiser".to_owned(), crate::denoise::artifact_path())?;
     }
     add_file("dtln".to_owned(), crate::separate::weights_path_from_env())?;
-    if crate::native_engine::is_release_package_spec(&model) {
-        if let Ok(directory) = crate::model_distribution::whisper_cache_dir() {
-            for file in crate::model_distribution::builtin_whisper_manifest()?.files {
-                add_file(
-                    format!("whisper-package/{}", file.filename),
-                    Some(directory.join(file.filename)),
-                )?;
-            }
+    if crate::native_engine::is_release_package_spec(&model)
+        && let Ok(directory) = crate::model_distribution::whisper_cache_dir()
+    {
+        for file in crate::model_distribution::builtin_whisper_manifest()?.files {
+            add_file(
+                format!("whisper-package/{}", file.filename),
+                Some(directory.join(file.filename)),
+            )?;
         }
     }
     if request.diarize {

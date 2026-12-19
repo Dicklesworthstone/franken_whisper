@@ -6732,7 +6732,7 @@ mod tests {
             let real_frames = window_alignment_frames(seek, CHUNK_CS, seek + 12);
             let cropped = dtw::token_timestamps(&attention, 1, &[(0, 0)], 1, 2, real_frames, 1);
             assert_eq!(cropped.len(), 2);
-            assert!(cropped.iter().all(|&end| end >= 0.0 && end < 0.12));
+            assert!(cropped.iter().all(|end| (0.0..0.12).contains(end)));
         }
     }
 
@@ -12058,8 +12058,20 @@ mod tests {
             eprintln!("SKIP bd_0ivd_stage_determinism_probe: tiny.en model or jfk.wav missing");
             return;
         };
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        /// Ends the sibling loops however the measurement ends. A stage
+        /// assertion that fails would otherwise leave the scope waiting on
+        /// them forever.
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let stop = AtomicBool::new(false);
+        let encodes = AtomicUsize::new(0);
+        let loads = AtomicUsize::new(0);
+        let transcribes = AtomicUsize::new(0);
         let mel_threads = super::super::host_parallelism().min(16);
         let params = DecodeParams {
             language: None,
@@ -12077,9 +12089,13 @@ mod tests {
         // only the full suite's heavy sibling mix triggers the flake.
         let sibling_mel = mel::log_mel(&samples, &model.filters, mel_threads).unwrap();
         let model_path = super::super::find_model_file("tiny.en");
-        crate::native_engine::plat::scope(|scope| {
+        // Real threads: the pooled `plat::scope` runs its spawns only once the
+        // body has finished, so the siblings would never overlap it.
+        crate::native_engine::plat::thread_scope(|scope| {
+            let stop_siblings = StopOnDrop(&stop);
             for _ in 0..2 {
                 let stopr = &stop;
+                let encodesr = &encodes;
                 let modelr = &model;
                 let melr = &sibling_mel;
                 scope.spawn(move || {
@@ -12093,6 +12109,7 @@ mod tests {
                             4,
                             &noop,
                         );
+                        encodesr.fetch_add(1, Ordering::Relaxed);
                     }
                 });
             }
@@ -12102,10 +12119,12 @@ mod tests {
             // the allocator/page churn every real suite run has.
             if let Some(path) = model_path.as_deref() {
                 let stopr = &stop;
+                let loadsr = &loads;
                 scope.spawn(move || {
                     while !stopr.load(Ordering::Relaxed) {
                         if let Ok(g) = GgmlModel::load(path) {
                             let _ = LoadedModel::from_ggml(g);
+                            loadsr.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 });
@@ -12115,6 +12134,7 @@ mod tests {
                 // forwards) alongside this test. Own model instance, exactly
                 // like sibling tests' load_tiny_en().
                 let stopr2 = &stop;
+                let transcribesr = &transcribes;
                 let samplesr = &samples;
                 scope.spawn(move || {
                     let Ok(g) = GgmlModel::load(path) else { return };
@@ -12133,6 +12153,7 @@ mod tests {
                     };
                     while !stopr2.load(Ordering::Relaxed) {
                         let _ = transcribe_samples(&m2, samplesr, &p2, &noop);
+                        transcribesr.fetch_add(1, Ordering::Relaxed);
                     }
                 });
             }
@@ -12176,7 +12197,19 @@ mod tests {
                 );
                 eprintln!("probe iteration {it}: all stages bit-stable");
             }
-            stop.store(true, Ordering::Relaxed);
+            // Sampled before the siblings are told to stop, so a bit-stable
+            // result means bit-stable under load.
+            let ran = [&encodes, &loads, &transcribes].map(|n| n.load(Ordering::Relaxed));
+            drop(stop_siblings);
+            assert!(ran[0] > 0, "no sibling encode overlapped the measurement");
+            if model_path.is_some() {
+                assert!(ran[1] > 0, "no sibling load overlapped the measurement");
+                assert!(
+                    ran[2] > 0,
+                    "no sibling transcribe overlapped the measurement"
+                );
+            }
+            eprintln!("sibling encodes, loads, transcribes: {ran:?}");
         });
     }
 

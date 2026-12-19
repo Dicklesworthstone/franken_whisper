@@ -1541,8 +1541,16 @@ impl DiarizationReport {
                         .to_owned(),
                 );
             }
-            if partition.selected_count < estimate.constraint_lower_bound
-                || partition.selected_count > estimate.candidate_upper_bound
+            // A hard count above the number of affinity nodes cannot be met.
+            // The partition then keeps every node, and the outcome says the
+            // count is unsatisfied instead of failing the run.
+            let unreachable_hard_count = self.speaker_count.status
+                == SpeakerCountOutcomeStatus::Unsatisfied
+                && estimate.resources.prototype_count < estimate.constraint_lower_bound
+                && partition.selected_count == estimate.resources.prototype_count;
+            if !unreachable_hard_count
+                && (partition.selected_count < estimate.constraint_lower_bound
+                    || partition.selected_count > estimate.candidate_upper_bound)
             {
                 return Err(
                     "operational partition count lies outside speaker-count candidate bounds"

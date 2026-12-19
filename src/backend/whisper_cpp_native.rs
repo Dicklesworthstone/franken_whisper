@@ -2406,7 +2406,8 @@ mod tests {
     #[test]
     #[ignore = "requires FRANKEN_WHISPER_TEST_TINY_EN and FRANKEN_WHISPER_TEST_SPEECH_WAV"]
     fn english_only_speech_reports_the_working_language_on_all_native_backends() {
-        let model = std::env::var("FRANKEN_WHISPER_TEST_TINY_EN").expect("path to ggml-tiny.en.bin");
+        let model =
+            std::env::var("FRANKEN_WHISPER_TEST_TINY_EN").expect("path to ggml-tiny.en.bin");
         let wav = std::env::var("FRANKEN_WHISPER_TEST_SPEECH_WAV").expect("16 kHz mono speech WAV");
         let directory = tempfile::tempdir().unwrap();
         let engines: [&dyn crate::backend::Engine; 3] = [
@@ -2420,9 +2421,19 @@ mod tests {
         for engine in engines {
             request.backend = engine.kind();
             let output = engine
-                .run(&request, Path::new(&wav), directory.path(), Duration::from_secs(180), None)
+                .run(
+                    &request,
+                    Path::new(&wav),
+                    directory.path(),
+                    Duration::from_secs(180),
+                    None,
+                )
                 .expect("real native inference");
-            assert!(!output.transcript.trim().is_empty(), "{:?}", request.backend);
+            assert!(
+                !output.transcript.trim().is_empty(),
+                "{:?}",
+                request.backend
+            );
             assert_eq!(output.language.as_deref(), Some("en"));
             assert_eq!(output.raw_output["language_from_inference"], true);
         }
@@ -4045,7 +4056,6 @@ mod tests {
                 "FW-DTW-PROJECTION-PARENT-NONFINITE",
             ),
             (seg(-0.1, 1.0, "one"), "FW-DTW-PROJECTION-PARENT-NEGATIVE"),
-            (seg(1.0, 1.0, "one"), "FW-DTW-PROJECTION-PARENT-DURATION"),
             (seg(2.0, 1.0, "one"), "FW-DTW-PROJECTION-PARENT-DURATION"),
         ];
         for (parent, expected_code) in invalid_parents {
@@ -4062,6 +4072,162 @@ mod tests {
                 "expected {expected_code}, got {error}"
             );
         }
+    }
+
+    /// Whisper can emit `<|2.00|> text <|2.00|>`, and text past the end of the
+    /// audio collapses onto it. Neither may abort the run or lose a word.
+    #[test]
+    fn zero_length_segments_keep_their_words_and_bounds_through_diarization() {
+        let word = |text: &str, start_sec: f64, end_sec: f64| WordTiming {
+            text: text.to_owned(),
+            start_sec,
+            end_sec,
+        };
+        let turn = |start_ms, end_ms, speaker: &str| crate::model::DiarizationTurn {
+            start_ms,
+            end_ms,
+            speaker_ref: Some(speaker.to_owned()),
+            speaker_confidence: Some(0.9),
+            change_confidence: None,
+            overlap_suspected: false,
+            hard_hint_attributed: false,
+        };
+        // One zero-length segment between neighbours, one alone in its
+        // window, and one at the very end of the audio.
+        let windows = [
+            (
+                vec![
+                    seg(0.0, 2.0, "alpha beta"),
+                    seg(2.0, 2.0, "soft music"),
+                    seg(2.0, 4.0, "gamma"),
+                ],
+                vec![
+                    vec![word("alpha", 0.1, 0.9), word("beta", 0.9, 2.0)],
+                    vec![word("soft", 2.0, 2.3), word("music", 2.3, 2.3)],
+                    vec![word("gamma", 2.3, 4.0)],
+                ],
+            ),
+            (
+                vec![seg(4.0, 4.0, "click")],
+                vec![vec![word("click", 4.0, 4.0)]],
+            ),
+            (
+                vec![seg(4.0, 6.0, "delta"), seg(6.0, 6.0, "bye")],
+                vec![vec![word("delta", 4.2, 6.0)], vec![word("bye", 6.0, 6.0)]],
+            ),
+        ];
+        let parents: Vec<_> = windows.iter().flat_map(|(p, _)| p.clone()).collect();
+        let timings: Vec<_> = windows.iter().flat_map(|(_, t)| t.clone()).collect();
+
+        let mut diarized = native_request();
+        diarized.diarize = true;
+        let mut words_only = native_request();
+        words_only.backend_params.word_timestamps = Some(WordTimestampParams {
+            max_len: Some(1),
+            ..WordTimestampParams::default()
+        });
+        let mut subtitles = native_request();
+        subtitles.backend_params.word_timestamps = Some(WordTimestampParams {
+            max_len: Some(12),
+            ..WordTimestampParams::default()
+        });
+        for request in [&diarized, &words_only, &subtitles] {
+            let batch = project_native_segments(request, &parents, Some(&timings), None).unwrap();
+            assert_eq!(
+                batch
+                    .segments
+                    .iter()
+                    .map(|segment| segment.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                "alpha beta soft music gamma click delta bye"
+            );
+            crate::conformance::validate_segment_invariants(&batch.segments).unwrap();
+            assert!(
+                batch
+                    .segments
+                    .iter()
+                    .all(|segment| segment.end_sec <= Some(6.0)),
+                "no word may move past the end of the audio"
+            );
+            let report = batch.dtw_projection.as_ref().unwrap();
+            assert!(
+                report.word_aligned_safe,
+                "one instant must not cost the whole run its word alignment"
+            );
+            assert_eq!(report.decoder_word_units, 8);
+
+            let emitted = Mutex::new(Vec::new());
+            let callback = |segment| emitted.lock().unwrap().push(segment);
+            let mut stream = NativeStreamProjector::new(request, None, &callback, 0.0);
+            for (segments, words) in &windows {
+                stream.push_window(segments, Some(words)).unwrap();
+            }
+            stream.finish().unwrap();
+            assert_eq!(emitted.into_inner().unwrap(), batch.segments);
+        }
+
+        let batch = project_native_segments(&diarized, &parents, Some(&timings), None).unwrap();
+        let turns = [turn(0, 2_000, "A"), turn(2_000, 6_000, "B")];
+        let projected =
+            crate::diarization::project_diarization_onto_segments(&batch.segments, &turns, true)
+                .unwrap();
+        let regrouped = batch
+            .word_unit_plan
+            .unwrap()
+            .regroup(&projected.segments)
+            .unwrap();
+        crate::conformance::validate_segment_invariants(&regrouped).unwrap();
+        assert_eq!(
+            regrouped
+                .iter()
+                .map(|segment| (
+                    segment.start_sec,
+                    segment.end_sec,
+                    segment.text.as_str(),
+                    segment.speaker.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some(0.0), Some(2.0), "alpha beta", Some("A")),
+                (Some(2.0), Some(2.0), "soft music", None),
+                (Some(2.0), Some(4.0), "gamma", Some("B")),
+                (Some(4.0), Some(4.0), "click", None),
+                (Some(4.0), Some(6.0), "delta", Some("B")),
+                (Some(6.0), Some(6.0), "bye", None),
+            ]
+        );
+        // `fw review` projects these stored segments again without word units.
+        let reviewed =
+            crate::diarization::project_diarization_onto_segments(&regrouped, &turns, false)
+                .unwrap();
+        assert_eq!(reviewed.segments, regrouped);
+    }
+
+    #[test]
+    fn zero_length_segment_without_word_timings_keeps_its_words() {
+        let parents = [seg(0.0, 1.0, "one"), seg(1.0, 1.0, "two three")];
+        let timings = [vec![WordTiming {
+            text: "one".to_owned(),
+            start_sec: 0.0,
+            end_sec: 1.0,
+        }]];
+        let outcome = build_segments_dtw(&parents, &timings, WordTimestampMode::Word, false, None)
+            .expect("a zero-length segment without decoder words is still valid");
+        assert_eq!(
+            outcome
+                .segments
+                .iter()
+                .map(|segment| (segment.text.as_str(), segment.start_sec, segment.end_sec))
+                .collect::<Vec<_>>(),
+            vec![
+                ("one", Some(0.0), Some(1.0)),
+                ("two", Some(1.0), Some(1.0)),
+                ("three", Some(1.0), Some(1.0)),
+            ]
+        );
+        assert_eq!(outcome.report.interpolated_fallback_segments, 1);
+        assert!(!outcome.report.word_aligned_safe);
     }
 
     #[test]

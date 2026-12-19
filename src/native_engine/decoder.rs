@@ -1535,11 +1535,11 @@ fn cross_attention(
                     let mut oh = nn::gemv_out_buf(d_head);
                     match values_t {
                         PackedValues::F16(v) => {
-                            nn::gemv_f16(v, d_head, tk, &sm.data, None, &mut oh)
+                            nn::gemv_f16(v, d_head, tk, &sm.data, None, &mut oh);
                         }
                         PackedValues::I8(v) => nn::gemv_i8(v, &sm.data, None, &mut oh),
                         PackedValues::Blocked(v) => {
-                            nn::gemv_i8w_f32a_blocked(v, &sm.data, None, &mut oh)
+                            nn::gemv_i8w_f32a_blocked(v, &sm.data, None, &mut oh);
                         }
                     }
                     if build_scores {
@@ -2317,9 +2317,10 @@ fn project_qkv(
         ));
     }
 
-    // Fallback (f32 path / fusion disabled): k and v on spawned threads while q
-    // computes here, so all three run concurrently. Kept for the f32 path and as
-    // the `FW_NO_QKV_FUSE` escape hatch.
+    // Fallback for f32 weights and the `FW_NO_QKV_FUSE` escape hatch: q computes
+    // first, then k and v run alongside each other. (The pooled scope runs its
+    // spawns at the first `join`, so q does not overlap them.) Shipped f16 and
+    // int8 models take the fused path above.
     crate::native_engine::plat::scope(|s| {
         let kh = s.spawn(move || {
             if cohort {

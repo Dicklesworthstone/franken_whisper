@@ -2199,9 +2199,29 @@ fn gated_threads_flag_bounds_batch_diarization_and_robot_runs() {
     );
 }
 
-/// bd-threads-unclamped-pools-never-retired-7kuk: `--threads 8` in a process
-/// whose affinity mask allows 2 CPUs (`taskset -c 0-1`) computes on a
-/// 2-worker pool, warns on stderr, and keeps the transcript.
+/// The CPU numbers this process may run on, ascending. A container can exclude
+/// any of them, so a test must not assume CPUs 0 and 1 exist.
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+    let list = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .expect("Cpus_allowed_list");
+    list.trim()
+        .split(',')
+        .flat_map(|range| {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            first.parse().expect("CPU number")..=last.parse::<usize>().expect("CPU number")
+        })
+        .collect()
+}
+
+/// bd-threads-unclamped-pools-never-retired-7kuk: asking for more threads than
+/// the affinity mask allows (here two CPUs, then one) computes on a pool of
+/// the allowed width, warns on stderr, and keeps the transcript. The CPUs are
+/// the highest the host allows, so a mask that starts above CPU 0 is covered
+/// wherever one exists.
 #[cfg(target_os = "linux")]
 #[test]
 fn gated_threads_beyond_the_affinity_mask_compute_on_the_allowed_cpus() {
@@ -2221,10 +2241,36 @@ fn gated_threads_beyond_the_affinity_mask_compute_on_the_allowed_cpus() {
         );
         return;
     }
+    let allowed = allowed_cpus();
+    for width in [2, 1] {
+        if allowed.len() < width {
+            eprintln!("SKIP the {width}-CPU mask: this process may use only {allowed:?}");
+            continue;
+        }
+        let cpus = &allowed[allowed.len() - width..];
+        // A cgroup quota can allow less CPU time than the mask has CPUs. std
+        // reports the smaller of the two, and so must the engine.
+        let usable = std::thread::available_parallelism()
+            .expect("available parallelism")
+            .get()
+            .min(width);
+        assert_threads_clamped_to_mask(cpus, usable);
+    }
+}
+
+/// Run `fw transcribe --threads 8` pinned to `cpus` and check that it computes
+/// on exactly `usable` workers.
+#[cfg(target_os = "linux")]
+fn assert_threads_clamped_to_mask(cpus: &[usize], usable: usize) {
+    let mask = cpus
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let wav = jfk_wav();
     let state = tempfile::tempdir().expect("tempdir");
     let mut cmd = ProcessCommand::new("taskset");
-    cmd.args(["-c", "0-1"])
+    cmd.args(["-c", &mask])
         .arg(env!("CARGO_BIN_EXE_franken_whisper"))
         .args([
             "transcribe",
@@ -2270,15 +2316,17 @@ fn gated_threads_beyond_the_affinity_mask_compute_on_the_allowed_cpus() {
         output.status.success(),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    let warning = format!(
+        "warning: --threads 8 exceeds the {usable} CPUs this process may use; computing on {usable} threads"
+    );
     assert!(
-        stderr.lines().any(|line| line
-            == "warning: --threads 8 exceeds the 2 CPUs this process may use; computing on 2 threads"),
-        "stderr must carry the clamp warning:\n{stderr}"
+        stderr.lines().any(|line| line == warning),
+        "CPUs {mask}: stderr must carry the clamp warning:\n{stderr}"
     );
     assert_eq!(
         compute_tids.len(),
-        2,
-        "the run must compute on one 2-worker pool, saw compute workers {compute_tids:?}"
+        usable,
+        "CPUs {mask}: the run must compute on one {usable}-worker pool, saw compute workers {compute_tids:?}"
     );
     let report: Value = serde_json::from_str(&stdout).expect("JSON report");
     assert_transcript_matches_reference(&report);
