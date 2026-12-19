@@ -236,7 +236,7 @@ mod tests {
         for (revision, start) in (0..end).step_by(8).enumerate() {
             let mut turns = Vec::new();
             for t in start..start + 8 {
-                for lane in 0..SORTFORMER_SPEAKER_LANES {
+                for (lane, active) in activity[t as usize].iter_mut().enumerate() {
                     if match lane {
                         0 => t < 7 || (20..35).contains(&t),
                         1 => (25..27).contains(&t) || (42..59).contains(&t),
@@ -244,7 +244,7 @@ mod tests {
                         _ => t == 61,
                     } {
                         turns.push((t, t + 1, lane));
-                        activity[t as usize][lane] = true;
+                        *active = true;
                     }
                 }
             }

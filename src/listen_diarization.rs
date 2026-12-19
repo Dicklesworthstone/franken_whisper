@@ -366,10 +366,6 @@ impl ListenDiarizationLane {
         Ok(Self { shared, drain })
     }
 
-    pub(crate) fn info(&self) -> ListenDiarizationInfo {
-        ListenDiarizationInfo::default()
-    }
-
     /// Admission of contiguous raw 16 kHz mono PCM. Live capture never waits;
     /// replay backpressures its producer and emits pending results while it
     /// waits, so a full result queue cannot deadlock a full input queue.
@@ -1358,7 +1354,7 @@ mod tests {
             matches!(&events[..], [ListenDiarizationEvent::Coverage(coverage)] if coverage.start_sample == 0 && coverage.end_sample == source.len() as u64)
         );
         assert_eq!(
-            lane.info().normalization,
+            ListenDiarizationInfo::default().normalization,
             "finite_pcm_clamped_to_unit_interval"
         );
     }

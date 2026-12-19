@@ -2582,7 +2582,12 @@ fn open_capture_source(config: &ListenConfig) -> FwResult<OpenedCapture> {
                 config.capture_buffer_sec,
                 *require_session_close,
             )?;
-            Ok((Box::new(source), "none", "<tty-audio:stdin>".to_owned(), None))
+            Ok((
+                Box::new(source),
+                "none",
+                "<tty-audio:stdin>".to_owned(),
+                None,
+            ))
         }
         ListenSource::Mic { device, backend } => {
             let device_label = device.clone().unwrap_or_else(|| "<default>".to_owned());
@@ -4486,7 +4491,9 @@ fn run_prepared_listen_session(
             QualityModelSetting::Disabled => "none".to_owned(),
             QualityModelSetting::Explicit(spec) => spec.clone(),
         },
-        "diarization": diarization_lane.as_ref().map(|lane| lane.info()),
+        "diarization": diarization_lane
+            .as_ref()
+            .map(|_| crate::listen_diarization::ListenDiarizationInfo::default()),
         "diarization_drain_sec": config.diarization.as_ref().map(|settings| settings.drain_sec),
         "vad_enabled": config.vad_enabled,
         "emit_partials": config.emit_partials,
@@ -4563,7 +4570,9 @@ fn run_prepared_listen_session(
             sample_rate_hz: capture.sample_rate(),
             fast_model: fast_model_label.clone(),
             quality_model: confirm_label.clone(),
-            diarization: diarization_lane.as_ref().map(|lane| lane.info()),
+            diarization: diarization_lane
+                .as_ref()
+                .map(|_| crate::listen_diarization::ListenDiarizationInfo::default()),
             policy: policy.name().to_owned(),
             step_ms: config.step_ms,
             partials: config.emit_partials,

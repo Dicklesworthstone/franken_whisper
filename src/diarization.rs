@@ -27121,7 +27121,10 @@ mod tests {
             ..DiarizationRequest::default()
         };
         assert_eq!(request.known_intervals.len(), 1);
-        assert_eq!(request.known_intervals[0].speaker_ref, "corrected-reference");
+        assert_eq!(
+            request.known_intervals[0].speaker_ref,
+            "corrected-reference"
+        );
         assert_eq!(request.known_intervals[0].confidence, 0.95);
         assert_eq!(
             request.known_intervals[0].policy,
@@ -37136,6 +37139,62 @@ mod tests {
         assert!(result.detected_speakers <= 1);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hard_count_above_the_available_speech_returns_an_unsatisfied_report() {
+        let mut samples = sine_wave(120.0, 2.0, 0.35);
+        samples.extend([0.0; 3_680]);
+        samples.extend(sine_wave(205.0, 2.0, 0.30));
+        let request = DiarizationRequest {
+            engine: DiarizationEngine::Acoustic,
+            speaker_count: SpeakerCountRequest::HardConstraint { count: 20 },
+            ..DiarizationRequest::default()
+        };
+        let (report, projection) = super::diarize_acoustic_pcm_with_checkpoint(
+            AcousticDiarizationInput {
+                samples: &samples,
+                normalized_input_sha256: &"a".repeat(64),
+                segments: &[transcript_segment(Some(0.2), Some(1.6), "kept", Some(0.9))],
+                word_aligned: false,
+                request: &request,
+                boundary_hints: &AcousticBoundaryHints::default(),
+            },
+            &|| Ok(()),
+        )
+        .expect("too little speech for the count is an outcome, not a failed run");
+        assert_eq!(projection.segments[0].text, "kept");
+        assert_eq!(
+            report.speaker_count.status,
+            SpeakerCountOutcomeStatus::Unsatisfied
+        );
+        assert_eq!(
+            report.fallback_status,
+            DiarizationFallbackStatus::UnsatisfiedConstraints
+        );
+        let nodes = report
+            .speaker_count
+            .estimate
+            .as_ref()
+            .expect("count estimate")
+            .resources
+            .prototype_count;
+        assert!((1..20).contains(&nodes), "{nodes}");
+
+        // Only that exact shape is allowed: a partition that also dropped
+        // nodes, or claims more than exist, is still inconsistent.
+        for count in [nodes - 1, nodes + 1] {
+            let mut wrong = report.clone();
+            let partition = wrong.operational_partition.as_mut().expect("partition");
+            assert_eq!(partition.selected_count, nodes);
+            partition.selected_count = count;
+            assert!(
+                wrong
+                    .validate_against_request(&request, Some(4_230))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn malformed_speaker_count_remains_an_error_when_evidence_is_insufficient() {
         let tracklets = vec![profile_tracklet(0, 0, 500, 0.0, 0.0, 50)];
@@ -39878,21 +39937,28 @@ mod tests {
     }
 
     #[test]
-    fn zero_duration_non_word_segment_remains_fail_closed() {
+    fn zero_duration_non_word_segment_is_retained_as_unknown() {
         let turns = vec![turn(0, 2_000, Some("alice"), Some(0.9))];
-        let segments = vec![transcript_segment(
-            Some(1.0),
-            Some(1.0),
-            "external zero-width segment",
-            Some(0.72),
-        )];
+        let segment = |start, end| transcript_segment(Some(start), Some(end), "text", Some(0.72));
 
-        assert!(
-            project_diarization_onto_segments(&segments, &turns, false)
-                .expect_err("non-word-aligned geometry is not a decoder observation")
-                .to_string()
-                .contains("projection segments")
-        );
+        let segments = vec![segment(0.5, 1.0), segment(1.0, 1.0), segment(1.0, 1.5)];
+        let projection = project_diarization_onto_segments(&segments, &turns, false)
+            .expect("Whisper can open and close a segment on one timestamp");
+        assert_eq!(projection.segments[1], segments[1], "time and text survive");
+        assert_eq!(projection.segments[0].speaker.as_deref(), Some("alice"));
+        assert_eq!(projection.segments[2].speaker.as_deref(), Some("alice"));
+
+        for malformed in [
+            vec![segment(1.0, 0.5)],
+            vec![segment(1.0, 1.0), segment(0.5, 1.5)],
+        ] {
+            assert!(
+                project_diarization_onto_segments(&malformed, &turns, false)
+                    .expect_err("reversed or unordered times must still fail")
+                    .to_string()
+                    .contains("projection segments")
+            );
+        }
     }
 
     #[test]

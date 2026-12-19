@@ -1,7 +1,7 @@
 //! Speaker changes within decoder segments for display and export.
 use super::{
-    build_speaker_attributed_segments, normalize_dtw_projection_units,
-    overlap_episode_starts, project_with_episode_starts,
+    build_speaker_attributed_segments, normalize_dtw_projection_units, overlap_episode_starts,
+    project_with_episode_starts,
 };
 use crate::error::FwResult;
 use crate::model::{DiarizationTurn, SpeakerAttributedSegment, TranscriptionSegment};

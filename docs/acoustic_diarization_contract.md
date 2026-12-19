@@ -871,6 +871,14 @@ zero-width units within that reservation. This repairs a terminal `[t, t]`
 without inventing, dropping, duplicating, or reordering text. Punctuation-only
 content remains legal.
 
+A whole parent segment can also be `[t, t]`: Whisper may open and close it on
+one timestamp token, and bounds past the end of the audio collapse onto it.
+Its words stay at `t` and are not widened, because that could move them past
+the end of the audio or of a speech region. They are the one exception to the
+positive-duration rule. Speaker projection treats any zero-length segment as an
+observation with no known speaker, with or without word alignment. Bounds that
+run backwards still fail.
+
 Missing DTW words for a segment use deterministic linear interpolation within
 that parent segment. If a parent is too short to represent every word as a
 distinct millisecond interval, the adapter emits one parent-segment unit. Both

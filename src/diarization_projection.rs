@@ -100,6 +100,8 @@ pub(crate) struct CanonicalProjectionUnit {
     pub(crate) source_word_start_index: usize,
     pub(crate) source_word_end_index: usize,
     pub(crate) provenance: ProjectionUnitProvenance,
+    /// The parent segment has no duration, so neither does this unit.
+    pub(crate) parent_is_instant: bool,
     pub(crate) was_clamped: bool,
     pub(crate) was_expanded: bool,
 }
@@ -183,8 +185,9 @@ fn projection_normalization_error(
     ))
 }
 
-/// Normalize decoder-grid DTW observations into positive, ordered half-open
-/// word units shared by native and browser diarization projection.
+/// Normalize decoder-grid DTW observations into ordered half-open word units
+/// shared by native and browser diarization projection. Units have positive
+/// length, except those of a zero-length parent segment.
 pub(crate) fn normalize_dtw_projection_units<C>(
     engine_segments: &[TranscriptionSegment],
     word_timings: &[Vec<WordTiming>],
@@ -323,6 +326,10 @@ fn canonical_parent_bounds(
             "parent timestamps must be non-negative",
         ));
     }
+    // Whisper can open and close a segment on one timestamp token, and bounds
+    // past the end of the audio collapse onto it. Such a segment is a valid
+    // instant; only bounds that run backwards are malformed.
+    let reversed = end < start;
     if let Some(previous_end) = previous_parent_end
         && start < previous_end
     {
@@ -336,15 +343,15 @@ fn canonical_parent_bounds(
         }
         start = previous_end;
     }
-    if end <= start {
+    if reversed {
         return Err(projection_normalization_error(
             ProjectionNormalizationErrorReason::ParentDuration,
             segment_index,
             None,
-            "parent segment must retain positive duration after adjacency normalization",
+            "parent segment end precedes its start",
         ));
     }
-    Ok((start, end))
+    Ok((start, end.max(start)))
 }
 
 fn validate_raw_word_geometry(words: &[WordTiming], segment_index: usize) -> FwResult<()> {
@@ -412,6 +419,23 @@ fn normalize_timed_segment(
     segment_geometry_fallback_segments: &mut usize,
     word_aligned_safe: &mut bool,
 ) {
+    if parent_end == parent_start {
+        let moved = |sec: f64| (sec - parent_start).abs() > CANONICAL_PROJECTION_EPSILON_SEC;
+        append_instant_units(
+            segment,
+            timed.iter().map(|word| {
+                (
+                    word.text.as_str(),
+                    moved(word.start_sec) || moved(word.end_sec),
+                )
+            }),
+            segment_index,
+            parent_start,
+            ProjectionUnitProvenance::DecoderWordTimestamp,
+            out,
+        );
+        return;
+    }
     let required_duration = timed.len() as f64 * CANONICAL_PROJECTION_MIN_DURATION_SEC;
     if parent_end - parent_start < required_duration {
         append_segment_geometry_fallback(
@@ -455,11 +479,43 @@ fn normalize_timed_segment(
             source_word_start_index: word_index,
             source_word_end_index: word_index + 1,
             provenance: ProjectionUnitProvenance::DecoderWordTimestamp,
+            parent_is_instant: false,
             was_clamped,
             was_expanded,
         });
         cursor = end;
     }
+}
+
+/// Keep every word of a zero-length parent at the parent's one timestamp.
+///
+/// There is no interval to divide, and widening one could push words past the
+/// end of the audio or of a speech region. Projection later reports these
+/// units as having no known speaker. Each word comes with whether its decoder
+/// timestamps had to move.
+fn append_instant_units<'a>(
+    segment: &TranscriptionSegment,
+    words: impl Iterator<Item = (&'a str, bool)>,
+    segment_index: usize,
+    at_sec: f64,
+    provenance: ProjectionUnitProvenance,
+    out: &mut Vec<CanonicalProjectionUnit>,
+) {
+    out.extend(words.enumerate().map(|(word_index, (word, was_clamped))| {
+        CanonicalProjectionUnit {
+            start_sec: at_sec,
+            end_sec: at_sec,
+            text: word.to_owned(),
+            confidence: segment.confidence,
+            source_segment_index: segment_index,
+            source_word_start_index: word_index,
+            source_word_end_index: word_index + 1,
+            provenance,
+            parent_is_instant: true,
+            was_clamped,
+            was_expanded: false,
+        }
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -480,6 +536,18 @@ fn append_interpolated_fallback(
         return;
     }
     let duration = parent_end - parent_start;
+    if duration == 0.0 {
+        *interpolated_fallback_segments += 1;
+        append_instant_units(
+            segment,
+            words.into_iter().map(|word| (word, false)),
+            segment_index,
+            parent_start,
+            ProjectionUnitProvenance::SegmentInterpolationFallback,
+            out,
+        );
+        return;
+    }
     if duration < words.len() as f64 * CANONICAL_PROJECTION_MIN_DURATION_SEC {
         append_segment_geometry_fallback(
             segment,
@@ -512,6 +580,7 @@ fn append_interpolated_fallback(
             source_word_start_index: word_index,
             source_word_end_index: word_index + 1,
             provenance: ProjectionUnitProvenance::SegmentInterpolationFallback,
+            parent_is_instant: false,
             was_clamped: false,
             was_expanded: false,
         });
@@ -550,6 +619,7 @@ fn append_segment_geometry_fallback(
         source_word_start_index: 0,
         source_word_end_index: timed.len().max(1),
         provenance: ProjectionUnitProvenance::SegmentGeometryFallback,
+        parent_is_instant: false,
         was_clamped: false,
         was_expanded: false,
     });
@@ -561,7 +631,11 @@ fn validate_canonical_projection_units(units: &[CanonicalProjectionUnit]) -> FwR
         let valid = unit.start_sec.is_finite()
             && unit.end_sec.is_finite()
             && unit.start_sec >= 0.0
-            && unit.end_sec > unit.start_sec
+            && if unit.parent_is_instant {
+                unit.end_sec == unit.start_sec
+            } else {
+                unit.end_sec > unit.start_sec
+            }
             && unit.source_word_end_index > unit.source_word_start_index
             && previous_end.is_none_or(|end| unit.start_sec >= end);
         if !valid {
@@ -613,15 +687,27 @@ fn overlap_episode_starts(turns: &[DiarizationTurn]) -> BTreeMap<(&str, u64), u6
     let mut previous = BTreeMap::new();
     let mut starts = BTreeMap::new();
     for turn in turns {
-        let Some(label) = turn.speaker_ref.as_deref() else { continue };
+        let Some(label) = turn.speaker_ref.as_deref() else {
+            continue;
+        };
         let mut start = turn.start_ms;
         if let Some(&(end, overlap, hard, onset)) = previous.get(label)
-            && end == start && overlap != turn.overlap_suspected && hard == turn.hard_hint_attributed
+            && end == start
+            && overlap != turn.overlap_suspected
+            && hard == turn.hard_hint_attributed
         {
             starts.insert((label, start), onset);
             start = onset;
         }
-        previous.insert(label, (turn.end_ms, turn.overlap_suspected, turn.hard_hint_attributed, start));
+        previous.insert(
+            label,
+            (
+                turn.end_ms,
+                turn.overlap_suspected,
+                turn.hard_hint_attributed,
+                start,
+            ),
+        );
     }
     starts
 }
@@ -649,6 +735,11 @@ fn project_with_episode_starts(
         let Some((start_sec, end_sec)) = segment.start_sec.zip(segment.end_sec) else {
             if *multiple_speakers.get_or_insert_with(|| distinct_known_speakers(turns) > 1) {
                 mixed.push(index);
+            }
+            if !word_aligned {
+                // A whole zero-length segment still happened at a known time.
+                output.start_sec = segments[index].start_sec;
+                output.end_sec = segments[index].end_sec;
             }
             projected.push(output);
             continue;
@@ -887,7 +978,8 @@ fn snap_speaker_changes_to_punctuation(projected: &mut [TranscriptionSegment]) {
 
 /// Canonicalize a zero-width decoder observation for acoustic projection.
 ///
-/// A `whisper.cpp` word split can quantize a middle observation to `[t, t]`.
+/// A `whisper.cpp` word split can quantize a middle observation to `[t, t]`,
+/// and Whisper can open and close a whole segment on one timestamp token.
 /// It remains a real transcript observation, so its text, confidence, order,
 /// and segment slot must survive.  It is not, however, a time interval from
 /// which speaker ownership can be inferred.  Canonicalize only an otherwise
@@ -898,10 +990,6 @@ pub(crate) fn canonicalize_zero_duration_projection_segments(
     segments: &[TranscriptionSegment],
     word_aligned: bool,
 ) -> FwResult<Vec<TranscriptionSegment>> {
-    if !word_aligned {
-        return Ok(segments.to_vec());
-    }
-
     let mut canonical = Vec::with_capacity(segments.len());
     let mut previous_timed = None;
     for segment in segments {
@@ -1154,7 +1242,10 @@ fn best_overlap_speaker<'a>(
     episode_starts: &BTreeMap<(&str, u64), u64>,
 ) -> Option<(&'a str, f64)> {
     if let [(_, turn)] = overlapping {
-        return Some((turn.speaker_ref.as_deref()?, turn.speaker_confidence.unwrap_or(0.0)));
+        return Some((
+            turn.speaker_ref.as_deref()?,
+            turn.speaker_confidence.unwrap_or(0.0),
+        ));
     }
     struct Support {
         duration: f64,
@@ -1166,7 +1257,10 @@ fn best_overlap_speaker<'a>(
         if let Some(label) = turn.speaker_ref.as_deref() {
             let entry = totals.entry(label).or_insert(Support {
                 duration: 0.0,
-                first_ms: episode_starts.get(&(label, turn.start_ms)).copied().unwrap_or(turn.start_ms),
+                first_ms: episode_starts
+                    .get(&(label, turn.start_ms))
+                    .copied()
+                    .unwrap_or(turn.start_ms),
                 weighted_confidence: 0.0,
             });
             entry.duration += duration;
@@ -1176,14 +1270,18 @@ fn best_overlap_speaker<'a>(
     totals
         .into_iter()
         .min_by(|(label_a, a), (label_b, b)| {
-            b.duration.total_cmp(&a.duration)
+            b.duration
+                .total_cmp(&a.duration)
                 .then(a.first_ms.cmp(&b.first_ms))
                 .then(label_a.cmp(label_b))
         })
         .map(|(label, support)| (label, support.weighted_confidence / support.duration))
 }
 
-fn choose_word_speaker(overlapping: &[(f64, &DiarizationTurn)], episode_starts: &BTreeMap<(&str, u64), u64>) -> Option<String> {
+fn choose_word_speaker(
+    overlapping: &[(f64, &DiarizationTurn)],
+    episode_starts: &BTreeMap<(&str, u64), u64>,
+) -> Option<String> {
     const MIN_SPEAKER_CONFIDENCE: f64 = 0.30;
     let (speaker, confidence) = best_overlap_speaker(overlapping, episode_starts)?;
     (confidence >= MIN_SPEAKER_CONFIDENCE).then(|| speaker.to_owned())
@@ -1347,15 +1445,14 @@ pub fn sortformer_output_to_diarization_turns(
         if index.is_multiple_of(1_024) {
             checkpoint()?;
         }
-        let (start_ms, end_ms) = finite_seconds_interval_to_ms(
-            turn.start_seconds,
-            turn.end_seconds,
-        )
-        .ok_or_else(|| {
-            FwError::ContractViolation(
-                "native Sortformer emitted a non-finite or empty speaker turn".to_owned(),
-            )
-        })?;
+        let (start_ms, end_ms) =
+            finite_seconds_interval_to_ms(turn.start_seconds, turn.end_seconds).ok_or_else(
+                || {
+                    FwError::ContractViolation(
+                        "native Sortformer emitted a non-finite or empty speaker turn".to_owned(),
+                    )
+                },
+            )?;
         let frame_start = usize::try_from(start_ms / SORTFORMER_FRAME_MS).unwrap_or(usize::MAX);
         let frame_end = usize::try_from(end_ms.div_ceil(SORTFORMER_FRAME_MS)).unwrap_or(usize::MAX);
         if turn.speaker >= LANES || frame_end > output.frames {
@@ -1375,7 +1472,7 @@ pub fn sortformer_output_to_diarization_turns(
                 let probability = output.probabilities[next * LANES + turn.speaker];
                 if !(0.0..=1.0).contains(&probability) {
                     return Err(FwError::ContractViolation(
-                        "native Sortformer turn contains an invalid lane probability".to_owned()
+                        "native Sortformer turn contains an invalid lane probability".to_owned(),
                     ));
                 }
                 sum += f64::from(probability);
@@ -1415,7 +1512,8 @@ pub(crate) fn sortformer_lane_episodes(turns: &[&DiarizationTurn]) -> (u64, f64)
         let mut weighted = 0.0;
         let mut frames = 0;
         for turn in episode {
-            let count = turn.end_ms.div_ceil(SORTFORMER_FRAME_MS) - turn.start_ms / SORTFORMER_FRAME_MS;
+            let count =
+                turn.end_ms.div_ceil(SORTFORMER_FRAME_MS) - turn.start_ms / SORTFORMER_FRAME_MS;
             weighted += count as f64 * turn.speaker_confidence.unwrap_or(0.0);
             frames += count;
         }
@@ -1440,7 +1538,14 @@ mod sortformer_overlap_tests {
         let probabilities = primary
             .iter()
             .enumerate()
-            .flat_map(|(frame, &p)| [if (2..6).contains(&frame) { 0.75 } else { 0.1 }, p, 0.1, 0.1])
+            .flat_map(|(frame, &p)| {
+                [
+                    if (2..6).contains(&frame) { 0.75 } else { 0.1 },
+                    p,
+                    0.1,
+                    0.1,
+                ]
+            })
             .collect::<Vec<_>>();
         let frames = primary.len();
         let output = SortformerDiarizationOutput {
@@ -1452,21 +1557,42 @@ mod sortformer_overlap_tests {
         let (turns, labels) = sortformer_output_to_diarization_turns(&output, &|| Ok(())).unwrap();
         validate_diarization_turns(&turns).unwrap();
         let lane = &labels[&1];
-        let lane_turns: Vec<_> = turns.iter().filter(|t| t.speaker_ref.as_ref() == Some(lane)).collect();
+        let lane_turns: Vec<_> = turns
+            .iter()
+            .filter(|t| t.speaker_ref.as_ref() == Some(lane))
+            .collect();
         assert_eq!(
-            lane_turns.iter().map(|t| (t.start_ms, t.end_ms, t.overlap_suspected)).collect::<Vec<_>>(),
-            [(0, 160, false), (160, 480, true), (480, 640, false), (720, 790, false)]
+            lane_turns
+                .iter()
+                .map(|t| (t.start_ms, t.end_ms, t.overlap_suspected))
+                .collect::<Vec<_>>(),
+            [
+                (0, 160, false),
+                (160, 480, true),
+                (480, 640, false),
+                (720, 790, false)
+            ]
         );
-        for (turn, samples) in lane_turns.iter().zip([&primary[..2], &primary[2..6], &primary[6..8], &primary[9..]]) {
-            let expected = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / samples.len() as f64;
+        for (turn, samples) in
+            lane_turns
+                .iter()
+                .zip([&primary[..2], &primary[2..6], &primary[6..8], &primary[9..]])
+        {
+            let expected =
+                samples.iter().map(|&x| f64::from(x)).sum::<f64>() / samples.len() as f64;
             assert_eq!(turn.speaker_confidence, Some(expected));
         }
-        let expected = (primary[..8].iter().map(|&x| f64::from(x)).sum::<f64>() / 8.0 + f64::from(primary[9])) / 2.0;
+        let expected = (primary[..8].iter().map(|&x| f64::from(x)).sum::<f64>() / 8.0
+            + f64::from(primary[9]))
+            / 2.0;
         assert_eq!(sortformer_lane_episodes(&lane_turns), (2, expected));
 
         let word = |start, end| TranscriptionSegment {
-            start_sec: Some(start), end_sec: Some(end), text: "word".into(),
-            speaker: None, confidence: None,
+            start_sec: Some(start),
+            end_sec: Some(end),
+            text: "word".into(),
+            speaker: None,
+            confidence: None,
         };
         let words = [word(0.0, 0.16), word(0.16, 0.48), word(0.48, 0.64)];
         let projection = project_diarization_onto_segments(&words, &turns, true).unwrap();
