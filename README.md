@@ -1608,8 +1608,8 @@ mistaken for successful fallback:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--speculative` | `false` | Enable dual-model speculative cancel-correct mode |
-| `--fast-model <MODEL>` | — | Fast model for low-latency partial transcripts |
-| `--quality-model <MODEL>` | — | Quality model for correction / verification |
+| `--fast-model <MODEL>` | `tiny.en` with `--language en`, else `tiny` | Fast model for low-latency partial transcripts. `fw pull tiny-en` or `fw pull tiny` installs the default |
+| `--quality-model <MODEL>` | `--model`, else the default model | Quality model for correction / verification |
 | `--speculative-window-ms <N>` | 3000 | Sliding window size (ms) |
 | `--speculative-overlap-ms <N>` | 500 | Window overlap (ms) |
 | `--correction-tolerance-wer <F>` | — | WER tolerance for confirmation vs. retraction |
@@ -2395,7 +2395,7 @@ Each stage runs under an independent millisecond budget. Defaults:
 | Probe *(internal)* | 8 s | Backend / ffmpeg / database probing before pipeline starts |
 | Cleanup *(internal)* | 5 s | Finalizer total budget |
 
-The four per-hour budgets never drop below the one-hour amount, so a 4-hour recording gets 60 minutes for the backend stage and a 5-minute clip still gets 15. With `--vad-model`, every speech interval counts as at least 30 seconds of audio in the backend budget, because each one is decoded in its own window. The `orchestration.budgets` event shows the one-hour amounts; each stage's `*.start` event shows the budget it actually runs under.
+The four per-hour budgets never drop below the one-hour amount, so a 4-hour recording gets 60 minutes for the backend stage and a 5-minute clip still gets 15. With `--vad-model`, every speech interval counts as at least 30 seconds of audio in the backend budget, because each one is decoded in its own window. With `--speculative`, so does every window in each lane, counted at the smallest size adaptive sizing may choose. The `orchestration.budgets` event shows the one-hour amounts; each stage's `*.start` event shows the budget it actually runs under.
 
 All 12 budgets are overridable via `FRANKEN_WHISPER_STAGE_BUDGET_<NAME>_MS`. An override is used exactly as given and does not grow with the recording: `FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=1800000` sets the backend stage to 30 minutes, which is less than the default for anything over 2 hours. `Probe` and `Cleanup` are tunable knobs without user-visible `PipelineStage` enum variants; they govern pre-pipeline health checks and post-pipeline finalizer execution respectively.
 

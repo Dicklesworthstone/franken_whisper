@@ -4104,13 +4104,20 @@ pub struct SpeculativeRequest {
     pub always_correct: bool,
 }
 
+impl SpeculativeRequest {
+    /// Names no model: the orchestrator picks the fast lane's.
+    pub const AUTO_FAST: &str = "auto-fast";
+    /// Names no model: the orchestrator picks the quality lane's.
+    pub const AUTO_QUALITY: &str = "auto-quality";
+}
+
 impl Default for SpeculativeRequest {
     fn default() -> Self {
         Self {
             window_size_ms: 3000,
             overlap_ms: 500,
-            fast_model_name: "auto-fast".to_owned(),
-            quality_model_name: "auto-quality".to_owned(),
+            fast_model_name: Self::AUTO_FAST.to_owned(),
+            quality_model_name: Self::AUTO_QUALITY.to_owned(),
             max_wer_tolerance: None,
             adaptive: true,
             always_correct: false,
@@ -4206,6 +4213,29 @@ pub struct TranscribeRequest {
     /// Phase 3 backend-specific parameters (backward-compatible default).
     #[serde(default)]
     pub backend_params: BackendParams,
+}
+
+impl TranscribeRequest {
+    /// The models of the two speculative lanes, fast lane first. A fast lane
+    /// that names none takes the pinned tiny model for the request's language.
+    /// A quality lane that names none takes the request's model; `None` means
+    /// the engine's default.
+    pub(crate) fn speculative_lane_models(&self) -> Option<(String, Option<String>)> {
+        let spec = self.backend_params.speculative.as_ref()?;
+        let fast = if spec.fast_model_name != SpeculativeRequest::AUTO_FAST {
+            spec.fast_model_name.clone()
+        } else if !self.translate && self.language.as_deref() == Some("en") {
+            "tiny.en".to_owned()
+        } else {
+            "tiny".to_owned()
+        };
+        let quality = if spec.quality_model_name == SpeculativeRequest::AUTO_QUALITY {
+            self.model.clone()
+        } else {
+            Some(spec.quality_model_name.clone())
+        };
+        Some((fast, quality))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

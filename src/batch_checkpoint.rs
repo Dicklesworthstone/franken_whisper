@@ -490,8 +490,6 @@ fn resolve_assets(
     let mut selectors = vec![("whisper".to_owned(), model.clone())];
     for pointer in [
         "/vad/model_path",
-        "/speculative/fast_model_name",
-        "/speculative/quality_model_name",
         "/diarization_config/whisper_model",
         "/alignment/alignment_model",
         "/punctuation/model",
@@ -499,6 +497,13 @@ fn resolve_assets(
     ] {
         if let Some(spec) = params.pointer(pointer).and_then(serde_json::Value::as_str) {
             selectors.push((pointer.to_owned(), spec.to_owned()));
+        }
+    }
+    if let Some((fast, quality)) = request.speculative_lane_models() {
+        selectors.push(("/speculative/fast_model_name".to_owned(), fast));
+        // A quality lane that names no model uses the one listed above.
+        if let Some(quality) = quality {
+            selectors.push(("/speculative/quality_model_name".to_owned(), quality));
         }
     }
     let mut paths = BTreeMap::new();

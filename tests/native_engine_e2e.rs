@@ -1480,20 +1480,16 @@ fn jfk_report_and_model_loads(args: &[&str]) -> (Value, usize) {
 }
 
 /// bd-euu7: each window of each lane is a complete native run, and each one
-/// used to load the model again.
+/// used to load the model again. Neither lane's model is named (bd-2ryz): the
+/// fast lane defaults to tiny.en for English, the quality lane to `--model`.
 #[test]
 fn gated_speculative_windows_share_one_model_load() {
     if !tiny_en_available() {
         eprintln!("SKIP gated_speculative_windows_share_one_model_load: tiny.en model missing");
         return;
     }
-    let (report, loads) = jfk_report_and_model_loads(&[
-        "--speculative",
-        "--fast-model",
-        "tiny.en",
-        "--quality-model",
-        "tiny.en",
-    ]);
+    let (report, loads) =
+        jfk_report_and_model_loads(&["--speculative", "--language", "en", "--model", "tiny.en"]);
     let windows = report["events"]
         .as_array()
         .expect("events")

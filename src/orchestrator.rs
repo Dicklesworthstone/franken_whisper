@@ -1168,15 +1168,11 @@ impl StageBudgetPolicy {
         self
     }
 
-    /// Allow for decoding each speech interval on its own. The encoder always
-    /// works on a 30-second window, so a one-second interval costs about as
-    /// much as 30 seconds of continuous speech.
-    fn for_speech_intervals(mut self, intervals: &[(f64, f64)]) -> Self {
+    /// Allow for decoding the recording in pieces. The encoder always works on
+    /// a 30-second window, so a one-second piece costs about as much as 30
+    /// seconds of continuous speech.
+    fn for_decoder_windows(mut self, windows: u64) -> Self {
         if self.per_audio_hour.backend {
-            let windows = intervals
-                .iter()
-                .map(|(start, end)| ((end - start) / 30.0).ceil().max(1.0) as u64)
-                .fold(0, u64::saturating_add);
             let window_ms = windows.saturating_mul(30_000);
             self.backend_ms = self
                 .backend_ms
@@ -2657,8 +2653,8 @@ async fn run_pipeline_body(
             // the same NDJSON stream. Single-backend execution remains the
             // default path when no speculative config is present.
             PipelineStage::Backend => {
-                if let Some(intervals) = native_speech_intervals(request, &inter) {
-                    stage_budgets = stage_budgets.for_speech_intervals(intervals);
+                if let Some(windows) = piecewise_decoder_windows(request, &inter) {
+                    stage_budgets = stage_budgets.for_decoder_windows(windows);
                 }
                 let gpu_failures_before = metal_command_buffer_failures();
                 let outcome = if request.backend_params.speculative.is_some() {
@@ -3139,6 +3135,31 @@ fn native_speech_intervals<'a>(
     inter.vad_regions.as_deref()
 }
 
+/// How many 30-second decoder windows the backend stage may need when it
+/// decodes the recording in pieces: both lanes' speculation windows, or the
+/// learned detector's speech intervals. `None` when it decodes it whole.
+fn piecewise_decoder_windows(
+    request: &TranscribeRequest,
+    inter: &PipelineIntermediate,
+) -> Option<u64> {
+    if let Some(spec) = request.backend_params.speculative.as_ref() {
+        let (_, total_ms) = finite_seconds_interval_to_ms(0.0, inter.normalized_duration?)?;
+        let selected = speculative_source_range(total_ms, backend::requested_audio_window(request));
+        let per_lane = crate::streaming::max_decoder_windows_per_lane(
+            spec.window_size_ms,
+            spec.overlap_ms,
+            spec.adaptive,
+            selected.end - selected.start,
+        );
+        return Some(per_lane.saturating_mul(2));
+    }
+    let windows = native_speech_intervals(request, inter)?
+        .iter()
+        .map(|(start, end)| ((end - start) / 30.0).ceil().max(1.0) as u64)
+        .fold(0, u64::saturating_add);
+    Some(windows)
+}
+
 async fn execute_backend(
     pcx: &mut PipelineCx,
     log: &mut EventLog,
@@ -3598,11 +3619,16 @@ async fn execute_backend_speculative(
     let normalized_wav = inter.normalized_wav.as_ref().ok_or_else(|| {
         FwError::InvalidRequest("Backend requires Normalize to have run first".to_owned())
     })?;
-    let spec_request = request.backend_params.speculative.as_ref().ok_or_else(|| {
-        FwError::InvalidRequest(
-            "execute_backend_speculative invoked without BackendParams.speculative".to_owned(),
-        )
-    })?;
+    let (spec_request, (fast_model, quality_model)) = request
+        .backend_params
+        .speculative
+        .as_ref()
+        .zip(request.speculative_lane_models())
+        .ok_or_else(|| {
+            FwError::InvalidRequest(
+                "execute_backend_speculative invoked without BackendParams.speculative".to_owned(),
+            )
+        })?;
 
     let audio_window = backend::requested_audio_window(request);
     if audio_window.is_some() && request.diarize {
@@ -3618,25 +3644,37 @@ async fn execute_backend_speculative(
     // before any backend.start event is emitted so the stream layout matches
     // the pre-speculative dispatch path.
     //
-    // Resolve against the lane models actually requested: whether an engine
-    // can serve a request depends on the model it names, and the base request
-    // names none (its default model need not be installed). The quality lane
-    // is the merged transcript's authority, so it picks the engine; the fast
-    // lane must then be servable by that same engine.
+    // Resolve against the lane models: whether an engine can serve a request
+    // depends on the model it names, and the base request's own model need not
+    // be installed. The quality lane is the merged transcript's authority, so
+    // it picks the engine; the fast lane must then be servable by that same
+    // engine.
     let mut quality_probe = request.clone();
-    quality_probe.model = Some(spec_request.quality_model_name.clone());
+    quality_probe.model = quality_model.clone();
     let resolved_backend = backend::resolve_static_backend(&quality_probe)?;
     let mut fast_probe = request.clone();
     fast_probe.backend = resolved_backend;
-    fast_probe.model = Some(spec_request.fast_model_name.clone());
-    backend::resolve_static_backend(&fast_probe)?;
+    fast_probe.model = Some(fast_model.clone());
+    backend::resolve_static_backend(&fast_probe).map_err(|error| {
+        if spec_request.fast_model_name == crate::model::SpeculativeRequest::AUTO_FAST {
+            FwError::BackendUnavailable(format!(
+                "speculative mode's fast lane uses the `{fast_model}` model by default, and it \
+                 is not available: run `fw pull {}` or choose another with --fast-model ({error})",
+                fast_model.replace('.', "-")
+            ))
+        } else {
+            error
+        }
+    })?;
 
     // Convert the serde-friendly request shape into the execution-shape config.
     let spec_config = crate::streaming::SpeculativeConfig {
         window_size_ms: spec_request.window_size_ms,
         overlap_ms: spec_request.overlap_ms,
-        fast_model_name: spec_request.fast_model_name.clone(),
-        quality_model_name: spec_request.quality_model_name.clone(),
+        fast_model_name: fast_model,
+        quality_model_name: quality_model
+            .clone()
+            .unwrap_or_else(|| "default".to_owned()),
         tolerance: crate::speculation::CorrectionTolerance {
             max_wer: spec_request
                 .max_wer_tolerance
@@ -3734,7 +3772,7 @@ async fn execute_backend_speculative(
             fast_req.model = Some(spec_config.fast_model_name.clone());
             let mut quality_req = base_request;
             quality_req.backend = resolved_backend;
-            quality_req.model = Some(spec_config.quality_model_name.clone());
+            quality_req.model = quality_model;
 
             let overlap_ms = spec_config.overlap_ms;
             let telemetry = Mutex::new(SpeculativeLaneTelemetry::default());
@@ -19894,6 +19932,75 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_speculative_lanes_resolve_to_real_models() {
+        let mut request = vad_test_request();
+        assert_eq!(request.speculative_lane_models(), None);
+
+        let mut spec = crate::model::SpeculativeRequest::default();
+        request.backend_params.speculative = Some(spec.clone());
+        let tiny = || "tiny".to_owned();
+        assert_eq!(request.speculative_lane_models(), Some((tiny(), None)));
+        request.language = Some("en".to_owned());
+        request.model = Some("large-v3".to_owned());
+        assert_eq!(
+            request.speculative_lane_models(),
+            Some(("tiny.en".to_owned(), request.model.clone()))
+        );
+        // The English-only model cannot translate.
+        request.translate = true;
+        assert_eq!(
+            request.speculative_lane_models(),
+            Some((tiny(), request.model.clone()))
+        );
+
+        spec.fast_model_name = "base".to_owned();
+        spec.quality_model_name = "medium".to_owned();
+        request.backend_params.speculative = Some(spec);
+        assert_eq!(
+            request.speculative_lane_models(),
+            Some(("base".to_owned(), Some("medium".to_owned()))),
+            "named models win over --model"
+        );
+    }
+
+    #[test]
+    fn piecewise_decoding_counts_at_least_one_decoder_window_per_piece() {
+        use super::piecewise_decoder_windows as windows;
+
+        let mut request = vad_test_request();
+        let mut inter = super::PipelineIntermediate::new();
+        inter.normalized_duration = Some(3_600.0);
+        inter.vad_regions = Some(vec![(0.0, 1.0), (2.0, 33.0)]);
+        assert_eq!(windows(&request, &inter), None, "energy VAD decodes whole");
+
+        request.backend_params.vad = Some(crate::model::VadParams {
+            model_path: Some(PathBuf::from("silero_vad_16k.safetensors")),
+            ..crate::model::VadParams::default()
+        });
+        assert_eq!(windows(&request, &inter), Some(3));
+
+        // Adaptive sizing can shrink the 3 s default to 1 s, which advances
+        // 0.5 s at a time with the default overlap. Both lanes decode each.
+        request.backend_params.vad = None;
+        let mut spec = crate::model::SpeculativeRequest::default();
+        assert!(spec.adaptive);
+        request.backend_params.speculative = Some(spec.clone());
+        assert_eq!(windows(&request, &inter), Some(2 * 7_200));
+        spec.adaptive = false;
+        request.backend_params.speculative = Some(spec.clone());
+        assert_eq!(windows(&request, &inter), Some(2 * 1_440));
+        // A window longer than the decoder's takes several of them.
+        spec.window_size_ms = 60_500;
+        request.backend_params.speculative = Some(spec.clone());
+        assert_eq!(windows(&request, &inter), Some(2 * 60 * 3));
+        // Only the selected interval is scheduled.
+        spec.window_size_ms = 3_000;
+        request.backend_params.speculative = Some(spec);
+        request.backend_params.offset_ms = Some(3_590_000);
+        assert_eq!(windows(&request, &inter), Some(2 * 4));
+    }
+
+    #[test]
     fn per_hour_stage_budgets_grow_with_recordings_over_an_hour() {
         let stages = |budgets: StageBudgetPolicy| {
             ["vad", "separate", "backend", "diarize"]
@@ -19914,27 +20021,26 @@ mod tests {
         assert_eq!(four_hours.normalize_ms, defaults.normalize_ms);
         assert_eq!(four_hours.align_ms, defaults.align_ms);
 
-        // Every speech interval takes at least one 30-second decoder window:
-        // 1,200 short ones cost as much as ten hours of continuous speech.
-        let short = [(0.0, 1.0); 1_200];
+        // 1,200 separate decoder windows cost as much as ten hours of
+        // continuous speech, however little audio each one holds.
         let [vad, separate, _, diarize] = stages(four_hours);
         assert_eq!(
-            stages(four_hours.for_speech_intervals(&short)),
+            stages(four_hours.for_decoder_windows(1_200)),
             [vad, separate, 10 * 900_000, diarize]
         );
         assert_eq!(
-            stages(defaults.for_speech_intervals(&[(0.0, 31.0), (40.0, 41.0)])),
+            stages(defaults.for_decoder_windows(3)),
             one_hour,
             "a few windows fit in the one-hour floor"
         );
         assert_eq!(
-            stages(four_hours.for_speech_intervals(&[])),
+            stages(four_hours.for_decoder_windows(0)),
             stages(four_hours)
         );
         let overridden = StageBudgetPolicy::from_source(|key| {
             (key == super::STAGE_BUDGET_BACKEND_ENV).then(|| "5000".to_owned())
         });
-        assert_eq!(overridden.for_speech_intervals(&short).backend_ms, 5_000);
+        assert_eq!(overridden.for_decoder_windows(1_200).backend_ms, 5_000);
 
         // An ignored override keeps the default; a valid one is a hard limit,
         // even when it spells out the default value.

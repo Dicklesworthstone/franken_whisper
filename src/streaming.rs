@@ -55,6 +55,28 @@ impl Default for SpeculativeConfig {
     }
 }
 
+/// The shortest window adaptive sizing shrinks to.
+const ADAPTIVE_MIN_WINDOW_MS: u64 = 1_000;
+
+/// The most 30-second decoder windows one lane can need for `audio_ms` of
+/// audio. Each speculation window takes at least one, however short it is, and
+/// adaptive sizing may shrink them all to its minimum.
+pub(crate) fn max_decoder_windows_per_lane(
+    window_size_ms: u64,
+    overlap_ms: u64,
+    adaptive: bool,
+    audio_ms: u64,
+) -> u64 {
+    let shortest_ms = if adaptive {
+        window_size_ms.min(ADAPTIVE_MIN_WINDOW_MS.max(overlap_ms.saturating_add(1)))
+    } else {
+        window_size_ms
+    };
+    audio_ms
+        .div_ceil(shortest_ms.saturating_sub(overlap_ms).max(1))
+        .saturating_mul(shortest_ms.div_ceil(30_000))
+}
+
 impl SpeculativeConfig {
     fn validate_window_geometry(window_size_ms: u64, overlap_ms: u64) -> FwResult<()> {
         if window_size_ms == 0 {
@@ -320,9 +342,14 @@ impl SpeculativeStreamingPipeline {
     pub fn new(config: SpeculativeConfig, run_id: String) -> Self {
         let window_manager = WindowManager::new(&run_id, config.window_size_ms, config.overlap_ms);
         let correction_tracker = CorrectionTracker::new(config.tolerance.clone());
-        let adaptive_controller = config
-            .adaptive
-            .then(|| SpeculationWindowController::new(config.window_size_ms, 1000, 30_000, 500));
+        let adaptive_controller = config.adaptive.then(|| {
+            SpeculationWindowController::new(
+                config.window_size_ms,
+                ADAPTIVE_MIN_WINDOW_MS,
+                30_000,
+                500,
+            )
+        });
         Self {
             config,
             window_manager,

@@ -2221,11 +2221,11 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub speculative: bool,
 
-    /// Fast model for speculative mode (default: auto-select smallest available).
+    /// Fast model for speculative mode (default: tiny.en with --language en, else tiny).
     #[arg(long, requires = "speculative")]
     pub fast_model: Option<String>,
 
-    /// Quality model for speculative mode (default: auto-select largest available).
+    /// Quality model for speculative mode (default: --model, else the default model).
     #[arg(long, requires = "speculative")]
     pub quality_model: Option<String>,
 
@@ -3188,11 +3188,11 @@ impl TranscribeArgs {
             fast_model_name: self
                 .fast_model
                 .clone()
-                .unwrap_or_else(|| "auto-fast".to_owned()),
+                .unwrap_or_else(|| crate::model::SpeculativeRequest::AUTO_FAST.to_owned()),
             quality_model_name: self
                 .quality_model
                 .clone()
-                .unwrap_or_else(|| "auto-quality".to_owned()),
+                .unwrap_or_else(|| crate::model::SpeculativeRequest::AUTO_QUALITY.to_owned()),
             tolerance: crate::speculation::CorrectionTolerance {
                 max_wer: self.correction_tolerance_wer.unwrap_or(0.1),
                 always_correct: self.always_correct,
@@ -3252,8 +3252,10 @@ impl TranscribeArgs {
         Ok(Some(crate::model::SpeculativeRequest {
             window_size_ms,
             overlap_ms,
-            fast_model_name: fast_model.unwrap_or_else(|| "auto-fast".to_owned()),
-            quality_model_name: quality_model.unwrap_or_else(|| "auto-quality".to_owned()),
+            fast_model_name: fast_model
+                .unwrap_or_else(|| crate::model::SpeculativeRequest::AUTO_FAST.to_owned()),
+            quality_model_name: quality_model
+                .unwrap_or_else(|| crate::model::SpeculativeRequest::AUTO_QUALITY.to_owned()),
             max_wer_tolerance: self.correction_tolerance_wer,
             adaptive: !self.no_adaptive,
             always_correct: self.always_correct,

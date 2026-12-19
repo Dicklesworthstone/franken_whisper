@@ -1707,12 +1707,15 @@ fn gated_audio_ctx_policy_mechanism_ab_jfk_tiny_en() {
     let sub_500ms_input = samples_for_real_frames(49);
     let floor_input = samples_for_real_frames(1024);
     let above_floor_input = samples_for_real_frames(1025);
-    // Exact 3000-real-frame silence exercises Auto at its full-context ceiling
-    // while keeping transcript quality outside this boundary-safety cell. The
-    // exhaustive policy unit test locks the exact 1500-ctx calculation; model
-    // timestamps may legitimately create more than one seek here, so aggregate
-    // work must not assume exactly one accepted window.
-    let ceiling_input = vec![0.0; 200 + 160 * 2999];
+    // Exact 3000-real-frame near-silence exercises Auto at its full-context
+    // ceiling while keeping transcript quality outside this boundary-safety
+    // cell. The one nonzero sample is needed: the engine skips a recording of
+    // pure zeros without encoding it. The exhaustive policy unit test locks the
+    // exact 1500-ctx calculation; model timestamps may legitimately create more
+    // than one seek here, so aggregate work must not assume exactly one
+    // accepted window.
+    let mut ceiling_input = vec![0.0; 200 + 160 * 2999];
+    ceiling_input[0] = 1e-4;
     let (auto_sub_500ms, _) = run(sub_500ms_input, native_engine::decode::AudioCtxPolicy::Auto);
     assert_policy_work(
         "sub-500ms Auto",
