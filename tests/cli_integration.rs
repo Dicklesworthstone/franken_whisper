@@ -6270,7 +6270,7 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:sample_rate=16000:duration=2.5",
+            "sine=frequency=440:sample_rate=16000:duration=3.5",
             "-ac",
             "1",
             "-ar",
@@ -6279,7 +6279,7 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
         .arg(&input_wav)
         .status()
         .expect("spawn ffmpeg");
-    assert!(status.success(), "ffmpeg should synthesize a 2.5 s wav");
+    assert!(status.success(), "ffmpeg should synthesize a 3.5 s wav");
 
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).expect("bin dir");
@@ -6287,40 +6287,45 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
     let stub_bin = write_whisper_cpp_stub_binary(&bin_dir);
     let stub_log = dir.path().join("stub_invocations.log");
 
-    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
-        .args([
-            "robot",
-            "run",
-            "--input",
-            input_wav.to_str().expect("utf-8 path"),
-            "--backend",
-            "whisper-cpp",
-            "--no-diarize",
-            "--no-persist",
-            "--speculative",
-            "--fast-model",
-            "tiny",
-            "--quality-model",
-            "large",
-            "--speculative-window-ms",
-            "1000",
-            "--speculative-overlap-ms",
-            "0",
-            "--no-adaptive",
-        ])
-        .env("FRANKEN_WHISPER_STATE_DIR", &state_root)
-        .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub_bin)
-        .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
-        .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
-        .env("FW_TEST_STUB_LOG", &stub_log)
-        .output()
-        .expect("robot run should execute");
-    let stdout = String::from_utf8(output.stdout).expect("stdout utf-8");
-    let stderr = String::from_utf8(output.stderr).expect("stderr utf-8");
-    assert!(
-        output.status.success(),
-        "speculative run should succeed\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    let run = |extra: &[&str]| -> Vec<serde_json::Value> {
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+            .args([
+                "robot",
+                "run",
+                "--input",
+                input_wav.to_str().expect("utf-8 path"),
+                "--backend",
+                "whisper-cpp",
+                "--no-diarize",
+                "--no-persist",
+                "--speculative",
+                "--fast-model",
+                "tiny",
+                "--quality-model",
+                "large",
+                "--speculative-window-ms",
+                "1000",
+                "--speculative-overlap-ms",
+                "0",
+                "--no-adaptive",
+            ])
+            .args(extra)
+            .env("FRANKEN_WHISPER_STATE_DIR", &state_root)
+            .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub_bin)
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+            .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+            .env("FW_TEST_STUB_LOG", &stub_log)
+            .output()
+            .expect("robot run should execute");
+        assert!(
+            output.status.success(),
+            "speculative run should succeed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ndjson_lines(&output)
+    };
+    let events = run(&[]);
 
     // The lanes run concurrently and the bridge writes a fixed-name JSON into
     // its work dir: each lane must own a distinct dir, or one lane can read
@@ -6350,11 +6355,6 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
         fast_dirs.is_disjoint(&quality_dirs),
         "concurrent lanes must not share a work dir: {invocations}"
     );
-    let events: Vec<serde_json::Value> = stdout
-        .lines()
-        .filter(|line| line.trim_start().starts_with('{'))
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
 
     let position = |code: &str| {
         events
@@ -6387,6 +6387,27 @@ fn speculative_cli_multi_window_run_localizes_segments_and_streams_partials_firs
         [0.0, 1.0, 2.0],
         "each window's slice-relative segment must be shifted to its window start"
     );
+
+    // bd-a4vk: the lanes need times to join windows, so `--no-timestamps`
+    // hides them from the live events and the result instead of doing without.
+    let untimed = run(&["--no-timestamps", "--always-correct"]);
+    let untimed_last = untimed.last().expect("run_complete");
+    assert_eq!(untimed_last["transcript"], last["transcript"]);
+    let mut checked = 0;
+    for event in &untimed {
+        let segments = match event["code"].as_str() {
+            Some("transcript.partial") => std::slice::from_ref(&event["payload"]),
+            Some("transcript.correct") => event["payload"]["segments"].as_array().unwrap(),
+            _ if event["event"] == "run_complete" => event["segments"].as_array().unwrap(),
+            _ => continue,
+        };
+        for segment in segments {
+            assert_eq!(segment.get("start_sec"), Some(&serde_json::Value::Null));
+            assert_eq!(segment.get("end_sec"), Some(&serde_json::Value::Null));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 9, "3 previews, 3 corrections, 3 final segments");
 }
 
 #[cfg(unix)]
@@ -6572,7 +6593,7 @@ fn speculative_cli_applies_source_window_once_and_preserves_quality_language() {
             750,
             2500,
             0,
-            vec![(750_u64, 1750_u64), (1750, 2750), (2750, 3250)],
+            vec![(750_u64, 1750_u64), (1750, 3250)],
             "\"es\"",
         ),
         (
@@ -6580,7 +6601,7 @@ fn speculative_cli_applies_source_window_once_and_preserves_quality_language() {
             750,
             2500,
             200,
-            vec![(750, 1750), (1550, 2550), (2350, 3250)],
+            vec![(750, 1750), (1550, 3250)],
             "\"es\"",
         ),
         (
@@ -6588,7 +6609,7 @@ fn speculative_cli_applies_source_window_once_and_preserves_quality_language() {
             750,
             0,
             0,
-            vec![(750, 1750), (1750, 2750), (2750, 3750), (3750, 4250)],
+            vec![(750, 1750), (1750, 2750), (2750, 4250)],
             "null",
         ),
         ("past_eof", u64::MAX, u64::MAX, 0, Vec::new(), "\"es\""),

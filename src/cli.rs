@@ -2075,7 +2075,8 @@ pub struct TranscribeArgs {
     #[arg(long, requires = "vad")]
     pub vad_min_speech_ms: Option<u32>,
 
-    /// VAD minimum silence duration in ms.
+    /// VAD minimum silence duration in ms: a shorter pause does not end a
+    /// speech region (default with a native --vad-model: 2000).
     #[arg(long, requires = "vad")]
     pub vad_min_silence_ms: Option<u32>,
 
@@ -2158,7 +2159,7 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub batch_size: Option<u32>,
 
-    /// Timestamp granularity: chunk or word (insanely-fast).
+    /// Timestamp granularity: chunk, or word for one segment per word.
     #[arg(long, value_enum)]
     pub timestamp_level: Option<TimestampLevel>,
 
@@ -2231,7 +2232,8 @@ pub struct TranscribeArgs {
     #[arg(long, requires = "speculative")]
     pub quality_model: Option<String>,
 
-    /// Initial speculation window size in milliseconds (default: 3000).
+    /// Smallest speculation window in milliseconds; adaptive sizing only grows
+    /// it (default: 3000).
     #[arg(long, requires = "speculative", default_value = "3000")]
     pub speculative_window_ms: Option<u64>,
 

@@ -526,12 +526,22 @@ impl WindowManager {
         self.windows[index].window.clone()
     }
 
+    /// Where a window starting at `audio_position_ms` ends. If the next one
+    /// would be cut short by `max_end_ms`, this window takes that audio too:
+    /// Whisper invents words on short clips (bd-vmzq).
     fn bounded_end_ms(&self, audio_position_ms: u64, max_end_ms: u64) -> Option<u64> {
         if audio_position_ms >= max_end_ms {
             return None;
         }
         let natural_end = audio_position_ms.saturating_add(self.window_size_ms);
-        let end_ms = natural_end.min(max_end_ms);
+        let next_window_ms = max_end_ms
+            .saturating_sub(natural_end)
+            .saturating_add(self.overlap_ms);
+        let end_ms = if next_window_ms < self.window_size_ms {
+            max_end_ms
+        } else {
+            natural_end.min(max_end_ms)
+        };
         (end_ms > audio_position_ms).then_some(end_ms)
     }
 

@@ -4,6 +4,31 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-19 - **REVERSED — the learned detector's 100 ms pause default; it is 2,000 ms now (bd-ufjo).**
+
+`--vad-model` decodes each speech interval alone. Upstream's default ends an
+interval at any 100 ms pause, which hands Whisper clips of a second or less.
+
+**Measurement.** Word error rate on 257 words of known text: `jfk.wav`, the
+same clip three times, and two passages read by macOS voices with pauses of
+0.25 to 1.5 s. Release build of `de1f6a84`, Apple M5 Ultra, greedy, transcript
+cache off, one run each. The seconds are totals on a shared host.
+
+| Setting | tiny.en | large-v3-turbo |
+|---|---|---|
+| no detector | 3.1%, 4 s | 0.8%, 28 s |
+| 100 ms (old default) | 10.1%, 11 s | 1.6%, 47 s |
+| 500 ms | 7.4%, 7 s | |
+| 1,000 ms | 6.2%, 5 s | 0.4%, 28 s |
+| 2,000 ms (new default) | 2.3%, 3 s | 0.8%, 24 s |
+
+**Limits.** No pause in these texts reaches 2 s, so the new default cuts none of
+them. On 79 words with gaps of 2.2 to 10 s between short answers, where every
+setting cuts, tiny.en made 5 errors with 100 ms, 6 with 2,000 ms and 5 without
+the detector. The large model's figures are 1 to 4 words and only show no harm.
+Nothing here measures noise or music, the detector's other use. A padding of
+100 or 400 ms did not improve on 30 ms at the new default.
+
 ## 2026-12-19 - **CORRECTED — bd-0ivd (July word-timing drift) was FrankenTorch's process-global softmax switch, flipped by another model's load; it was a code defect, fixed by the encoder guard in `33d7c42a` (bd-gii8).**
 
 The July entries below call the drift a libtest-only effect with no code defect

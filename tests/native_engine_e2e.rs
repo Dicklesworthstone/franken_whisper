@@ -1511,7 +1511,8 @@ fn gated_speculative_windows_share_one_model_load() {
 
 /// bd-n91r: overlapping windows are joined word by word, and the words become
 /// phrases again in segments and captions. bd-n88q: that holds without
-/// diarization too, so asking for speakers does not change the text.
+/// diarization too, so asking for speakers does not change the text. bd-a4vk:
+/// neither does hiding the times.
 #[test]
 fn gated_speculative_runs_return_phrases() {
     if !tiny_en_available() {
@@ -1547,10 +1548,13 @@ fn gated_speculative_runs_return_phrases() {
         );
         transcript.to_owned()
     };
-    assert_eq!(
-        transcript(&["--no-diarize"]),
-        transcript(&["--diarize", "--diarization-engine", "acoustic"])
-    );
+    let text = transcript(&["--no-diarize"]);
+    for options in [
+        &["--diarize", "--diarization-engine", "acoustic"][..],
+        &["--no-diarize", "--no-timestamps"],
+    ] {
+        assert_eq!(transcript(options), text, "{options:?}");
+    }
 }
 
 /// bd-6en7: an option only an external engine reads is named on stderr, where a
@@ -1607,6 +1611,9 @@ fn silero_speech_intervals_share_one_model_load() {
         "--vad",
         "--vad-model",
         &weights,
+        // The default keeps this clip's pauses inside one interval.
+        "--vad-min-silence-ms",
+        "100",
     ]);
     let intervals = report["result"]["raw_output"]["vad_speech_regions"]["decoded_regions"]
         .as_u64()

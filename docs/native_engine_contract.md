@@ -197,11 +197,13 @@ number of detected speech regions.
 `--vad-threshold` is a finite speech probability in `[0, 1]`, defaulting to
 `0.5`. Segmentation applies the upstream hysteresis, minimum speech/silence
 durations, maximum-duration silence splitting, and padding. Defaults are
-250 ms minimum speech, 100 ms minimum silence, 30 ms padding, and no maximum
-duration. A probability threshold without a native model fails explicitly;
-it is never reinterpreted as RMS amplitude. Nonzero `samples_overlap` is
-unsupported. Plain `--vad` keeps the existing energy detector and silence-skip
-policy. Invalid explicit weights or failed inference never fall back to energy.
+250 ms minimum speech, 2,000 ms minimum silence, 30 ms padding, and no maximum
+duration. Only the minimum silence differs from upstream, whose 100 ms would
+hand Whisper clips too short to recognize reliably (bd-ufjo). A probability
+threshold without a native model fails explicitly; it is never reinterpreted
+as RMS amplitude. Nonzero `samples_overlap` is unsupported. Plain `--vad` keeps
+the existing energy detector and silence-skip policy. Invalid explicit weights
+or failed inference never fall back to energy.
 
 The learned detector examines the normalized source. Native ASR then intersects
 its intervals with the requested excerpt and decodes each remaining nonempty

@@ -3160,7 +3160,6 @@ fn piecewise_decoder_windows(
         let per_lane = crate::streaming::max_decoder_windows_per_lane(
             spec.window_size_ms,
             spec.overlap_ms,
-            spec.adaptive,
             selected.end - selected.start,
         );
         return Some(per_lane.saturating_mul(2));
@@ -3727,6 +3726,9 @@ async fn execute_backend_speculative(
     // losing audio and shifting timestamps twice.
     base_request.backend_params.offset_ms = None;
     base_request.backend_params.duration_ms = None;
+    // Overlapping windows are joined by time, so both lanes always need times;
+    // `--no-timestamps` hides them from everything the run reports.
+    let hide_times = std::mem::take(&mut base_request.backend_params.no_timestamps);
     let run_id = log.run_id.clone();
     let per_invocation_timeout = budget_duration(backend_budget_ms);
 
@@ -3743,10 +3745,20 @@ async fn execute_backend_speculative(
         backend_budget_ms,
         cancel_token,
         &mut |progress| match progress {
-            SpeculativeProgress::Event(event) => {
+            SpeculativeProgress::Event(mut event) => {
+                if hide_times {
+                    clear_payload_times(&mut event.payload);
+                }
                 log.push(&event.stage, &event.code, &event.message, event.payload);
             }
-            SpeculativeProgress::Reviewed(segments) => merged = segments,
+            SpeculativeProgress::Reviewed(mut segments) => {
+                if hide_times {
+                    for segment in &mut segments {
+                        (segment.start_sec, segment.end_sec) = (None, None);
+                    }
+                }
+                merged = segments;
+            }
         },
         move |publish| {
             let tok = cancel_token;
@@ -4002,10 +4014,12 @@ async fn execute_backend_speculative(
             backend::tag_audio_window(&mut raw_output, audio_window, stats.windows_processed == 0);
             // Hand the diarizer words, as a single decode does; the plan
             // collapses them into phrases again once speakers are assigned.
-            let segments = if telemetry
-                .quality_phrases
-                .iter()
-                .any(|phrase| !phrase.words.is_empty())
+            // Without times it cannot assign any.
+            let segments = if !hide_times
+                && telemetry
+                    .quality_phrases
+                    .iter()
+                    .any(|phrase| !phrase.words.is_empty())
             {
                 let (mut units, plan) = backend::DiarizationWordUnitPlan::from_phrases(
                     &merged,
@@ -4166,6 +4180,19 @@ fn with_backend_window_prefix(
         transcript,
         segments,
     })
+}
+
+/// Null the segment times in a live speculative event, which holds either one
+/// segment or a list of them.
+fn clear_payload_times(payload: &mut Value) {
+    for key in ["start_sec", "end_sec"] {
+        if let Some(time) = payload.get_mut(key) {
+            *time = Value::Null;
+        }
+    }
+    if let Some(Value::Array(segments)) = payload.get_mut("segments") {
+        segments.iter_mut().for_each(clear_payload_times);
+    }
 }
 
 /// Clamp one requested source interval before scheduling speculative windows.
@@ -7283,6 +7310,21 @@ async fn execute_diarize_with_projection_basis(
                 .unwrap_or(&SpeakerCountRequest::Infer),
         }),
     );
+    // Say it before the stage runs: speaker detection is on by default and can
+    // take minutes, and here only the report's speaker turns come of it.
+    if request.backend_params.no_timestamps
+        && !result_has_external_diarization(&result)
+        && result
+            .segments
+            .iter()
+            .any(|segment| segment.start_sec.is_none())
+    {
+        inter.warn_user(
+            "--no-timestamps leaves the text without times, so it gets no speaker labels; \
+             add --no-diarize to skip speaker detection"
+                .to_owned(),
+        );
+    }
 
     let diarize_budget_ms = stage_budgets.diarize_ms;
     let diarize_token = pcx.named_stage_token("diarize", diarize_budget_ms); // ubs:ignore — cancellation token is not a secret
@@ -11608,18 +11650,20 @@ mod tests {
             .build()
             .expect("runtime build");
 
-        for engine in [
-            DiarizationEngine::Sortformer,
-            DiarizationEngine::Acoustic,
-            DiarizationEngine::Ecapa,
-            DiarizationEngine::EcapaFused,
-            DiarizationEngine::External,
+        for (engine, start_sec) in [
+            (DiarizationEngine::Sortformer, None),
+            (DiarizationEngine::Sortformer, Some(0.0)),
+            (DiarizationEngine::Acoustic, None),
+            (DiarizationEngine::Ecapa, None),
+            (DiarizationEngine::EcapaFused, None),
+            (DiarizationEngine::External, None),
         ] {
             let mut request = vad_test_request();
             request.input = InputSource::File {
                 path: input.clone(),
             };
             request.diarize = true;
+            request.backend_params.no_timestamps = true;
             request.backend_params.threads = Some(1);
             request.backend_params.acoustic_diarization = Some(DiarizationRequest {
                 engine,
@@ -11633,7 +11677,13 @@ mod tests {
                 backend: BackendKind::WhisperCpp,
                 transcript: "unchanged".to_owned(),
                 language: Some("en".to_owned()),
-                segments: Vec::new(),
+                segments: vec![TranscriptionSegment {
+                    start_sec,
+                    end_sec: start_sec.map(|start| start + 1.0),
+                    text: "unchanged".to_owned(),
+                    speaker: None,
+                    confidence: None,
+                }],
                 acceleration: None,
                 diarization: None,
                 raw_output: json!({}),
@@ -11664,6 +11714,14 @@ mod tests {
             );
             assert!(!log.events.iter().any(|event| event.code == "diarize.ok"));
             assert!(inter.result.is_none());
+            // bd-dq03: the stage cannot label untimed text, and says so before
+            // it starts.
+            let warned = inter
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("add --no-diarize"))
+                .count();
+            assert_eq!(warned, usize::from(start_sec.is_none()), "{engine:?}");
         }
     }
 
@@ -20122,14 +20180,11 @@ mod tests {
         });
         assert_eq!(windows(&request, &inter), Some(3));
 
-        // Adaptive sizing can shrink the 3 s default to 1 s, which advances
-        // 0.5 s at a time with the default overlap. Both lanes decode each.
+        // The 3 s default advances 2.5 s at a time with the default overlap,
+        // and adaptive sizing never goes below it. Both lanes decode each.
         request.backend_params.vad = None;
         let mut spec = crate::model::SpeculativeRequest::default();
         assert!(spec.adaptive);
-        request.backend_params.speculative = Some(spec.clone());
-        assert_eq!(windows(&request, &inter), Some(2 * 7_200));
-        spec.adaptive = false;
         request.backend_params.speculative = Some(spec.clone());
         assert_eq!(windows(&request, &inter), Some(2 * 1_440));
         // A window longer than the decoder's takes several of them.
@@ -22879,6 +22934,10 @@ mod tests {
         assert_eq!(learned.min_speech_duration_ms, 250);
         assert_eq!(learned.min_silence_duration_ms, 200);
         assert_eq!(learned.speech_pad_ms, 30);
+        let vad = request.backend_params.vad.as_mut().unwrap();
+        vad.min_silence_duration_ms = None;
+        let learned = VadConfig::from_request(&request);
+        assert_eq!(learned.min_silence_duration_ms, 2_000);
     }
 
     #[test]

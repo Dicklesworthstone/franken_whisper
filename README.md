@@ -1505,7 +1505,7 @@ franken_whisper transcribe [OPTIONS]
 | `--no-speech-threshold <F>` | — | No-speech probability threshold |
 | `--max-context <N>` | — | Max context tokens from prior segment |
 | `--max-segment-length <N>` | — | Max segment length (characters) |
-| `--no-timestamps` | `false` | Suppress timestamps |
+| `--no-timestamps` | `false` | Suppress timestamps. The text then gets no speaker labels either, so add `--no-diarize` to skip speaker detection |
 | `--detect-language-only` | `false` | Detect language and exit |
 | `--split-on-word` | `false` | Split segments on word boundaries |
 | `--no-fallback` | `false` | Disable temperature fallback |
@@ -1537,7 +1537,7 @@ Word-level timestamp *extraction* (max-len, token-threshold, token-sum-threshold
 | `--vad-model <PATH>` | Official 16 kHz Silero `.safetensors` for native speech-region decoding, or GGML VAD with explicitly selected external whisper.cpp |
 | `--vad-threshold <F>` | Learned speech probability in `[0, 1]` (native Silero default `0.5`); native execution requires a model |
 | `--vad-min-speech-ms <N>` | Minimum speech duration (ms) |
-| `--vad-min-silence-ms <N>` | Minimum silence duration (ms) |
+| `--vad-min-silence-ms <N>` | Minimum silence duration (ms). Native Silero ends a speech interval at a pause this long, `2000` by default |
 | `--vad-max-speech-s <F>` | Maximum speech-region duration (seconds); native Silero decodes each region separately |
 | `--vad-speech-pad-ms <N>` | Speech padding (ms) |
 | `--vad-samples-overlap <N>` | External whisper.cpp overlap control; native Silero accepts zero only |
@@ -1553,17 +1553,16 @@ fw transcribe --input meeting.wav --vad \
 The [native VAD contract](docs/native_engine_contract.md#15-learned-voice-detection-and-speech-region-decoding)
 links the pinned official model and checksum. Timestamps remain relative to the
 original recording, and `--offset-ms` / `--duration-ms` restrict which speech
-intervals are decoded. Each interval takes at least one full encoder window,
-however short it is, and the defaults end an interval at any 100 ms pause.
-Conversation therefore takes about two to three times as long as without voice
-detection; `--vad-min-silence-ms 2000` keeps ordinary pauses inside one
-interval and avoids most of that cost. Decoder context resets between
-intervals; this is an explicit transcription policy, with no claim of
-transcript equivalence to
-decoding the whole recording. Model loading or inference failures are reported;
-they never switch the request to the energy detector. Native learned VAD cannot
-currently be combined with `--speculative` or bridge-only ASR. Plain `--vad`
-retains its existing energy detection and silence-skip behavior.
+intervals are decoded. Each interval is decoded alone and takes at least one
+full encoder window, however short it is. Short pauses therefore stay inside an
+interval by default; a low `--vad-min-silence-ms` cuts conversation into clips
+that take longer to decode and are misheard more often. Decoder context resets
+between intervals; this is an explicit transcription policy, with no claim of
+transcript equivalence to decoding the whole recording. Model loading or
+inference failures are reported; they never switch the request to the energy
+detector. Native learned VAD cannot currently be combined with `--speculative`
+or bridge-only ASR. Plain `--vad` retains its existing energy detection and
+silence-skip behavior.
 
 **Batching (insanely-fast-whisper):**
 
@@ -1575,7 +1574,7 @@ The native engine warns when a run asks for an option it does not use.
 | `--gpu-device <DEV>` | auto | GPU device (`0`, `cuda:0`, `mps`); external only. `--no-gpu` keeps the native engine on the CPU |
 | `--flash-attention` | `false` | Enable Flash Attention 2; external only |
 | `--hf-token <TOKEN>` | env | HuggingFace token for diarization |
-| `--timestamp-level` | `chunk` | `chunk` or `word` granularity (`word` emits one segment per word) |
+| `--timestamp-level` | `chunk` | `chunk` or `word` granularity (`word` emits one segment per word, unless `--max-segment-length` sets the grouping) |
 | `--transcript-path <PATH>` | — | Where the external tool writes its transcript; external only |
 
 **Diarization:**
@@ -1612,7 +1611,7 @@ mistaken for successful fallback:
 | `--speculative` | `false` | Enable dual-model speculative cancel-correct mode |
 | `--fast-model <MODEL>` | `tiny.en` with `--language en`, else `tiny` | Fast model for low-latency partial transcripts. `fw pull tiny-en` or `fw pull tiny` installs the default |
 | `--quality-model <MODEL>` | `--model`, else the default model | Quality model for correction / verification |
-| `--speculative-window-ms <N>` | 3000 | Sliding window size (ms) |
+| `--speculative-window-ms <N>` | 3000 | Smallest window (ms). Adaptive sizing only grows it, and the last window also takes any remainder too short for a window of its own |
 | `--speculative-overlap-ms <N>` | 500 | Window overlap (ms) |
 | `--correction-tolerance-wer <F>` | — | WER tolerance for confirmation vs. retraction |
 | `--no-adaptive` | `false` | Disable adaptive window sizing |
@@ -2397,7 +2396,7 @@ Each stage runs under an independent millisecond budget. Defaults:
 | Probe *(internal)* | 8 s | Backend / ffmpeg / database probing before pipeline starts |
 | Cleanup *(internal)* | 5 s | Finalizer total budget |
 
-The four per-hour budgets never drop below the one-hour amount, so a 4-hour recording gets 60 minutes for the backend stage and a 5-minute clip still gets 15. With `--vad-model`, every speech interval counts as at least 30 seconds of audio in the backend budget, because each one is decoded in its own window. With `--speculative`, so does every window in each lane, counted at the smallest size adaptive sizing may choose. The `orchestration.budgets` event shows the one-hour amounts; each stage's `*.start` event shows the budget it actually runs under.
+The four per-hour budgets never drop below the one-hour amount, so a 4-hour recording gets 60 minutes for the backend stage and a 5-minute clip still gets 15. With `--vad-model`, every speech interval counts as at least 30 seconds of audio in the backend budget, because each one is decoded in its own window. With `--speculative`, so does every window in each lane, counted at the configured size, which is the smallest. The `orchestration.budgets` event shows the one-hour amounts; each stage's `*.start` event shows the budget it actually runs under.
 
 All 12 budgets are overridable via `FRANKEN_WHISPER_STAGE_BUDGET_<NAME>_MS`. An override is used exactly as given and does not grow with the recording: `FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS=1800000` sets the backend stage to 30 minutes, which is less than the default for anything over 2 hours. `Probe` and `Cleanup` are tunable knobs without user-visible `PipelineStage` enum variants; they govern pre-pipeline health checks and post-pipeline finalizer execution respectively.
 
@@ -3112,16 +3111,16 @@ Quality-lane timing evidence also survives merging. When every quality window su
 - **Calibration:** sliding window of 20 prediction-outcome pairs with Brier score tracking
 - **Fallback trigger:** Brier score > 0.25 with ≥ 10 observations
 
-The controller moves the window size by 500 ms at a time, within 1,000–30,000 ms. It grows windows when the models disagree, because more context helps the fast model, and shrinks them when they agree, because shorter windows deliver partials sooner:
+The controller moves the window size by 500 ms at a time, between the configured size and 30,000 ms. It grows windows when the models disagree, because more context helps the fast model, and shrinks them back when they agree. It never goes below the configured size: Whisper invents words on very short clips, and each window costs a full encoder pass however short it is:
 
 | Pattern | Action |
 |---------|--------|
 | Fewer than 5 windows seen | Hold |
 | Brier score > 0.25 with ≥ 10 observations | Return to the configured size |
 | Correction rate > 75% | Grow |
-| 20 confirmations in a row | Shrink |
+| 20 confirmations in a row | Shrink, down to the configured size |
 | Correction rate > 25% and mean WER > 12.5%, after 10 windows | Grow |
-| Correction rate < 6.25%, after more than 10 windows | Shrink |
+| Correction rate < 6.25%, after more than 10 windows | Shrink, down to the configured size |
 
 **ConcurrentTwoLaneExecutor.** Runs both models in parallel lanes with independent timeout budgets. Results are collected asynchronously, and the faster result (always the fast model by design) is emitted immediately while the quality result triggers correction logic when it arrives. Thread panics in either lane are propagated as `FwError`s rather than silently hanging the pipeline, and mutex poisoning is recovered gracefully.
 
@@ -3716,8 +3715,7 @@ franken_whisper transcribe --input audio.mp3 \
   --model tiny.en \
   --no-persist \
   --no-timestamps \
-  --beam-size 1 \
-  --best-of 1 \
+  --no-diarize \
   --json
 ```
 
@@ -3797,7 +3795,7 @@ panic = "unwind"       # Preserve per-input isolation and robot error recovery
 strip = true           # Strip debug symbols from final binary
 ```
 
-This prioritizes runtime performance while retaining a stripped distribution binary. The tradeoff is slower compilation (`codegen-units = 1` + LTO). Unwinding preserves batch isolation, terminal robot errors, and cleanup when Rust code panics. Binary-size and inference-performance comparisons against older aborting releases must be measured again; earlier ratios do not establish the cost of this profile change.
+This prioritizes runtime performance while retaining a stripped distribution binary. The tradeoff is slower compilation (`codegen-units = 1` + LTO). Unwinding preserves batch isolation, terminal robot errors, and cleanup when Rust code panics. Measured on 2026-12-19 on an Apple M5 Ultra, it showed no speed cost above the noise of a few percent, and made a small example binary 16% larger ([docs/PERF_LEDGER.md](docs/PERF_LEDGER.md)).
 
 ### Glossary
 
@@ -5057,7 +5055,7 @@ If link quality is poor (frame_loss_rate > 10%) the encoder pre-emptively duplic
        use deterministic fallback (fixed window_ms)
    else:
        grow window_ms by step_ms when corrections are frequent,
-       shrink it by step_ms when they are rare
+       shrink it back by step_ms when they are rare
 
 7. periodic emit speculation.stats {
        windows_processed, corrections_emitted, confirmations_emitted,
@@ -5759,7 +5757,7 @@ If you control the audio pipeline upstream, pre-normalize to 16 kHz mono WAV. Th
 
 ### Speculative streaming
 
-`--speculative` is a latency tool, not an accuracy tool. Use it when you need partial transcripts for a live UI; don't use it for batch processing (the dual-model overhead reduces throughput vs. running the quality model alone). Tune `--speculative-window-ms` based on your UI's update tolerance: smaller windows = lower partial latency but more corrections; larger windows = higher latency but fewer retractions. Every window costs both models a full 30-second encoder pass, however short it is, so short windows also cost the most compute per minute of audio. The backend stage's default time limit allows for the shortest windows the run may use.
+`--speculative` is a latency tool, not an accuracy tool. Use it when you need partial transcripts for a live UI; don't use it for batch processing (the dual-model overhead reduces throughput vs. running the quality model alone). Tune `--speculative-window-ms` based on your UI's update tolerance: smaller windows = lower partial latency but more corrections; larger windows = higher latency but fewer retractions. Every window costs both models a full 30-second encoder pass, however short it is, so short windows also cost the most compute per minute of audio. The backend stage's default time limit allows for that.
 
 ### When to disable persistence
 

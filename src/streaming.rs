@@ -55,26 +55,17 @@ impl Default for SpeculativeConfig {
     }
 }
 
-/// The shortest window adaptive sizing shrinks to.
-const ADAPTIVE_MIN_WINDOW_MS: u64 = 1_000;
-
 /// The most 30-second decoder windows one lane can need for `audio_ms` of
 /// audio. Each speculation window takes at least one, however short it is, and
-/// adaptive sizing may shrink them all to its minimum.
+/// adaptive sizing only ever makes them longer.
 pub(crate) fn max_decoder_windows_per_lane(
     window_size_ms: u64,
     overlap_ms: u64,
-    adaptive: bool,
     audio_ms: u64,
 ) -> u64 {
-    let shortest_ms = if adaptive {
-        window_size_ms.min(ADAPTIVE_MIN_WINDOW_MS.max(overlap_ms.saturating_add(1)))
-    } else {
-        window_size_ms
-    };
     audio_ms
-        .div_ceil(shortest_ms.saturating_sub(overlap_ms).max(1))
-        .saturating_mul(shortest_ms.div_ceil(30_000))
+        .div_ceil(window_size_ms.saturating_sub(overlap_ms).max(1))
+        .saturating_mul(window_size_ms.div_ceil(30_000))
 }
 
 impl SpeculativeConfig {
@@ -353,10 +344,14 @@ impl SpeculativeStreamingPipeline {
     pub fn new(config: SpeculativeConfig, run_id: String) -> Self {
         let window_manager = WindowManager::new(&run_id, config.window_size_ms, config.overlap_ms);
         let correction_tracker = CorrectionTracker::new(config.tolerance.clone());
+        // Windows grow when the models disagree and shrink back, never below
+        // the configured size: the input is a finished recording, so a shorter
+        // window brings nothing sooner, costs the same full encoder pass, and
+        // makes both models invent words (bd-vmzq).
         let adaptive_controller = config.adaptive.then(|| {
             SpeculationWindowController::new(
                 config.window_size_ms,
-                ADAPTIVE_MIN_WINDOW_MS,
+                config.window_size_ms,
                 30_000,
                 500,
             )
@@ -410,9 +405,7 @@ impl SpeculativeStreamingPipeline {
         };
 
         controller.observe(decision, drift);
-        let new_window_size = controller
-            .apply()
-            .max(self.config.overlap_ms.saturating_add(1));
+        let new_window_size = controller.apply();
 
         // WindowManager clamps adaptive values to its documented 30 s ceiling.
         // When a caller starts above that ceiling with an equally large overlap,
@@ -2091,36 +2084,29 @@ mod tests {
     }
 
     #[test]
-    fn duration_loop_non_multiple_total_produces_clamped_final_window() {
-        // window=3000, overlap=500, total=4000
-        // Step = 3000 - 500 = 2500
-        // Window 1: (0, 3000); position advances to 2500
-        // Window 2: (2500, 4000) — clamped by next_window_bounded
-        let mut pipeline = SpeculativeStreamingPipeline::new(
-            SpeculativeConfig {
-                emit_events: false,
-                ..SpeculativeConfig::default()
-            },
-            "test-non-multiple".to_owned(),
-        );
-        let mut call_count = 0u64;
-        let mut bounds = Vec::new();
-
-        let _result = pipeline
-            .process_duration_with_models_no_checkpoint(4000, "h", |start, end| {
-                call_count += 1;
-                bounds.push((start, end));
-                Ok((vec![], vec![]))
-            })
-            .expect("should succeed");
-
-        assert_eq!(call_count, 2, "should process exactly 2 windows");
-        assert_eq!(bounds[0], (0, 3000), "first window: 0..3000");
-        assert_eq!(
-            bounds[1],
-            (2500, 4000),
-            "second window: 2500..4000 (clamped)"
-        );
+    fn no_window_is_shorter_than_configured_unless_the_whole_input_is() {
+        // bd-vmzq: 3 s windows that overlap by 0.5 s advance 2.5 s. Audio too
+        // short for another full window belongs to the last one.
+        for (total_ms, expected) in [
+            (600, vec![(0, 600)]),
+            (3_000, vec![(0, 3_000)]),
+            (3_001, vec![(0, 3_001)]),
+            (5_499, vec![(0, 5_499)]),
+            (5_500, vec![(0, 3_000), (2_500, 5_500)]),
+            (5_550, vec![(0, 3_000), (2_500, 5_550)]),
+            (7_999, vec![(0, 3_000), (2_500, 7_999)]),
+        ] {
+            let mut pipeline =
+                SpeculativeStreamingPipeline::new(SpeculativeConfig::default(), "tail".to_owned());
+            let mut bounds = Vec::new();
+            pipeline
+                .process_duration_with_models_no_checkpoint(total_ms, "h", |start, end| {
+                    bounds.push((start, end));
+                    Ok((vec![], vec![]))
+                })
+                .expect("should succeed");
+            assert_eq!(bounds, expected, "{total_ms} ms");
+        }
     }
 
     #[test]
@@ -2602,7 +2588,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_pipeline_clamps_window_to_min_after_many_confirmations() {
+    fn adaptive_pipeline_keeps_the_configured_window_after_many_confirmations() {
         let mut pipeline = SpeculativeStreamingPipeline::new(
             SpeculativeConfig::default(),
             "test-adapt".to_owned(),
@@ -2629,12 +2615,12 @@ mod tests {
 
         assert_eq!(
             pipeline.window_manager().current_window_size(),
-            1000,
-            "adaptive controller should keep shrinking until it reaches the configured minimum"
+            3000,
+            "models that agree must not shrink windows below the configured size"
         );
         assert_eq!(
             pipeline.stats().current_window_size_ms,
-            1000,
+            3000,
             "reported stats should reflect the final adapted window size"
         );
     }
@@ -3689,7 +3675,7 @@ mod tests {
         );
         pipeline
             .process_duration_with_lanes(
-                2500,
+                3000,
                 "seed",
                 || Ok(()),
                 |window| {

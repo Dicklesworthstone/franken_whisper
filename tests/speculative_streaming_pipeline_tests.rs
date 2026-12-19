@@ -153,8 +153,10 @@ fn process_duration_with_models_runs_bounded_windows_and_emits_stats_event() {
         "run-duration".to_owned(),
     );
 
+    let mut bounds = Vec::new();
     let result = pipeline
         .process_duration_with_models_no_checkpoint(2600, "seed", |start_ms, end_ms| {
+            bounds.push((start_ms, end_ms));
             let text = format!("window-{start_ms}");
             let fast = vec![seg(&text, start_ms, (start_ms + 200).min(end_ms), 0.9)];
             let quality = vec![seg(&text, start_ms, (start_ms + 200).min(end_ms), 0.95)];
@@ -162,11 +164,13 @@ fn process_duration_with_models_runs_bounded_windows_and_emits_stats_event() {
         })
         .expect("duration loop should succeed");
 
+    // The last 0.1 s is too short for a window of its own.
+    assert_eq!(bounds, [(0, 1000), (750, 1750), (1500, 2600)]);
     let stats = pipeline.stats();
-    assert_eq!(stats.windows_processed, 4);
-    assert_eq!(stats.confirmations_emitted, 4);
+    assert_eq!(stats.windows_processed, 3);
+    assert_eq!(stats.confirmations_emitted, 3);
     assert_eq!(stats.corrections_emitted, 0);
-    assert_eq!(result.segments.len(), 4);
+    assert_eq!(result.segments.len(), 3);
 
     let codes: Vec<&str> = pipeline
         .events()

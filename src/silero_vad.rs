@@ -418,9 +418,12 @@ fn manifest() -> WeightsManifest {
     ])
 }
 
-// Upstream `get_speech_timestamps` defaults.
+// Upstream `get_speech_timestamps` defaults, except for the pause that ends an
+// interval. Upstream's 100 ms cuts sentences apart, and each interval is decoded
+// alone: Whisper mishears clips that short (bd-ufjo, NEGATIVE_EVIDENCE
+// 2026-12-19).
 pub(crate) const DEFAULT_MIN_SPEECH_MS: u32 = 250;
-pub(crate) const DEFAULT_MIN_SILENCE_MS: u32 = 100;
+pub(crate) const DEFAULT_MIN_SILENCE_MS: u32 = 2_000;
 pub(crate) const DEFAULT_SPEECH_PAD_MS: u32 = 30;
 
 #[derive(Clone, Copy)]
@@ -1065,7 +1068,10 @@ mod tests {
                 }
             }
             for policy in case["segmentation"].as_array().unwrap() {
-                let params: VadParams = serde_json::from_value(policy["params"].clone()).unwrap();
+                let mut params: VadParams =
+                    serde_json::from_value(policy["params"].clone()).unwrap();
+                // A policy that names no pause used upstream's default.
+                params.min_silence_duration_ms.get_or_insert(100);
                 let expected = policy["regions_samples"]
                     .as_array()
                     .unwrap()
