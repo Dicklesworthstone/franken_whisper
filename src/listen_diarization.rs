@@ -290,6 +290,10 @@ impl ListenDiarizationLane {
                 let cached =
                     crate::model_distribution::resolve_cached_sortformer_with_cancel(|| {
                         checkpoint().is_err()
+                    })
+                    .map_err(|error| match error {
+                        error @ FwError::Cancelled(_) => checkpoint().err().unwrap_or(error),
+                        other => other,
                     })?;
                 (cached.receipt_path, cached.package_path)
             }

@@ -8170,7 +8170,13 @@ fn resident_sortformer_session(
         return Ok(session);
     }
     let cached =
-        crate::model_distribution::resolve_cached_sortformer_with_cancel(|| checkpoint().is_err())?;
+        crate::model_distribution::resolve_cached_sortformer_with_cancel(|| checkpoint().is_err())
+            .map_err(|error| match error {
+                // The lookup knows only that it was stopped; the checkpoint
+                // knows whether that was a cancellation or the stage budget.
+                error @ FwError::Cancelled(_) => checkpoint().err().unwrap_or(error),
+                other => other,
+            })?;
     checkpoint()?;
     let package = crate::sortformer_conformance::load_verified_sortformer_package_with_checkpoint(
         &cached.receipt_path,
@@ -11640,6 +11646,22 @@ mod tests {
             assert!(!log.events.iter().any(|event| event.code == "diarize.ok"));
             assert!(inter.result.is_none());
         }
+    }
+
+    #[test]
+    fn sortformer_lookup_reports_the_stage_budget_not_a_cancellation() {
+        let error = super::resident_sortformer_session(&|| {
+            Err(FwError::StageTimeout {
+                stage: "diarize".to_owned(),
+                budget_ms: 1,
+            })
+        })
+        .err()
+        .expect("an expired budget stops the package check");
+        assert!(
+            matches!(error, FwError::StageTimeout { budget_ms: 1, .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

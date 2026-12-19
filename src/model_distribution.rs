@@ -948,7 +948,9 @@ where
     F: Fn() -> bool + Sync,
 {
     if is_cancelled() {
-        Err(FwError::Cancelled("model download interrupted".to_owned()))
+        Err(FwError::Cancelled(
+            "model check or download interrupted".to_owned(),
+        ))
     } else {
         Ok(())
     }
