@@ -1503,7 +1503,7 @@ franken_whisper transcribe [OPTIONS]
 | `--entropy-threshold <F>` | — | Entropy threshold for fallback |
 | `--logprob-threshold <F>` | — | Log-probability threshold |
 | `--no-speech-threshold <F>` | — | No-speech probability threshold |
-| `--max-context <N>` | — | Max context tokens from prior segment |
+| `--max-context <N>` | — | Show each 30 s window up to N tokens of the text before it (`-1`: as many as fit). Off by default on the native engine, where it makes repeated phrases more likely; `0` also drops `--prompt` |
 | `--max-segment-length <N>` | — | Max segment length (characters) |
 | `--no-timestamps` | `false` | Leave timestamps out of the result; the words stay the same. The text then gets no speaker labels either, so add `--no-diarize` to skip speaker detection |
 | `--detect-language-only` | `false` | Detect language and exit |
@@ -1512,8 +1512,8 @@ franken_whisper transcribe [OPTIONS]
 | `--suppress-nst` | `false` | Suppress non-speech tokens |
 | `--tiny-diarize` | `false` | Enable TinyDiarize (speaker-turn token injection) |
 | `--normalize-segment-text` | `false` | Opt in to rule-based segment-text normalization (sentence-casing + terminal periods); off by default so `segments[].text` stays byte-faithful to the transcript |
-| `--prompt <TEXT>` | — | Initial prompt to guide transcription style |
-| `--carry-initial-prompt` | `false` | Keep the prompt as a prefix of every 30 s window's context, not just the first |
+| `--prompt <TEXT>` | — | Text that sets names and style for the first 30 s window |
+| `--carry-initial-prompt` | `false` | Give `--prompt` to every 30 s window, not just the first |
 | `--custom-vocab <FILE_OR_CSV>` | — | Native phrase-continuation bias from a UTF-8 file (`@FILE` requires one) or comma-separated phrases; also supported by `robot listen` and `tui listen` |
 | `--custom-vocab-bias <F>` | 2 | Finite native continuation bias from 0 through 5; requires `--custom-vocab` and does not consume prompt context |
 

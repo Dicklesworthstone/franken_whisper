@@ -33,8 +33,8 @@
       ]
     },
     "matched_decode_invocation": [
-      "whisper-cli -m <ggml-large-v3-turbo.bin> -f <clip.wav> -bs 1 -bo 1",
-      "_comment: matched greedy (-bs 1 -bo 1) per the measurement contract;",
+      "whisper-cli -m <ggml-large-v3-turbo.bin> -f <clip.wav> -bs 1 -bo 1 -nf -mc 0",
+      "_comment: matched greedy, no fallback, no context between windows;",
       "state decode parameters explicitly on every row."
     ],
     "model_sha256": {

@@ -539,7 +539,8 @@ request that passes none of them decodes byte-identically to the default
 | `--max-segment-length N` | whisper.cpp `-ml N` when no explicit word-timestamp params are given: 1 = one word per segment, N > 1 = segments of at most N characters regrouped at word boundaries (like `-ml N -sow`). Native engines share attention-DTW projection, with explicitly tagged interpolation when no DTW observations are available. Streaming keeps unfinished groups across window and worker boundaries. |
 | `--detect-language-only` | every native backend returns the detected language and its top-10 posterior with no transcript; downstream speaker stages skip |
 | `--prompt TEXT` | seeds the first window's carried context (insanely-fast-native: the first range) |
-| `--carry-initial-prompt` | `DecodeParams::carry_initial_prompt`: the prompt's last `max(1, ctx - 1)` tokens prefix every window's carried prompt and the rolling decoded context fills the rest (whisper.cpp `prompt_past0`); the short-tail clear drops both, and tiny.en's segment-timestamp policy drops only the rolling part |
+| `--carry-initial-prompt` | `DecodeParams::carry_initial_prompt`: the prompt's last `max(1, ctx - 1)` tokens prefix every window's carried prompt (whisper.cpp `prompt_past0`) and, with `--max-context`, the rolling decoded context fills the rest; the short-tail clear drops both |
+| `--max-context N` (N ≠ 0) | `DecodeParams::max_context`: each window also sees up to N tokens decoded before it, timestamps included; off by default (DISC-027), and `0` drops the prompt too |
 | `--timestamp-level word` | one segment per word on whisper.cpp-native and insanely-fast-native; the diarization backend keeps engine segments and warns |
 
 `FW_TEMP_FALLBACK` / `FW_TEMP_BEST_OF` / `FW_BEAM_SIZE` remain the process-wide

@@ -13,10 +13,10 @@
 
 ## Current tiny.en segment-timestamp behavior
 
-For the exact `tiny.en` architecture in segment-timestamp mode, the default
-policy suppresses cross-window prompt carry while preserving the initial
-prompt. Explicit `max_context` or `FW_TINY_EN_TS_CONTEXT=1` restores prompt
-carry, and the failed-window retry remains a conservative fallback. On the
+By default no model carries decoded text from one window to the next; the
+initial prompt still reaches the first window, and an explicit `max_context`
+turns the carry on (`DISCREPANCIES.md`, DISC-027). The failed-window retry
+remains a conservative fallback. On the
 current 124.5 s / 5-window `track01.wav` fixture the default emits 20 segments
 and 1,294 characters. This is behavior provenance, not a competitive
 performance ratio; the current timestamp timing cell is rejected in

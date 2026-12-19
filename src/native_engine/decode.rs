@@ -312,17 +312,17 @@ pub struct DecodeParams {
     pub translate: bool,
     /// Optional text prompt to bias the transcription (whisper `--prompt` /
     /// `initial_prompt`): tokenized via [`Tokenizer::encode`](super::tokenizer)
-    /// and carried as the previous-context prompt on the first window (then aged
-    /// out as decoded text accumulates, like whisper.cpp's `prompt_past`). `None`
+    /// and given to the first window as its previous context. Later windows see
+    /// it only with [`Self::carry_initial_prompt`], or with
+    /// [`Self::max_context`] until decoded text pushes it out. `None`
     /// or an empty string is a no-op (byte-identical to no prompt). The
     /// `FW_INITIAL_PROMPT` env var overrides this field when set (a dev/testing
     /// hatch, mirroring the other `FW_*` gates).
     pub initial_prompt: Option<String>,
     /// Keep the initial prompt in every window's carried context (whisper
     /// `--carry-initial-prompt`, whisper.cpp `prompt_past0`): its last
-    /// `max(1, max_prompt_ctx - 1)` tokens prefix each carried prompt and the
-    /// rolling decoded context fills the remaining budget. `false` (default)
-    /// seeds the rolling history once, so older prompt tokens age out as new text arrives.
+    /// `max(1, max_prompt_ctx - 1)` tokens prefix each carried prompt, and with
+    /// [`Self::max_context`] decoded context fills the remaining budget.
     pub carry_initial_prompt: bool,
     /// Optional bounded BPE-prefix continuation bias, independent of prompt
     /// context. The first token stays acoustically selected; no-speech windows
@@ -379,15 +379,14 @@ pub struct DecodeParams {
     /// Mask text tokens containing digits, percent or currency symbols so
     /// forced alignment can receive model-selected spelled-out numbers.
     pub suppress_numerals: bool,
-    /// Max carried previous-context tokens (whisper `--max-context` /
-    /// `n_max_text_ctx`). `None` uses the model policy: normally `n_text_ctx/2`,
-    /// while tiny.en segment-timestamp decoding suppresses cross-window carry to
-    /// avoid its measured failed-window re-decode. An explicit negative value
-    /// restores the original `n_text_ctx/2` carry policy; `Some(0)` disables
-    /// carrying entirely (per-request equivalent of `FW_NO_CONTEXT`), and
-    /// `Some(n)` caps the carry at `min(n, n_text_ctx/2)` tokens, including the
-    /// previous-context marker. This leaves room for the per-window prompt
-    /// suffix and the structural generation budget.
+    /// Previous-context tokens each window may carry (whisper `--max-context` /
+    /// `n_max_text_ctx`). `None` starts every window without the text decoded
+    /// before it: carrying that text makes a greedy decoder repeat phrases
+    /// (bd-or79, DISC-027). A negative value carries up to `n_text_ctx/2`
+    /// tokens, as whisper.cpp does; `Some(n)` carries at most
+    /// `min(n, n_text_ctx/2)`, including the previous-context marker, which
+    /// leaves room for the per-window prompt suffix and the structural
+    /// generation budget. `Some(0)` also drops the user's prompt.
     pub max_context: Option<i32>,
     /// Emit timestamp tokens and split the transcript into timed segments.
     /// When `false`, each window yields a single segment spanning the window.
@@ -1236,107 +1235,9 @@ fn simd_exp_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FW_SIMD_EXP").is_some())
 }
 
-/// Disable conditioning the decode on previously-decoded text (`FW_NO_CONTEXT=1`,
-/// default OFF). The port of whisper.cpp's `params.no_context` / whisper-cli
-/// `--no-context` (`condition_on_previous_text = false`). By default each
-/// non-first window prepends the prior windows' text as a `[sot_prev, …past…]`
-/// prompt (the prompt build below) to improve cross-window coherence; when this
-/// is set that carried prompt is suppressed and every window starts from a clean
-/// `sot_sequence`. Default OFF preserves the native engine's historical
-/// conditioning behavior. The bundled whisper.cpp currently defaults
-/// `whisper_full_params.no_context` to true; the tiny.en segment-timestamp policy
-/// below aligns that one losing comparator cell without changing other
-/// model/mode combinations. Single-window clips (jfk×1) carry no prior-window
-/// prompt at all, so this flag is a proven no-op there regardless.
-///
-/// This is the **bd-r0qd escape hatch** (owner-confirmed faithfulness bug): the
-/// accumulated previous-window prompt can bias the greedy / temperature-0
-/// (fallback-free) native decoder toward an early `eot` on a *final full* window
-/// and drop ~40 words of coherent tail (the sole differing input vs the same
-/// audio decoded standalone is `prompt_past`; whisper.cpp recovers via
-/// temperature fallback + prompt reset, native — the deliberate temp-0 port —
-/// cannot). Setting `FW_NO_CONTEXT=1` drops the carry and restores the tail on
-/// affected clips, matching whisper-cli `--no-context`. Mirrors the established
-/// gated-lever idiom ([`simd_exp_enabled`]); the *proper* fix (per-window
-/// temperature fallback) remains owner-scoped.
-fn condition_on_prev_disabled() -> bool {
-    use std::sync::OnceLock;
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FW_NO_CONTEXT").is_some())
-}
-
-/// Measurement switch for bd-or79, to be removed with its verdict:
-/// `FW_CONTEXT_TS=0` drops timestamp tokens from the carried context again.
-fn context_keeps_timestamps() -> bool {
-    use std::sync::OnceLock;
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("FW_CONTEXT_TS").as_deref() != Ok("0"))
-}
-
-/// Preserve the historical carried-context policy for tiny.en segment timestamps.
-///
-/// Default tiny.en segment-timestamp decoding suppresses only text carried from a
-/// prior window. The user's initial prompt on window zero is still honored. Set
-/// `FW_TINY_EN_TS_CONTEXT=1` to restore the old carry-then-retry behavior; an
-/// explicit [`DecodeParams::max_context`] also overrides the model policy.
-fn tiny_en_segment_ts_context_forced() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("FW_TINY_EN_TS_CONTEXT").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on"
-            )
-        })
-    })
-}
-
-/// Decide whether to suppress tiny.en's cross-window segment-timestamp prompt.
-///
-/// This is a deterministic model policy, not an online adaptive controller:
-///
-/// - State: exact tiny.en architecture, segment timestamps, explicit user
-///   context override, and the operator fallback flag.
-/// - Actions: carry prior-window text, or start window 2+ from the normal SOT
-///   sequence without that carry.
-/// - Loss: the measured carried-prompt failure silently drops two track01
-///   windows unless it pays for a second decode; no-carry restores all 1,301
-///   characters in one attempt. The counter-loss is reduced cross-window style
-///   conditioning, so the policy is deliberately model/mode-specific.
-/// - Calibration/fallback: track01 full coverage and WER against whisper.cpp,
-///   whose bundled default is also `no_context`; explicit `max_context` or
-///   `FW_TINY_EN_TS_CONTEXT=1` restores the historical action. The default-on
-///   failed-window retry remains as a conservative guard.
-fn suppress_tiny_en_segment_ts_context(
-    hparams: &WhisperHParams,
-    params: &DecodeParams,
-    force_context: bool,
-) -> bool {
-    let is_tiny_en = hparams.n_vocab == 51_864
-        && hparams.n_audio_ctx == 1_500
-        && hparams.n_audio_state == 384
-        && hparams.n_audio_head == 6
-        && hparams.n_audio_layer == 4
-        && hparams.n_text_ctx == 448
-        && hparams.n_text_state == 384
-        && hparams.n_text_head == 6
-        && hparams.n_text_layer == 4
-        && hparams.n_mels == 80;
-    is_tiny_en && params.timestamps && params.max_context.is_none() && !force_context
-}
-
-/// Optional user initial prompt (whisper `--prompt` / `initial_prompt`), read
-/// from `FW_INITIAL_PROMPT`. Its text is tokenized with [`Tokenizer::encode`]
-/// and seeds `prompt_past` so it is carried as previous context on the first
-/// window (then ages out via the `max_prompt_ctx` truncation as decoded text
-/// accumulates — whisper.cpp's `prompt_past` behaviour). Unset or empty → no
-/// prompt (byte-identical default).
-///
-/// A dev/testing OVERRIDE of the [`DecodeParams::initial_prompt`] field
-/// (mirroring [`condition_on_prev_disabled`]): when `FW_INITIAL_PROMPT` is set it
-/// wins over the field, so a prompt can be injected without constructing params.
-/// Unset → the field is used.
+/// `FW_INITIAL_PROMPT`: a dev/testing override of the
+/// [`DecodeParams::initial_prompt`] field, so a prompt can be injected without
+/// constructing params. Unset or empty → the field is used.
 fn initial_prompt_from_env() -> Option<&'static str> {
     use std::sync::OnceLock;
     static PROMPT: OnceLock<Option<String>> = OnceLock::new();
@@ -1430,24 +1331,14 @@ fn update_rolling_prompt(
     }
 }
 
-/// Default-OFF: on a window that fails to close any timestamp (`result_len == 0`,
-/// the "decoder failed with no timestamps closed" break) while carrying a
-/// previous-window prompt, RETRY that same seek ONCE with the prompt cleared before
-/// accepting the drop. The carried-prompt × int8 interaction is the confirmed cause
-/// of the long-form content-drop (bd-r0qd): `FW_NO_CONTEXT=1` recovers it globally;
-/// this recovers it targeted (only the failed window resets its prompt, so good
-/// windows keep whisper.cpp-faithful conditioning).
-///
-/// **DEFAULT-ON (2026-07-24, bd-r0qd fix):** the retry only fires on a window that
-/// closes with NO timestamp while carrying a prompt (`result_len == 0 && !is_no_speech
-/// && seek_cs > 0`) — a strict "this window produced nothing" condition. Non-failed
-/// windows never enter it, so the recovery is **byte-identical on every clip that did
-/// not already drop** (single-window clips — jfk golden, quant/turbo e2e — are
-/// unaffected BY CONSTRUCTION: no carried prompt on window 0). On the clips that DID
-/// drop (long-form / looping), it recovers the lost tail (WER 0.164 vs greedy 0.528 on
-/// track01). Verified: full native_engine lib suite 299/0 with the retry on; jfk golden
-/// byte-identical. Disable with `FW_RETRY_FAILED_WINDOW=0` (or `false`/`off`).
-/// See NEGATIVE_EVIDENCE 2026-07-12 / 2026-07-24 / project_final_window_early_eot_bug.
+/// Default-on guard: a window that closes no timestamp (`result_len == 0`) while
+/// carrying a prompt is decoded once more without the prompt before its audio is
+/// given up. A prompt made of plain text teaches the model to write no
+/// timestamps. A user's `--prompt` is plain text, and until bd-or79 so was all
+/// carried context: that made this retry run on most windows of a long tiny.en
+/// recording, and was the cause of the lost passages in bd-r0qd. Windows
+/// without a prompt never enter it. Disable with `FW_RETRY_FAILED_WINDOW=0`
+/// (or `false`/`off`).
 fn retry_failed_window_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3977,14 +3868,6 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // Explicit history cannot consume the positions reserved for generation.
     // Unset/negative retain the model limit; zero still disables prompt carry.
     let max_prompt_ctx = max_prompt_context(params, n_text_ctx);
-    // tiny.en's carried prompt is the proven cause of its segment-timestamp
-    // failed-window retry. Suppress only cross-window carry by default; an
-    // explicit request or operator override retains the historical behavior.
-    let suppress_tiny_en_ts_context = suppress_tiny_en_segment_ts_context(
-        &m.hparams,
-        params,
-        tiny_en_segment_ts_context_forced(),
-    );
 
     let mut segments: Vec<TranscriptionSegment> = Vec::new();
     let mut windows: Vec<WindowStats> = Vec::new();
@@ -4000,16 +3883,10 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     } else {
         Vec::new()
     };
-    // Rolling text context from prior windows (whisper.cpp prompt_past1).
-    // Seed it with the optional user prompt (whisper `--prompt`): the
-    // `DecodeParams.initial_prompt` field is the API; `FW_INITIAL_PROMPT` overrides
-    // it when set (dev/testing hatch). Its tokens are carried as previous context
-    // on the first window and age out via the max_prompt_ctx truncation as decoded
-    // text accumulates. Unset → no-op (byte-identical default).
-    //
-    // `carry_initial_prompt` instead keeps the prompt as a static prefix of
-    // every carried prompt (whisper.cpp prompt_past0), so the rolling context
-    // starts empty.
+    // Rolling context (whisper.cpp prompt_past1), seeded with the user's prompt
+    // for the first window. `carry_initial_prompt` instead keeps the prompt as
+    // a static prefix of every window (whisper.cpp prompt_past0), so the
+    // rolling context starts empty.
     let user_prompt = initial_prompt_from_env().or(params.initial_prompt.as_deref());
     let (mut prompt_static, mut prompt_past) = split_carried_prompt(
         seeded_prompt_past(user_prompt, &m.tokenizer),
@@ -4055,19 +3932,15 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // limit of this path's inline greedy loop, not a correctness requirement,
     // and it cost us the window parallelism on exactly the workload that needs
     // it most (see the lane-heuristic comment).
-    // Window independence has TWO sufficient conditions, and this gate used to
-    // test only one. `prompt_carried` below is `!condition_on_prev_disabled()
-    // && ... && max_prompt_ctx > 1`, so carry is unconditionally off when the
-    // context budget is <= 1 OR when `FW_NO_CONTEXT` disables conditioning
-    // outright (whisper.cpp's `-nc`). Both leave every window's prompt equal to
-    // the bare SOT sequence, which is exactly what this path decodes; admitting
-    // only the first was a capability limit that kept the `-nc` cell — the one
-    // cell where the windows genuinely ARE independent — on the sequential path.
-    let prompt_carry_disabled = max_prompt_ctx <= 1 || condition_on_prev_disabled();
+    // This path decodes every window from the bare SOT sequence, so no window
+    // may have a prompt: either the budget leaves no room for one, or nothing
+    // is carried and the user gave none.
+    let windows_have_no_prompt = max_prompt_ctx <= 1
+        || (params.max_context.is_none() && prompt_static.is_empty() && prompt_past.is_empty());
     if parallel_no_context_windows_enabled()
         && first_seek_cs == 0
         && cfg.no_timestamps
-        && prompt_carry_disabled
+        && windows_have_no_prompt
         && supports_independent_window_outputs(
             params,
             on_window,
@@ -4296,20 +4169,18 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 params.timestamps,
             );
             let mut prompt: Vec<i32> = Vec::new();
-            // Carry the prior-window text prompt unless conditioning is disabled
-            // (whisper.cpp `no_context` / `--no-context`; bd-r0qd escape hatch,
-            // `FW_NO_CONTEXT=1`), the tiny.en segment-TS policy suppresses window
-            // 2+ carry, this is a failed-window retry (`force_empty_prompt`), or
-            // the current temperature exceeds the prompt-reset threshold. The
-            // tiny.en policy drops only the rolling decoded context: a carried
-            // user prompt (`carry_initial_prompt`) still prefixes the window.
-            let rolling_context: &[i32] = if suppress_tiny_en_ts_context && seek_cs > 0 {
+            // No prompt on a failed-window retry (`force_empty_prompt`) or above
+            // the prompt-reset temperature. Without `max_context` only the
+            // first window sees the rolling context, which then holds nothing
+            // but the user's prompt; a carried prompt (`carry_initial_prompt`)
+            // prefixes every window.
+            let rolling_context: &[i32] = if params.max_context.is_none() && seek_cs > first_seek_cs
+            {
                 &[]
             } else {
                 &prompt_past
             };
-            let prompt_carried = !condition_on_prev_disabled()
-                && !force_empty_prompt
+            let prompt_carried = !force_empty_prompt
                 && window_temp <= TEMP_PROMPT_RESET
                 && (!rolling_context.is_empty() || !prompt_static.is_empty())
                 && max_prompt_ctx > 1;
@@ -4655,15 +4526,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             cand_idx = 0;
             rung_best = None;
 
-            // FW_RETRY_FAILED_WINDOW (default-on guard): a window that closed NO timestamp
-            // (`result_len == 0`, not silence) while carrying a prior-window prompt is
-            // the bd-r0qd long-form drop — the carried prompt × int8 numerics made the
-            // decoder emit `eot` early. Retry this SAME seek ONCE with the prompt
-            // cleared (fresh `st` next iteration; `FW_NO_CONTEXT`-style recovery, but
-            // targeted) before accepting the drop. `force_empty_prompt` makes it fire at
-            // most once per seek, so no infinite loop. The tiny.en segment-TS policy
-            // should avoid this path; it remains a conservative fallback and supports
-            // the explicit historical-context overrides above.
+            // FW_RETRY_FAILED_WINDOW: decode this same seek once more without the
+            // prompt. `force_empty_prompt` makes it fire at most once per seek.
             if retry_failed_window_enabled()
                 && !fallback_on
                 && result_len == 0
@@ -4845,9 +4709,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     prompt_static.len(),
                     // Timestamps too, like upstream: a context without them
                     // teaches the next window to write none (bd-or79).
-                    result_tokens.iter().copied().filter(|&t| {
-                        t != tk.eot && (!tk.is_special(t) || context_keeps_timestamps())
-                    }),
+                    result_tokens.iter().copied().filter(|&t| t != tk.eot),
                     max_prompt_ctx,
                 );
             } else if is_no_speech {
@@ -6345,70 +6207,6 @@ mod tests {
             [1.0, 2.0, 3.0]
         );
         assert_eq!(next, 4.0);
-    }
-
-    fn hp(n_vocab: i32) -> WhisperHParams {
-        WhisperHParams {
-            n_vocab,
-            n_audio_ctx: 1500,
-            n_audio_state: 384,
-            n_audio_head: 6,
-            n_audio_layer: 4,
-            n_text_ctx: 448,
-            n_text_state: 384,
-            n_text_head: 6,
-            n_text_layer: 4,
-            n_mels: 80,
-            ftype: 1,
-        }
-    }
-
-    #[test]
-    fn tiny_en_segment_ts_context_policy_is_narrow_and_overridable() {
-        let tiny = hp(51_864);
-        let mut params = DecodeParams {
-            timestamps: true,
-            ..DecodeParams::default()
-        };
-
-        assert!(suppress_tiny_en_segment_ts_context(&tiny, &params, false));
-        assert!(
-            !suppress_tiny_en_segment_ts_context(&tiny, &params, true),
-            "the operator fallback must restore historical context"
-        );
-
-        params.max_context = Some(-1);
-        assert!(
-            !suppress_tiny_en_segment_ts_context(&tiny, &params, false),
-            "an explicit max-context request must override the model policy"
-        );
-        params.max_context = None;
-        params.timestamps = false;
-        assert!(
-            !suppress_tiny_en_segment_ts_context(&tiny, &params, false),
-            "tiny.en no-timestamp decoding keeps its historical context"
-        );
-
-        params.timestamps = true;
-        let mut quantized_tiny = tiny;
-        quantized_tiny.ftype = 7;
-        assert!(
-            suppress_tiny_en_segment_ts_context(&quantized_tiny, &params, false),
-            "the policy follows the tiny.en architecture across quant formats"
-        );
-
-        let mut turbo = tiny;
-        turbo.n_vocab = 51_866;
-        turbo.n_audio_state = 1_280;
-        turbo.n_audio_head = 20;
-        turbo.n_audio_layer = 32;
-        turbo.n_text_state = 1_280;
-        turbo.n_text_head = 20;
-        turbo.n_mels = 128;
-        assert!(
-            !suppress_tiny_en_segment_ts_context(&turbo, &params, false),
-            "large-v3-turbo must remain on the historical context policy"
-        );
     }
 
     /// English-only synthetic vocab (51864) with known special ids:
@@ -10753,11 +10551,58 @@ mod tests {
     }
 
     #[test]
+    fn gated_decoded_text_is_carried_only_on_request_and_with_its_timestamps() {
+        let (Some(model), Some(jfk)) = (load_tiny_en(), load_jfk_samples()) else {
+            eprintln!("SKIP carried context: tiny.en model or jfk.wav missing");
+            return;
+        };
+        let audio = jfk.repeat(4); // 44 s
+        let seconds = audio.len() as f64 / SAMPLE_RATE as f64;
+        let sot_len = model.tokenizer.sot_sequence(None, false, true).len();
+        let run = |max_context| {
+            let params = DecodeParams {
+                max_context,
+                bypass_transcript_cache: true,
+                ..e2e_params()
+            };
+            transcribe_samples(&model, &audio, &params, &noop).unwrap()
+        };
+
+        let default = run(None);
+        assert!(default.windows.len() > 1);
+        assert_eq!(
+            default.work.decoder_prefill_tokens,
+            default.work.decoder_prefill_calls * sot_len,
+            "every window starts without earlier text"
+        );
+
+        // A window's context is the previous-context marker and every token
+        // accepted so far, timestamps included. The last 5 s start afresh.
+        let carried = run(Some(-1));
+        let tokens = |windows: &[WindowStats]| windows.iter().map(|w| w.tokens).sum::<usize>();
+        let expected: usize = (0..carried.windows.len())
+            .map(|i| {
+                let fresh = i == 0 || seconds - carried.windows[i].window_offset_sec <= 5.0;
+                let context = if fresh {
+                    0
+                } else {
+                    1 + tokens(&carried.windows[..i])
+                };
+                context + sot_len
+            })
+            .sum();
+        assert_eq!(carried.work.decoder_prefill_tokens, expected);
+        assert_eq!(
+            carried.work.prompt_reset_retries, 0,
+            "a context with timestamps does not stop the next window writing them"
+        );
+    }
+
+    #[test]
     fn gated_max_context_zero_disables_prompt_carry() {
-        // max_context=0 (whisper --max-context 0) disables carried previous-context
-        // — the per-request equivalent of FW_NO_CONTEXT. The default tiny.en
-        // segment-timestamp policy also suppresses cross-window carry, so both
-        // paths must decode the same tiled content exactly once.
+        // max_context=0 (whisper --max-context 0) also drops the user's prompt.
+        // Without one it matches the default, which carries no decoded text:
+        // both must decode the same tiled content exactly once.
         let (Some(model), Some(jfk)) = (load_tiny_en(), load_jfk_samples()) else {
             eprintln!("SKIP gated_max_context_zero: tiny.en model or jfk.wav missing");
             return;

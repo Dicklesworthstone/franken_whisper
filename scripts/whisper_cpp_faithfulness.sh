@@ -82,7 +82,7 @@ for spec in "$@"; do
   mp="$MODEL_DIR/$model"
   FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE=sole FRANKEN_WHISPER_MODEL_DIR="$MODEL_DIR" \
     FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL="$mp" \
-    "$FW" transcribe --input "$clip" --no-timestamps --no-persist \
+    "$FW" transcribe --input "$clip" --backend whisper-cpp --no-diarize --no-timestamps --no-persist \
     >"$TMP/fw.txt" 2>/dev/null || { printf '%-22s FW FAILED\n' "$label"; continue; }
   "$WC" -m "$mp" -f "$clip" -t "$THREADS" >"$TMP/wc_timed.txt" 2>/dev/null \
     || { printf '%-22s WC FAILED\n' "$label"; continue; }

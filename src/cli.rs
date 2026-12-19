@@ -2020,8 +2020,10 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub beam_size: Option<u32>,
 
-    /// Max text context tokens, -1 for unlimited (whisper.cpp).
-    #[arg(long)]
+    /// Show each 30 s window up to N tokens of the text before it (-1: as many
+    /// as fit). Off by default on the native engine, where it makes repeated
+    /// phrases more likely; 0 also drops --prompt.
+    #[arg(long, allow_negative_numbers = true)]
     pub max_context: Option<i32>,
 
     /// Max segment length in characters (whisper.cpp).
@@ -2047,7 +2049,7 @@ pub struct TranscribeArgs {
 
     /// Average log-prob threshold below which a window is retried (default
     /// -1.0). On the native engine, passing it enables the fallback for this run.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub logprob_threshold: Option<f32>,
 
     /// No-speech probability threshold for treating a low-confidence window
@@ -2106,11 +2108,12 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub no_gpu: bool,
 
-    /// Initial text prompt for biasing transcription (whisper.cpp).
+    /// Text that sets names and style for the first 30 s window. Add
+    /// --carry-initial-prompt to use it for the whole recording.
     #[arg(long)]
     pub prompt: Option<String>,
 
-    /// Always prepend initial prompt to every segment (whisper.cpp).
+    /// Give --prompt to every 30 s window, not just the first.
     #[arg(long)]
     pub carry_initial_prompt: bool,
 
@@ -5542,16 +5545,25 @@ mod tests {
     }
 
     #[test]
-    fn max_context_negative_one_passes_through() {
-        // max_context = -1 means unlimited (per whisper.cpp docs).
-        let mut args = minimal_args();
-        args.max_context = Some(-1);
-        let req = args.to_request().expect("valid");
-        let decoding = req
-            .backend_params
-            .decoding
-            .expect("decoding should be Some");
+    fn options_whose_useful_values_are_negative_parse_without_an_equals_sign() {
+        let cli = Cli::try_parse_from([
+            "fw",
+            "transcribe",
+            "--input",
+            "test.wav",
+            "--max-context",
+            "-1",
+            "--logprob-threshold",
+            "-0.8",
+        ])
+        .unwrap();
+        let Command::Transcribe(args) = cli.command else {
+            panic!("expected transcribe")
+        };
+        let request = args.into_request().unwrap();
+        let decoding = request.backend_params.decoding.unwrap();
         assert_eq!(decoding.max_context, Some(-1));
+        assert_eq!(decoding.logprob_threshold, Some(-0.8));
     }
 
     #[test]

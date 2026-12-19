@@ -150,12 +150,7 @@ fn run_tiny_en_context_ab(
         pairs >= 3 && !pairs.is_multiple_of(2),
         "PROBE_CONTEXT_AB_PAIRS must be an odd integer >= 3"
     );
-    for name in [
-        "FW_NO_CONTEXT",
-        "FW_TINY_EN_TS_CONTEXT",
-        "FW_RETRY_FAILED_WINDOW",
-        "PROBE_NO_TS",
-    ] {
+    for name in ["FW_RETRY_FAILED_WINDOW", "PROBE_NO_TS"] {
         assert!(
             std::env::var_os(name).is_none(),
             "{name} must be unset for the context A/B contract"
@@ -362,7 +357,7 @@ fn main() {
             .and_then(|value| value.parse().ok())
             .unwrap_or(CONTEXT_AB_DEFAULT_PAIRS);
         println!(
-            "CONTEXT_AB_CONFIG pairs={pairs} order=alternating null_first=true candidate_policy=tiny_en_segment_ts_no_carry historical_override=max_context_negative"
+            "CONTEXT_AB_CONFIG pairs={pairs} order=alternating null_first=true candidate_policy=default_no_carry historical_override=max_context_negative"
         );
         run_tiny_en_context_ab(&model, &samples, &params, pairs);
         return;

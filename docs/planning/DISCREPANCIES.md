@@ -724,3 +724,36 @@ quality and downstream transcription accuracy require separate evaluations.
 - **Tests:** `gated_hiding_the_times_does_not_change_the_text`, and the decoder
   setup test of each native engine.
 - **Review date:** 2026-12-19
+
+## DISC-027: Decoded text is not carried from one window to the next by default
+
+- **Reference:** whisper.cpp and OpenAI's decoder give each 30 s window the tokens
+  decoded before it, timestamps included. whisper.cpp's `no_context` only forgets
+  text from earlier calls.
+- **Previous behavior:** The native engine carried the text but dropped its
+  timestamps. That taught the next window to write none, and a window that closes
+  no timestamp is lost or has to be decoded again. It was the cause of bd-r0qd,
+  which had been put down to the int8 encoder. tiny.en had a separate rule that
+  carried nothing.
+- **Measurement:** Six LibriSpeech test-clean readers, 8 minutes each, 7,355 words,
+  greedy, no fallback, Apple M5 Ultra:
+
+  | Word errors (extra words) | tiny.en | large-v3-turbo |
+  |---|---|---|
+  | fw, nothing carried | 5.5% (60) | 2.5% (21) |
+  | fw, text without timestamps (old default, turbo) | 6.2% (127) | 3.4% (75) |
+  | fw, text with timestamps | 5.0% (46) | 3.6% (106) |
+  | whisper.cpp 1.8.6, with its context | 5.3% (57) | 3.9% (113) |
+  | whisper.cpp 1.8.6, `-mc 0` | 5.7% (60) | 2.3% (13) |
+
+  Without timestamps 98 of tiny.en's 113 windows were decoded twice; with them,
+  none. The extra words are mostly a phrase or sentence repeated over and over.
+  whisper.cpp's own defaults (beam 5, fallback) bring turbo to 2.6%, still above
+  greedy decoding without context.
+- **Our behavior:** Nothing is carried unless the request sets `--max-context`.
+  Then the context holds timestamps, as upstream's does. The user's `--prompt`
+  reaches the first window, and every window with `--carry-initial-prompt`.
+- **Cost:** tiny.en would be about half a point better with the context. One rule
+  for every model was worth more than that.
+- **Tests:** `gated_decoded_text_is_carried_only_on_request_and_with_its_timestamps`.
+- **Review date:** 2026-12-19
