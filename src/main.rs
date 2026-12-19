@@ -117,7 +117,7 @@ fn parse_cli() -> Cli {
             .iter()
             .skip(2)
             .any(|arg| arg.to_str() == Some("--json"));
-    match Cli::try_parse_from(args) {
+    match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error)
             if robot_intent
@@ -132,7 +132,7 @@ fn parse_cli() -> Cli {
                 "code": "FW-INVALID-REQUEST",
                 "message": format!(
                     "invalid robot command-line arguments{}; run `fw robot --help` or the selected subcommand with `--help`",
-                    rejected_arguments(&error)
+                    rejected_arguments(&error, &args)
                 ),
                 "clap_error_kind": format!("{:?}", error.kind()),
             });
@@ -169,7 +169,7 @@ fn parse_cli() -> Cli {
                     "code": "FW-INVALID-REQUEST",
                     "message": format!(
                         "invalid native Sortformer command-line arguments{}; run `fw sortformer-diarize --help`",
-                        rejected_arguments(&error)
+                        rejected_arguments(&error, &args)
                     ),
                     "clap_error_kind": format!("{:?}", error.kind()),
                     "local_paths_emitted": false,
@@ -195,7 +195,7 @@ fn parse_cli() -> Cli {
                     "code": "FW-INVALID-REQUEST",
                     "message": format!(
                         "invalid model-pull command-line arguments{}; run `fw pull --help`",
-                        rejected_arguments(&error)
+                        rejected_arguments(&error, &args)
                     ),
                     "clap_error_kind": format!("{:?}", error.kind()),
                     "local_paths_emitted": false,
@@ -208,9 +208,10 @@ fn parse_cli() -> Cli {
     }
 }
 
-/// What Clap objected to, in the command's own vocabulary. A value the caller
-/// typed could be a local path, so none is repeated.
-fn rejected_arguments(error: &clap::Error) -> String {
+/// What Clap objected to, in the command's own vocabulary. Anything the caller
+/// typed could be private, so an unknown option is given by its place in `args`,
+/// where the program itself is 0.
+fn rejected_arguments(error: &clap::Error, args: &[std::ffi::OsString]) -> String {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
 
     let listed = |kind| match error.get(kind) {
@@ -218,21 +219,34 @@ fn rejected_arguments(error: &clap::Error) -> String {
         Some(ContextValue::Strings(values)) => values.as_slice(),
         _ => &[],
     };
-    let options: Vec<String> = listed(ContextKind::InvalidArg)
+    let rejected = listed(ContextKind::InvalidArg);
+    if error.kind() == ErrorKind::UnknownArgument {
+        let Some(typed) = rejected.first().filter(|typed| typed.starts_with('-')) else {
+            return ": a value was given without its option".to_owned();
+        };
+        let place = args.iter().position(|arg| {
+            arg.as_encoded_bytes()
+                .strip_prefix(typed.as_bytes())
+                .is_some_and(|rest| matches!(rest, [] | [b'=', ..]))
+        });
+        let mut text = match place {
+            Some(place) => format!(": argument {place} is not an option of this command"),
+            None => ": unknown option".to_owned(),
+        };
+        if let [suggestion] = listed(ContextKind::SuggestedArg) {
+            text.push_str(&format!(" (did you mean `{suggestion}`?)"));
+        }
+        return text;
+    }
+    if rejected.is_empty() {
+        return String::new();
+    }
+    let options: Vec<String> = rejected
         .iter()
         .chain(listed(ContextKind::PriorArg))
-        .filter(|name| name.starts_with(['-', '<']) && !name.contains(['/', '\\']))
         .map(|name| format!("`{name}`"))
         .collect();
-    if options.is_empty() {
-        return if error.kind() == ErrorKind::UnknownArgument {
-            ": a value was given without its option".to_owned()
-        } else {
-            String::new()
-        };
-    }
     let problem = match error.kind() {
-        ErrorKind::UnknownArgument => "unknown",
         ErrorKind::MissingRequiredArgument => "missing",
         ErrorKind::ArgumentConflict => "conflicting",
         _ => "invalid value for",
@@ -241,9 +255,6 @@ fn rejected_arguments(error: &clap::Error) -> String {
     let accepted = listed(ContextKind::ValidValue);
     if !accepted.is_empty() {
         text.push_str(&format!(" (accepts {})", accepted.join(", ")));
-    }
-    if let [suggestion] = listed(ContextKind::SuggestedArg) {
-        text.push_str(&format!(" (did you mean `{suggestion}`?)"));
     }
     text
 }
@@ -2040,17 +2051,38 @@ mod tests {
                 ": invalid value for `--source <SOURCE>` (accepts mic, stdin-pcm, tty-audio, file-replay)",
             ),
             (
-                &["run", "--input", "/private/call.wav", "--bogus=/private/x"][..],
-                ": unknown `--bogus`",
+                &["run", "--input", "--my-patient.wav"][..],
+                ": argument 4 is not an option of this command",
+            ),
+            (
+                &["run", "--input", "/private/call.wav", "--inputs", "x"][..],
+                ": argument 5 is not an option of this command (did you mean `--input`?)",
+            ),
+            (
+                &[
+                    "run",
+                    "--input",
+                    "/private/call.wav",
+                    "--langage=/private/x",
+                ][..],
+                ": argument 5 is not an option of this command (did you mean `--language`?)",
             ),
             (
                 &["run", "/private/call.wav"][..],
                 ": a value was given without its option",
             ),
         ] {
-            let error = super::Cli::try_parse_from(["fw", "robot"].iter().chain(args))
-                .expect_err("rejected");
-            assert_eq!(super::rejected_arguments(&error), expected, "{args:?}");
+            let args: Vec<_> = ["fw", "robot"]
+                .iter()
+                .chain(args)
+                .map(std::ffi::OsString::from)
+                .collect();
+            let error = super::Cli::try_parse_from(&args).expect_err("rejected");
+            assert_eq!(
+                super::rejected_arguments(&error, &args),
+                expected,
+                "{args:?}"
+            );
         }
     }
 

@@ -261,6 +261,19 @@ fn aligned_words(out: &DecodeOutput) -> Option<(String, Vec<AlignedWord<'_>>)> {
     Some((text, words))
 }
 
+/// How many leading words could have been spoken as timed.
+///
+/// When a small model writes a sentence twice, the alignment has no audio left
+/// for the second copy and puts all its words into one instant. The next decode
+/// is often clean, but a commit is final, so words from there on have to wait.
+/// In 48 minutes of reading six words never took less than 0.6 s.
+fn spoken_prefix(words: &[AlignedWord<'_>]) -> usize {
+    words
+        .windows(6)
+        .position(|run| run[5].end_sec - run[0].end_sec < 0.25)
+        .map_or(words.len(), |last_spoken| last_spoken + 1)
+}
+
 /// Text is copied only while every preceding accepted token has a safe tap.
 /// A gap, missing final forward, or first unsafe token ends this prefix;
 /// later attention peaks must never make text beyond that hole committable.
@@ -328,7 +341,8 @@ pub fn alignatt_word_step(
     let mut remaining = safe_text;
     let mut count = 0usize;
     let mut consumed_bytes = 0usize;
-    for word in words.iter().take(words.len().saturating_sub(1)) {
+    let mutable_from = spoken_prefix(&words).min(words.len().saturating_sub(1));
+    for word in &words[..mutable_from] {
         let Some(suffix) = remaining.trim_start().strip_prefix(word.text) else {
             break;
         };
@@ -441,7 +455,8 @@ pub fn local_agreement_word_step(
         .join(" ");
     let mut remaining = previous_text.as_str();
     let mut agreed = 0;
-    for word in words.iter().take(words.len().saturating_sub(1)) {
+    let mutable_from = spoken_prefix(&words).min(words.len().saturating_sub(1));
+    for word in &words[..mutable_from] {
         let Some(suffix) = remaining.trim_start().strip_prefix(word.text) else {
             break;
         };
@@ -853,6 +868,37 @@ mod tests {
         assert_eq!(step.commit_tokens, 2);
         assert_eq!(step.partial_tail.as_deref(), Some("gamma"));
         assert_eq!(finalize(&out).commit_text, "alpha beta gamma");
+    }
+
+    #[test]
+    fn a_sentence_written_twice_at_once_is_committed_once() {
+        // The second copy attends to the audio of the first, which looks safe,
+        // but its words are aligned to the instant after it.
+        let sentence = ["the", "lamps", "would", "light", "up", "here"];
+        let text = format!("{0} {0} and", sentence.join(" "));
+        let words: Vec<_> = text
+            .split(' ')
+            .enumerate()
+            .map(|(index, word)| {
+                let end = |count: usize| count.min(6) as f64 * 0.5 + count as f64 * 0.01;
+                (end(index), end(index + 1), word)
+            })
+            .collect();
+        let pieces: Vec<_> = words.iter().map(|word| format!(" {}", word.2)).collect();
+        let taps: Vec<_> = pieces
+            .iter()
+            .enumerate()
+            .map(|(index, piece)| (piece.as_bytes(), (index % 6) as u32 * 25 + 10))
+            .collect();
+        let out = word_output(&text, &words, &taps);
+        let aligned = alignatt_word_step(&out, 4.0, 10);
+        let agreed = local_agreement_word_step(std::slice::from_ref(&text), &out, 4.0).unwrap();
+        for step in [aligned, agreed] {
+            assert_eq!(step.commit_text, sentence.join(" "));
+            assert_eq!(step.partial_tail, Some(text[30..].to_owned()));
+        }
+        // When the audio closes there is no later decode to wait for.
+        assert_eq!(finalize(&out).commit_text, text);
     }
 
     /// Words half a second apart, without attention taps.

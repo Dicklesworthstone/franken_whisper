@@ -2559,7 +2559,7 @@ mod tests {
 
         use crate::audio::{
             NonblockingInputGuard, capture_microphone, copy_input_with_checkpoint,
-            copy_pollable_input_with_checkpoint, download_ffmpeg_bundle_with_tools, run_audio_tool,
+            copy_pollable_input_with_checkpoint, download_ffmpeg_bundle_with_tools,
         };
         use crate::error::{FwError, FwResult};
         use crate::orchestrator::CancellationToken;
@@ -2812,7 +2812,8 @@ mod tests {
             ];
             let token = CancellationToken::with_deadline_from_now(Duration::from_millis(500));
             let started = Instant::now();
-            let result = run_audio_tool("sh", &args, Duration::from_secs(5), Some(&token));
+            let result =
+                crate::audio::run_audio_tool("sh", &args, Duration::from_secs(5), Some(&token));
             assert!(matches!(result, Err(FwError::Cancelled(_))), "{result:?}");
             assert!(started.elapsed() < Duration::from_secs(3));
             let child_pid: u32 = std::fs::read_to_string(child_pid_file)

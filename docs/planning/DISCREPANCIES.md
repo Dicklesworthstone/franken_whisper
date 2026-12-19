@@ -740,7 +740,7 @@ quality and downstream transcription accuracy require separate evaluations.
 
   | Word errors (extra words) | tiny.en | large-v3-turbo |
   |---|---|---|
-  | fw, nothing carried | 5.5% (60) | 2.5% (21) |
+  | fw, nothing carried | 5.5% (60) | 2.3% (14) |
   | fw, text without timestamps (old default, turbo) | 6.2% (127) | 3.4% (75) |
   | fw, text with timestamps | 5.0% (46) | 3.6% (106) |
   | whisper.cpp 1.8.6, with its context | 5.3% (57) | 3.9% (113) |
@@ -748,7 +748,7 @@ quality and downstream transcription accuracy require separate evaluations.
 
   Without timestamps 98 of tiny.en's 113 windows were decoded twice; with them,
   none. The extra words are mostly a phrase or sentence repeated over and over.
-  whisper.cpp's own defaults (beam 5, fallback) bring turbo to 2.6%, still above
+  whisper.cpp's own defaults (beam 5, fallback) bring turbo to 2.5%, still above
   greedy decoding without context.
 - **Our behavior:** Nothing is carried unless the request sets `--max-context`.
   Then the context holds timestamps, as upstream's does. The user's `--prompt`

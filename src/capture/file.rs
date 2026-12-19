@@ -554,8 +554,13 @@ mod tests {
 
     #[test]
     fn compressed_formats_decode_finite_native_stereo_audio() {
-        for (extension, encoder) in [("mp3", "libmp3lame"), ("ogg", "libvorbis"), ("m4a", "aac")] {
-            let bytes = encoded_fixture(extension, &["-c:a", encoder], 5_000, sawtooth_sample);
+        // ffmpeg's own Vorbis encoder is in every build; libvorbis often is not.
+        for (extension, encoder_args) in [
+            ("mp3", &["-c:a", "libmp3lame"][..]),
+            ("ogg", &["-c:a", "vorbis", "-strict", "-2"]),
+            ("m4a", &["-c:a", "aac"]),
+        ] {
+            let bytes = encoded_fixture(extension, encoder_args, 5_000, sawtooth_sample);
             let mut source = source(&bytes, extension, false);
             assert_eq!(source.sample_rate(), 16_000, "{extension}");
             assert_eq!(source.channels(), 2, "{extension}");

@@ -82,7 +82,9 @@ words (bd-ncwi). Under word grain and both LocalAgreement policies every
 decode covers the open utterance from its start. The policy lines the new
 words up with those it has committed, by the fewest word edits and then by
 time, and releases what follows. Committed text stays as it was first written
-even when a later decode words it differently.
+even when a later decode words it differently. Words timed faster than anyone
+speaks, six of them inside 0.25 s, are a sentence the model wrote twice: they
+and all after them wait for the next decode.
 
 Word grain adds a DTW alignment forward to fast-lane decodes. It enables earlier
 commit boundaries within a segment but is not a measured latency improvement:

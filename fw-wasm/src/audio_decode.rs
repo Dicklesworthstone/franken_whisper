@@ -440,6 +440,10 @@ mod tests {
         bytes.into_inner()
     }
 
+    /// ffmpeg's own Vorbis encoder is in every build, libvorbis often is not.
+    /// It writes stereo only.
+    const VORBIS: &[&str] = &["-c:a", "vorbis", "-strict", "-2"];
+
     /// FFmpeg is a required test dependency. Fixtures are synthesized locally
     /// from deterministic PCM and never stored as repository audio assets.
     fn encode(wav: &[u8], extension: &str, encoder_args: &[&str]) -> Vec<u8> {
@@ -500,15 +504,15 @@ mod tests {
     #[test]
     fn common_formats_decode_stereo_at_native_rate() {
         let wav = pcm_wav(44_100, 2, 44_100, sample);
-        for (extension, encoder) in [
-            ("wav", "pcm_s16le"),
-            ("flac", "flac"),
-            ("ogg", "libvorbis"),
-            ("mp3", "libmp3lame"),
-            ("aac", "aac"),
-            ("m4a", "aac"),
+        for (extension, encoder_args) in [
+            ("wav", &["-c:a", "pcm_s16le"][..]),
+            ("flac", &["-c:a", "flac"]),
+            ("ogg", VORBIS),
+            ("mp3", &["-c:a", "libmp3lame"]),
+            ("aac", &["-c:a", "aac"]),
+            ("m4a", &["-c:a", "aac"]),
         ] {
-            let bytes = encode(&wav, extension, &["-c:a", encoder]);
+            let bytes = encode(&wav, extension, encoder_args);
             let samples = decode_to_16k_mono(bytes, extension)
                 .unwrap_or_else(|error| panic!("{extension}: {error}"));
             assert!(
@@ -609,10 +613,10 @@ mod tests {
 
     #[test]
     fn chained_ogg_is_not_silently_truncated_at_the_first_stream() {
-        let first = pcm_wav(16_000, 1, 8_000, sample);
+        let first = pcm_wav(16_000, 2, 8_000, sample);
         let second = pcm_wav(44_100, 2, 22_050, sample);
-        let mut chained = encode(&first, "ogg", &["-c:a", "libvorbis"]);
-        chained.extend(encode(&second, "ogg", &["-c:a", "libvorbis"]));
+        let mut chained = encode(&first, "ogg", VORBIS);
+        chained.extend(encode(&second, "ogg", VORBIS));
         let error = decode_to_16k_mono(chained, "ogg").unwrap_err();
         assert!(error.to_string().contains("changed"), "{error}");
     }

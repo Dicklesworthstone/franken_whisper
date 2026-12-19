@@ -1352,11 +1352,12 @@ fn update_rolling_prompt(
     }
 }
 
-/// Default-on guard: a window that yields no text while carrying a prompt is
-/// decoded once more without the prompt before its audio is given up. Either it
-/// closed no timestamp (`result_len == 0`), or it was judged silent: the prompt
-/// is part of what the no-speech probability is conditioned on, and a list of
-/// names can push it over the threshold on clear speech (bd-b5to).
+/// Default-on guard: a window that yields little or no text while carrying a
+/// prompt is decoded once more without the prompt before its audio is given up.
+/// Either it closed no timestamp (`result_len == 0`), or it wrote next to nothing
+/// ([`writes_next_to_nothing`]), or it was judged silent: the prompt is part of
+/// what the no-speech probability is conditioned on, and a list of names can push
+/// it over the threshold on clear speech (bd-b5to).
 ///
 /// A prompt made of bare text teaches the model to write no timestamps. Carried
 /// context was bare text until bd-or79 and `--prompt` until bd-b5to: that made
@@ -1477,8 +1478,8 @@ fn token_tail_entropy(tokens: &[i32]) -> f64 {
 /// and adopts the best [`sequence_score`] (whisper.cpp `greedy.best_of`). The
 /// first rung whose winner clears the gate ends the ladder; the final rung's
 /// winner is accepted as-is (whisper.cpp keeps its last decode too).
-/// Supersedes `FW_RETRY_FAILED_WINDOW` when both are set (the ladder's `t > 0.5`
-/// rungs contain that retry's prompt reset).
+/// Takes over from `FW_RETRY_FAILED_WINDOW` for windows that close no timestamp
+/// (the ladder's `t > 0.5` rungs contain that retry's prompt reset).
 fn temp_fallback_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2915,6 +2916,14 @@ fn speech_continues(window: &super::Mat, close: usize) -> bool {
     let (decoded, rest) = levels.split_at(close);
     let audible = percentile(decoded, 80) / CONTINUED_SPEECH_RANGE;
     rest.iter().filter(|&&level| level > audible).count() >= CONTINUED_SPEECH_FRAMES
+}
+
+/// Whether a window left the speech it covers unwritten: 5 s or more on less than
+/// a token a second. Under a prompt a small model can write one sentence and close
+/// it 26 s later. On 48 minutes of reading, two such windows wrote 0.4 and 0.6
+/// tokens a second; the other 212 wrote 2.3 or more.
+fn writes_next_to_nothing(tokens: usize, covered_cs: i64) -> bool {
+    covered_cs >= 500 && tokens as i64 * 100 < covered_cs
 }
 
 /// Whether a timestamp-mode decode with no closed timestamp may retain its text.
@@ -4554,9 +4563,12 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             // FW_RETRY_FAILED_WINDOW: decode this same seek once more without the
             // prompt. `force_empty_prompt` makes it fire at most once per seek.
             // The temperature ladder drops the prompt of a failed window itself,
-            // but takes a silent one at its word.
+            // but takes a silent one, or one with next to no text, at its word.
+            let covered_cs = seek_delta_cs.min(seek_end_cs - seek_cs);
             if retry_failed_window_enabled()
-                && (is_no_speech || (result_len == 0 && !fallback_on))
+                && (is_no_speech
+                    || (result_len == 0 && !fallback_on)
+                    || (params.timestamps && writes_next_to_nothing(result_len, covered_cs)))
                 && !force_empty_prompt
                 && prompt_carried
             {
@@ -8228,6 +8240,18 @@ mod tests {
     }
 
     #[test]
+    fn a_few_words_over_many_seconds_are_next_to_nothing() {
+        // The two windows this was measured on, and the sparsest good one.
+        assert!(writes_next_to_nothing(15, 2_614));
+        assert!(writes_next_to_nothing(4, 900));
+        assert!(!writes_next_to_nothing(68, 2_940));
+        // Exactly one token a second, and a span too short to judge.
+        assert!(!writes_next_to_nothing(5, 500));
+        assert!(writes_next_to_nothing(4, 500));
+        assert!(!writes_next_to_nothing(1, 499));
+    }
+
+    #[test]
     fn speech_continues_only_when_enough_of_the_rest_is_as_loud_as_the_decoded_part() {
         // Each run is (frames, level in dB). Levels alternate by 1 dB inside a
         // run, so percentiles never sit on ties.
@@ -8241,12 +8265,12 @@ mod tests {
         };
         let (speech, pause) = (0.0, -25.0);
         // Two seconds transcribed, a pause, and speech to the end of the window.
-        let goes_on = window(&[(200, speech), (50, pause), (500, speech)]);
+        let goes_on = window(&[(200, speech), (100, pause), (500, speech)]);
         assert!(speech_continues(&goes_on, 200));
         // A second speaker 9 dB down is speech; a murmur 20 dB down is not.
-        let quieter = window(&[(200, speech), (50, pause), (500, speech - 9.0)]);
+        let quieter = window(&[(200, speech), (100, pause), (500, speech - 9.0)]);
         assert!(speech_continues(&quieter, 200));
-        let murmur = window(&[(200, speech), (50, pause), (500, speech - 20.0)]);
+        let murmur = window(&[(200, speech), (100, pause), (500, speech - 20.0)]);
         assert!(!speech_continues(&murmur, 200));
         // The rest is silent, or holds only a cough.
         assert!(!speech_continues(
@@ -8268,8 +8292,8 @@ mod tests {
             assert!(!speech_continues(&window(&[(3_000, db)]), 100));
         }
         // Too little is left to judge, and degenerate bounds.
-        assert!(!speech_continues(&goes_on, 651));
-        assert!(!speech_continues(&goes_on, 750));
+        assert!(!speech_continues(&goes_on, 701));
+        assert!(!speech_continues(&goes_on, 800));
         assert!(!speech_continues(&goes_on, 0));
         assert!(!speech_continues(&super::super::Mat::zeros(0, 80), 0));
     }

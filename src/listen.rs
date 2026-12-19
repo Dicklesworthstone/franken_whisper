@@ -6513,7 +6513,13 @@ mod tests {
                         2 => vec![(0.0, 0.02, "Au\t café"), (0.02, 0.04, "noir")],
                         // "noir" is agreed but shares a segment with a new word.
                         3 => vec![(0.0, 0.02, "Au café"), (0.02, 0.06, "noir encore")],
-                        4 | 5 => vec![
+                        4 => vec![
+                            (0.0, 0.02, "Au café"),
+                            (0.02, 0.04, "noir"),
+                            (0.04, 0.08, "toujours"),
+                        ],
+                        // New case and punctuation do not release a word twice.
+                        5 => vec![
                             (0.0, 0.02, "au café,"),
                             (0.02, 0.04, "noir"),
                             (0.04, 0.08, "toujours"),

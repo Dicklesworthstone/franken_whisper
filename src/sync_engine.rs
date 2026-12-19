@@ -496,14 +496,26 @@ fn pid_is_alive(pid: u32) -> bool {
 // Export (db -> jsonl)
 // ---------------------------------------------------------------------------
 
+/// Ownership of an export destination until dropped. Closing the file would not
+/// end it at once: while another thread starts a child process, the child holds a
+/// copy of the descriptor, and the lock with it, until it runs its own program.
+#[derive(Debug)]
+struct DestinationLock(fs::File);
+
+impl Drop for DestinationLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold a kernel-managed writer lock for an archive's canonical path, even
 /// when callers use different state roots or relative/symlink path aliases.
 /// Keep the stable lock inode beside the archive: failed admission and copied
 /// archives do not acquire an extra channel. Never unlink it on release; open
-/// handles must keep referring to the same inode. The OS releases ownership on
-/// drop or process exit. Return the resolved path so a later symlink retarget
+/// handles must keep referring to the same inode. A process that dies loses the
+/// lock too. Return the resolved path so a later symlink retarget
 /// cannot redirect this exporter through the caller's original spelling.
-fn export_destination_lock(output_dir: &Path) -> FwResult<(PathBuf, fs::File)> {
+fn export_destination_lock(output_dir: &Path) -> FwResult<(PathBuf, DestinationLock)> {
     fs::create_dir_all(output_dir)?;
     let destination = fs::canonicalize(output_dir)?;
     let parent = destination.parent().ok_or_else(|| {
@@ -526,7 +538,7 @@ fn export_destination_lock(output_dir: &Path) -> FwResult<(PathBuf, fs::File)> {
             ))
         })?;
     match lock.try_lock() {
-        Ok(()) => Ok((destination, lock)),
+        Ok(()) => Ok((destination, DestinationLock(lock))),
         Err(fs::TryLockError::WouldBlock) => Err(FwError::Storage(format!(
             "export destination is busy: {}; retry after its current writer finishes",
             output_dir.display()
@@ -5818,10 +5830,13 @@ mod tests {
             .expect("independent destination remains usable");
         drop(other);
         assert_eq!(incremental_archive_bytes(&archive), before);
+        // A child process that is just starting holds such a copy for a moment.
+        let inherited = lock.1.0.try_clone().expect("copy of the descriptor");
         drop(lock);
 
         let _retry = export_destination_lock(&archive).expect("drop releases ownership");
         assert_eq!(incremental_archive_bytes(&archive), before);
+        drop(inherited);
     }
 
     #[cfg(unix)]

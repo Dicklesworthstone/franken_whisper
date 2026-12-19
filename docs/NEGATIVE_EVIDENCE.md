@@ -22,7 +22,7 @@ windows decoded twice.
 
 | Carried between windows | tiny.en | large-v3-turbo |
 |---|---|---|
-| nothing (new default) | 5.5%, 60, 0 of 109 | 2.5%, 21, 0 of 121 |
+| nothing (new default) | 5.5%, 60, 0 of 109 | 2.3%, 14, 0 of 121 |
 | text only (old default, turbo) | 6.2%, 127, 98 of 113 | 3.4%, 75, 10 of 117 |
 | text with timestamps | 5.0%, 46, 0 of 110 | 3.6%, 106, 2 of 149 |
 | whisper.cpp 1.8.6, `-bs 1 -bo 1 -nf` (text with timestamps) | 5.3%, 57 | 3.9%, 113 |
