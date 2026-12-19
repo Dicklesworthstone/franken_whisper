@@ -4,6 +4,59 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-19 - **FIXED — a lone closing timestamp skipped the speech after it (bd-m1fa, DISC-025).**
+
+When a window ended in one unpaired timestamp, the decoder moved on to the end
+of its 30 s, as whisper.cpp does. The model also ends that way in mid-speech.
+
+**Measurement.** A 3 h 46 min two-person call, large-v3-turbo, greedy, the
+sequential engine (`--backend whisper-cpp`). There is no reference text, so
+speech means what the run's own speaker detection marked, and the words come
+from another run of the same recording.
+
+| | Windows | Moved on over 2 s or more without text | Speech in there | Words there in the other run |
+|---|---|---|---|---|
+| before | 489 | 12 times, 118 s | 109 s | 402 |
+| after | 506 | 2 times, 5 s | 3 s | 9 |
+
+The later run also has bd-or79's change. Both of its remaining gaps end where the
+model itself put the next timestamp, so the decoder skipped nothing. The one with
+speech is a false start of eight words. Nowhere else is a run of more than seven
+words missing that the other transcript has.
+
+Six LibriSpeech test-clean readers, 1,677 words: tiny.en 5.7% before and after,
+large-v3-turbo 2.6% before and after (43 and 44 errors). The readers hardly pause,
+so they say little about this bug.
+
+**It is reported now.** With Sortformer speaker labels, a run names every stretch
+with 2 s or more of speech and no text in its `warnings`. On the reports above that
+is 12 stretches before and 1 after, and none on the short clips.
+
+**Limits.** The thresholds come from this one recording. `speech_continues` takes
+a window for steady noise when fewer than a tenth of its frames are 12 dB below the
+loudest, and then skips as upstream does. Speech over loud background noise can
+therefore still be lost, and without speaker labels nothing reports it.
+
+## 2026-12-19 - **REVERSED — `--no-timestamps` as a way of decoding; it only hides the times now (bd-ez5c, DISC-026).**
+
+The flag put the decoder into no-timestamp mode, which moves on 30 s at a time
+and loses whatever a window's text did not reach.
+
+**Measurement.** The six readers above, greedy, no fallback. Cells are word error
+rate, then words wrong or missing, then extra words.
+
+| | tiny.en | large-v3-turbo |
+|---|---|---|
+| default | 5.7%, 79, 17 | 2.6%, 38, 6 |
+| `--no-timestamps`, before | 16.2% | 15.7%, 256, 7 |
+| `--no-timestamps`, now | 5.7%, 79, 17 | 2.6%, 38, 6 |
+| whisper.cpp 1.8.6, matched greedy | 5.9% | not run |
+| whisper.cpp 1.8.6, the same with `-nt` | 16.8% | not run |
+
+**Limits.** whisper.cpp loses the text as well, so this departs from upstream.
+Ratios measured against `whisper-cli -nt` used the engine's no-timestamp mode, which
+library callers and benches still have. They keep their meaning.
+
 ## 2026-12-19 - **REVERSED — carrying decoded text into the next window's prompt; nothing is carried by default now (bd-or79, DISC-027).**
 
 The native engine gave each 30 s window the text decoded before it, with the

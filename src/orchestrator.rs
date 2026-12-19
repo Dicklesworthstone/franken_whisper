@@ -2752,6 +2752,15 @@ async fn run_pipeline_body(
             json!({"word_units": units, "segments": result.segments.len()}),
         );
     }
+    let whole_recording = request.backend_params.offset_ms.is_none_or(|ms| ms == 0)
+        && request.backend_params.duration_ms.is_none_or(|ms| ms == 0);
+    if let Some(warning) = inter
+        .result
+        .as_ref()
+        .and_then(|result| untranscribed_speech_warning(result, whole_recording))
+    {
+        inter.warn_user(warning);
+    }
 
     // Emit tail-latency decomposition artifacts and deterministic budget-tuning
     // guidance derived from observed stage timings for this run.
@@ -3542,6 +3551,58 @@ fn surface_dropped_window_diagnostics(
             "windows": dropped,
         }),
     );
+}
+
+/// Names stretches without text in which someone spoke for 2 s or more, so that
+/// audio the decoder passed over does not go unnoticed (bd-m1fa). Only Sortformer
+/// tells speech from silence; the acoustic method gives every moment to a speaker.
+/// Unless the `whole_recording` was transcribed, only gaps between segments count.
+fn untranscribed_speech_warning(
+    result: &crate::model::TranscriptionResult,
+    whole_recording: bool,
+) -> Option<String> {
+    const MIN_SPEECH_MS: u64 = 2_000;
+    let report = result
+        .diarization
+        .as_ref()
+        .filter(|report| report.implementation == "native-sortformer-v1")?;
+    let millis = |sec: f64| (sec * 1_000.0).round() as u64;
+    let mut spans = result
+        .segments
+        .iter()
+        .map(|segment| Some((millis(segment.start_sec?), millis(segment.end_sec?))))
+        .collect::<Option<Vec<_>>>()?;
+    if whole_recording {
+        let last = report.turns.iter().map(|turn| turn.end_ms).max()?;
+        spans.extend([(0, 0), (last, last)]);
+    }
+    spans.sort_unstable();
+    let mut written_until = spans.first()?.1;
+    let mut gaps = Vec::new();
+    for (start, end) in spans {
+        let speech = report
+            .turns
+            .iter()
+            .map(|turn| (turn.start_ms.max(written_until), turn.end_ms.min(start)))
+            .filter(|(from, to)| from < to)
+            .collect();
+        if interval_union_duration_ms(speech).is_ok_and(|ms| ms >= MIN_SPEECH_MS) {
+            gaps.push(format!(
+                "{:.1}-{:.1}s",
+                written_until as f64 / 1_000.0,
+                start as f64 / 1_000.0
+            ));
+        }
+        written_until = written_until.max(end);
+    }
+    (!gaps.is_empty()).then(|| {
+        format!(
+            "{} stretch(es) with speech but no text: {}; words may be missing there \
+             (transcribe a stretch on its own to check)",
+            gaps.len(),
+            gaps.join(", ")
+        )
+    })
 }
 
 /// How many Metal command buffers have failed in this process so far; always
@@ -15926,6 +15987,41 @@ mod tests {
             speaker_segments: Vec::new(),
             diagnostics: Vec::new(),
         }
+    }
+
+    #[test]
+    fn speech_without_text_is_reported() {
+        let warning = |implementation: &str, turns: &[(u64, u64)], whole| {
+            // The only text stands at 1 to 2 s.
+            let mut result = recovery_transcript_fixture("hello");
+            let mut report = synthetic_typed_diarization_report();
+            implementation.clone_into(&mut report.implementation);
+            let turn = report.turns.remove(0);
+            report.turns = turns
+                .iter()
+                .map(|&(start_ms, end_ms)| DiarizationTurn {
+                    start_ms,
+                    end_ms,
+                    ..turn.clone()
+                })
+                .collect();
+            result.diarization = Some(report);
+            super::untranscribed_speech_warning(&result, whole)
+        };
+        let sortformer = "native-sortformer-v1";
+        // Two voices at once count once: 1.9 s of speech, then 2 s.
+        let just_short = [(1_000, 2_500), (3_000, 4_400), (3_200, 4_400)];
+        assert_eq!(warning(sortformer, &just_short, true), None);
+        let lost = [(1_000, 2_500), (3_000, 4_500), (3_200, 4_500)];
+        let text = warning(sortformer, &lost, true).expect("two seconds without text");
+        assert!(
+            text.starts_with("1 stretch(es) with speech but no text: 2.0-4.5s;"),
+            "{text}"
+        );
+        // Only part of the recording was asked for: its edges are not gaps.
+        assert_eq!(warning(sortformer, &lost, false), None);
+        // This method never says that nobody speaks.
+        assert_eq!(warning("native-acoustic-v2", &lost, true), None);
     }
 
     #[test]

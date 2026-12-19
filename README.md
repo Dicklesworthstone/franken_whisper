@@ -1860,6 +1860,10 @@ are covered. The same omission is recorded in
 pass with an omission preserves the fast transcript and emits
 `confirm_decode_incomplete` instead of an authoritative correction.
 
+With Sortformer speaker labels the run also compares the text with the speech
+they mark, and `warnings` names each stretch where someone spoke for 2 s or more
+without a word in the transcript.
+
 `backend.gpu_failures` (macOS) reports how many Metal command buffers failed
 while the run was decoding, for example because another program hung the GPU.
 The affected work was run again on the GPU or on the CPU. The count is also in
