@@ -237,11 +237,9 @@ fn e2e_config_defaults_from_bare_speculative() {
                 .to_speculative_config()
                 .expect("geometry should be valid")
                 .expect("should produce config when speculative=true");
-            assert_eq!(
-                config.window_size_ms,
-                SpeculativeConfig::default().window_size_ms
-            );
-            assert_eq!(config.overlap_ms, 500);
+            let library = SpeculativeConfig::default();
+            assert_eq!(config.window_size_ms, library.window_size_ms);
+            assert_eq!(config.overlap_ms, library.overlap_ms);
             assert_eq!(config.fast_model_name, "auto-fast");
             assert_eq!(config.quality_model_name, "auto-quality");
             assert!(config.adaptive, "adaptive should default to true");

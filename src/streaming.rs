@@ -43,9 +43,13 @@ pub struct SpeculativeConfig {
 
 impl Default for SpeculativeConfig {
     fn default() -> Self {
+        use crate::model::SpeculativeRequest;
+
         Self {
-            window_size_ms: crate::model::SpeculativeRequest::DEFAULT_WINDOW_MS,
-            overlap_ms: 500,
+            window_size_ms: SpeculativeRequest::DEFAULT_WINDOW_MS,
+            overlap_ms: SpeculativeRequest::default_overlap_ms(
+                SpeculativeRequest::DEFAULT_WINDOW_MS,
+            ),
             fast_model_name: "whisper-tiny".to_owned(),
             quality_model_name: "whisper-large".to_owned(),
             tolerance: CorrectionTolerance::default(),
@@ -1391,12 +1395,12 @@ mod tests {
     #[test]
     fn speculative_config_defaults() {
         let cfg = SpeculativeConfig::default();
+        let request = crate::model::SpeculativeRequest::default();
         assert_eq!(
-            cfg.window_size_ms,
-            crate::model::SpeculativeRequest::default().window_size_ms,
+            (cfg.window_size_ms, cfg.overlap_ms),
+            (request.window_size_ms, request.overlap_ms),
             "embedding and CLI callers get the same window"
         );
-        assert_eq!(cfg.overlap_ms, 500);
         assert_eq!(cfg.fast_model_name, "whisper-tiny");
         assert_eq!(cfg.quality_model_name, "whisper-large");
         assert!(cfg.adaptive);
@@ -2115,6 +2119,7 @@ mod tests {
             let mut pipeline = SpeculativeStreamingPipeline::new(
                 SpeculativeConfig {
                     window_size_ms: 3_000,
+                    overlap_ms: 500,
                     ..SpeculativeConfig::default()
                 },
                 "tail".to_owned(),
@@ -2202,6 +2207,7 @@ mod tests {
         let mut pipeline = SpeculativeStreamingPipeline::new(
             SpeculativeConfig {
                 window_size_ms: 3000,
+                overlap_ms: 500,
                 emit_events: true,
                 ..SpeculativeConfig::default()
             },

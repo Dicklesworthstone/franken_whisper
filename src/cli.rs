@@ -2231,12 +2231,13 @@ pub struct TranscribeArgs {
     pub quality_model: Option<String>,
 
     /// Smallest speculation window in milliseconds; adaptive sizing only grows
-    /// it (default: 3000).
-    #[arg(long, requires = "speculative", default_value = "3000")]
+    /// it (default: 20000).
+    #[arg(long, requires = "speculative", default_value = "20000")]
     pub speculative_window_ms: Option<u64>,
 
-    /// Window overlap in milliseconds for speculative mode (default: 500).
-    #[arg(long, requires = "speculative", default_value = "500")]
+    /// Window overlap in milliseconds for speculative mode (default: a tenth of
+    /// the window).
+    #[arg(long, requires = "speculative")]
     pub speculative_overlap_ms: Option<u64>,
 
     /// Maximum WER tolerance before correction in speculative mode (default: 0.1).
@@ -3228,7 +3229,9 @@ impl TranscribeArgs {
         let window_size_ms = self
             .speculative_window_ms
             .unwrap_or(crate::model::SpeculativeRequest::DEFAULT_WINDOW_MS);
-        let overlap_ms = self.speculative_overlap_ms.unwrap_or(500);
+        let overlap_ms = self.speculative_overlap_ms.unwrap_or_else(|| {
+            crate::model::SpeculativeRequest::default_overlap_ms(window_size_ms)
+        });
         if window_size_ms == 0 {
             return Err(FwError::InvalidRequest(
                 "--speculative-window-ms must be greater than zero".to_owned(),
@@ -5818,9 +5821,17 @@ mod tests {
             config.window_size_ms,
             crate::model::SpeculativeRequest::DEFAULT_WINDOW_MS
         );
-        assert_eq!(config.overlap_ms, 500);
+        assert_eq!(config.overlap_ms, 2_000);
         assert!(config.adaptive);
         assert!(!config.tolerance.always_correct);
+
+        // A window smaller than that overlap needs no overlap of its own.
+        args.speculative_window_ms = Some(1_000);
+        let small = args
+            .to_speculative_config()
+            .expect("the overlap follows the window")
+            .expect("should build config");
+        assert_eq!((small.window_size_ms, small.overlap_ms), (1_000, 100));
     }
 
     #[test]

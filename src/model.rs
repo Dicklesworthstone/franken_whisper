@@ -4109,15 +4109,23 @@ impl SpeculativeRequest {
     pub const AUTO_FAST: &str = "auto-fast";
     /// Names no model: the orchestrator picks the quality lane's.
     pub const AUTO_QUALITY: &str = "auto-quality";
-    /// The default speculation window.
-    pub const DEFAULT_WINDOW_MS: u64 = 3_000;
+    /// The default speculation window. Both models pad a shorter one to 30 s,
+    /// so it costs as much, and they hear less of every sentence (bd-3obr).
+    pub const DEFAULT_WINDOW_MS: u64 = 20_000;
+
+    /// The default overlap of two windows. The words at a seam come from the
+    /// window that hears them whole, which takes about 2 s of the default one.
+    #[must_use]
+    pub const fn default_overlap_ms(window_size_ms: u64) -> u64 {
+        window_size_ms / 10
+    }
 }
 
 impl Default for SpeculativeRequest {
     fn default() -> Self {
         Self {
             window_size_ms: Self::DEFAULT_WINDOW_MS,
-            overlap_ms: 500,
+            overlap_ms: Self::default_overlap_ms(Self::DEFAULT_WINDOW_MS),
             fast_model_name: Self::AUTO_FAST.to_owned(),
             quality_model_name: Self::AUTO_QUALITY.to_owned(),
             max_wer_tolerance: None,

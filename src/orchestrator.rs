@@ -20275,11 +20275,12 @@ mod tests {
         });
         assert_eq!(windows(&request, &inter), Some(3));
 
-        // 3 s windows advance 2.5 s at a time with the default overlap, and
-        // adaptive sizing never goes below them. Both lanes decode each.
+        // These 3 s windows advance 2.5 s at a time, and adaptive sizing never
+        // goes below them. Both lanes decode each.
         request.backend_params.vad = None;
         let mut spec = crate::model::SpeculativeRequest {
             window_size_ms: 3_000,
+            overlap_ms: 500,
             ..crate::model::SpeculativeRequest::default()
         };
         assert!(spec.adaptive);

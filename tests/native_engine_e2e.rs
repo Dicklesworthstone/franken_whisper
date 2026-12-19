@@ -1490,6 +1490,8 @@ fn gated_speculative_windows_share_one_model_load() {
     let (report, loads) = jfk_report_and_model_loads(&[
         "--no-diarize",
         "--speculative",
+        "--speculative-window-ms",
+        "3000",
         "--language",
         "en",
         "--model",
@@ -1520,7 +1522,9 @@ fn gated_speculative_runs_return_phrases() {
         return;
     }
     let transcript = |diarization: &[&str]| {
-        let mut args = vec!["--speculative", "--language", "en", "--model", "tiny.en"];
+        // The clip lasts 11 s; the default window would hold all of it.
+        let mut args = vec!["--speculative", "--speculative-window-ms", "3000"];
+        args.extend(["--language", "en", "--model", "tiny.en"]);
         args.extend(diarization);
         let (report, _) = jfk_report_and_model_loads(&args);
         let result = &report["result"];

@@ -1611,8 +1611,8 @@ mistaken for successful fallback:
 | `--speculative` | `false` | Enable dual-model speculative cancel-correct mode |
 | `--fast-model <MODEL>` | `tiny.en` with `--language en`, else `tiny` | Fast model for low-latency partial transcripts. `fw pull tiny-en` or `fw pull tiny` installs the default |
 | `--quality-model <MODEL>` | `--model`, else the default model | Quality model for correction / verification |
-| `--speculative-window-ms <N>` | 3000 | Smallest window (ms). Adaptive sizing only grows it, and the last window also takes any remainder too short for a window of its own |
-| `--speculative-overlap-ms <N>` | 500 | Window overlap (ms) |
+| `--speculative-window-ms <N>` | 20000 | Smallest window (ms). Adaptive sizing only grows it, and the last window also takes any remainder too short for a window of its own |
+| `--speculative-overlap-ms <N>` | a tenth of the window | Window overlap (ms) |
 | `--correction-tolerance-wer <F>` | — | WER tolerance for confirmation vs. retraction |
 | `--no-adaptive` | `false` | Disable adaptive window sizing |
 | `--always-correct` | `false` | Force quality model on every window (evaluation mode) |
@@ -3088,7 +3088,7 @@ described under Installation.
 
 The speculative streaming system combines dual-model execution with Bayesian window sizing, drift quantification, and deterministic fallback.
 
-**WindowManager.** Divides the audio stream into overlapping windows. Each window gets a unique `window_id`, an SHA-256 hash of its audio content, and slots for both the fast and quality model results. Window sizes range from 1,000 ms to 30,000 ms, with the default starting at the configured `--speculative-window-ms` (default: 3,000 ms).
+**WindowManager.** Divides the audio stream into overlapping windows. Each window gets a unique `window_id`, an SHA-256 hash of its audio content, and slots for both the fast and quality model results. Window sizes range from 1,000 ms to 30,000 ms, with the default starting at the configured `--speculative-window-ms` (default: 20,000 ms).
 
 `--offset-ms` and `--duration-ms` select the source interval before this schedule runs. Each lane receives only its window's audio; partials, corrections, and final segments retain source-file timestamps. A selection starting at or beyond EOF produces an empty transcript without running either lane. The merged language comes from the quality lane's reported language: absent or conflicting language evidence remains `null`, with a warning for conflicting windows. The segment-only library pipeline also leaves language unknown unless a caller supplies backend metadata.
 
@@ -5763,7 +5763,7 @@ If you control the audio pipeline upstream, pre-normalize to 16 kHz mono WAV. Th
 
 ### Speculative streaming
 
-`--speculative` is a latency tool, not an accuracy tool. Use it when someone is waiting for the first words of a finished recording (live audio is `fw robot listen`); don't use it for batch processing (the dual-model overhead reduces throughput vs. running the quality model alone). Tune `--speculative-window-ms` based on your UI's update tolerance: smaller windows = lower partial latency but more corrections; larger windows = higher latency but fewer retractions. Every window costs both models a full 30-second encoder pass, however short it is, so short windows also cost the most compute per minute of audio. The backend stage's default time limit allows for that.
+`--speculative` is a latency tool, not an accuracy tool. Use it when someone is waiting for the first words of a finished recording (live audio is `fw robot listen`); don't use it for batch processing (the dual-model overhead reduces throughput vs. running the quality model alone). The default `--speculative-window-ms` of 20 seconds shows the first words almost as soon as a shorter window does, because the recording is already complete. Shorter windows give the models less of each sentence, so they get more words wrong, also in the corrected text, and they cost more: both models spend a full 30-second encoder pass on every window, however short it is. The backend stage's default time limit allows for that.
 
 ### When to disable persistence
 
