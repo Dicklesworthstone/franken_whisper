@@ -943,6 +943,20 @@ where
     })
 }
 
+/// Turn a package lookup's missing-file error into one that says which command
+/// installs the package. The path stays, because the lookup also rejects a file
+/// that is there but is not the published one.
+pub(crate) fn name_install_command(error: FwError, model: &str, pull_name: &str) -> FwError {
+    match error {
+        FwError::MissingArtifact(path) => FwError::MissingModel {
+            model: model.to_owned(),
+            path,
+            install_command: format!("fw pull {pull_name}"),
+        },
+        other => other,
+    }
+}
+
 fn cancellation_checkpoint<F>(is_cancelled: &F) -> FwResult<()>
 where
     F: Fn() -> bool + Sync,

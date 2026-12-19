@@ -3527,6 +3527,7 @@ fn classify_ecapa_failure(error: &FwError) -> Option<ModelComparisonOutcomeCode>
         | FwError::Storage(_)
         | FwError::Unsupported(_)
         | FwError::MissingArtifact(_)
+        | FwError::MissingModel { .. }
         | FwError::BatchIncomplete { .. } => Some(ModelComparisonOutcomeCode::EcapaExecutionFailed),
     }
 }

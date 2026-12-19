@@ -151,6 +151,15 @@ pub enum FwError {
     #[error("missing expected artifact at `{0}`")]
     MissingArtifact(PathBuf),
 
+    /// A model package the run needs is absent, or the file there is not the
+    /// published one.
+    #[error("no usable copy of {model} at `{}`; run `{install_command}`", .path.display())]
+    MissingModel {
+        model: String,
+        path: PathBuf,
+        install_command: String,
+    },
+
     #[error("pipeline cancelled: {0}")]
     Cancelled(String),
 
@@ -270,7 +279,7 @@ impl FwError {
             Self::ContractViolation(_) => "FW-CONTRACT-VIOLATION",
             Self::Storage(_) => "FW-STORAGE",
             Self::Unsupported(_) => "FW-UNSUPPORTED",
-            Self::MissingArtifact(_) => "FW-MISSING-ARTIFACT",
+            Self::MissingArtifact(_) | Self::MissingModel { .. } => "FW-MISSING-ARTIFACT",
             Self::Cancelled(_) => "FW-CANCELLED",
             Self::StageTimeout { .. } => "FW-STAGE-TIMEOUT",
             Self::BatchIncomplete { .. } => "FW-BATCH-INCOMPLETE",
@@ -543,6 +552,20 @@ mod tests {
             text.contains("/tmp/output/result.json"),
             "should include full path: {text}"
         );
+    }
+
+    #[test]
+    fn missing_model_names_the_file_and_the_install_command() {
+        let err = FwError::MissingModel {
+            model: "the live model `tiny`".to_owned(),
+            path: std::path::PathBuf::from("/models/ggml-tiny.bin"),
+            install_command: "fw pull tiny".to_owned(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "no usable copy of the live model `tiny` at `/models/ggml-tiny.bin`; run `fw pull tiny`"
+        );
+        assert_eq!(err.error_code(), "FW-MISSING-ARTIFACT");
     }
 
     #[test]

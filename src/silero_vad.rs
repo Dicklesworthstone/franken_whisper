@@ -166,10 +166,16 @@ impl SileroVadModel {
         }
         // Reject a special file on other targets before opening; on Unix the
         // nonblocking open also closes the check/open race for FIFOs.
-        if !std::fs::metadata(path)?.is_file() {
+        let named = |error: std::io::Error| {
+            FwError::Io(std::io::Error::new(
+                error.kind(),
+                format!("speech detector model `{}`: {error}", path.display()),
+            ))
+        };
+        if !std::fs::metadata(path).map_err(named)?.is_file() {
             return Err(invalid("model must be a regular safetensors file"));
         }
-        let mut file = options.open(path)?;
+        let mut file = options.open(path).map_err(named)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > MAX_MODEL_BYTES as u64 {
             return Err(invalid(
@@ -915,6 +921,12 @@ mod tests {
             ))),
             Err(FwError::Cancelled(_))
         ));
+        let absent = SileroVadModel::load_with_checkpoint(&missing, &|| Ok(())).unwrap_err();
+        assert_eq!(absent.error_code(), "FW-IO");
+        assert!(
+            absent.to_string().contains("absent.safetensors"),
+            "{absent}"
+        );
         assert!(SileroVadModel::load_with_checkpoint(directory.path(), &|| Ok(())).is_err());
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {

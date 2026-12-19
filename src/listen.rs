@@ -2444,6 +2444,13 @@ fn resolve_listen_model_source(
         Some(model) => {
             crate::model_distribution::resolve_cached_fast_lane_with_cancel(model, is_cancelled)
                 .map(crate::native_engine::ResolvedWhisperModel::Authenticated)
+                .map_err(|error| {
+                    crate::model_distribution::name_install_command(
+                        error,
+                        &format!("the live model `{}`", pinned_fast_lane_label(model)),
+                        model.pull_name(),
+                    )
+                })
         }
         None => crate::native_engine::resolve_model_source_with_cancel(spec, is_cancelled),
     }

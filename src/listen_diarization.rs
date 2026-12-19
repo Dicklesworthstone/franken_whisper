@@ -293,7 +293,11 @@ impl ListenDiarizationLane {
                     })
                     .map_err(|error| match error {
                         error @ FwError::Cancelled(_) => checkpoint().err().unwrap_or(error),
-                        other => other,
+                        other => crate::model_distribution::name_install_command(
+                            other,
+                            "the Sortformer speaker model",
+                            "sortformer",
+                        ),
                     })?;
                 (cached.receipt_path, cached.package_path)
             }

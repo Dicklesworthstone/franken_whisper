@@ -2846,7 +2846,7 @@ hash I/O errors retain their existing best-effort behavior.
 | `FW-CONTRACT-VIOLATION` | An in-process producer violated a runtime contract |
 | `FW-STORAGE` | SQLite persistence error |
 | `FW-UNSUPPORTED` | Requested feature not available |
-| `FW-MISSING-ARTIFACT` | Expected output file not produced by backend |
+| `FW-MISSING-ARTIFACT` | A model package for live listening is not installed, or a backend did not produce its output file |
 | `FW-CANCELLED` | Operation cancelled via token or Ctrl+C |
 | `FW-STAGE-TIMEOUT` | Pipeline stage exceeded its budget |
 | `FW-BATCH-INCOMPLETE` | A batch finished but at least one input failed (exit 1; each failed input carries its own code) |
@@ -5714,7 +5714,7 @@ Each `FW-*` error has a characteristic in-the-wild signature. Knowing what to lo
 | `FW-INVALID-REQUEST` | `"--input, --stdin, --mic are mutually exclusive"` | Contradictory CLI flags, malformed JSON request via library | Drop one of the conflicting flags |
 | `FW-STORAGE` | `"database is busy"` or `"PRAGMA integrity_check: out of order"` | Concurrent writer, corrupted DB, disk full | `franken_whisper robot health`; consider JSONL rebuild |
 | `FW-UNSUPPORTED` | `"backend X does not support diarization"` | Requested capability the chosen backend lacks | Switch backends or remove the capability flag |
-| `FW-MISSING-ARTIFACT` | `"backend completed but did not produce expected output file"` | Backend version skew, model didn't load | Inspect the per-run work dir under `<state dir>/tmp/` |
+| `FW-MISSING-ARTIFACT` | ``"no usable copy of the live model `tiny` at `<path>`; run `fw pull tiny`"`` or ``"missing expected artifact at `<path>`"`` | Live listening's model is not installed, or a backend did not produce its output file | Run the `fw pull` command in the message; otherwise inspect the per-run work dir under `<state dir>/tmp/` |
 | `FW-CANCELLED` | `"cancelled at stage backend"` | Ctrl+C or deadline hit | Re-run with longer timeout if intended |
 | `FW-STAGE-TIMEOUT` | `"stage `normalize` exceeded budget of 180000 ms"` | Pathological input, contention | Raise the relevant `FRANKEN_WHISPER_STAGE_BUDGET_*_MS` |
 

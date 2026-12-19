@@ -7854,7 +7854,10 @@ async fn execute_diarize_with_projection_basis(
                                             )?),
                                             &|| diarize_token.checkpoint(),
                                         )?;
-                                    let notes = acoustic_report.diagnostics.clone();
+                                    let mut notes = acoustic_report.diagnostics.clone();
+                                    let warning = ecapa_fallback_reason(reason);
+                                    tracing::warn!("{warning}");
+                                    notes.push(warning.to_owned());
                                     let speakers_detected = usize::try_from(
                                         acoustic_report.speaker_count.supported_speaker_count,
                                     )
@@ -8904,6 +8907,22 @@ fn speaker_count_satisfies_request(speaker_count: u32, request: &SpeakerCountReq
         | SpeakerCountRequest::Prior { .. }
         | SpeakerCountRequest::Range { .. } => true,
         SpeakerCountRequest::HardConstraint { count } => speaker_count == *count,
+    }
+}
+
+/// Run warning saying why speaker labels did not come from the ECAPA engine the
+/// caller asked for. Like the Sortformer one, it holds no path.
+const fn ecapa_fallback_reason(reason: NeuralSpeakerRepresentationReason) -> &'static str {
+    match reason {
+        NeuralSpeakerRepresentationReason::ModelUnavailable => {
+            "ECAPA speaker labels unavailable: the model is not installed (see `scripts/fetch_aux_models.sh ecapa`); used the less accurate acoustic method"
+        }
+        NeuralSpeakerRepresentationReason::ModelInvalid => {
+            "ECAPA speaker labels unavailable: the model file could not be loaded; used the less accurate acoustic method"
+        }
+        _ => {
+            "ECAPA speaker labels unavailable: it could not run on this recording; used the less accurate acoustic method"
+        }
     }
 }
 

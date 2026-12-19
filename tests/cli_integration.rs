@@ -939,6 +939,11 @@ fn listen_pinned_fast_lane_names_reject_unauthenticated_cache_files() {
     }
 
     let assert_rejected = |case: &str, extra_args: &[&str], expected_filename: &str| {
+        let command = if expected_filename.ends_with(".en.bin") {
+            "run `fw pull tiny-en`"
+        } else {
+            "run `fw pull tiny`"
+        };
         let mut args = vec![
             "robot",
             "listen",
@@ -975,10 +980,10 @@ fn listen_pinned_fast_lane_names_reject_unauthenticated_cache_files() {
             .unwrap_or_else(|| panic!("{case} missing terminal run_error: {events:?}"));
         assert_eq!(error["code"], "FW-MISSING-ARTIFACT", "{case}");
         assert!(
-            error["message"]
-                .as_str()
-                .is_some_and(|message| message.contains(expected_filename)),
-            "{case} did not identify the unauthenticated package: {error}"
+            error["message"].as_str().is_some_and(
+                |message| message.contains(expected_filename) && message.contains(command)
+            ),
+            "{case} did not identify the unauthenticated package or how to install it: {error}"
         );
     };
 
@@ -7367,6 +7372,52 @@ fn batch_fixture_clips(dir: &std::path::Path) -> Vec<PathBuf> {
             path
         })
         .collect()
+}
+
+/// `--diarization-engine ecapa` used to label speakers with another method and
+/// say nothing when its model file was absent.
+#[cfg(unix)]
+#[test]
+fn a_missing_ecapa_model_is_reported_when_another_method_labels_the_speakers() {
+    let dir = tempdir().unwrap();
+    let stub = write_whisper_cpp_stub_binary_without_speaker(dir.path());
+    let input = dir.path().join("voiced.wav");
+    generate_voiced_wav_without_ffmpeg(&input, 1_250);
+    let empty = dir.path().join("no-models");
+    let empty = empty.to_str().unwrap();
+    for engine in ["ecapa", "ecapa-fused"] {
+        let output = run_fw_with_stub_env(
+            &[
+                "transcribe",
+                "--json",
+                "--no-persist",
+                "--backend",
+                "whisper-cpp",
+                "--diarization-engine",
+                engine,
+                "--input",
+                input.to_str().unwrap(),
+            ],
+            &[("HOME", empty), ("FRANKEN_WHISPER_MODEL_DIR", empty)],
+            None,
+            &stub,
+            &dir.path().join("state"),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{engine}: {stderr}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let expected = "ECAPA speaker labels unavailable: the model is not installed";
+        let warnings = report["warnings"].as_array().expect("warnings");
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning.as_str().is_some_and(|w| w.starts_with(expected)))
+                .count(),
+            1,
+            "{engine}: {warnings:?}"
+        );
+        assert!(stderr.contains(expected), "{engine}: {stderr}");
+    }
 }
 
 #[cfg(unix)]
