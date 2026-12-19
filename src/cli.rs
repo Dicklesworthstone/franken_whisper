@@ -6100,7 +6100,8 @@ mod tests {
     fn speaker_review_command_loads_answers_and_revision_options() {
         let directory = tempfile::tempdir().unwrap();
         let answers = directory.path().join("answers.json");
-        let options = crate::review::tests::revision_options(&crate::review::tests::source_fixture());
+        let options =
+            crate::review::tests::revision_options(&crate::review::tests::source_fixture());
         std::fs::write(&answers, serde_json::to_vec(&options.review).unwrap()).unwrap();
         for (format, expected) in [
             ("text", ReviewOutputFormat::Text),
@@ -6108,11 +6109,25 @@ mod tests {
             ("ndjson", ReviewOutputFormat::Ndjson),
         ] {
             let cli = Cli::try_parse_from([
-                "fw", "review", "--id", "stored-source", "--answers", answers.to_str().unwrap(),
-                "--input", "moved.wav", "--db", "selected.sqlite3", "--timeout-ms", "3000",
-                "--format", format,
-            ]).unwrap();
-            let Command::Review(args) = cli.command else { panic!("expected review"); };
+                "fw",
+                "review",
+                "--id",
+                "stored-source",
+                "--answers",
+                answers.to_str().unwrap(),
+                "--input",
+                "moved.wav",
+                "--db",
+                "selected.sqlite3",
+                "--timeout-ms",
+                "3000",
+                "--format",
+                format,
+            ])
+            .unwrap();
+            let Command::Review(args) = cli.command else {
+                panic!("expected review");
+            };
             assert_eq!(args.format, expected);
             let request = args.into_request().unwrap();
             assert_eq!(request.source_run_id, "stored-source");
@@ -6123,18 +6138,29 @@ mod tests {
         }
         std::fs::write(&answers, b"[]").unwrap();
         let cli = Cli::try_parse_from([
-            "fw", "review", "--id", "stored-source", "--answers", answers.to_str().unwrap(),
-        ]).unwrap();
-        let Command::Review(args) = cli.command else { panic!("expected review"); };
-        assert!(args.into_request().unwrap_err().to_string().contains("--answers requires a speaker-review"));
+            "fw",
+            "review",
+            "--id",
+            "stored-source",
+            "--answers",
+            answers.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Command::Review(args) = cli.command else {
+            panic!("expected review");
+        };
+        assert!(
+            args.into_request()
+                .unwrap_err()
+                .to_string()
+                .contains("--answers requires a speaker-review")
+        );
     }
 
     #[test]
     fn speaker_review_command_accepts_retractions_without_replacement_answers() {
-        let mut review = crate::review::tests::revision_options(
-            &crate::review::tests::source_fixture(),
-        )
-        .review;
+        let mut review =
+            crate::review::tests::revision_options(&crate::review::tests::source_fixture()).review;
         review.known_intervals = review.compile_intervals().unwrap();
         review.retracted_query_ids = review
             .answers
@@ -6147,7 +6173,12 @@ mod tests {
         let path = directory.path().join("withdrawn.json");
         std::fs::write(&path, serde_json::to_vec(&review).unwrap()).unwrap();
         let cli = Cli::try_parse_from([
-            "fw", "review", "--id", "reviewed-run", "--answers", path.to_str().unwrap(),
+            "fw",
+            "review",
+            "--id",
+            "reviewed-run",
+            "--answers",
+            path.to_str().unwrap(),
         ])
         .unwrap();
         let Command::Review(args) = cli.command else {
@@ -6166,13 +6197,32 @@ mod tests {
     fn reopening_speaker_review_requires_one_source_and_no_artifact_export() {
         let cli = Cli::try_parse_from(["fw", "runs", "--id", "source", "--reopen-speaker-review"])
             .unwrap();
-        let Command::Runs(args) = cli.command else { panic!("expected runs"); };
+        let Command::Runs(args) = cli.command else {
+            panic!("expected runs");
+        };
         assert!(args.reopen_speaker_review);
         assert!(!args.speaker_review);
         for args in [
             vec!["fw", "runs", "--reopen-speaker-review"],
-            vec!["fw", "runs", "--id", "source", "--speaker-review", "--reopen-speaker-review"],
-            vec!["fw", "runs", "--id", "source", "--reopen-speaker-review", "--export", "txt", "--output-prefix", "out"],
+            vec![
+                "fw",
+                "runs",
+                "--id",
+                "source",
+                "--speaker-review",
+                "--reopen-speaker-review",
+            ],
+            vec![
+                "fw",
+                "runs",
+                "--id",
+                "source",
+                "--reopen-speaker-review",
+                "--export",
+                "txt",
+                "--output-prefix",
+                "out",
+            ],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
@@ -6675,7 +6725,12 @@ mod tests {
     fn live_tty_audio_source_maps_on_robot_and_tui_surfaces() {
         for surface in ["robot", "tui"] {
             let cli = Cli::try_parse_from([
-                "fw", surface, "listen", "--source", "tty-audio", "--tty-require-close",
+                "fw",
+                surface,
+                "listen",
+                "--source",
+                "tty-audio",
+                "--tty-require-close",
             ])
             .unwrap();
             let args = match cli.command {
@@ -6709,7 +6764,8 @@ mod tests {
             let cli = Cli::try_parse_from(argv).unwrap();
             let Command::Robot {
                 command: RobotCommand::Listen(args),
-            } = cli.command else {
+            } = cli.command
+            else {
                 panic!("expected robot listen");
             };
             assert!(args.to_listen_config().is_err());

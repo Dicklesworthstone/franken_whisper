@@ -5081,12 +5081,25 @@ mod tests {
             (false, None, true, "Hello", None, Some("en"), true),
             (false, None, true, " ", Some("fr"), Some("fr"), false),
             (false, None, false, "", Some("auto"), None, false),
-            (true, Some("de"), true, "Hallo", Some("auto"), Some("de"), true),
+            (
+                true,
+                Some("de"),
+                true,
+                "Hallo",
+                Some("auto"),
+                Some("de"),
+                true,
+            ),
             (true, Some("fr"), false, "", Some("fr"), Some("fr"), false),
         ] {
             let mut raw = serde_json::json!({});
             let language = super::native_transcript_language(
-                multilingual, decoded, ran, text, requested, &mut raw,
+                multilingual,
+                decoded,
+                ran,
+                text,
+                requested,
+                &mut raw,
             );
             assert_eq!(language.as_deref(), expected);
             assert_eq!(raw["language_from_inference"].as_bool(), Some(inferred));
@@ -7160,7 +7173,9 @@ mod tests {
 
         for recovery in [false, true] {
             for native in [false, true] {
-                assert!(!super::insanely_fast_requires_token(NativeOnly, native, recovery));
+                assert!(!super::insanely_fast_requires_token(
+                    NativeOnly, native, recovery
+                ));
                 assert_eq!(
                     super::insanely_fast_requires_token(NativePreferred, native, recovery),
                     !native

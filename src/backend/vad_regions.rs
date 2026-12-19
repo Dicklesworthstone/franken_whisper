@@ -1216,7 +1216,8 @@ mod tests {
                 }
                 Ok(result)
             },
-        ).expect("an empty model-loaded excerpt must not override speech");
+        )
+        .expect("an empty model-loaded excerpt must not override speech");
         assert_eq!(seen, [Some("auto".to_owned()), Some("auto".to_owned())]);
         assert_eq!(output.language.as_deref(), Some("en"));
     }
@@ -1225,11 +1226,16 @@ mod tests {
     fn requests_without_any_inference_keep_the_existing_language_hint() {
         let mut request = request();
         request.language = Some("fr".to_owned());
-        let empty =
-            execute_regions_with_runner(&request, request.backend, &[], None, None, false, |_, _| {
-                panic!("empty selection")
-            })
-            .unwrap();
+        let empty = execute_regions_with_runner(
+            &request,
+            request.backend,
+            &[],
+            None,
+            None,
+            false,
+            |_, _| panic!("empty selection"),
+        )
+        .unwrap();
         assert_eq!(empty.language.as_deref(), Some("fr"));
         let silent = execute_regions_with_runner(
             &request,
@@ -1544,8 +1550,14 @@ mod tests {
         assert!(matches!(
             &events[..],
             [
-                super::super::BackendStreamEvent::Segment { segment_index: 0, .. },
-                super::super::BackendStreamEvent::Reset { discarded_segments: 1, .. },
+                super::super::BackendStreamEvent::Segment {
+                    segment_index: 0,
+                    ..
+                },
+                super::super::BackendStreamEvent::Reset {
+                    discarded_segments: 1,
+                    ..
+                },
             ]
         ));
     }
@@ -1935,9 +1947,15 @@ mod tests {
             crate::audio::NativePcmSource::open_with_hash(&path, &|| Ok(())).unwrap();
         let request = request();
         let output = with_verified_source(&path, Some(&expected_hash), None, || {
-            execute_regions_with_runner(&request, request.backend, &[], None, None, false, |_, _| {
-                panic!("no speech")
-            })
+            execute_regions_with_runner(
+                &request,
+                request.backend,
+                &[],
+                None,
+                None,
+                false,
+                |_, _| panic!("no speech"),
+            )
         })
         .unwrap();
         assert_eq!(

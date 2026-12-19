@@ -727,7 +727,11 @@ fn export_full_table(
     let mut writer = HashingWriter::new(BufWriter::new(fs::File::create(path)?));
     let mut count = 0;
     connection.visit_rows(&sql, &[], |row| {
-        writeln!(writer, "{}", serde_json::to_string(&export_row_json(row, fields))?)?;
+        writeln!(
+            writer,
+            "{}",
+            serde_json::to_string(&export_row_json(row, fields))?
+        )?;
         count += 1;
         Ok(())
     })?;
@@ -933,7 +937,10 @@ fn require_incremental_export_destination(
     validate_schema_version(&manifest)?;
     validate_export_format_version(&manifest)?;
     let previous: IncrementalExportManifest = serde_json::from_value(value).map_err(|_| {
-        export_destination_conflict(output_dir, "existing archive has no incremental retry cursor")
+        export_destination_conflict(
+            output_dir,
+            "existing archive has no incremental retry cursor",
+        )
     })?;
     if previous.export_mode != "incremental"
         || previous.cursor_after.database_id.as_deref() != Some(authority.database_id.as_str())
@@ -1309,7 +1316,10 @@ fn export_deleted_runs_snapshot(
             format!("{base} AND m.mutation_seq > ?1 ORDER BY m.mutation_seq ASC, m.run_id ASC"),
             vec![SqliteValue::Integer(sequence)],
         ),
-        None => (format!("{base} ORDER BY m.mutation_seq ASC, m.run_id ASC"), vec![]),
+        None => (
+            format!("{base} ORDER BY m.mutation_seq ASC, m.run_id ASC"),
+            vec![],
+        ),
     };
 
     let mut file = HashingWriter::new(BufWriter::new(fs::File::create(path)?));
@@ -1374,7 +1384,11 @@ fn export_table_runs_incremental_snapshot(
     connection.visit_rows(&sql, &params, |row| {
         let run_id = value_to_string_sqlite(row.get(0));
         let finished_at = value_to_string_sqlite(row.get(2));
-        writeln!(file, "{}", serde_json::to_string(&export_row_json(row, RUN_FIELDS))?)?;
+        writeln!(
+            file,
+            "{}",
+            serde_json::to_string(&export_row_json(row, RUN_FIELDS))?
+        )?;
         let replaces_last = last_position.as_ref().is_none_or(|(last_ts, last_id)| {
             finished_at > *last_ts || (finished_at == *last_ts && run_id > *last_id)
         });
@@ -1496,7 +1510,11 @@ fn export_children_for_runs(
         // (finished_at, id) order. Stream an already ordered batch directly.
         if chunk.windows(2).all(|ids| ids[0] < ids[1]) {
             connection.visit_rows(&sql, &params, |row| {
-                writeln!(file, "{}", serde_json::to_string(&export_row_json(row, fields))?)?;
+                writeln!(
+                    file,
+                    "{}",
+                    serde_json::to_string(&export_row_json(row, fields))?
+                )?;
                 count += 1;
                 Ok(())
             })?;
@@ -1744,7 +1762,7 @@ fn import_inner_with_batch_mode(
                 Ok(()) => {
                     import_result.archive_mode = archive_mode;
                     Ok(import_result)
-                },
+                }
                 Err(error) => {
                     let _ = connection.execute("ROLLBACK;");
                     Err(error)
@@ -1967,7 +1985,10 @@ fn apply_deleted_runs(
         if !exists {
             continue;
         }
-        if matches!(conflict_policy, ConflictPolicy::Reject | ConflictPolicy::Skip) {
+        if matches!(
+            conflict_policy,
+            ConflictPolicy::Reject | ConflictPolicy::Skip
+        ) {
             let reason = if conflict_policy == ConflictPolicy::Reject {
                 "run deleted at source; target content cannot be verified from a v1 tombstone; use overwrite or overwrite-strict to authorize deletion"
             } else {
@@ -5155,11 +5176,12 @@ mod tests {
             ("segments.jsonl", "run_id"),
             ("events.jsonl", "run_id"),
         ] {
-            let rows: Vec<serde_json::Value> = fs::read_to_string(exported_channel_path(&export_dir, file_name))
-                .expect("read snapshot file")
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("parse snapshot row"))
-                .collect();
+            let rows: Vec<serde_json::Value> =
+                fs::read_to_string(exported_channel_path(&export_dir, file_name))
+                    .expect("read snapshot file")
+                    .lines()
+                    .map(|line| serde_json::from_str(line).expect("parse snapshot row"))
+                    .collect();
             assert!(
                 !rows.is_empty(),
                 "{file_name} should contain first run rows"
@@ -5611,7 +5633,11 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Corrupt a file
-        fs::write(exported_channel_path(&export_dir, "runs.jsonl"), "corrupted data\n").expect("write");
+        fs::write(
+            exported_channel_path(&export_dir, "runs.jsonl"),
+            "corrupted data\n",
+        )
+        .expect("write");
 
         let target_db = dir.path().join("target.sqlite3");
         let result = import(&target_db, &export_dir, &state_root, ConflictPolicy::Reject);
@@ -7989,11 +8015,14 @@ mod tests {
         assert_eq!(manifest.row_counts.events, 2);
 
         // JSONL files should exist and be non-empty
-        let runs_content = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
+        let runs_content =
+            fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
         assert!(!runs_content.trim().is_empty());
-        let segs_content = fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
+        let segs_content =
+            fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
         assert!(!segs_content.trim().is_empty());
-        let events_content = fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl")).expect("read");
+        let events_content =
+            fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl")).expect("read");
         assert!(!events_content.trim().is_empty());
     }
 
@@ -8180,12 +8209,15 @@ mod tests {
         let manifest_path = export_dir.join("manifest.json");
         let mut manifest_value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read")).expect("json");
-        manifest_value["checksums"]["runs_jsonl_sha256"] =
-            json!(sha256_file(&exported_channel_path(&export_dir, "runs.jsonl")).expect("checksum"));
-        manifest_value["checksums"]["segments_jsonl_sha256"] =
-            json!(sha256_file(&exported_channel_path(&export_dir, "segments.jsonl")).expect("checksum"));
-        manifest_value["checksums"]["events_jsonl_sha256"] =
-            json!(sha256_file(&exported_channel_path(&export_dir, "events.jsonl")).expect("checksum"));
+        manifest_value["checksums"]["runs_jsonl_sha256"] = json!(
+            sha256_file(&exported_channel_path(&export_dir, "runs.jsonl")).expect("checksum")
+        );
+        manifest_value["checksums"]["segments_jsonl_sha256"] = json!(
+            sha256_file(&exported_channel_path(&export_dir, "segments.jsonl")).expect("checksum")
+        );
+        manifest_value["checksums"]["events_jsonl_sha256"] = json!(
+            sha256_file(&exported_channel_path(&export_dir, "events.jsonl")).expect("checksum")
+        );
         fs::write(
             &manifest_path,
             serde_json::to_string_pretty(&manifest_value).expect("serialize"),
@@ -9073,7 +9105,8 @@ mod tests {
         export(&db_path, &export_dir, &state_root).expect("export");
 
         // Verify runs.jsonl contains replay_json field.
-        let runs_content = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
+        let runs_content =
+            fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
         assert!(
             runs_content.contains("replay_json"),
             "runs.jsonl should contain replay_json field"
@@ -9472,7 +9505,8 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let content = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
+        let content =
+            fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("read");
         let line = content
             .lines()
             .next()
@@ -9528,7 +9562,8 @@ mod tests {
         store.persist_report(&report).expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let content = fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
+        let content =
+            fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
         let line = content.lines().next().expect("should have segment line");
         let row: serde_json::Value = serde_json::from_str(line).expect("parse");
 
@@ -9643,8 +9678,8 @@ mod tests {
             .expect("persist");
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let events_text =
-            fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl")).expect("events.jsonl");
+        let events_text = fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl"))
+            .expect("events.jsonl");
         let first_line = events_text.lines().next().expect("at least one event line");
         let obj: serde_json::Value = serde_json::from_str(first_line).expect("parse");
         let map = obj.as_object().expect("should be object");
@@ -9956,9 +9991,12 @@ mod tests {
         assert_eq!(disk_manifest.checksums, manifest.checksums);
 
         // Independently compute checksums and verify they match.
-        let runs_hash = sha256_file(&exported_channel_path(&export_dir, "runs.jsonl")).expect("hash runs");
-        let segs_hash = sha256_file(&exported_channel_path(&export_dir, "segments.jsonl")).expect("hash segments");
-        let evts_hash = sha256_file(&exported_channel_path(&export_dir, "events.jsonl")).expect("hash events");
+        let runs_hash =
+            sha256_file(&exported_channel_path(&export_dir, "runs.jsonl")).expect("hash runs");
+        let segs_hash = sha256_file(&exported_channel_path(&export_dir, "segments.jsonl"))
+            .expect("hash segments");
+        let evts_hash =
+            sha256_file(&exported_channel_path(&export_dir, "events.jsonl")).expect("hash events");
 
         assert_eq!(manifest.checksums.runs_jsonl_sha256, runs_hash);
         assert_eq!(manifest.checksums.segments_jsonl_sha256, segs_hash);
@@ -10188,7 +10226,8 @@ mod tests {
         assert_eq!(manifest.row_counts.events, 2); // fixture_report has 2 events
 
         // Verify segments.jsonl is empty.
-        let seg_content = fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
+        let seg_content =
+            fs::read_to_string(exported_channel_path(&export_dir, "segments.jsonl")).expect("read");
         assert!(
             seg_content.trim().is_empty(),
             "segments.jsonl should be empty for a run with no segments"
@@ -10244,8 +10283,8 @@ mod tests {
         assert_eq!(manifest.row_counts.events, 150);
 
         // Verify events.jsonl has 150 lines.
-        let events_content =
-            fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl")).expect("read events");
+        let events_content = fs::read_to_string(exported_channel_path(&export_dir, "events.jsonl"))
+            .expect("read events");
         let event_lines: Vec<&str> = events_content
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -10672,7 +10711,8 @@ mod tests {
 
         export(&db_path, &export_dir, &state_root).expect("export");
 
-        let runs_text = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl")).expect("runs.jsonl");
+        let runs_text = fs::read_to_string(exported_channel_path(&export_dir, "runs.jsonl"))
+            .expect("runs.jsonl");
         let ids: Vec<String> = runs_text
             .lines()
             .filter(|l| !l.is_empty())
@@ -10974,7 +11014,9 @@ mod tests {
                     collect(root, &path, files);
                 } else {
                     files.push((
-                        path.strip_prefix(root).expect("archive-relative path").to_owned(),
+                        path.strip_prefix(root)
+                            .expect("archive-relative path")
+                            .to_owned(),
                         fs::read(&path).expect("archive bytes"),
                     ));
                 }
@@ -11013,9 +11055,15 @@ mod tests {
                 let error =
                     export_incremental_with_compression(&source, &first, &state, compression)
                         .expect_err("completed delta must not be replaced");
-                assert!(error.to_string().contains("new --output directory"), "{error}");
+                assert!(
+                    error.to_string().contains("new --output directory"),
+                    "{error}"
+                );
                 assert_eq!(incremental_archive_bytes(&first), archive_before);
-                assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), cursor_before);
+                assert_eq!(
+                    fs::read(state.join(CURSOR_FILENAME)).unwrap(),
+                    cursor_before
+                );
             }
 
             let second = dir.path().join("second");
@@ -11057,13 +11105,15 @@ mod tests {
 
         for compression in [CompressionMode::None, CompressionMode::Gzip] {
             assert!(
-                export_incremental_with_compression(&source, &archive, &state, compression).is_err()
+                export_incremental_with_compression(&source, &archive, &state, compression)
+                    .is_err()
             );
-            assert!(
-                export_with_compression(&source, &archive, &state, compression).is_err()
-            );
+            assert!(export_with_compression(&source, &archive, &state, compression).is_err());
             assert_eq!(incremental_archive_bytes(&archive), before);
-            assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), cursor_before);
+            assert_eq!(
+                fs::read(state.join(CURSOR_FILENAME)).unwrap(),
+                cursor_before
+            );
         }
 
         let target = dir.path().join("target.sqlite3");
@@ -11087,7 +11137,10 @@ mod tests {
         let mut legacy: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         for field in ["export_mode", "cursor_used", "cursor_after"] {
-            legacy.as_object_mut().expect("manifest object").remove(field);
+            legacy
+                .as_object_mut()
+                .expect("manifest object")
+                .remove(field);
         }
         fs::write(&manifest_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
         let legacy_before = incremental_archive_bytes(&archive);
@@ -11096,8 +11149,13 @@ mod tests {
             assert_eq!(incremental_archive_bytes(&archive), legacy_before);
         }
         let legacy_target = dir.path().join("legacy-target.sqlite3");
-        crate::sync::import(&legacy_target, &baseline, &target_state, ConflictPolicy::Reject)
-            .expect("restore legacy target baseline");
+        crate::sync::import(
+            &legacy_target,
+            &baseline,
+            &target_state,
+            ConflictPolicy::Reject,
+        )
+        .expect("restore legacy target baseline");
         let deleted = crate::sync::import(
             &legacy_target,
             &archive,
@@ -11196,9 +11254,15 @@ mod tests {
         let advanced_cursor = fs::read(state.join(CURSOR_FILENAME)).expect("advanced cursor");
         let error = export_incremental(&source, &pending, &state)
             .expect_err("old retry permission no longer applies");
-        assert!(error.to_string().contains("new --output directory"), "{error}");
+        assert!(
+            error.to_string().contains("new --output directory"),
+            "{error}"
+        );
         assert_eq!(incremental_archive_bytes(&pending), pending_before);
-        assert_eq!(fs::read(state.join(CURSOR_FILENAME)).unwrap(), advanced_cursor);
+        assert_eq!(
+            fs::read(state.join(CURSOR_FILENAME)).unwrap(),
+            advanced_cursor
+        );
     }
 
     #[test]
@@ -11320,7 +11384,10 @@ mod tests {
                 }
             }
             let before = incremental_archive_bytes(&archive);
-            assert!(export_incremental(&source, &archive, &state).is_err(), "{invalid}");
+            assert!(
+                export_incremental(&source, &archive, &state).is_err(),
+                "{invalid}"
+            );
             assert_eq!(incremental_archive_bytes(&archive), before, "{invalid}");
             assert!(!state.join(CURSOR_FILENAME).exists(), "{invalid}");
         }
@@ -13253,14 +13320,21 @@ mod tests {
         let (gzip_manifest, compressed) =
             export_with_compression(&source_db, &export_dir, &state_root, CompressionMode::Gzip)
                 .expect("gzip export");
-        let gzip_dir = gzip_manifest.channel_directory(&export_dir).expect("gzip channel directory");
+        let gzip_dir = gzip_manifest
+            .channel_directory(&export_dir)
+            .expect("gzip channel directory");
         assert_eq!(
             compressed,
-            ["runs.jsonl.gz", "segments.jsonl.gz", "events.jsonl.gz"]
-                .map(|name| format!("{}/{name}", gzip_manifest.channels_dir.as_deref().expect("generation")))
+            ["runs.jsonl.gz", "segments.jsonl.gz", "events.jsonl.gz"].map(|name| format!(
+                "{}/{name}",
+                gzip_manifest.channels_dir.as_deref().expect("generation")
+            ))
         );
         for name in &compressed {
-            assert!(export_dir.join(name).is_file(), "returned gzip path must exist");
+            assert!(
+                export_dir.join(name).is_file(),
+                "returned gzip path must exist"
+            );
         }
         assert!(!gzip_dir.join("runs.jsonl").exists());
 
@@ -13278,7 +13352,10 @@ mod tests {
                 !exported_channel_path(&export_dir, &format!("{stem}.jsonl.gz")).exists(),
                 "stale {stem}.jsonl.gz must not shadow the selected plain generation"
             );
-            assert!(gzip_dir.join(format!("{stem}.jsonl.gz")).is_file(), "prior generation remains available");
+            assert!(
+                gzip_dir.join(format!("{stem}.jsonl.gz")).is_file(),
+                "prior generation remains available"
+            );
         }
 
         let result = import(
@@ -14806,7 +14883,7 @@ mod tests {
         let original_aggregate = dump_target();
 
         let read_rows = |name: &str| -> Vec<serde_json::Value> {
-                fs::read_to_string(exported_channel_path(&export_dir, name))
+            fs::read_to_string(exported_channel_path(&export_dir, name))
                 .expect("read JSONL")
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("parse JSONL row"))
@@ -15722,7 +15799,10 @@ mod tests {
                     assert!(error.to_string().contains("import rejected"), "{error}");
                 } else {
                     let imported = result.expect("authorized deletion or absent target");
-                    assert_eq!(imported.runs_deleted, u64::from(target_exists && !preserves));
+                    assert_eq!(
+                        imported.runs_deleted,
+                        u64::from(target_exists && !preserves)
+                    );
                     assert_eq!(imported.conflicts.len(), usize::from(preserves));
                     if preserves {
                         assert_eq!(imported.conflicts[0].key, "run-gone");
@@ -15847,12 +15927,11 @@ mod tests {
             "roll back runs, children, indexes and mutation authority"
         );
         assert_eq!(run_ids_in(&target), ["run-gone"]);
-        let conflicts: Vec<SyncConflict> =
-            fs::read_to_string(archive.join("sync_conflicts.jsonl"))
-                .expect("conflict artifact")
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("conflict JSON"))
-                .collect();
+        let conflicts: Vec<SyncConflict> = fs::read_to_string(archive.join("sync_conflicts.jsonl"))
+            .expect("conflict artifact")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("conflict JSON"))
+            .collect();
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].key, "run-gone");
         assert!(conflicts[0].reason.contains("overwrite"));

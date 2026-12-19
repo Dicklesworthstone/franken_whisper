@@ -53,7 +53,8 @@ pub fn run(
         let selection = super::NativeAsrModel::for_request(BackendKind::WhisperCpp, request);
         selection.validate_task(request)?;
         if request.model.is_none() {
-            let model = selection.resolve(&|| token.is_some_and(|tok| tok.checkpoint().is_err()))?;
+            let model =
+                selection.resolve(&|| token.is_some_and(|tok| tok.checkpoint().is_err()))?;
             args.push("-m".to_owned());
             args.push(utf8_path_arg(model.path())?.to_owned());
         }

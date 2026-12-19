@@ -19,7 +19,10 @@ impl<'de> Deserialize<'de> for ArchiveMode {
         match String::deserialize(deserializer)?.as_str() {
             "full" => Ok(Self::Full),
             "incremental" => Ok(Self::Incremental),
-            other => Err(serde::de::Error::unknown_variant(other, &["full", "incremental"])),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["full", "incremental"],
+            )),
         }
     }
 }
@@ -54,12 +57,11 @@ fn pin_import(input_dir: &Path) -> FwResult<PinnedImport> {
         #[serde(default)]
         deleted_runs: Option<DeletedRunsChannel>,
     }
-    let extensions: Extensions = serde_json::from_str(&manifest_text)
-        .map_err(|error| {
-            FwError::Storage(format!(
-                "invalid manifest export_mode or deleted_runs: {error}"
-            ))
-        })?;
+    let extensions: Extensions = serde_json::from_str(&manifest_text).map_err(|error| {
+        FwError::Storage(format!(
+            "invalid manifest export_mode or deleted_runs: {error}"
+        ))
+    })?;
     if let Some(channel) = extensions.deleted_runs.as_ref()
         && (channel.format_version != DELETED_RUNS_FORMAT_VERSION
             || channel.file != format!("{DELETED_RUNS_STEM}.jsonl"))
@@ -69,10 +71,15 @@ fn pin_import(input_dir: &Path) -> FwResult<PinnedImport> {
         ));
     }
 
-    let directory = tempfile::Builder::new().prefix(".fw-sync-input-").tempdir()?;
+    let directory = tempfile::Builder::new()
+        .prefix(".fw-sync-input-")
+        .tempdir()?;
     for (stem, digest) in [
         ("runs", manifest.checksums.runs_jsonl_sha256.as_str()),
-        ("segments", manifest.checksums.segments_jsonl_sha256.as_str()),
+        (
+            "segments",
+            manifest.checksums.segments_jsonl_sha256.as_str(),
+        ),
         ("events", manifest.checksums.events_jsonl_sha256.as_str()),
     ] {
         pin_import_channel(&channel_dir, directory.path(), stem, digest)?;
@@ -180,7 +187,9 @@ fn validate_pinned_rows(path: &Path, table: &str, expected: u64) -> FwResult<()>
                 (id, ordinal)
             };
             if run_id.is_empty() {
-                return Err(FwError::Storage("run identity must be non-empty".to_owned()));
+                return Err(FwError::Storage(
+                    "run identity must be non-empty".to_owned(),
+                ));
             }
             if !keys.insert((run_id, ordinal)) {
                 return Err(FwError::Storage(
@@ -261,7 +270,9 @@ fn validate_pinned_references(
 fn validate_restored_runs(store: &RunStore, run_ids: &[String]) -> FwResult<()> {
     for ids in run_ids.chunks(64) {
         let restored = store.load_run_details_batch(ids).map_err(|error| {
-            FwError::Storage(format!("restored run validation failed before commit: {error}"))
+            FwError::Storage(format!(
+                "restored run validation failed before commit: {error}"
+            ))
         })?;
         if restored.len() != ids.len()
             || restored
@@ -541,7 +552,11 @@ mod pinned_channel_tests {
         .expect("manifest");
     }
 
-    fn aggregate_rows() -> (serde_json::Value, Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    fn aggregate_rows() -> (
+        serde_json::Value,
+        Vec<serde_json::Value>,
+        Vec<serde_json::Value>,
+    ) {
         let mut run = run_row();
         let canonical = serde_json::json!([
             {"start_sec": 0.0, "end_sec": 1.0, "speaker": "SPEAKER_00",
@@ -744,7 +759,9 @@ mod pinned_channel_tests {
         let error = import_pinned_inner(&target, &invalid, ConflictPolicy::OverwriteStrict)
             .expect_err("history validation must happen before COMMIT");
         assert!(
-            error.to_string().contains("restored run validation failed before commit"),
+            error
+                .to_string()
+                .contains("restored run validation failed before commit"),
             "{error}"
         );
         assert!(error.to_string().contains("projection_timeline"), "{error}");
@@ -790,7 +807,8 @@ mod pinned_channel_tests {
             let (mut run, mut segments, events) = aggregate_rows();
             if live {
                 let mut result: serde_json::Value =
-                    serde_json::from_str(run["result_json"].as_str().expect("result")).expect("JSON");
+                    serde_json::from_str(run["result_json"].as_str().expect("result"))
+                        .expect("JSON");
                 result["backend"] = serde_json::json!("native_listen");
                 result["segments"] = serde_json::json!([]);
                 result["transcript"] = serde_json::json!("");
@@ -843,7 +861,12 @@ mod pinned_channel_tests {
             "count": 1, "sha256": format!("{:x}", Sha256::digest(bytes)),
         });
         fs::write(&path, manifest.to_string()).expect("declare tombstone");
-        assert_preflight_rejection(dir.path(), dir.path(), "tombstone", "both carries and deletes");
+        assert_preflight_rejection(
+            dir.path(),
+            dir.path(),
+            "tombstone",
+            "both carries and deletes",
+        );
         let channel = manifest["deleted_runs"].clone();
         write_archive(dir.path(), &[], &[], &[]);
         let mut manifest: serde_json::Value =
@@ -859,7 +882,9 @@ mod pinned_channel_tests {
     fn archived_metadata_retains_legacy_defaults_and_timestamp_spelling() {
         let mut row = run_row();
         row.as_object_mut().expect("object").remove("replay_json");
-        row.as_object_mut().expect("object").remove("acceleration_json");
+        row.as_object_mut()
+            .expect("object")
+            .remove("acceleration_json");
         let before = row.clone();
         validate_archived_run(&row).expect("absent legacy columns remain supported");
         assert_eq!(row, before, "validation must not normalize canonical bytes");
@@ -867,23 +892,33 @@ mod pinned_channel_tests {
             row["acceleration_json"] = serde_json::json!(sentinel);
             validate_archived_run(&row).expect("loader's no-override encoding");
         }
-        row["replay_json"] = serde_json::json!(serde_json::json!({
-            "input_content_hash": "historical-fingerprint",
-            "backend_identity": "fixture-backend", "backend_version": "1.0",
-            "output_payload_hash": "historical-output-fingerprint",
-        }).to_string());
+        row["replay_json"] = serde_json::json!(
+            serde_json::json!({
+                "input_content_hash": "historical-fingerprint",
+                "backend_identity": "fixture-backend", "backend_version": "1.0",
+                "output_payload_hash": "historical-output-fingerprint",
+            })
+            .to_string()
+        );
         row["warnings_json"] = serde_json::json!(r#"["retained warning"]"#);
-        row["acceleration_json"] = serde_json::json!(serde_json::json!({
-            "backend": "none", "input_values": 0, "normalized_confidences": false,
-            "pre_mass": null, "post_mass": null, "notes": [],
-        }).to_string());
+        row["acceleration_json"] = serde_json::json!(
+            serde_json::json!({
+                "backend": "none", "input_values": 0, "normalized_confidences": false,
+                "pre_mass": null, "post_mass": null, "notes": [],
+            })
+            .to_string()
+        );
         validate_archived_run(&row).expect("populated typed metadata");
     }
 
     #[test]
     fn archived_metadata_rejects_present_values_instead_of_defaulting() {
         for field in ["replay_json", "acceleration_json"] {
-            for value in [serde_json::json!(null), serde_json::json!(7), serde_json::json!({})] {
+            for value in [
+                serde_json::json!(null),
+                serde_json::json!(7),
+                serde_json::json!({}),
+            ] {
                 let mut row = run_row();
                 row[field] = value;
                 let error = validate_archived_run(&row).expect_err("not an absent column");
@@ -905,9 +940,15 @@ mod pinned_channel_tests {
             ("replay_json", serde_json::json!(null)),
             ("replay_json", serde_json::json!("null")),
             ("replay_json", serde_json::json!("[]")),
-            ("replay_json", serde_json::json!(r#"{"backend_identity":7}"#)),
+            (
+                "replay_json",
+                serde_json::json!(r#"{"backend_identity":7}"#),
+            ),
             ("acceleration_json", serde_json::json!({})),
-            ("acceleration_json", serde_json::json!(r#"{"backend":"unknown"}"#)),
+            (
+                "acceleration_json",
+                serde_json::json!(r#"{"backend":"unknown"}"#),
+            ),
             ("acceleration_json", serde_json::json!("invalid JSON")),
         ];
         let dir = tempfile::tempdir().expect("tempdir");
@@ -918,26 +959,32 @@ mod pinned_channel_tests {
             // Correct checksums ensure rejection is semantic, not corruption.
             write_archive(&archive, &[row], &[], &[]);
             for policy in [
-                ConflictPolicy::Reject, ConflictPolicy::Skip,
-                ConflictPolicy::Overwrite, ConflictPolicy::OverwriteStrict,
+                ConflictPolicy::Reject,
+                ConflictPolicy::Skip,
+                ConflictPolicy::Overwrite,
+                ConflictPolicy::OverwriteStrict,
             ] {
                 for exists in [false, true] {
-                    let target = dir.path().join(format!("{case}-{policy:?}-{exists}.sqlite3"));
+                    let target = dir
+                        .path()
+                        .join(format!("{case}-{policy:?}-{exists}.sqlite3"));
                     if exists {
                         fs::write(&target, b"unopened destination sentinel").expect("sentinel");
                     }
                     let mut after_pin_called = false;
-                    let error = import_pinned_inner_with_after_pin(
-                        &target, &archive, policy, || {
+                    let error =
+                        import_pinned_inner_with_after_pin(&target, &archive, policy, || {
                             after_pin_called = true;
                             Ok(())
-                        },
-                    )
-                    .expect_err("bad metadata must fail before the destination is opened");
+                        })
+                        .expect_err("bad metadata must fail before the destination is opened");
                     assert!(error.to_string().contains(field), "{field}: {error}");
                     assert!(!after_pin_called, "preflight must reject the archive");
                     if exists {
-                        assert_eq!(fs::read(&target).expect("sentinel"), b"unopened destination sentinel");
+                        assert_eq!(
+                            fs::read(&target).expect("sentinel"),
+                            b"unopened destination sentinel"
+                        );
                     } else {
                         assert!(!target.exists());
                     }
@@ -964,23 +1011,21 @@ mod pinned_channel_tests {
         fs::write(&manifest_path, manifest.to_string()).expect("incremental manifest");
 
         let target = dir.path().join("target.sqlite3");
-        let imported = import_pinned_inner_with_after_pin(
-            &target,
-            &archive,
-            ConflictPolicy::Reject,
-            || {
+        let imported =
+            import_pinned_inner_with_after_pin(&target, &archive, ConflictPolicy::Reject, || {
                 let mut replaced: serde_json::Value =
                     serde_json::from_slice(&fs::read(&manifest_path)?)
                         .map_err(|error| FwError::Storage(error.to_string()))?;
                 replaced["export_mode"] = serde_json::json!("full");
                 fs::write(&manifest_path, replaced.to_string())?;
                 Ok(())
-            },
-        )
-        .expect("replay authenticated bytes and metadata");
+            })
+            .expect("replay authenticated bytes and metadata");
         assert_eq!(imported.archive_mode, ArchiveMode::Incremental);
         assert_eq!(
-            pin_import(&archive).expect("replacement manifest").archive_mode,
+            pin_import(&archive)
+                .expect("replacement manifest")
+                .archive_mode,
             ArchiveMode::Full,
             "control: the source manifest really changed after authentication"
         );

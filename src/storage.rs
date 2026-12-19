@@ -5095,7 +5095,12 @@ mod tests {
         );
         assert_eq!(reopened.known_intervals, request.known_intervals);
         assert!(reopened.answers.is_empty());
-        assert!(store.load_speaker_review_source("absent").unwrap().is_none());
+        assert!(
+            store
+                .load_speaker_review_source("absent")
+                .unwrap()
+                .is_none()
+        );
         assert!(
             store
                 .load_speaker_review_for_correction("absent")
@@ -5154,7 +5159,8 @@ mod tests {
                     .expect("read durable reviewed source")
                     .expect("source exists");
                 assert_eq!(
-                    serde_json::to_value((&loaded.request, &loaded.result, &loaded.replay)).unwrap(),
+                    serde_json::to_value((&loaded.request, &loaded.result, &loaded.replay))
+                        .unwrap(),
                     serde_json::to_value((&expected.request, &expected.result, &expected.replay))
                         .unwrap(),
                     "both the original evidence and the complete retraction audit survive"
@@ -5225,7 +5231,8 @@ mod tests {
         let mut options = crate::review::tests::revision_options(&source);
         options.db_path = db_path.clone();
         options.review = source.reopen_review().unwrap();
-        options.review.retracted_query_ids = vec![options.review.queries[0].query_id_sha256.clone()];
+        options.review.retracted_query_ids =
+            vec![options.review.queries[0].query_id_sha256.clone()];
         let prepared = source
             .prepare_revision(&options)
             .expect("compile final-answer retraction");

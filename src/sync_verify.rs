@@ -54,7 +54,9 @@ type VerificationIndexRows = std::collections::BTreeMap<(String, i64), Vec<Sqlit
 
 fn restore_archive_for_verification(input_dir: &Path) -> FwResult<VerificationRestore> {
     let pinned = pin_import(input_dir)?;
-    let directory = tempfile::Builder::new().prefix(".fw-sync-verify-").tempdir()?;
+    let directory = tempfile::Builder::new()
+        .prefix(".fw-sync-verify-")
+        .tempdir()?;
     let db_path = directory.path().join("verification.sqlite3");
     let store = RunStore::open(&db_path)?;
     let connection = store.connection();
@@ -167,7 +169,13 @@ fn validate_verified_sync_with_after_run_ids(
     // are checked even when their canonical parent is already absent.
     let scope = (restored.pinned.archive_mode == ArchiveMode::Incremental).then(|| {
         let mut ids = restored.pinned.run_ids.clone();
-        ids.extend(restored.pinned.deleted_runs.iter().map(|row| row.run_id.clone()));
+        ids.extend(
+            restored
+                .pinned
+                .deleted_runs
+                .iter()
+                .map(|row| row.run_id.clone()),
+        );
         ids.sort();
         ids.dedup();
         ids
@@ -192,14 +200,14 @@ fn validate_verified_sync_with_after_run_ids(
         };
         for (table, columns, has_index) in VERIFICATION_INDEXES {
             let actual = verification_rows_in_scope(
-                &connection, table, columns, has_index, scope.as_deref(),
-            )?;
-            let expected = verification_index_rows(
-                restored.store.connection(),
+                &connection,
                 table,
                 columns,
                 has_index,
+                scope.as_deref(),
             )?;
+            let expected =
+                verification_index_rows(restored.store.connection(), table, columns, has_index)?;
             collect_verification_index_mismatches(&actual, &expected, table, &mut report);
         }
         Ok(report)
@@ -225,9 +233,7 @@ fn verification_rows_in_scope(
     has_index: bool,
     scope: Option<&[String]>,
 ) -> FwResult<VerificationIndexRows> {
-    let query_error = |error| {
-        FwError::Storage(format!("cannot verify table {table}: {error}"))
-    };
+    let query_error = |error| FwError::Storage(format!("cannot verify table {table}: {error}"));
     let rows = match scope {
         None => connection
             .query(&format!("SELECT {columns} FROM {table}"))
@@ -332,30 +338,45 @@ fn compare_incremental_canonical_rows(
 
     const SEGMENT_COLUMNS: &str = "run_id, idx, start_sec, end_sec, speaker, text, confidence";
     let actual_segments = verification_segment_values(verification_rows_in_scope(
-        actual, "segments", SEGMENT_COLUMNS, true, Some(scope),
+        actual,
+        "segments",
+        SEGMENT_COLUMNS,
+        true,
+        Some(scope),
     )?)?;
     let expected_segments = verification_segment_values(verification_index_rows(
-        expected, "segments", SEGMENT_COLUMNS, true,
+        expected,
+        "segments",
+        SEGMENT_COLUMNS,
+        true,
     )?)?;
     report.db_segment_count = actual_segments.len() as u64;
     report.jsonl_segment_count = expected_segments.len() as u64;
     collect_child_mismatches(
-        &actual_segments, &expected_segments, "segments",
-        &mut report.child_mismatches, &mut report.child_mismatches_truncated,
+        &actual_segments,
+        &expected_segments,
+        "segments",
+        &mut report.child_mismatches,
+        &mut report.child_mismatches_truncated,
     );
 
     const EVENT_COLUMNS: &str = "run_id, seq, ts_rfc3339, stage, code, message, payload_json";
-    let actual_events: HashMap<_, _> = verification_rows_in_scope(
-        actual, "events", EVENT_COLUMNS, true, Some(scope),
-    )?.into_iter().collect();
-    let expected_events: HashMap<_, _> = verification_index_rows(
-        expected, "events", EVENT_COLUMNS, true,
-    )?.into_iter().collect();
+    let actual_events: HashMap<_, _> =
+        verification_rows_in_scope(actual, "events", EVENT_COLUMNS, true, Some(scope))?
+            .into_iter()
+            .collect();
+    let expected_events: HashMap<_, _> =
+        verification_index_rows(expected, "events", EVENT_COLUMNS, true)?
+            .into_iter()
+            .collect();
     report.db_event_count = actual_events.len() as u64;
     report.jsonl_event_count = expected_events.len() as u64;
     collect_child_mismatches(
-        &actual_events, &expected_events, "events",
-        &mut report.child_mismatches, &mut report.child_mismatches_truncated,
+        &actual_events,
+        &expected_events,
+        "events",
+        &mut report.child_mismatches,
+        &mut report.child_mismatches_truncated,
     );
     report.is_valid = report.missing_from_jsonl.is_empty()
         && report.missing_from_db.is_empty()
@@ -368,18 +389,20 @@ fn compare_incremental_canonical_rows(
 fn verification_segment_values(
     rows: VerificationIndexRows,
 ) -> FwResult<HashMap<ChildValidationKey, SegmentValidationRow>> {
-    rows.into_iter().map(|(key, row)| {
-        // Match the full comparator's nullable/numeric semantics: SQLite
-        // INTEGER 1 and REAL 1.0 represent the same segment time.
-        let segment = SegmentValidationRow {
-            start_sec: sqlite_nullable_f64(row.get(2), "segments.start_sec")?,
-            end_sec: sqlite_nullable_f64(row.get(3), "segments.end_sec")?,
-            speaker: sqlite_nullable_text(row.get(4), "segments.speaker")?,
-            text: sqlite_required_text(row.get(5), "segments.text")?,
-            confidence: sqlite_nullable_f64(row.get(6), "segments.confidence")?,
-        };
-        Ok((key, segment))
-    }).collect()
+    rows.into_iter()
+        .map(|(key, row)| {
+            // Match the full comparator's nullable/numeric semantics: SQLite
+            // INTEGER 1 and REAL 1.0 represent the same segment time.
+            let segment = SegmentValidationRow {
+                start_sec: sqlite_nullable_f64(row.get(2), "segments.start_sec")?,
+                end_sec: sqlite_nullable_f64(row.get(3), "segments.end_sec")?,
+                speaker: sqlite_nullable_text(row.get(4), "segments.speaker")?,
+                text: sqlite_required_text(row.get(5), "segments.text")?,
+                confidence: sqlite_nullable_f64(row.get(6), "segments.confidence")?,
+            };
+            Ok((key, segment))
+        })
+        .collect()
 }
 
 fn collect_verification_index_mismatches(
@@ -424,7 +447,9 @@ mod archive_verification_tests {
             &fs::read(archive.join("manifest.json")).expect("snapshot manifest"),
         )
         .expect("valid snapshot manifest");
-        manifest.channel_directory(archive).expect("snapshot channels")
+        manifest
+            .channel_directory(archive)
+            .expect("snapshot channels")
     }
 
     fn fixture(root: &Path, with_run: bool) -> (PathBuf, PathBuf) {
@@ -468,8 +493,10 @@ mod archive_verification_tests {
                     }]
                 },
                 "fallback_status": "speaker_count_unresolved"
-            })).expect("Sortformer fixture DTO");
-            diarization.validate_against_request(&DiarizationRequest::default(), None)
+            }))
+            .expect("Sortformer fixture DTO");
+            diarization
+                .validate_against_request(&DiarizationRequest::default(), None)
                 .expect("Sortformer fixture semantics");
             let report = RunReport {
                 run_id: "verify-sortformer".to_owned(),
@@ -479,7 +506,9 @@ mod archive_verification_tests {
                 input_path: "fixture.wav".to_owned(),
                 normalized_wav_path: "normalized.wav".to_owned(),
                 request: TranscribeRequest {
-                    input: InputSource::File { path: PathBuf::from("fixture.wav") },
+                    input: InputSource::File {
+                        path: PathBuf::from("fixture.wav"),
+                    },
                     backend: BackendKind::Auto,
                     model: None,
                     language: None,
@@ -495,9 +524,11 @@ mod archive_verification_tests {
                     transcript: "verification fixture".to_owned(),
                     language: None,
                     segments: vec![TranscriptionSegment {
-                        start_sec: Some(0.0), end_sec: Some(6.0),
+                        start_sec: Some(0.0),
+                        end_sec: Some(6.0),
                         text: "verification fixture".to_owned(),
-                        speaker: Some("SPEAKER_00".to_owned()), confidence: Some(0.9),
+                        speaker: Some("SPEAKER_00".to_owned()),
+                        confidence: Some(0.9),
                     }],
                     acceleration: None,
                     diarization: Some(diarization),
@@ -530,13 +561,19 @@ mod archive_verification_tests {
             assert_eq!(verified.row_counts.segments, 1);
             assert_eq!(verified.declared_deletions, 0);
             assert_eq!(verified.diarization_contracts.len(), 1);
-            assert_eq!(verified.diarization_contracts[
-                crate::diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION
-            ], 1);
+            assert_eq!(
+                verified.diarization_contracts
+                    [crate::diarization::SORTFORMER_DIARIZATION_CONTRACT_VERSION],
+                1
+            );
             assert_eq!(verified.derived_row_counts["diarization_turns"], 1);
             assert_eq!(verified.derived_row_counts["speaker_profile_summaries"], 1);
             assert_eq!(verified.derived_row_counts["speaker_hints"], 0);
-            assert!(crate::sync::validate_sync(&db, &archive).expect("compare indexes").is_valid);
+            assert!(
+                crate::sync::validate_sync(&db, &archive)
+                    .expect("compare indexes")
+                    .is_valid
+            );
             assert!(!archive.join("sync_conflicts.jsonl").exists());
         }
     }
@@ -548,8 +585,17 @@ mod archive_verification_tests {
         let verified = verify_archive(&archive).expect("empty archive");
         assert_eq!(verified.row_counts.runs, 0);
         assert!(verified.diarization_contracts.is_empty());
-        assert!(verified.derived_row_counts.values().all(|count| *count == 0));
-        assert!(crate::sync::validate_sync(&db, &archive).expect("empty target").is_valid);
+        assert!(
+            verified
+                .derived_row_counts
+                .values()
+                .all(|count| *count == 0)
+        );
+        assert!(
+            crate::sync::validate_sync(&db, &archive)
+                .expect("empty target")
+                .is_valid
+        );
         let absent = dir.path().join("not-a-database.sqlite3");
         let error = crate::sync::validate_sync(&absent, &archive).expect_err("no implicit DB");
         assert!(error.to_string().contains("existing database"), "{error}");
@@ -566,7 +612,11 @@ mod archive_verification_tests {
         manifest["checksums"]["runs_jsonl_sha256"] = json!("f".repeat(64));
         fs::write(path, manifest.to_string()).expect("corrupt only manifest");
         // Mutation control: the old row-only comparator misses this damage.
-        assert!(validate_sync(&db, &archive).expect("row-only control").is_valid);
+        assert!(
+            validate_sync(&db, &archive)
+                .expect("row-only control")
+                .is_valid
+        );
         let error = crate::sync::validate_sync(&db, &archive).expect_err("checksum rejection");
         assert!(error.to_string().contains("checksum mismatch"), "{error}");
     }
@@ -597,25 +647,54 @@ mod archive_verification_tests {
     #[test]
     fn verified_sync_detects_damage_in_each_derived_table_without_repairing_it() {
         for (table, mutation) in [
-            ("diarization_reports", "UPDATE diarization_reports SET contract_version = 'damaged-index'"),
+            (
+                "diarization_reports",
+                "UPDATE diarization_reports SET contract_version = 'damaged-index'",
+            ),
             ("diarization_turns", "DELETE FROM diarization_turns"),
-            ("speaker_profile_summaries", "UPDATE speaker_profile_summaries SET reliability = 0.123"),
-            ("speaker_hints", "INSERT INTO speaker_hints (run_id, idx, speaker_ref, start_ms, end_ms, confidence, policy, provenance) VALUES ('verify-sortformer', 0, 'invented', 0, 50, 1.0, 'hard_must_link', 'forged-provenance')"),
+            (
+                "speaker_profile_summaries",
+                "UPDATE speaker_profile_summaries SET reliability = 0.123",
+            ),
+            (
+                "speaker_hints",
+                "INSERT INTO speaker_hints (run_id, idx, speaker_ref, start_ms, end_ms, confidence, policy, provenance) VALUES ('verify-sortformer', 0, 'invented', 0, 50, 1.0, 'hard_must_link', 'forged-provenance')",
+            ),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let (db, archive) = fixture(dir.path(), true);
             let connection = Connection::open(db.display().to_string()).expect("target");
-            connection.execute(mutation).expect("damage only derived state");
-            let (_, columns, has_index) = VERIFICATION_INDEXES.into_iter()
-                .find(|(name, _, _)| *name == table).expect("known table");
+            connection
+                .execute(mutation)
+                .expect("damage only derived state");
+            let (_, columns, has_index) = VERIFICATION_INDEXES
+                .into_iter()
+                .find(|(name, _, _)| *name == table)
+                .expect("known table");
             let before = verification_index_rows(&connection, table, columns, has_index)
                 .expect("damaged state");
-            assert!(validate_sync(&db, &archive).expect("old comparator control").is_valid);
+            assert!(
+                validate_sync(&db, &archive)
+                    .expect("old comparator control")
+                    .is_valid
+            );
             let report = crate::sync::validate_sync(&db, &archive).expect("verify all tables");
-            assert!(!report.is_valid, "{table} damage must invalidate verification");
-            assert!(report.child_mismatches.iter().any(|mismatch| mismatch.table == table));
-            assert_eq!(verification_index_rows(&connection, table, columns, has_index)
-                .expect("state after verification"), before, "verification must not repair {table}");
+            assert!(
+                !report.is_valid,
+                "{table} damage must invalidate verification"
+            );
+            assert!(
+                report
+                    .child_mismatches
+                    .iter()
+                    .any(|mismatch| mismatch.table == table)
+            );
+            assert_eq!(
+                verification_index_rows(&connection, table, columns, has_index)
+                    .expect("state after verification"),
+                before,
+                "verification must not repair {table}"
+            );
         }
     }
 
@@ -630,7 +709,8 @@ mod archive_verification_tests {
                 fs::write(channels.join(name), b"replaced after pinning\n")?;
             }
             Ok(())
-        }).expect("compare the verified bytes");
+        })
+        .expect("compare the verified bytes");
         assert!(report.is_valid);
         assert!(crate::sync::validate_sync(&db, &archive).is_err());
     }
@@ -641,36 +721,67 @@ mod archive_verification_tests {
         let (db, archive) = fixture(dir.path(), true);
         let writer = Connection::open(db.display().to_string()).expect("writer");
         let report = validate_verified_sync_with_after_run_ids(&db, &archive, || {
-            writer.execute("UPDATE speaker_profile_summaries SET reliability = 0.123")
+            writer
+                .execute("UPDATE speaker_profile_summaries SET reliability = 0.123")
                 .map_err(|error| FwError::Storage(error.to_string()))?;
             Ok(())
-        }).expect("stable target snapshot");
-        assert!(report.is_valid, "the earlier read snapshot still has valid indexes");
-        assert!(!crate::sync::validate_sync(&db, &archive).expect("new snapshot").is_valid);
+        })
+        .expect("stable target snapshot");
+        assert!(
+            report.is_valid,
+            "the earlier read snapshot still has valid indexes"
+        );
+        assert!(
+            !crate::sync::validate_sync(&db, &archive)
+                .expect("new snapshot")
+                .is_valid
+        );
     }
 
     #[test]
     fn derived_verification_diagnostics_are_sorted_bounded_and_payload_free() {
         let mut report = SyncValidationReport {
-            db_run_count: 0, jsonl_run_count: 0,
-            db_segment_count: 0, jsonl_segment_count: 0,
-            db_event_count: 0, jsonl_event_count: 0,
-            missing_from_jsonl: Vec::new(), missing_from_db: Vec::new(),
-            mismatched_records: Vec::new(), child_mismatches: Vec::new(),
-            child_mismatches_truncated: false, is_valid: true,
+            db_run_count: 0,
+            jsonl_run_count: 0,
+            db_segment_count: 0,
+            jsonl_segment_count: 0,
+            db_event_count: 0,
+            jsonl_event_count: 0,
+            missing_from_jsonl: Vec::new(),
+            missing_from_db: Vec::new(),
+            mismatched_records: Vec::new(),
+            child_mismatches: Vec::new(),
+            child_mismatches_truncated: false,
+            is_valid: true,
         };
-        let actual = (0..=MAX_SYNC_VALIDATION_CHILD_MISMATCHES).rev().map(|index| {
-            (("run".to_owned(), index as i64), vec![SqliteValue::Text("never-emit-payload".into())])
-        }).collect();
+        let actual = (0..=MAX_SYNC_VALIDATION_CHILD_MISMATCHES)
+            .rev()
+            .map(|index| {
+                (
+                    ("run".to_owned(), index as i64),
+                    vec![SqliteValue::Text("never-emit-payload".into())],
+                )
+            })
+            .collect();
         collect_verification_index_mismatches(
-            &actual, &VerificationIndexRows::new(), "speaker_hints", &mut report,
+            &actual,
+            &VerificationIndexRows::new(),
+            "speaker_hints",
+            &mut report,
         );
         assert!(!report.is_valid);
         assert!(report.child_mismatches_truncated);
-        assert_eq!(report.child_mismatches.len(), MAX_SYNC_VALIDATION_CHILD_MISMATCHES);
+        assert_eq!(
+            report.child_mismatches.len(),
+            MAX_SYNC_VALIDATION_CHILD_MISMATCHES
+        );
         assert_eq!(report.child_mismatches[0].key, "run/0");
         assert_eq!(report.child_mismatches[1].key, "run/1");
-        assert!(!serde_json::to_string(&report).expect("report").contains("never-emit-payload"));
+        assert!(
+            !serde_json::to_string(&report)
+                .expect("report")
+                .contains("never-emit-payload")
+        );
     }
 
     fn set_archive_mode(archive: &Path, mode: serde_json::Value) {
@@ -713,21 +824,30 @@ mod archive_verification_tests {
         let baseline = root.join("baseline");
         export_incremental(&source, &baseline, &cursor).expect("baseline and cursor");
         let target = root.join("target.sqlite3");
-        crate::sync::import(&target, &baseline, &root.join("import-state"), ConflictPolicy::Reject)
-            .expect("restore baseline");
+        crate::sync::import(
+            &target,
+            &baseline,
+            &root.join("import-state"),
+            ConflictPolicy::Reject,
+        )
+        .expect("restore baseline");
         let writer = Connection::open(source.display().to_string()).expect("source writer");
-        writer.execute(
-            "UPDATE segments SET text = 'edited child' WHERE run_id = 'verify-sortformer'"
-        ).expect("child-only mutation");
+        writer
+            .execute("UPDATE segments SET text = 'edited child' WHERE run_id = 'verify-sortformer'")
+            .expect("child-only mutation");
         let delta = root.join("delta");
-        let (manifest, _) = export_incremental_with_compression(
-            &source, &delta, &cursor, compression,
-        ).expect("real delta export");
+        let (manifest, _) =
+            export_incremental_with_compression(&source, &delta, &cursor, compression)
+                .expect("real delta export");
         assert_eq!(manifest.row_counts.runs, 1);
         assert_eq!(manifest.row_counts.events, 0);
         crate::sync::import(
-            &target, &delta, &root.join("import-state"), ConflictPolicy::OverwriteStrict,
-        ).expect("apply child-only delta");
+            &target,
+            &delta,
+            &root.join("import-state"),
+            ConflictPolicy::OverwriteStrict,
+        )
+        .expect("apply child-only delta");
         (target, delta)
     }
 
@@ -738,7 +858,10 @@ mod archive_verification_tests {
             let (target, delta) = delta_fixture(dir.path(), compression);
             let verified = verify_archive(&delta).expect("verified delta");
             assert_eq!(verified.archive_mode, ArchiveMode::Incremental);
-            assert_eq!(verified.schema_version, "franken-whisper-archive-verification-v2");
+            assert_eq!(
+                verified.schema_version,
+                "franken-whisper-archive-verification-v2"
+            );
             let old = validate_sync(&target, &delta).expect("old full-comparison control");
             assert!(!old.is_valid);
             assert!(old.child_mismatches_truncated);
@@ -748,10 +871,13 @@ mod archive_verification_tests {
             assert_eq!(report.db_segment_count, 1);
             assert_eq!(report.db_event_count, 0);
             let writer = Connection::open(target.display().to_string()).expect("writer");
-            writer.execute(
-                "UPDATE segments SET speaker = 'corrupt' WHERE run_id = 'verify-sortformer'"
-            ).expect("damage selected child");
-            let report = crate::sync::validate_sync(&target, &delta).expect("detect selected damage");
+            writer
+                .execute(
+                    "UPDATE segments SET speaker = 'corrupt' WHERE run_id = 'verify-sortformer'",
+                )
+                .expect("damage selected child");
+            let report =
+                crate::sync::validate_sync(&target, &delta).expect("detect selected damage");
             assert!(!report.is_valid);
             assert_eq!(report.child_mismatches.len(), 1);
             assert_eq!(report.child_mismatches[0].table, "segments");
@@ -775,7 +901,10 @@ mod archive_verification_tests {
         let report = crate::sync::validate_sync(&target, &delta).expect("new snapshot");
         assert!(!report.is_valid);
         assert_eq!(report.child_mismatches.len(), 1);
-        assert_eq!(report.child_mismatches[0].table, "speaker_profile_summaries");
+        assert_eq!(
+            report.child_mismatches[0].table,
+            "speaker_profile_summaries"
+        );
     }
 
     #[test]
@@ -785,7 +914,8 @@ mod archive_verification_tests {
         let report = validate_verified_sync_with_after_run_ids(&target, &delta, || {
             set_archive_mode(&delta, json!("full"));
             Ok(())
-        }).expect("pinned mode");
+        })
+        .expect("pinned mode");
         assert!(report.is_valid);
         let full = crate::sync::validate_sync(&target, &delta).expect("explicit full mode");
         assert!(!full.is_valid);
@@ -793,17 +923,32 @@ mod archive_verification_tests {
         let path = delta.join("manifest.json");
         let mut legacy: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).expect("manifest")).expect("JSON");
-        legacy.as_object_mut().expect("object").remove("export_mode");
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("export_mode");
         fs::write(path, legacy.to_string()).expect("legacy full mode");
-        assert_eq!(pin_import(&delta).expect("legacy mode").archive_mode, ArchiveMode::Full);
-        assert!(!crate::sync::validate_sync(&target, &delta).expect("legacy comparison").is_valid);
+        assert_eq!(
+            pin_import(&delta).expect("legacy mode").archive_mode,
+            ArchiveMode::Full
+        );
+        assert!(
+            !crate::sync::validate_sync(&target, &delta)
+                .expect("legacy comparison")
+                .is_valid
+        );
     }
 
     #[test]
     fn malformed_archive_modes_fail_before_any_destination_access() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_, archive) = fixture(dir.path(), false);
-        for mode in [json!(null), json!(7), json!({"incremental": null}), json!("incrementall")] {
+        for mode in [
+            json!(null),
+            json!(7),
+            json!({"incremental": null}),
+            json!("incrementall"),
+        ] {
             set_archive_mode(&archive, mode);
             let target = dir.path().join("absent.sqlite3");
             let error = import_pinned_inner(&target, &archive, ConflictPolicy::Skip)
@@ -826,7 +971,14 @@ mod archive_verification_tests {
         let report = crate::sync::validate_sync(&source, &delta).expect("empty scope");
         assert!(report.is_valid);
         assert_eq!(report.db_run_count, 0, "only scoped rows are counted");
-        assert_eq!(RunStore::open(&source).expect("store").list_recent_runs(10).expect("runs").len(), 1);
+        assert_eq!(
+            RunStore::open(&source)
+                .expect("store")
+                .list_recent_runs(10)
+                .expect("runs")
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -839,27 +991,53 @@ mod archive_verification_tests {
         export_incremental(&source, &baseline, &cursor).expect("baseline");
         let target = dir.path().join("target.sqlite3");
         let import_state = dir.path().join("import-state");
-        crate::sync::import(&target, &baseline, &import_state, ConflictPolicy::Reject).expect("restore");
+        crate::sync::import(&target, &baseline, &import_state, ConflictPolicy::Reject)
+            .expect("restore");
         let writer = Connection::open(source.display().to_string()).expect("writer");
-        writer.execute("DELETE FROM segments WHERE run_id = 'verify-sortformer'").expect("delete child");
-        writer.execute("DELETE FROM runs WHERE id = 'verify-sortformer'").expect("delete parent");
+        writer
+            .execute("DELETE FROM segments WHERE run_id = 'verify-sortformer'")
+            .expect("delete child");
+        writer
+            .execute("DELETE FROM runs WHERE id = 'verify-sortformer'")
+            .expect("delete parent");
         let delta = dir.path().join("deletion");
         let manifest = export_incremental(&source, &delta, &cursor).expect("deletion export");
         assert_eq!(manifest.row_counts.runs, 0);
         assert_eq!(manifest.deleted_runs.expect("declared deletions").count, 1);
-        crate::sync::import(&target, &delta, &import_state, ConflictPolicy::Skip).expect("skip deletion");
+        crate::sync::import(&target, &delta, &import_state, ConflictPolicy::Skip)
+            .expect("skip deletion");
         let report = crate::sync::validate_sync(&target, &delta).expect("check skipped deletion");
         assert!(!report.is_valid);
         assert_eq!(report.missing_from_jsonl, vec!["verify-sortformer"]);
-        crate::sync::import(&target, &delta, &import_state, ConflictPolicy::OverwriteStrict).expect("apply deletion");
-        assert!(crate::sync::validate_sync(&target, &delta).expect("deleted aggregate").is_valid);
+        crate::sync::import(
+            &target,
+            &delta,
+            &import_state,
+            ConflictPolicy::OverwriteStrict,
+        )
+        .expect("apply deletion");
+        assert!(
+            crate::sync::validate_sync(&target, &delta)
+                .expect("deleted aggregate")
+                .is_valid
+        );
 
         let connection = Connection::open(target.display().to_string()).expect("target");
-        connection.execute("PRAGMA foreign_keys=OFF").expect("permit deliberate orphan fixture");
+        connection
+            .execute("PRAGMA foreign_keys=OFF")
+            .expect("permit deliberate orphan fixture");
         let mut tables = VERIFICATION_INDEXES.to_vec();
         tables.extend([
-            ("segments", "run_id, idx, start_sec, end_sec, speaker, text, confidence", true),
-            ("events", "run_id, seq, ts_rfc3339, stage, code, message, payload_json", true),
+            (
+                "segments",
+                "run_id, idx, start_sec, end_sec, speaker, text, confidence",
+                true,
+            ),
+            (
+                "events",
+                "run_id, seq, ts_rfc3339, stage, code, message, payload_json",
+                true,
+            ),
         ]);
         for (table, columns, _) in tables {
             if table == "speaker_hints" {
@@ -873,32 +1051,52 @@ mod archive_verification_tests {
                 )).expect("orphan rows copied from unrelated run");
             }
             let report = crate::sync::validate_sync(&target, &delta).expect("check orphan");
-            assert!(!report.is_valid, "orphan {table} must fail even without its parent");
+            assert!(
+                !report.is_valid,
+                "orphan {table} must fail even without its parent"
+            );
             assert!(report.child_mismatches.iter().any(|row| row.table == table));
-            connection.execute(&format!("DELETE FROM {table} WHERE run_id = 'verify-sortformer'"))
+            connection
+                .execute(&format!(
+                    "DELETE FROM {table} WHERE run_id = 'verify-sortformer'"
+                ))
                 .expect("remove only deliberate orphan fixture");
         }
-        assert!(crate::sync::validate_sync(&target, &delta).expect("cleaned fixture").is_valid);
+        assert!(
+            crate::sync::validate_sync(&target, &delta)
+                .expect("cleaned fixture")
+                .is_valid
+        );
     }
 
     #[test]
     fn scoped_queries_bind_ids_across_parameter_chunks_without_matching_other_runs() {
         let connection = Connection::open(":memory:").expect("connection");
-        connection.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, value INTEGER)").expect("table");
+        connection
+            .execute("CREATE TABLE runs (id TEXT PRIMARY KEY, value INTEGER)")
+            .expect("table");
         let tricky = "quoted' OR 1=1 --";
         for id in ["selected", "outside", tricky] {
-            connection.execute_with_params("INSERT INTO runs VALUES (?1, 42)", &[SqliteValue::Text(id.into())])
+            connection
+                .execute_with_params(
+                    "INSERT INTO runs VALUES (?1, 42)",
+                    &[SqliteValue::Text(id.into())],
+                )
                 .expect("row");
         }
         let mut scope = vec!["selected".to_owned()];
         scope.extend((0..513).map(|index| format!("absent-{index}")));
         scope.push(tricky.to_owned());
-        let rows = verification_rows_in_scope(&connection, "runs", "id, value", false, Some(&scope))
-            .expect("bound chunked query");
+        let rows =
+            verification_rows_in_scope(&connection, "runs", "id, value", false, Some(&scope))
+                .expect("bound chunked query");
         assert_eq!(rows.len(), 2);
         assert!(rows.contains_key(&(tricky.to_owned(), 0)));
         assert!(!rows.contains_key(&("outside".to_owned(), 0)));
-        assert!(verification_rows_in_scope(&connection, "runs", "id, value", false, Some(&[]))
-            .expect("empty scope").is_empty());
+        assert!(
+            verification_rows_in_scope(&connection, "runs", "id, value", false, Some(&[]))
+                .expect("empty scope")
+                .is_empty()
+        );
     }
 }

@@ -185,10 +185,14 @@ pub(crate) fn write_artifacts_from_snapshot(
                     )
                 })?;
             report.validate().map_err(|error| {
-                FwError::InvalidRequest(format!("invalid diarization report for RTTM export: {error}"))
+                FwError::InvalidRequest(format!(
+                    "invalid diarization report for RTTM export: {error}"
+                ))
             })?;
             let recording = rttm_recording_id(output_prefix)?;
-            write_atomic(path, |writer| write_rttm_turns(writer, &recording, &report.turns))
+            write_atomic(path, |writer| {
+                write_rttm_turns(writer, &recording, &report.turns)
+            })
         }
     })
 }
@@ -433,9 +437,14 @@ fn rttm_identifier(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn rttm_recording_id(prefix: &Path) -> FwResult<String> {
-    prefix.file_name().map(|name| rttm_identifier(name.as_encoded_bytes())).ok_or_else(|| {
-        FwError::InvalidRequest("RTTM export requires an output prefix with a recording name".into())
-    })
+    prefix
+        .file_name()
+        .map(|name| rttm_identifier(name.as_encoded_bytes()))
+        .ok_or_else(|| {
+            FwError::InvalidRequest(
+                "RTTM export requires an output prefix with a recording name".into(),
+            )
+        })
 }
 
 fn write_rttm_turns(

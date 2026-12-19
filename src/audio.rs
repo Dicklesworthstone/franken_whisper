@@ -947,11 +947,8 @@ fn publish_ffmpeg_normalization(
         let file_bytes = file.metadata()?.len();
         // Validate all declared chunk extents, including the tail, without
         // allocating or decoding a recording-sized PCM buffer.
-        let layout = crate::native_engine::decode::read_pcm16_wav_layout(
-            &mut file,
-            file_bytes,
-            checkpoint,
-        )?;
+        let layout =
+            crate::native_engine::decode::read_pcm16_wav_layout(&mut file, file_bytes, checkpoint)?;
         if layout.frames() == 0 {
             return Err(FwError::Unsupported(
                 "ffmpeg normalizer produced no audio frames".to_owned(),
@@ -4024,7 +4021,10 @@ exit {status}
                     None,
                 );
 
-                assert!(matches!(result, Err(FwError::CommandFailed { status: 7, .. })));
+                assert!(matches!(
+                    result,
+                    Err(FwError::CommandFailed { status: 7, .. })
+                ));
                 if let Some(previous) = previous {
                     assert_eq!(fs::read(&output).unwrap(), previous);
                 } else {
@@ -4202,7 +4202,11 @@ exit {status}
             assert_eq!(reader.spec().channels, 1);
             assert_eq!(reader.spec().sample_rate, 16_000);
             assert_eq!(reader.duration(), 4_000);
-            assert!(reader.into_samples::<i16>().all(|sample| sample.unwrap() == 0));
+            assert!(
+                reader
+                    .into_samples::<i16>()
+                    .all(|sample| sample.unwrap() == 0)
+            );
             assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         }
     }

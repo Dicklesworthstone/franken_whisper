@@ -2879,10 +2879,13 @@ mod tests {
             retried: true,
         };
         let details = dropped_window_details(std::slice::from_ref(&gap), 30.0);
-        assert_eq!(details, [serde_json::json!({
-            "start_sec": 30.25, "end_sec": 36.5, "reason": "window_emitted_no_text",
-            "no_speech_prob": 0.125, "avg_logprob": -1.5, "retried": true,
-        })]);
+        assert_eq!(
+            details,
+            [serde_json::json!({
+                "start_sec": 30.25, "end_sec": 36.5, "reason": "window_emitted_no_text",
+                "no_speech_prob": 0.125, "avg_logprob": -1.5, "retried": true,
+            })]
+        );
         assert_eq!(dropped_window_details(&[gap], 0.0)[0]["start_sec"], 0.25);
         assert!(dropped_window_details(&[], 4.0).is_empty());
     }

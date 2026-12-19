@@ -8485,7 +8485,15 @@ mod tests {
     #[test]
     fn live_confirm_lane_reports_unknown_confidence_as_null() {
         let confirm = super::listen_transcript_confirm_value(
-            "run-live", 9, "t", 2, "turbo", 0.0, None::<f64>, 0, 40,
+            "run-live",
+            9,
+            "t",
+            2,
+            "turbo",
+            0.0,
+            None::<f64>,
+            0,
+            40,
         );
         let correct = super::listen_transcript_correct_value(
             "run-live",
@@ -8514,7 +8522,15 @@ mod tests {
             assert!(value["drift"]["text_edit_distance"].is_number());
         }
         let known = super::listen_transcript_confirm_value(
-            "run-live", 11, "t", 3, "turbo", 0.0, Some(0.03), 0, 40,
+            "run-live",
+            11,
+            "t",
+            3,
+            "turbo",
+            0.0,
+            Some(0.03),
+            0,
+            40,
         );
         assert_eq!(known["drift"]["confidence_delta"], 0.03);
     }
