@@ -2898,6 +2898,15 @@ fn speech_continues(window: &super::Mat, close: usize) -> bool {
     rest.iter().filter(|&&level| level > audible).count() >= CONTINUED_SPEECH_FRAMES
 }
 
+/// Whether a window's last timestamp is too early for its text: ten tokens or more,
+/// and more than one for every 20 ms step. The text then covers the audio after the
+/// timestamp, and decoding on from there would write it again (bd-m1fa). Seen once,
+/// with 102 tokens in 0.74 s; 1,400 other windows wrote at most 7 tokens a second,
+/// and scripts that take several tokens a letter stay below 50.
+fn closes_before_its_text(tokens: usize, covered_cs: i64) -> bool {
+    tokens >= 10 && tokens as i64 * 2 > covered_cs
+}
+
 /// Whether a window left the speech it covers unwritten: 5 s or more on less than
 /// a token a second. Under a prompt a small model can write two words and close
 /// them 23 s later. On 48 minutes of reading, with and without a carried prompt,
@@ -4599,6 +4608,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             let window_left_cs = (seek_end_cs - seek_cs).min(cfg.window_cs);
             let speech_left = single_ts_ending
                 && !is_no_speech
+                && !closes_before_its_text(result_len, seek_delta_cs)
                 && window_left_cs - seek_delta_cs >= CONTINUED_SPEECH_FRAMES as i64
                 && speech_continues(
                     &full_mel.time_major_window(
@@ -8217,6 +8227,19 @@ mod tests {
         // Degenerate lengths.
         assert!(!single_timestamp_ending(&[beg + 10], beg, true, None));
         assert!(!single_timestamp_ending(&[], beg, true, None));
+    }
+
+    #[test]
+    fn a_paragraph_cannot_close_within_a_second() {
+        // The window this was seen on.
+        assert!(closes_before_its_text(102, 74));
+        // Fast English, and a script with several tokens a letter.
+        assert!(!closes_before_its_text(224, 3_000));
+        assert!(!closes_before_its_text(224, 900));
+        // An early close after a word or two is no proof that the text goes on.
+        assert!(!closes_before_its_text(9, 2));
+        assert!(closes_before_its_text(10, 19));
+        assert!(!closes_before_its_text(10, 20));
     }
 
     #[test]

@@ -690,14 +690,17 @@ quality and downstream transcription accuracy require separate evaluations.
 - **Our behavior:** The decoder compares the rest of the window with the part it
   transcribed. If at least 1 s of the rest is within 12 dB of that speech, and the
   window has quiet moments as speech does, decoding continues from the timestamp.
-  Otherwise the rest is skipped as upstream does. After three closes in a row
-  within 5 s of their window's start, the decoder gives up on that window and
-  reports the rest in `dropped_windows`.
+  Otherwise the rest is skipped as upstream does. It is also skipped when the window
+  wrote more tokens than there are 20 ms steps before the timestamp: then the time
+  is wrong, not the text, and the text already covers the rest. After three closes
+  in a row within 5 s of their window's start, the decoder gives up on that window
+  and reports the rest in `dropped_windows`.
 - **Thresholds:** In that call, skips that lost speech held at least 1.4 s of audio
   that loud and harmless skips at most 0.8 s. They come from one recording.
 - **Scope:** Timestamp mode, greedy and beam. The engine's no-timestamp mode
   (`DecodeParams::timestamps = false`) has no timestamp to continue from.
-- **Tests:** `speech_continues_only_when_enough_of_the_rest_is_as_loud_as_the_decoded_part`.
+- **Tests:** `speech_continues_only_when_enough_of_the_rest_is_as_loud_as_the_decoded_part`,
+  `a_paragraph_cannot_close_within_a_second`.
 - **Review date:** 2026-12-19
 
 ## DISC-026: `--no-timestamps` hides the times and leaves decoding alone
