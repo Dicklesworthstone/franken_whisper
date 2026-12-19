@@ -2530,6 +2530,8 @@ fn duration_from_env(key: &str, fallback: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::microphone_defaults;
     use crate::error::FwError;
 

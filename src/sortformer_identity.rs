@@ -855,7 +855,7 @@ mod tests {
     fn large_hint_scans_observe_cancellation() {
         let turns = (0..4_096)
             .map(|index| {
-                let start = index as f32 * 0.08;
+                let start = index as f64 * 0.08;
                 turn(start, start + 0.04, index % SORTFORMER_SPEAKER_LANES)
             })
             .collect::<Vec<_>>();
