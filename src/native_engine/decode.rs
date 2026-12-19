@@ -2899,9 +2899,9 @@ fn speech_continues(window: &super::Mat, close: usize) -> bool {
 }
 
 /// Whether a window left the speech it covers unwritten: 5 s or more on less than
-/// a token a second. Under a prompt a small model can write one sentence and close
-/// it 26 s later. On 48 minutes of reading, two such windows wrote 0.4 and 0.6
-/// tokens a second; the other 212 wrote 2.3 or more.
+/// a token a second. Under a prompt a small model can write two words and close
+/// them 23 s later. On 48 minutes of reading, with and without a carried prompt,
+/// that window wrote 0.3 tokens a second; the other 209 wrote 2.2 or more.
 fn writes_next_to_nothing(tokens: usize, covered_cs: i64) -> bool {
     covered_cs >= 500 && tokens as i64 * 100 < covered_cs
 }
