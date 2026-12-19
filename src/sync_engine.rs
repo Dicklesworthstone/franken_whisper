@@ -10828,8 +10828,8 @@ mod tests {
         store.persist_report(&report_a).expect("persist a");
 
         let export_dir = dir.path().join("export");
-        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         let manifest = export_inner(&db_path, &export_dir).expect("export");
+        let seg_path = exported_channel_path(&export_dir, "segments.jsonl");
         assert_eq!(manifest.row_counts.segments, 3);
 
         let lines: Vec<serde_json::Value> = fs::read_to_string(&seg_path)
@@ -10864,8 +10864,8 @@ mod tests {
         store.persist_report(&report_a).expect("persist a");
 
         let export_dir = dir.path().join("export");
-        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
         let _manifest = export_inner(&db_path, &export_dir).expect("export");
+        let evt_path = exported_channel_path(&export_dir, "events.jsonl");
 
         let lines: Vec<serde_json::Value> = fs::read_to_string(&evt_path)
             .expect("read")
