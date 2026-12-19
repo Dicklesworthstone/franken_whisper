@@ -5710,7 +5710,7 @@ Each `FW-*` error has a characteristic in-the-wild signature. Knowing what to lo
 | `FW-CMD-MISSING` | `"whisper-cli not found on PATH"` | Backend binary not installed or shadowed | `which whisper-cli`; set `FRANKEN_WHISPER_WHISPER_CPP_BIN` |
 | `FW-CMD-FAILED` | `"command failed with exit status N: <stderr tail>"` | Backend crashed, bad model file, out-of-memory, hostile audio | Re-run the backend command directly with the rendered args |
 | `FW-CMD-TIMEOUT` | `"command exceeded timeout of N ms"` | Audio too long for budget, slow hardware, network model download mid-run | Raise `--timeout` or `FRANKEN_WHISPER_STAGE_BUDGET_BACKEND_MS` |
-| `FW-BACKEND-UNAVAILABLE` | `"no backend available for request (diarize=true, hf_token=missing)"` | No backend supports requested feature set | Install a diarization-capable backend or drop `--diarize` |
+| `FW-BACKEND-UNAVAILABLE` | ``"no backend could complete request: no usable copy of the default Whisper model (large-v3-turbo) is installed; run `fw pull whisper`, or choose another model with --model"`` | The Whisper model is not installed, or `--model` names one that is not | Run the `fw pull` command in the message |
 | `FW-INVALID-REQUEST` | `"--input, --stdin, --mic are mutually exclusive"` | Contradictory CLI flags, malformed JSON request via library | Drop one of the conflicting flags |
 | `FW-STORAGE` | `"database is busy"` or `"PRAGMA integrity_check: out of order"` | Concurrent writer, corrupted DB, disk full | `franken_whisper robot health`; consider JSONL rebuild |
 | `FW-UNSUPPORTED` | `"backend X does not support diarization"` | Requested capability the chosen backend lacks | Switch backends or remove the capability flag |

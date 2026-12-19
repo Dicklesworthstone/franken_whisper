@@ -1379,10 +1379,18 @@ fn model_resolution_error(spec: &str, file_name: &str, dirs: &[PathBuf]) -> Stri
             let _ = write!(msg, "\n  - {}", dir.join(file_name).display());
         }
     }
-    msg.push_str(
+    // Only the two pinned fast models can be installed under the name asked
+    // for; for any other name the way out is the default model.
+    let install = match spec {
+        "tiny" => "`fw pull tiny`",
+        "tiny.en" => "`fw pull tiny-en`",
+        _ => "`fw pull whisper` and use the default model",
+    };
+    let _ = write!(
+        msg,
         "\nFix: place the model file in one of the above directories, set \
          $FRANKEN_WHISPER_MODEL_DIR to its directory, pass an explicit path, or run \
-         `fw pull whisper`. Transcription itself never accesses the network.",
+         {install}. Transcription itself never accesses the network."
     );
     msg
 }
@@ -3476,6 +3484,16 @@ mod tests {
             "lists second dir: {msg}"
         );
         assert!(matches!(err, FwError::InvalidRequest(_)));
+
+        // The command offered installs the model that was asked for.
+        for (spec, command) in [
+            ("tiny", "`fw pull tiny`."),
+            ("tiny.en", "`fw pull tiny-en`."),
+            ("base", "`fw pull whisper` and use the default model."),
+        ] {
+            let err = resolve_model_in_dirs(spec, &dirs).expect_err("should miss");
+            assert!(err.to_string().contains(command), "{spec}: {err}");
+        }
     }
 
     #[test]

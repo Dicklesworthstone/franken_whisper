@@ -7,6 +7,8 @@
 //! - JSON output when `RUST_LOG_FORMAT=json`
 //! - Human-readable output otherwise
 
+use std::io::IsTerminal as _;
+
 use tracing_subscriber::EnvFilter;
 
 /// Filter used when `RUST_LOG` is unset.
@@ -24,9 +26,14 @@ pub fn init() {
         .map(|v| v.eq_ignore_ascii_case("json"))
         .unwrap_or(false);
 
+    // Colour codes belong on a terminal, not in a redirected log.
+    let color = std::io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        .with_ansi(color)
         .with_target(true)
         .with_thread_ids(false)
         .with_file(false)

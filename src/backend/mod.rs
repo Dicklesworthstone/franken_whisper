@@ -1439,7 +1439,7 @@ pub(crate) fn execute_with_progress(
                 let readiness = readiness_for(*backend, request);
                 if !readiness.available {
                     let reason = readiness.reason.unwrap_or_else(|| "unavailable".to_owned());
-                    attempts.push(format!("{}(missing: {})", backend.as_str(), reason));
+                    attempts.push((*backend, "missing", reason));
                     continue;
                 }
 
@@ -1455,15 +1455,15 @@ pub(crate) fn execute_with_progress(
                     Ok(result) => return Ok(result),
                     Err(error) if backend_error_is_terminal(&error) => return Err(error),
                     Err(error) => {
-                        attempts.push(format!("{}(failed: {})", backend.as_str(), error));
+                        attempts.push((*backend, "failed", error.to_string()));
                     }
                 }
             }
 
-            Err(FwError::BackendUnavailable(format!(
-                "no backend could complete request; attempts: {}",
-                attempts.join(", ")
-            )))
+            Err(no_backend_error(
+                "no backend could complete request",
+                &attempts,
+            ))
         }
         selected => {
             let readiness = readiness_for(selected, request);
@@ -2723,8 +2723,9 @@ where
         NativeExecutionMode::NativeOnly => {
             if !native_is_available {
                 Err(FwError::BackendUnavailable(format!(
-                    "native engine unavailable for `{}` (set `{NATIVE_EXECUTION_ENV_VAR}=1` with rollout stage `primary|sole` only when native runtime is present)",
-                    kind.as_str()
+                    "native engine unavailable for `{}`: {}",
+                    kind.as_str(),
+                    unavailable_reason(kind, execution_mode, request)
                 )))
             } else {
                 run_native()
@@ -2826,18 +2827,54 @@ fn unavailable_reason(
                     "requested native model is unavailable after validation: `{}`",
                     path.display()
                 ),
+                // Only the release package, named explicitly, reports this.
+                Err(FwError::MissingArtifact(_)) => missing_default_model(None),
                 Err(error) => format!("requested native model is unavailable: {error}"),
             };
         }
     }
 
+    let missing_model = || missing_default_model(native_engine::default_model_spec().as_deref());
     match mode {
         NativeExecutionMode::BridgeOnly => "binary/script unavailable".to_owned(),
-        NativeExecutionMode::NativePreferred => {
-            "native and bridge engines both unavailable".to_owned()
-        }
-        NativeExecutionMode::NativeOnly => "native engine unavailable".to_owned(),
+        NativeExecutionMode::NativePreferred => format!(
+            "{}; the external program is unavailable too",
+            missing_model()
+        ),
+        NativeExecutionMode::NativeOnly => missing_model(),
     }
+}
+
+/// Why the in-process engine cannot serve a request that names no model.
+/// `configured` is the operator's default; unless it names the release model,
+/// `fw pull whisper` would not supply it.
+fn missing_default_model(configured: Option<&str>) -> String {
+    match configured {
+        Some(spec) if !native_engine::is_release_package_spec(spec) => format!(
+            "the model `{spec}` set in FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL is not available"
+        ),
+        // The probe cannot tell an absent file from a damaged one.
+        _ => "no usable copy of the default Whisper model (large-v3-turbo) is installed; run \
+              `fw pull whisper`, or choose another model with --model"
+            .to_owned(),
+    }
+}
+
+/// The error for an `auto` request that no engine could take. The native
+/// engines share their model files, so they usually share one reason too; that
+/// reason is then given once instead of once per engine.
+fn no_backend_error(summary: &str, attempts: &[(BackendKind, &str, String)]) -> FwError {
+    let same_reason = |(_, state, reason): &(BackendKind, &str, String)| {
+        (*state, reason) == (attempts[0].1, &attempts[0].2)
+    };
+    if attempts.len() > 1 && attempts.iter().all(same_reason) {
+        return FwError::BackendUnavailable(format!("{summary}: {}", attempts[0].2));
+    }
+    let attempts: Vec<String> = attempts
+        .iter()
+        .map(|(kind, state, reason)| format!("{}({state}: {reason})", kind.as_str()))
+        .collect();
+    FwError::BackendUnavailable(format!("{summary}; attempts: {}", attempts.join(", ")))
 }
 
 fn readiness_for(kind: BackendKind, request: &TranscribeRequest) -> BackendReadiness {
@@ -2957,19 +2994,19 @@ fn auto_priority(diarize: bool) -> &'static [BackendKind] {
 pub(crate) fn resolve_static_backend(request: &TranscribeRequest) -> FwResult<BackendKind> {
     match request.backend {
         BackendKind::Auto => {
-            let mut attempts: Vec<String> = Vec::new();
+            let mut attempts = Vec::new();
             for candidate in auto_priority(request.diarize) {
                 let readiness = readiness_for(*candidate, request);
                 if readiness.available {
                     return Ok(*candidate);
                 }
                 let reason = readiness.reason.unwrap_or_else(|| "unavailable".to_owned());
-                attempts.push(format!("{}(missing: {})", candidate.as_str(), reason));
+                attempts.push((*candidate, "missing", reason));
             }
-            Err(FwError::BackendUnavailable(format!(
-                "no backend available for request (auto routing); attempts: {}",
-                attempts.join(", ")
-            )))
+            Err(no_backend_error(
+                "no backend available for request (auto routing)",
+                &attempts,
+            ))
         }
         explicit => {
             let readiness = readiness_for(explicit, request);
@@ -5174,8 +5211,8 @@ mod tests {
         auto_priority, bridge_error_recoverable, bridge_native_recovery_from_raw,
         check_segment_conformance, compare_shadow_results, duration_bucket,
         evaluate_backend_selection, extract_segments_from_json, latency_proxy,
-        native_runtime_metadata, number_millis_to_secs, number_to_secs,
-        posterior_success_probability, prior_for, probe_system_health,
+        missing_default_model, native_runtime_metadata, no_backend_error, number_millis_to_secs,
+        number_to_secs, posterior_success_probability, prior_for, probe_system_health,
         probe_system_health_uncached, quality_proxy, runtime_metadata,
         runtime_metadata_with_implementation, sanitize_timestamp, segment_end, segment_start,
         static_fallback_selection_outcome, tag_audio_window, transcript_from_segments,
@@ -5567,7 +5604,40 @@ mod tests {
                 super::NativeExecutionMode::NativeOnly,
                 &request
             ),
-            "native engine unavailable"
+            missing_default_model(super::native_engine::default_model_spec().as_deref())
+        );
+        for release_model in [None, Some("default"), Some("large-v3-turbo")] {
+            assert!(missing_default_model(release_model).contains("run `fw pull whisper`"));
+        }
+        let configured = missing_default_model(Some("operator-choice.bin"));
+        assert!(configured.contains("operator-choice.bin"), "{configured}");
+        assert!(!configured.contains("fw pull"), "{configured}");
+    }
+
+    #[test]
+    fn a_reason_shared_by_every_engine_is_reported_once() {
+        let missing = |kind, reason: &str| (kind, "missing", reason.to_owned());
+        let shared = [
+            missing(BackendKind::WhisperCpp, "no model"),
+            missing(BackendKind::InsanelyFast, "no model"),
+        ];
+        assert_eq!(
+            no_backend_error("nothing ran", &shared).to_string(),
+            "backend unavailable: nothing ran: no model"
+        );
+
+        let mixed = [
+            missing(BackendKind::WhisperCpp, "no model"),
+            (BackendKind::InsanelyFast, "failed", "no model".to_owned()),
+        ];
+        assert_eq!(
+            no_backend_error("nothing ran", &mixed).to_string(),
+            "backend unavailable: nothing ran; attempts: whisper_cpp(missing: no model), \
+             insanely_fast(failed: no model)"
+        );
+        assert_eq!(
+            no_backend_error("nothing ran", &shared[..1]).to_string(),
+            "backend unavailable: nothing ran; attempts: whisper_cpp(missing: no model)"
         );
     }
 

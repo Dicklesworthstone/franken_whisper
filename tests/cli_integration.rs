@@ -447,8 +447,8 @@ fn release_model_sentinels_ignore_same_named_cwd_files() {
         assert_eq!(run_error["code"], "FW-BACKEND-UNAVAILABLE");
         let message = run_error["message"].as_str().expect("error message");
         assert!(
-            message.contains("missing expected artifact"),
-            "execution resolver must report authenticated package absence: {message}"
+            message.contains("no usable copy of the default Whisper model"),
+            "execution must report the release package's absence: {message}"
         );
         assert!(
             !message.contains(runtime.path().to_string_lossy().as_ref()),
@@ -469,6 +469,56 @@ fn release_model_sentinels_ignore_same_named_cwd_files() {
         "an explicit path with a reserved basename remains a custom model"
     );
     assert_eq!(whisper["default_release_package_installed"], false);
+}
+
+/// The first run after an install has no models. Its error must say which one is
+/// missing and how to get it, once, however many engines were considered.
+#[test]
+fn a_missing_model_is_reported_once_with_the_command_that_installs_it() {
+    let dir = tempdir().expect("isolated home and model cache");
+    let input = dir.path().join("voiced.wav");
+    std::fs::write(&input, include_bytes!("fixtures/native/jfk_cut8.bin")).unwrap();
+
+    let cases: [(&[&str], &str); 5] = [
+        (&[], "`fw pull whisper`"),
+        (&["--backend", "whisper-cpp"], "`fw pull whisper`"),
+        (&["--speculative"], "`fw pull whisper`"),
+        (&["--model", "tiny.en"], "`fw pull tiny-en`"),
+        (&["--model", "mistyped"], "`fw pull whisper`"),
+    ];
+    for (args, command) in cases {
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+            .args(["robot", "run", "--no-persist", "--input"])
+            .arg(&input)
+            .args(args)
+            .env("HOME", dir.path())
+            .env("FRANKEN_WHISPER_MODEL_DIR", dir.path().join("models"))
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .env("FRANKEN_WHISPER_WAV_PASSTHROUGH", "1")
+            .env("RUST_LOG", "franken_whisper=info")
+            .env_remove("RUST_LOG_FORMAT")
+            .env_remove("FRANKEN_WHISPER_TEST_MODEL_DIR")
+            .env_remove("FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL")
+            .env_remove("FRANKEN_WHISPER_NATIVE_EXECUTION")
+            .env_remove("FRANKEN_WHISPER_NATIVE_ROLLOUT_STAGE")
+            .output()
+            .expect("run without any model");
+        assert!(!output.status.success(), "{args:?} must fail");
+        let events = ndjson_lines(&output);
+        let error = events
+            .iter()
+            .find(|event| event["event"] == "run_error")
+            .expect("terminal run_error");
+        assert_eq!(error["code"], "FW-BACKEND-UNAVAILABLE", "{args:?}");
+        let message = error["message"].as_str().expect("error message");
+        assert_eq!(message.matches("fw pull").count(), 1, "{args:?}: {message}");
+        assert!(message.contains(command), "{args:?}: {message}");
+
+        // This stderr is a pipe, so its log lines carry no colour codes.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("INFO"), "{args:?}: {stderr}");
+        assert!(!stderr.contains('\u{1b}'), "{args:?}: {stderr:?}");
+    }
 }
 
 /// A 48-byte header admits the custom model to the native route, but has no

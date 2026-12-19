@@ -3668,7 +3668,7 @@ async fn execute_backend_speculative(
         if spec_request.fast_model_name == crate::model::SpeculativeRequest::AUTO_FAST {
             FwError::BackendUnavailable(format!(
                 "speculative mode's fast lane uses the `{fast_model}` model by default, and it \
-                 is not available: run `fw pull {}` or choose another with --fast-model ({error})",
+                 is not available: run `fw pull {}` or choose another with --fast-model",
                 fast_model.replace('.', "-")
             ))
         } else {
