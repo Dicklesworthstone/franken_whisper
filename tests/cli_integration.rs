@@ -8398,9 +8398,15 @@ fn robot_event_schema_fixture_is_generated_from_the_robot_catalog() {
         std::fs::write(&path, &rendered).expect("write the robot event schema");
     }
     let committed = std::fs::read_to_string(&path).expect("read the robot event schema");
+    let first_difference = committed
+        .lines()
+        .zip(rendered.lines())
+        .enumerate()
+        .find(|(_, (committed, generated))| committed != generated);
     assert!(
         committed == rendered,
-        "{ROBOT_EVENT_SCHEMA_FIXTURE} differs from robot_event_json_schema(); regenerate it with \
+        "{ROBOT_EVENT_SCHEMA_FIXTURE} differs from robot_event_json_schema(), first at (line \
+         index, (committed, generated)) {first_difference:?}; regenerate it with \
          FW_UPDATE_ROBOT_EVENT_SCHEMA=1 cargo test --test cli_integration \
          robot_event_schema_fixture_is_generated_from_the_robot_catalog"
     );

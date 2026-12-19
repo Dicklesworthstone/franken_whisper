@@ -3341,6 +3341,7 @@ pub fn robot_schema_value() -> serde_json::Value {
                 "example": transcript_delta_value("run-123", 4, "2026-02-22T00:00:02Z", 1, "hello world", 1.24, 2.06, 3, Some(0.91)),
             },
             "utterance_end": {
+                "description": "Closes one utterance. A capture_gap reason means missing source audio ended continuity; later speech opens a new utterance on the original source timeline.",
                 "required": UTTERANCE_END_REQUIRED_FIELDS,
                 "reasons": ["endpoint", "timeout", "max_len", "session_end", "capture_gap"],
                 "text_cap_bytes": UTTERANCE_END_TEXT_CAP_BYTES,
@@ -3669,12 +3670,15 @@ pub fn robot_event_json_schema() -> Value {
             }
             None => false,
         };
-        let definition = json!({
-            "type": "object",
-            "required": entry["required"],
-            "properties": properties,
-            "additionalProperties": !closed,
-        });
+        let mut definition = Map::new();
+        if let Some(description) = entry.get("description") {
+            definition.insert("description".to_owned(), description.clone());
+        }
+        definition.insert("type".to_owned(), json!("object"));
+        definition.insert("required".to_owned(), entry["required"].clone());
+        definition.insert("properties".to_owned(), json!(properties));
+        definition.insert("additionalProperties".to_owned(), json!(!closed));
+        let definition = Value::Object(definition);
         // `transcript.confirm` / `transcript.correct` have two shapes: the
         // speculative-window one above and the live confirm lane's
         // utterance-keyed one (`fw robot listen`).
