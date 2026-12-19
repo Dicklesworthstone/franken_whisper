@@ -4579,16 +4579,17 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     recorder.replay_beam(&m.decoder, &mut st, &decoded, result_len, checkpoint)?;
             }
 
-            // single-timestamp-ending: skip the rest of the chunk (whisper.cpp
-            // 7753-7760). Ordering fix #5: upstream emits segments (7624-7730) and
-            // records DTW word timings with the ORIGINAL `seek_delta`, then applies
-            // this whole-chunk skip ONLY to the seek advance (7753-7760). So we keep
-            // `seek_delta_cs` untouched for build_segments/window_word_timings below
             super::perf_span(
                 "decode_loop",
                 t_loop.elapsed().as_secs_f64() * 1e3,
                 &format!("\"tokens\":{}", decoded.len()),
             );
+
+            // single-timestamp-ending: skip the rest of the chunk (whisper.cpp
+            // 7753-7760). Ordering fix #5: upstream emits segments (7624-7730) and
+            // records DTW word timings with the ORIGINAL `seek_delta`, then applies
+            // this whole-chunk skip ONLY to the seek advance (7753-7760). So we keep
+            // `seek_delta_cs` untouched for build_segments/window_word_timings below
             // and compute a separate `seek_advance_cs` for the window step.
             //
             // A terminal EOT follows the accepted prefix. Other unaccepted
