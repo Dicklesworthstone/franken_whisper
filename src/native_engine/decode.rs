@@ -2898,13 +2898,16 @@ fn speech_continues(window: &super::Mat, close: usize) -> bool {
     rest.iter().filter(|&&level| level > audible).count() >= CONTINUED_SPEECH_FRAMES
 }
 
-/// Whether a window's last timestamp is too early for its text: ten tokens or more,
-/// and more than one for every 20 ms step. The text then covers the audio after the
-/// timestamp, and decoding on from there would write it again (bd-m1fa). Seen once,
-/// with 102 tokens in 0.74 s; 1,400 other windows wrote at most 7 tokens a second,
-/// and scripts that take several tokens a letter stay below 50.
-fn closes_before_its_text(tokens: usize, covered_cs: i64) -> bool {
-    tokens >= 10 && tokens as i64 * 2 > covered_cs
+/// Whether a window's last timestamp is too early for its text: more than 25 letters
+/// a second, and 30 to spare because a word or two proves nothing. The text then
+/// covers the audio after the timestamp, and decoding on from there would write it
+/// again (bd-m1fa). Under a prompt tiny.en closed whole paragraphs after 0.7 to 7 s,
+/// at 50 letters a second or more. In 1,900 other windows, a third of them from a
+/// fast talker, nobody passed 18. Tokens would not do: some scripts take several
+/// a letter.
+fn closes_before_its_text(text: &str, covered_cs: i64) -> bool {
+    let letters = text.chars().filter(|ch| ch.is_alphanumeric()).count();
+    letters as i64 * 4 > covered_cs + 120
 }
 
 /// Whether a window left the speech it covers unwritten: 5 s or more on less than
@@ -4608,8 +4611,11 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             let window_left_cs = (seek_end_cs - seek_cs).min(cfg.window_cs);
             let speech_left = single_ts_ending
                 && !is_no_speech
-                && !closes_before_its_text(result_len, seek_delta_cs)
                 && window_left_cs - seek_delta_cs >= CONTINUED_SPEECH_FRAMES as i64
+                && !closes_before_its_text(
+                    &tk.decode(&decoded[..result_len.min(decoded.len())]),
+                    seek_delta_cs,
+                )
                 && speech_continues(
                     &full_mel.time_major_window(
                         frame_offset,
@@ -8230,16 +8236,20 @@ mod tests {
     }
 
     #[test]
-    fn a_paragraph_cannot_close_within_a_second() {
-        // The window this was seen on.
-        assert!(closes_before_its_text(102, 74));
-        // Fast English, and a script with several tokens a letter.
-        assert!(!closes_before_its_text(224, 3_000));
-        assert!(!closes_before_its_text(224, 900));
+    fn a_paragraph_cannot_close_within_seconds() {
+        let written = |letters: usize| "Ab, ".repeat(letters / 2);
+        // Windows this was seen on.
+        for (letters, covered_cs) in [(370, 74), (260, 100), (350, 700)] {
+            assert!(closes_before_its_text(&written(letters), covered_cs));
+        }
+        // The fastest real ones.
+        for (letters, covered_cs) in [(200, 1_130), (428, 2_572), (500, 2_970)] {
+            assert!(!closes_before_its_text(&written(letters), covered_cs));
+        }
         // An early close after a word or two is no proof that the text goes on.
-        assert!(!closes_before_its_text(9, 2));
-        assert!(closes_before_its_text(10, 19));
-        assert!(!closes_before_its_text(10, 20));
+        assert!(!closes_before_its_text("Thank you, Mr. President.", 2));
+        assert!(!closes_before_its_text(&written(80), 200));
+        assert!(closes_before_its_text(&written(82), 200));
     }
 
     #[test]
