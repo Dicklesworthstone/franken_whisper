@@ -21,15 +21,15 @@ first words on the screen, then all six files.
 | 3 s, 0.5 s (old) | 13.8%, 195, 37 | 0.5 s, 62 s | 5.9%, 84, 15 | 0.4 s, 99 s | 12.6%, 797, 127 | 4.5%, 302, 31 |
 | 20 s, 0.5 s | 7.0%, 100, 17 | 0.8 s, 19 s | 2.9%, 41, 7 | 0.6 s, 63 s | 6.2%, 403, 55 | 3.5%, 239, 20 |
 | 20 s, 2 s (new) | 6.6%, 93, 17 | 0.8 s, 20 s | 2.6%, 38, 5 | 0.6 s, 65 s | 5.8%, 377, 53 | 2.6%, 176, 14 |
-| 25 s, 0.5 s | 6.6%, 91, 19 | 1.0 s, 21 s | 2.5%, 38, 4 | 0.7 s, 63 s | not run | 4.4%, 300, 20 |
-| 25 s, 2 s | 6.6%, 92, 18 | 1.0 s, 21 s | 4.2%, 65, 5 | 0.7 s, 64 s | not run | 3.1%, 209, 18 |
+| 25 s, 0.5 s | 6.6%, 91, 19 | 1.0 s, 21 s | 2.5%, 38, 4 | 0.7 s, 63 s | 6.1%, 380, 66 | 4.4%, 300, 20 |
+| 25 s, 2 s | 6.6%, 92, 18 | 1.0 s, 21 s | 4.2%, 65, 5 | 0.7 s, 64 s | 5.7%, 366, 51 | 3.1%, 209, 18 |
 | no speculation | 5.7%, 79, 17 | | 2.6%, 38, 6 | | 5.5%, 343, 60 | 2.3%, 154, 14 |
 
 **Limits.** A single window can cost a sentence: at 25 s with 2 s of overlap
 large-v3-turbo left out 23 words of one reader and stretched the next segment over
 them. Differences of a few tenths on the short set are therefore chance, and the
-long set decided. 30 s windows with 2 s of overlap do as well there (2.6%) and show
-their first words later. The speculative text is still a little worse than a plain
+long set decided. 30 s windows with 2 s of overlap do as well there (5.7% and 2.6%)
+and show their first words later. The speculative text is still a little worse than a plain
 run's.
 
 ## 2026-12-19 - **FIXED — the parallel engine cut words at fixed 30 s marks (bd-mqe2).**
@@ -49,6 +49,11 @@ extra words.
 | sequential engine | 5.7%, 79, 17 | 2.6%, 38, 6 | 5.5%, 343, 60 | 2.3%, 154, 14 |
 | parallel, cuts at 30 s marks | 7.0%, 95, 23 | 3.1%, 45, 7 | 6.1%, 381, 67 | 2.6%, 171, 23 |
 | parallel, cuts at a quiet moment | 6.1%, 84, 18 | 2.3%, 34, 5 | 5.1%, 319, 56 | 2.1%, 141, 12 |
+
+**Run time.** The short set, old and new release build taking turns, medians of three
+rounds on a busy Apple M5 Ultra: tiny.en 6.8 s before and 5.7 s after, large-v3-turbo
+37.1 s before and 32.2 s after. The new build also has the entries below, so this only
+shows that the engine did not get slower.
 
 **Limits.** The bead asks for at most 0.3 points more than the sequential engine on
 the short set. tiny.en misses that by one word (0.36 points). On the long set both
@@ -78,6 +83,11 @@ Six LibriSpeech test-clean readers, 1,677 words: tiny.en 5.7% before and after,
 large-v3-turbo 2.6% before and after (43 and 44 errors). The readers hardly pause,
 so they say little about this bug.
 
+**Run time.** The same set with the default options and no speaker labels, measured
+like the parallel engine's above: tiny.en 13.4 s before and 12.9 s after,
+large-v3-turbo 84.0 s before and 67.6 s after, with single rounds between 63 s and
+98 s. The difference is within the noise of a busy machine.
+
 **It is reported now.** With Sortformer speaker labels, a run names every stretch
 with 2 s or more of speech and no text in its `warnings`. On the reports above that
 is 12 stretches before and 1 after, and none on the short clips.
@@ -102,6 +112,10 @@ rate, then words wrong or missing, then extra words.
 | `--no-timestamps`, now | 5.7%, 79, 17 | 2.6%, 38, 6 |
 | whisper.cpp 1.8.6, matched greedy | 5.9% | not run |
 | whisper.cpp 1.8.6, the same with `-nt` | 16.8% | not run |
+
+**Run time.** Measured like the parallel engine's above: tiny.en 14.7 s before and
+13.5 s after, large-v3-turbo 49.5 s before and 56.2 s after. The old mode was quick
+because it skipped speech.
 
 **Limits.** whisper.cpp loses the text as well, so this departs from upstream.
 Ratios measured against `whisper-cli -nt` used the engine's no-timestamp mode, which
