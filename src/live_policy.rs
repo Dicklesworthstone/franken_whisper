@@ -165,6 +165,10 @@ pub fn alignatt_step(
         return held;
     }
 
+    // The times around a repeated phrase cannot be trusted to cut the audio.
+    if repeat_start(&finalize(out).commit_text, out.language.as_deref()).is_some() {
+        return decision(out, 0);
+    }
     let Some(safe) =
         visit_safe_attention(out, holdback_limit_sec(slice_sec, holdback_frames), |_| {})
     else {
@@ -261,17 +265,38 @@ fn aligned_words(out: &DecodeOutput) -> Option<(String, Vec<AlignedWord<'_>>)> {
     Some((text, words))
 }
 
-/// How many leading words could have been spoken as timed.
+/// Where a step's text starts to repeat itself: the byte offset after the first
+/// of two copies of a phrase that stand back to back.
 ///
-/// When a small model writes a sentence twice, the alignment has no audio left
-/// for the second copy and puts all its words into one instant. The next decode
-/// is often clean, but a commit is final, so words from there on have to wait.
-/// In 48 minutes of reading six words never took less than 0.6 s.
-fn spoken_prefix(words: &[AlignedWord<'_>]) -> usize {
+/// On the shortened encoder window of a step Whisper can write a phrase twice.
+/// The next decode is often clean, but a commit is final, so the second copy has
+/// to wait for it, or for the decode that closes the utterance. People repeat one
+/// or two words all the time; three or more in a row are worth the delay, also
+/// while the second copy is still incomplete.
+fn repeat_start(text: &str, language: Option<&str>) -> Option<usize> {
+    const SHORTEST: usize = 3;
+    let units = comparable_units(text, language);
+    (SHORTEST..=units.len().saturating_sub(SHORTEST))
+        .find(|&second| {
+            (SHORTEST..=second).any(|phrase| {
+                units[second - phrase..second]
+                    .iter()
+                    .zip(&units[second..])
+                    .all(|(first, copy)| first.0 == copy.0)
+            })
+        })
+        .map(|second| units[second - 1].1)
+}
+
+/// How many leading words a step may commit: all but the last, and none from
+/// [`repeat_start`] on.
+fn settled_words(text: &str, words: &[AlignedWord<'_>], language: Option<&str>) -> usize {
+    let limit = repeat_start(text, language).unwrap_or(text.len());
     words
-        .windows(6)
-        .position(|run| run[5].end_sec - run[0].end_sec < 0.25)
-        .map_or(words.len(), |last_spoken| last_spoken + 1)
+        .iter()
+        .take_while(|word| word.text_end <= limit)
+        .count()
+        .min(words.len().saturating_sub(1))
 }
 
 /// Text is copied only while every preceding accepted token has a safe tap.
@@ -341,8 +366,7 @@ pub fn alignatt_word_step(
     let mut remaining = safe_text;
     let mut count = 0usize;
     let mut consumed_bytes = 0usize;
-    let mutable_from = spoken_prefix(&words).min(words.len().saturating_sub(1));
-    for word in &words[..mutable_from] {
+    for word in &words[..settled_words(&text, &words, out.language.as_deref())] {
         let Some(suffix) = remaining.trim_start().strip_prefix(word.text) else {
             break;
         };
@@ -386,7 +410,10 @@ pub(crate) fn local_agreement_segment_step(
     slice_sec: f64,
     keep_last_segment_mutable: bool,
 ) -> LivePolicyDecision {
-    if !slice_sec.is_finite() || slice_sec <= 0.0 {
+    if !slice_sec.is_finite()
+        || slice_sec <= 0.0
+        || repeat_start(&finalize(out).commit_text, out.language.as_deref()).is_some()
+    {
         return decision(out, 0);
     }
 
@@ -455,8 +482,7 @@ pub fn local_agreement_word_step(
         .join(" ");
     let mut remaining = previous_text.as_str();
     let mut agreed = 0;
-    let mutable_from = spoken_prefix(&words).min(words.len().saturating_sub(1));
-    for word in &words[..mutable_from] {
+    for word in &words[..settled_words(&text, &words, out.language.as_deref())] {
         let Some(suffix) = remaining.trim_start().strip_prefix(word.text) else {
             break;
         };
@@ -871,9 +897,51 @@ mod tests {
     }
 
     #[test]
-    fn a_sentence_written_twice_at_once_is_committed_once() {
-        // The second copy attends to the audio of the first, which looks safe,
-        // but its words are aligned to the instant after it.
+    fn a_phrase_repeats_once_three_of_its_words_come_back() {
+        for (text, first_copy) in [
+            (
+                "we go to the bottom to the bottom",
+                Some("we go to the bottom"),
+            ),
+            ("Why should one halt? Why should", None),
+            (
+                "Why should one halt? Why should one",
+                Some("Why should one halt?"),
+            ),
+            // Not back to back, or too short to be more than a manner of speaking.
+            ("one of the best things is one of the worst", None),
+            ("no no no no", None),
+            ("I think I think so", None),
+            ("", None),
+        ] {
+            let start = repeat_start(text, Some("en"));
+            assert_eq!(start.map(|end| &text[..end]), first_copy, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_step_that_repeats_itself_leaves_the_second_copy_to_a_later_decode() {
+        let once = "Pegre, for which read theft,";
+        let decode = |text: &str| {
+            let segments = [(0.0, 3.6, text), (3.6, 4.0, "and a hell")];
+            output(&segments, &[(0.0, &[20, 100, 185])])
+        };
+        let (clean, twice) = (decode(once), decode(&format!("{once} {once}")));
+        for (out, committed) in [(&twice, ""), (&clean, once)] {
+            let agreed: Vec<_> = out.segments.iter().map(|s| s.text.clone()).collect();
+            for step in [
+                alignatt_step(out, 4.0, 10),
+                local_agreement_segment_step(&agreed, out, 4.0, true),
+            ] {
+                assert_eq!(step.commit_text, committed);
+            }
+        }
+        assert!(finalize(&twice).commit_text.ends_with("theft, and a hell"));
+    }
+
+    #[test]
+    fn word_commits_stop_before_the_second_copy_of_a_sentence() {
+        // The second copy attends to the audio of the first, which looks safe.
         let sentence = ["the", "lamps", "would", "light", "up", "here"];
         let text = format!("{0} {0} and", sentence.join(" "));
         let words: Vec<_> = text
