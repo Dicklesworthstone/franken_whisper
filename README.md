@@ -1295,7 +1295,7 @@ jfk-style single-sentence utterances close before policies can differ; continuou
 | `--max-seconds` / `--max-utterance-sec` | 0 / 90 | listening-time cap from capture start, model load excluded (0 = unbounded); force-close long open speech |
 | `--no-partials` | off | suppress mutable partial previews (first remedy for slow consumers) |
 | `--stats-interval-sec` | 30 | `listen.session_stats` heartbeat interval (0 = final only) |
-| `--no-context` / `--capture-buffer-sec` | off / 30 | disable prompt carry; capture ring capacity |
+| `--capture-buffer-sec` | 30 | capture ring capacity |
 | `--no-vad`, `--vad-gate-db`, `--vad-min-speech-ms`, `--vad-endpoint-ms` | off, 9, 250, 600 | VAD gating and tuning |
 | `--quality-model`, `--confirm-drain-sec`, `--confirm-queue-bound` | auto, 10, 4 | confirm-lane controls (above) |
 | `--diarize` | off | retain native Sortformer speaker state throughout the session and emit `diarization.update` |
@@ -4393,7 +4393,7 @@ budget. A verified cancellation exits with code 130; cleanup-verification
 failure is surfaced as an error.
 
 **Q: What's speculative streaming?**
-Two models run simultaneously: a fast model produces low-latency partial transcripts while a quality model runs in parallel. When the quality model finishes each window, it either confirms or corrects the fast model's output. Use `--speculative` when you need both low latency and high accuracy.
+Two models run simultaneously: a fast model produces low-latency partial transcripts while a quality model runs in parallel. When the quality model finishes each window, it either confirms or corrects the fast model's output. It works on finished recordings and only shows you text sooner: a plain run with the quality model is at least as accurate. For live audio use `fw robot listen`.
 
 **Q: What's TinyDiarize?**
 `--tiny-diarize` enables speaker-turn tokens in a TinyDiarize-trained Whisper
@@ -5759,7 +5759,7 @@ If you control the audio pipeline upstream, pre-normalize to 16 kHz mono WAV. Th
 
 ### Speculative streaming
 
-`--speculative` is a latency tool, not an accuracy tool. Use it when you need partial transcripts for a live UI; don't use it for batch processing (the dual-model overhead reduces throughput vs. running the quality model alone). Tune `--speculative-window-ms` based on your UI's update tolerance: smaller windows = lower partial latency but more corrections; larger windows = higher latency but fewer retractions. Every window costs both models a full 30-second encoder pass, however short it is, so short windows also cost the most compute per minute of audio. The backend stage's default time limit allows for that.
+`--speculative` is a latency tool, not an accuracy tool. Use it when someone is waiting for the first words of a finished recording (live audio is `fw robot listen`); don't use it for batch processing (the dual-model overhead reduces throughput vs. running the quality model alone). Tune `--speculative-window-ms` based on your UI's update tolerance: smaller windows = lower partial latency but more corrections; larger windows = higher latency but fewer retractions. Every window costs both models a full 30-second encoder pass, however short it is, so short windows also cost the most compute per minute of audio. The backend stage's default time limit allows for that.
 
 ### When to disable persistence
 
@@ -6080,7 +6080,8 @@ done
 
 ```bash
 franken_whisper sync export-jsonl --output ./archive
-jq -r '.id + "\t" + .transcript' ./archive/runs.jsonl > transcripts.tsv
+snapshot="./archive/$(jq -r .channels_dir ./archive/manifest.json)"
+jq -r '[.id, .transcript] | @tsv' "$snapshot/runs.jsonl" > transcripts.tsv
 # Now feed transcripts.tsv into any full-text index.
 ```
 

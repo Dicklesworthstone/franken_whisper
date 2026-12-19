@@ -31,8 +31,24 @@ windows decoded twice.
 65 of turbo's 106 extra words in the third row are one passage of about 30 words
 that it wrote three times.
 
-**What it costs.** tiny.en is half a point worse than with timed text. It had no
-context before either, so its default result does not change.
+**Spontaneous speech.** One hour of a two-person call, large-v3-turbo, no
+reference text, so only counts:
+
+| Carried | Windows decoded twice | Words | Repeated words |
+|---|---|---|---|
+| nothing | 0 of 138 | 11,048 | 9 |
+| text only | 24 of 132 | 11,250 | 21 |
+| text with timestamps | 1 of 161 | 11,502 | 22 |
+
+No passage is missing without context: the longest run of words only the timed
+arm has is 9, and a third transcript of the call does not have those either. The
+difference is spread over the hour in bits of one to four words. Of 491 such
+words, 308 are fillers ("um", "like", "you know") and 53 are restarts.
+
+**What it costs.** Without context large-v3-turbo leaves out more fillers, so a
+verbatim transcript of conversation is better with `--max-context -1`. tiny.en is
+half a point worse than with timed text. It had no context before either, so its
+default result does not change.
 
 **What it does to older ratios.** `scripts/whisper_cpp_ab.sh` ran whisper.cpp
 with its own context, its fallback and `-nt` against our text-only context, and

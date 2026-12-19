@@ -1553,8 +1553,6 @@ fn gated_audio_ctx_policy_mechanism_ab_jfk_tiny_en() {
         "FW_TEMP_FALLBACK",
         "FW_INITIAL_PROMPT",
         "FW_SIMD_EXP",
-        "FW_NO_CONTEXT",
-        "FW_TINY_EN_TS_CONTEXT",
         "FW_RETRY_FAILED_WINDOW",
         "FW_FIRST_WINDOW_MARGIN",
         "FRANKEN_WHISPER_NATIVE_TAIL_TRUNCATE",

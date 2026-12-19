@@ -10,11 +10,8 @@
 //! - Bounded rolling buffer (default cap 12 s), trimmed at committed word
 //!   boundaries minus a keep-back margin (default 200 ms, mirroring
 //!   whisper.cpp `--keep`) so a word is never clipped at the seam.
-//! - Linguistic context crosses trims as decoder PROMPT text, not audio:
-//!   within-utterance committed text, plus the tail of the previous
-//!   utterance (~200 chars, word-boundary trimmed) seeding the next
-//!   utterance (`--no-context` disables). String prompt is the v1 mechanism,
-//!   matching whisper_streaming's proven approach.
+//! - No text crosses trims or utterances: a fast model prompted with its own
+//!   earlier words repeats them, and the quality lane gains nothing (bd-vb6o).
 //! - Exact session clock: buffer index -> absolute session time via a
 //!   trimmed-samples counter in SAMPLES (never floats), so arbitrary
 //!   push/trim sequences keep the mapping consistent. The resampler's
@@ -30,15 +27,14 @@
 //! Why not seek-resume in the engine instead: cross-attention K/V is
 //! invalidated whenever encoder input grows, so carrying decoder state
 //! across ticks buys little for a large engine change (investigation
-//! conclusion recorded in the bead). Bounded buffer + prompt carry is the
-//! published pattern (whisper_streaming, SimulStreaming `--audio_max_len`,
+//! conclusion recorded in the bead). A bounded buffer is the published
+//! pattern (whisper_streaming, SimulStreaming `--audio_max_len`,
 //! whisper.cpp stream `--length`/`--keep`).
 
 use crate::native_engine::mel::SAMPLE_RATE;
 
 /// Configuration for [`SessionBuffer`]. Defaults match the CLI defaults
-/// consolidated in the driver bead (`--max-buffer-sec 12`, keep-back 200 ms,
-/// `--no-context` => `prompt_carry: false`).
+/// consolidated in the driver bead (`--max-buffer-sec 12`, keep-back 200 ms).
 #[derive(Debug, Clone)]
 pub struct SessionBufferConfig {
     /// Hard cap on buffered audio; beyond it [`SessionBuffer::enforce_cap`]
@@ -50,16 +46,6 @@ pub struct SessionBufferConfig {
     /// Minimum audio always retained (VAD pre-pad lookback), even through
     /// long silence.
     pub min_tail_sec: f64,
-    /// Whether committed text carries across trims/utterances as decoder
-    /// prompt (`--no-context` sets false).
-    pub prompt_carry: bool,
-    /// Front-truncation cap for the assembled prompt, in characters. The
-    /// driver sizes this to the engine's max_prompt_ctx semantics; the
-    /// default is conservative.
-    pub prompt_cap_chars: usize,
-    /// How much of the PREVIOUS utterance's committed text seeds the next
-    /// utterance's prompt (word-boundary trimmed).
-    pub cross_utterance_tail_chars: usize,
 }
 
 impl Default for SessionBufferConfig {
@@ -68,9 +54,6 @@ impl Default for SessionBufferConfig {
             max_buffer_sec: 12.0,
             keep_back_sec: 0.2,
             min_tail_sec: 0.2,
-            prompt_carry: true,
-            prompt_cap_chars: 896,
-            cross_utterance_tail_chars: 200,
         }
     }
 }
@@ -85,9 +68,8 @@ pub struct ForcedTrim {
     pub dropped_sec: f64,
 }
 
-/// Bounded rolling 16 kHz mono session buffer with an exact session clock,
-/// commit-boundary trimming, and prompt carry. See the module docs for the
-/// design rationale.
+/// Bounded rolling 16 kHz mono session buffer with an exact session clock and
+/// commit-boundary trimming. See the module docs for the design rationale.
 #[derive(Debug)]
 pub struct SessionBuffer {
     cfg: SessionBufferConfig,
@@ -98,14 +80,8 @@ pub struct SessionBuffer {
     trimmed: u64,
     /// Actual samples received after resampling, excluding capture gaps.
     received_samples: u64,
-    /// Prompt continuity changes only at an admitted capture discontinuity.
-    context_epoch: u64,
     /// Absolute session sample up to which text is committed.
     committed_through: u64,
-    /// Committed text of the CURRENT utterance (grows by deltas).
-    current_utterance_text: String,
-    /// Word-boundary tail of the previous utterance (cross-utterance seed).
-    prev_utterance_tail: Option<String>,
     /// Largest buffered length observed (for `session_stats`).
     high_water_samples: usize,
     /// Total forced-trim events (for `session_stats`).
@@ -142,10 +118,7 @@ impl SessionBuffer {
             samples: Vec::with_capacity(cap_samples + SAMPLE_RATE),
             trimmed: 0,
             received_samples: 0,
-            context_epoch: 0,
             committed_through: 0,
-            current_utterance_text: String::new(),
-            prev_utterance_tail: None,
             high_water_samples: 0,
             forced_trims: 0,
         }
@@ -168,15 +141,9 @@ impl SessionBuffer {
                 "capture discontinuity moved the session clock backwards".to_owned(),
             ));
         }
-        let next_epoch = self.context_epoch.checked_add(1).ok_or_else(|| {
-            FwError::ContractViolation("capture continuity epoch overflow".to_owned())
-        })?;
         self.samples.clear();
         self.trimmed = start_sample;
         self.committed_through = start_sample;
-        self.current_utterance_text.clear();
-        self.prev_utterance_tail = None;
-        self.context_epoch = next_epoch;
         Ok(())
     }
 
@@ -359,74 +326,6 @@ impl SessionBuffer {
         self.trimmed = new_start;
         samples_to_seconds(drop as u64)
     }
-
-    // -- prompt carry -------------------------------------------------------
-
-    /// Record committed text (a delta) for the current utterance.
-    pub fn append_committed_text(&mut self, text: &str) {
-        if self.cfg.prompt_carry && !text.is_empty() {
-            if !self.current_utterance_text.is_empty()
-                && !self.current_utterance_text.ends_with(' ')
-            {
-                self.current_utterance_text.push(' ');
-            }
-            self.current_utterance_text.push_str(text);
-        }
-    }
-
-    /// Carry the same source-preserving bytes that the live delta emitted.
-    fn append_committed_delta(&mut self, delta: &str) {
-        if self.cfg.prompt_carry {
-            self.current_utterance_text.push_str(delta);
-        }
-    }
-
-    /// Close the current utterance: its committed tail becomes the seed for
-    /// the next utterance's prompt (cross-utterance carry, bd-rt-buffer
-    /// polish item 1).
-    pub fn end_utterance(&mut self) {
-        if !self.cfg.prompt_carry {
-            self.current_utterance_text.clear();
-            return;
-        }
-        let text = std::mem::take(&mut self.current_utterance_text);
-        let tail = word_boundary_tail(&text, self.cfg.cross_utterance_tail_chars);
-        if !tail.is_empty() {
-            self.prev_utterance_tail = Some(tail.to_owned());
-        }
-    }
-
-    /// The decoder prompt for the next step decode: previous-utterance tail
-    /// plus the current utterance's committed text, front-truncated to the
-    /// configured cap (oldest text drops first). `None` when carry is
-    /// disabled or there is nothing to carry.
-    #[must_use]
-    pub fn prompt(&self) -> Option<String> {
-        if !self.cfg.prompt_carry {
-            return None;
-        }
-        let mut assembled = String::new();
-        if let Some(tail) = &self.prev_utterance_tail {
-            assembled.push_str(tail);
-            if !self.current_utterance_text.is_empty() && !assembled.ends_with(' ') {
-                assembled.push(' ');
-            }
-        }
-        assembled.push_str(&self.current_utterance_text);
-        if assembled.trim().is_empty() {
-            return None;
-        }
-        Some(front_truncate_at_word(&assembled, self.cfg.prompt_cap_chars).to_owned())
-    }
-
-    /// The prompt as it stood when the open utterance began. A decode that
-    /// covers the utterance from its start must not be told its own words.
-    fn utterance_prompt(&self) -> Option<String> {
-        self.prev_utterance_tail
-            .as_deref()
-            .filter(|tail| self.cfg.prompt_carry && !tail.trim().is_empty())
-            .map(|tail| front_truncate_at_word(tail, self.cfg.prompt_cap_chars).to_owned())
-    }
 }
 
 // -- helpers ----------------------------------------------------------------
@@ -437,35 +336,6 @@ fn seconds_to_samples(sec: f64) -> usize {
 
 fn samples_to_seconds(samples: u64) -> f64 {
     samples as f64 / SAMPLE_RATE as f64
-}
-
-/// The last at-most-`cap` characters of `text`, starting at a word boundary
-/// where possible.
-fn word_boundary_tail(text: &str, cap: usize) -> &str {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= cap {
-        return trimmed;
-    }
-    // Find the byte index `cap` characters from the end.
-    let start_char = trimmed.chars().count() - cap;
-    let mut byte = 0;
-    for (count, (idx, _)) in trimmed.char_indices().enumerate() {
-        if count == start_char {
-            byte = idx;
-            break;
-        }
-    }
-    let slice = &trimmed[byte..];
-    // Advance to the next word boundary so we never start mid-word.
-    match slice.find(' ') {
-        Some(space) => slice[space..].trim_start(),
-        None => slice,
-    }
-}
-
-/// Front-truncate to at most `cap` characters, preferring a word boundary.
-fn front_truncate_at_word(text: &str, cap: usize) -> &str {
-    word_boundary_tail(text, cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -2804,9 +2674,6 @@ impl CommittedConfidence {
 /// One closed utterance awaiting quality-lane re-transcription.
 pub(crate) struct ConfirmJob {
     pub utterance_id: u32,
-    /// Quality prompt carry must never cross a known capture discontinuity,
-    /// even when older jobs finish after the fast lane has admitted the gap.
-    pub context_epoch: u64,
     /// Session origin of the complete utterance PCM, used for loss reporting
     /// and converting quality-decoder timestamps into session coordinates.
     pub start_sec: f64,
@@ -2855,7 +2722,6 @@ impl ConfirmJob {
         }
         Ok(Self {
             utterance_id,
-            context_epoch: buffer.context_epoch,
             start_sec: window.start_sec(),
             pcm: window.samples.to_vec(),
             committed_text: committed_text.to_owned(),
@@ -2960,15 +2826,13 @@ impl DecodeOutcome {
 }
 
 pub(crate) type QualityDecoder =
-    Box<dyn FnMut(&ConfirmJob, &str, &(dyn Fn() -> bool + Sync)) -> DecodeOutcome + Send>;
+    Box<dyn FnMut(&ConfirmJob, &(dyn Fn() -> bool + Sync)) -> DecodeOutcome + Send>;
 
-/// Batch-grade confirmation keeps its language and compute share pinned.
-/// Prompt carry is independently optional; domain vocabulary never consumes
-/// the prompt budget and remains active with `--no-context`.
+/// Batch-grade confirmation keeps its language and compute share pinned. It is
+/// not told what was said before: that gained two words in 1,677 as bare text
+/// and lost whole phrases with timestamps (bd-vb6o).
 fn confirm_decode_params(
     job: &ConfirmJob,
-    previous_confirmed: &str,
-    carry_prompt: bool,
     translate: bool,
     custom_vocab: Option<&crate::native_engine::tokenizer::CustomVocabulary>,
     n_threads: usize,
@@ -2980,8 +2844,6 @@ fn confirm_decode_params(
         timestamps: true,
         audio_ctx: AudioCtxPolicy::Full,
         bypass_transcript_cache: true,
-        initial_prompt: (carry_prompt && !previous_confirmed.is_empty())
-            .then(|| previous_confirmed.to_owned()),
         custom_vocab: custom_vocab.cloned(),
         n_threads,
         ..DecodeParams::default()
@@ -3057,8 +2919,6 @@ impl ConfirmLane {
                         crate::speculation::CorrectionTolerance::default(),
                         crate::speculation::CorrectionHistory::PendingOnly,
                     );
-                    let mut prev_confirmed_text = String::new();
-                    let mut previous_context_epoch = None;
                     // window_id/seq namespace: the utterance id itself (unique
                     // per session; the tracker instance is per-worker).
                     loop {
@@ -3078,15 +2938,11 @@ impl ConfirmLane {
                             }
                         };
                         let Some(job) = job else { break };
-                        if previous_context_epoch != Some(job.context_epoch) {
-                            prev_confirmed_text.clear();
-                            previous_context_epoch = Some(job.context_epoch);
-                        }
                         let queue_depth = worker_depth.load(std::sync::atomic::Ordering::Relaxed);
                         let is_abort = || worker_abort.load(std::sync::atomic::Ordering::Acquire);
                         let decode_started = std::time::Instant::now();
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            decoder(&job, &prev_confirmed_text, &is_abort)
+                            decoder(&job, &is_abort)
                         }));
                         let outcome = match outcome {
                             Ok(outcome) => outcome,
@@ -3159,8 +3015,8 @@ impl ConfirmLane {
                             }
                             DecodeOutcome::Incomplete(dropped) => {
                                 // Do not submit partial-audio evidence to the
-                                // correction tracker or carry it as a prompt.
-                                // Later jobs remain eligible for confirmation.
+                                // correction tracker. Later jobs remain
+                                // eligible for confirmation.
                                 let _ = results_tx.send(ConfirmLaneEvent::Warning {
                                     reason: "confirm_decode_incomplete".to_owned(),
                                     detail: decode_gap_detail(
@@ -3225,7 +3081,6 @@ impl ConfirmLane {
                                         drift,
                                         ..
                                     }) => {
-                                        prev_confirmed_text = job.committed_text.clone();
                                         tracing::info!(
                                             utterance_id = job.utterance_id,
                                             queue_depth,
@@ -3250,13 +3105,6 @@ impl ConfirmLane {
                                     Ok(crate::speculation::CorrectionDecision::Correct {
                                         correction,
                                     }) => {
-                                        prev_confirmed_text = correction
-                                            .corrected_segments
-                                            .iter()
-                                            .map(|segment| segment.text.trim())
-                                            .filter(|text| !text.is_empty())
-                                            .collect::<Vec<_>>()
-                                            .join(" ");
                                         tracing::info!(
                                             utterance_id = job.utterance_id,
                                             queue_depth,
@@ -4361,13 +4209,12 @@ pub fn run_listen_session(
     let confirm_lane = confirm_label.as_ref().map(|spec| {
         let spec_owned = spec.clone();
         let custom_vocab = config.custom_vocab.clone();
-        let carry_prompt = config.buffer.prompt_carry;
         let translate = config.translate;
         let mut loaded: Option<(
             std::sync::Arc<crate::native_engine::NativeWhisperModel>,
             String,
         )> = None;
-        let decoder: QualityDecoder = Box::new(move |job, prev_confirmed, is_abort| {
+        let decoder: QualityDecoder = Box::new(move |job, is_abort| {
             let (model, label) = match loaded.as_ref() {
                 Some(pair) => pair.clone(),
                 None => {
@@ -4408,14 +4255,8 @@ pub fn run_listen_session(
             if is_abort() {
                 return DecodeOutcome::Aborted;
             }
-            let params = confirm_decode_params(
-                job,
-                prev_confirmed,
-                carry_prompt,
-                translate,
-                custom_vocab.as_ref(),
-                confirm_lane_threads,
-            );
+            let params =
+                confirm_decode_params(job, translate, custom_vocab.as_ref(), confirm_lane_threads);
             let checkpoint = || -> FwResult<()> {
                 if is_abort() {
                     Err(FwError::Cancelled("confirm lane abandoned".to_owned()))
@@ -4858,7 +4699,8 @@ fn run_prepared_listen_session(
 
         // Decodes cover the open utterance from its start, or from the last
         // commit when the policy commits whole segments. Earlier audio is
-        // never transcribed again; the prompt carries what it said.
+        // never transcribed again, and no decode is told what it said: a
+        // prompted fast model repeats its prompt (bd-vb6o).
         let whole_utterance = policy.decodes_whole_utterance();
         let mut fast_params = DecodeParams {
             translate: config.translate,
@@ -4881,11 +4723,6 @@ fn run_prepared_listen_session(
                                     check: &(dyn Fn() -> FwResult<()> + Sync)|
          -> FwResult<DecodedListenWindow> {
             fast_params.language.clone_from(pinned_language);
-            fast_params.initial_prompt = if whole_utterance {
-                buffer.utterance_prompt()
-            } else {
-                buffer.prompt()
-            };
             phase.configure_alignment(&mut fast_params, record_token_attn, word_timestamps);
             decode_listen_window(buffer, from_sec, through_sec, |samples| {
                 decode_audio(samples, &fast_params, check)
@@ -5026,7 +4863,6 @@ fn run_prepared_listen_session(
                             &mut continuation_separator,
                             &decision,
                         );
-                        buffer.append_committed_delta(delta_text);
                         delta_count += 1;
                         stats.deltas += 1;
                         emit_seq!(robot::transcript_delta_value(
@@ -5130,9 +4966,6 @@ fn run_prepared_listen_session(
                             .to_owned(),
                     ));
                 }
-                let context_epoch = buffer.context_epoch.checked_add(1).ok_or_else(|| {
-                    FwError::ContractViolation("capture continuity epoch overflow".to_owned())
-                })?;
                 let dropped_frames = gap.end_frame - gap.start_frame;
                 admitted_capture_drops += dropped_frames;
                 stats.capture_overruns = stats.capture_overruns.max(admitted_capture_drops);
@@ -5159,8 +4992,7 @@ fn run_prepared_listen_session(
                         "t1_sec": samples_to_seconds(end_sample),
                         "retained_through_sec": retained_through_sec,
                         "cumulative_frames_dropped": stats.capture_overruns,
-                        "context_epoch": context_epoch,
-                        "action": "closed_utterance_reset_context",
+                        "action": "closed_utterance",
                     }),
                 ));
                 cancelled |= is_cancelled();
@@ -5173,7 +5005,6 @@ fn run_prepared_listen_session(
                             &mut continuation_separator,
                             &decision,
                         );
-                        buffer.append_committed_delta(delta_text);
                         delta_count += 1;
                         stats.deltas += 1;
                         emit_seq!(robot::transcript_delta_value(
@@ -5328,7 +5159,6 @@ fn run_prepared_listen_session(
                                         &mut continuation_separator,
                                         &decision,
                                     );
-                                    buffer.append_committed_delta(delta_text);
                                     delta_count += 1;
                                     stats.deltas += 1;
                                     if stats.ttft_ms.is_none() {
@@ -5370,10 +5200,8 @@ fn run_prepared_listen_session(
                                 );
                                 persist_flush!();
                                 submit_confirm!(t_sec);
-                                // Trim + prompt carry.
                                 buffer.set_committed_through(t_sec);
                                 buffer.trim_to_committed();
-                                buffer.end_utterance();
                                 in_speech = false;
                             }
                         }
@@ -5401,7 +5229,6 @@ fn run_prepared_listen_session(
                         &mut continuation_separator,
                         &decision,
                     );
-                    buffer.append_committed_delta(delta_text);
                     delta_count += 1;
                     stats.deltas += 1;
                     emit_seq!(robot::transcript_delta_value(
@@ -5432,7 +5259,6 @@ fn run_prepared_listen_session(
                 submit_confirm!(t1);
                 buffer.set_committed_through(t1);
                 buffer.trim_to_committed();
-                buffer.end_utterance();
                 // Forced end mid-speech: next utterance opens immediately.
                 utterance_id += 1;
                 utterance_t0 = t1;
@@ -5513,10 +5339,9 @@ fn run_prepared_listen_session(
                 // Incremental commits (AlignAtt): append-only deltas mid-utterance.
                 // A segment commit ADVANCES the decode-slice origin past the
                 // committed audio (prefix-advancing): later decodes never
-                // re-transcribe it, so append-only holds by construction;
-                // linguistic continuity rides the prompt
-                // (append_committed_delta below). The other policies hear the
-                // utterance again and release only what follows their commits.
+                // re-transcribe it, so append-only holds by construction. The
+                // other policies hear the utterance again and release only
+                // what follows their commits.
                 if !decision.commit_text.is_empty() {
                     let delta_t0 = decoded.start_sec.max(committed_end_sec);
                     let delta_t1 = decoded
@@ -5528,7 +5353,6 @@ fn run_prepared_listen_session(
                         &mut continuation_separator,
                         &decision,
                     );
-                    buffer.append_committed_delta(delta_text);
                     delta_count += 1;
                     stats.deltas += 1;
                     if stats.ttft_ms.is_none() {
@@ -6131,31 +5955,23 @@ mod tests {
     }
 
     #[test]
-    fn capture_gap_buffer_reset_preserves_received_count_and_drops_context() {
+    fn capture_gap_buffer_reset_preserves_received_count() {
         let mut buffer = SessionBuffer::new(cfg());
         buffer.push(&[0.1; 800]);
-        buffer.append_committed_text("previous utterance");
-        buffer.end_utterance();
-        buffer.append_committed_text("current committed words");
-        assert!(buffer.prompt().is_some());
         buffer.reset_after_capture_gap(1_777).unwrap();
         assert!(buffer.window().is_empty());
-        assert!(buffer.prompt().is_none());
         assert_eq!(buffer.end_sample(), 1_777);
         assert_eq!(buffer.committed_through, 1_777);
         assert_eq!(buffer.received_audio_sec(), 0.05);
-        assert_eq!(buffer.context_epoch, 1);
         buffer.push(&[0.2; 320]);
         assert_eq!(buffer.end_sample(), 2_097);
         assert_eq!(buffer.received_audio_sec(), 0.07);
         assert!(buffer.reset_after_capture_gap(2_096).is_err());
         assert_eq!(buffer.window(), &[0.2; 320]);
         // A native-rate loss can fit between two 16 kHz sample positions.
-        // Even a zero-width mapped gap must break prompt continuity.
-        buffer.append_committed_text("must not carry");
+        // Even a zero-width mapped gap must drop the audio before it.
         buffer.reset_after_capture_gap(2_097).unwrap();
-        assert!(buffer.prompt().is_none());
-        assert_eq!(buffer.context_epoch, 2);
+        assert!(buffer.window().is_empty());
         assert_eq!(buffer.received_audio_sec(), 0.07);
     }
 
@@ -6646,7 +6462,7 @@ mod tests {
     }
 
     #[test]
-    fn resegmented_local_agreement_advances_live_audio_and_preserves_delta_bytes() {
+    fn resegmented_local_agreement_rehears_the_utterance_and_preserves_delta_bytes() {
         use crate::capture::MockStep;
 
         for policy in [
@@ -6668,7 +6484,7 @@ mod tests {
                     MockStep::End,
                 ],
             );
-            let mut calls = 0;
+            let mut calls = 0_usize;
             let mut events = Vec::new();
             run_prepared_listen_session(
                 &config,
@@ -6680,42 +6496,28 @@ mod tests {
                 prepared,
                 &mut |pcm, params, _| {
                     calls += 1;
+                    // Told its own earlier words, a fast model repeats them.
+                    assert_eq!(params.initial_prompt, None);
                     assert!(!params.record_token_attn);
                     assert_eq!(
                         params.word_timestamps,
-                        policy == ListenPolicy::LocalAgreementWord && calls < 5
+                        policy == ListenPolicy::LocalAgreementWord
                     );
+                    // Every decode hears the utterance from its start; the
+                    // endpoint hears no more than the last step did.
+                    assert_eq!(pcm.len(), 320 * calls.min(4));
+                    assert_eq!(pcm.first(), Some(&0.1));
                     let segments = match calls {
-                        1 => {
-                            assert_eq!(pcm, &[0.1; 320]);
-                            assert_eq!(params.initial_prompt, None);
-                            vec![(0.0, 0.02, "Au café bleu")]
-                        }
-                        2 => {
-                            assert_eq!(pcm.len(), 640);
-                            assert_eq!(pcm.first(), Some(&0.1));
-                            // Shared words now occupy a shorter complete segment.
-                            vec![(0.0, 0.02, "Au\t café"), (0.02, 0.04, "noir")]
-                        }
-                        3 => {
-                            assert_eq!(pcm.len(), 640);
-                            assert_eq!(pcm.first(), Some(&0.2));
-                            assert_eq!(params.initial_prompt.as_deref(), Some("Au\t café"));
-                            vec![(0.0, 0.04, "noir encore")]
-                        }
-                        4 => {
-                            assert_eq!(pcm.len(), 960);
-                            assert_eq!(pcm.first(), Some(&0.2));
-                            vec![(0.0, 0.02, "noir"), (0.02, 0.06, "toujours")]
-                        }
-                        5 => {
-                            // Endpoint sees only the audio after both commits.
-                            assert_eq!(pcm.len(), 640);
-                            assert_eq!(pcm.first(), Some(&0.3));
-                            assert_eq!(pcm.last(), Some(&0.4));
-                            assert_eq!(params.initial_prompt.as_deref(), Some("Au\t café noir"));
-                            vec![(0.0, 0.04, "toujours")]
-                        }
+                        1 => vec![(0.0, 0.02, "Au café bleu")],
+                        // Shared words now occupy a shorter complete segment.
+                        2 => vec![(0.0, 0.02, "Au\t café"), (0.02, 0.04, "noir")],
+                        // "noir" is agreed but shares a segment with a new word.
+                        3 => vec![(0.0, 0.02, "Au café"), (0.02, 0.06, "noir encore")],
+                        4 | 5 => vec![
+                            (0.0, 0.02, "au café,"),
+                            (0.02, 0.04, "noir"),
+                            (0.04, 0.08, "toujours"),
+                        ],
                         _ => panic!("unexpected decode {calls}"),
                     };
                     // Exercise both the model-agnostic policy and the word
@@ -6786,6 +6588,7 @@ mod tests {
             ],
         );
         let mut events = Vec::new();
+        let mut calls = 0;
         run_prepared_listen_session(
             &config,
             &mut |event| {
@@ -6794,17 +6597,16 @@ mod tests {
             },
             &|| false,
             prepared,
-            &mut |pcm, params, _| {
+            &mut |pcm, _, _| {
                 assert!(pcm.iter().all(|&sample| sample == 0.1));
-                let text = if params.initial_prompt.is_some() {
-                    "tail"
-                } else {
-                    "stable"
-                };
-                Ok(live_decode_output(&[(0.0, 0.02, text)], &[]))
+                calls += 1;
+                // The two steps agree and commit; the endpoint adds a word.
+                let heard = [(0.0, 0.02, "stable"), (0.02, 0.08, "tail")];
+                Ok(live_decode_output(&heard[..1 + calls / 3], &[]))
             },
         )
         .unwrap();
+        assert_eq!(calls, 3);
         let deltas: Vec<_> = events
             .iter()
             .filter(|event| event["event"] == "transcript.delta")
@@ -6838,7 +6640,7 @@ mod tests {
             ],
         );
         let (sent, observed) = std::sync::mpsc::channel();
-        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+        let decoder: QualityDecoder = Box::new(move |job, _| {
             sent.send((
                 job.utterance_id,
                 job.committed_text.clone(),
@@ -6886,13 +6688,10 @@ mod tests {
                     return Ok(output);
                 }
                 before_gap_decodes += 1;
-                if before_gap_decodes == 3 {
-                    return Ok(live_decode_output(&[(0.0, duration, "third")], &[]));
-                }
-                let tail = if before_gap_decodes == 1 {
-                    "maybe"
-                } else {
-                    "changing"
+                let (tail, confidence) = match before_gap_decodes {
+                    1 => ("maybe", None),
+                    2 => ("changing", None),
+                    _ => ("third", Some(0.9)),
                 };
                 let mut output = live_decode_output(
                     &[
@@ -6904,7 +6703,7 @@ mod tests {
                 );
                 output.segments[0].confidence = Some(0.2);
                 output.segments[1].confidence = Some(0.8);
-                output.segments[2].confidence = None;
+                output.segments[2].confidence = confidence;
                 Ok(output)
             },
         )
@@ -6963,7 +6762,7 @@ mod tests {
             ],
         );
         let (sent, observed) = std::sync::mpsc::channel();
-        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+        let decoder: QualityDecoder = Box::new(move |job, _| {
             sent.send((job.utterance_id, job.pcm.len())).unwrap();
             DecodeOutcome::Segments(vec![segment(&job.committed_text)], "quality".to_owned())
         });
@@ -7090,7 +6889,6 @@ mod tests {
         assert_eq!(notices[1]["detail"]["phase"], "boundary");
         assert_eq!(notices[1]["detail"]["start_sample"], 1_600);
         assert_eq!(notices[1]["detail"]["end_sample"], 3_200);
-        assert_eq!(notices[1]["detail"]["context_epoch"], 1);
         assert!(notices[1]["seq"].as_u64().unwrap() < closed[0]["seq"].as_u64().unwrap());
         let final_stats = events.last().unwrap();
         assert_eq!(final_stats["event"], "listen.session_stats");
@@ -7226,7 +7024,7 @@ mod tests {
             ],
         );
         let (sent, observed) = std::sync::mpsc::channel();
-        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+        let decoder: QualityDecoder = Box::new(move |job, _| {
             sent.send(job.language.clone()).unwrap();
             DecodeOutcome::Segments(vec![segment(&job.committed_text)], "quality".to_owned())
         });
@@ -10179,13 +9977,11 @@ mod tests {
         ];
         let mut committed_text = String::new();
         let mut continuation_separator = None;
-        let mut buffer = SessionBuffer::new(cfg());
         for (index, decision) in decisions.iter().enumerate() {
             assert!(!decision.commit_text.is_empty());
             let delta_text =
                 append_live_commit(&mut committed_text, &mut continuation_separator, decision);
             assert_eq!(delta_text, expected_deltas[index]);
-            buffer.append_committed_delta(delta_text);
             events.push(robot::transcript_delta_value(
                 "append-only",
                 events.len() as u64,
@@ -10209,7 +10005,6 @@ mod tests {
             assert_eq!(continuation_separator, saved_separator);
         }
         assert_eq!(committed_text, expected_deltas.concat());
-        assert_eq!(buffer.prompt().as_deref(), Some(committed_text.as_str()));
         events.push(robot::utterance_end_value(
             "append-only",
             events.len() as u64,
@@ -10327,7 +10122,6 @@ mod tests {
         let held = policy.step(&incomplete.output, incomplete.duration_sec());
         assert!(held.holdback && held.commit_text.is_empty());
         assert_eq!(held.commit_through_sec, None);
-        assert!(buffer.prompt().is_none());
 
         let retry_from = incomplete.start_sec + held.commit_through_sec.unwrap_or(0.0);
         let recovered = decode_listen_window(&buffer, retry_from, 1.5, |samples| {
@@ -10593,7 +10387,6 @@ mod tests {
     fn fake_job(id: u32, text: &str) -> ConfirmJob {
         ConfirmJob {
             utterance_id: id,
-            context_epoch: 0,
             start_sec: 0.0,
             pcm: vec![0.0; 1600],
             committed_text: text.to_owned(),
@@ -10626,16 +10419,14 @@ mod tests {
     }
 
     #[test]
-    fn confirm_lane_confirms_match_and_pins_language_and_prompt() {
-        type SeenLog = std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, String, String)>>>;
-        let seen: SeenLog = std::sync::Arc::default();
+    fn confirm_lane_confirms_match_and_pins_language() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_for_decoder = std::sync::Arc::clone(&seen);
-        let decoder: QualityDecoder = Box::new(move |job, prev_confirmed, _abort| {
-            seen_for_decoder.lock().expect("seen lock").push((
-                job.language.clone(),
-                prev_confirmed.to_owned(),
-                job.committed_text.clone(),
-            ));
+        let decoder: QualityDecoder = Box::new(move |job, _abort| {
+            seen_for_decoder
+                .lock()
+                .expect("seen lock")
+                .push(job.language.clone());
             DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::DropOldest, decoder);
@@ -10659,20 +10450,17 @@ mod tests {
         );
         // Language pinning: the quality decode receives the fast lane's
         // pinned language, not a re-detection.
-        let seen = seen.lock().expect("seen lock");
-        assert_eq!(seen[0].0.as_deref(), Some("en"));
-        assert_eq!(seen[1].0.as_deref(), Some("en"));
-        // Prompt continuity: first job has no prior confirmed text; the
-        // second carries the first's confirmed text.
-        assert!(seen[0].1.is_empty());
-        assert_eq!(seen[1].1, "hello world");
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            [Some("en".to_owned()), Some("en".to_owned())]
+        );
         let (_, abandoned) = lane.drain(0.05, &|| false);
         assert_eq!(abandoned, 0);
     }
 
     #[test]
     fn confirm_lane_uses_measured_confidence_and_preserves_measured_zero() {
-        let decoder: QualityDecoder = Box::new(move |job, _, _| {
+        let decoder: QualityDecoder = Box::new(move |job, _| {
             let mut quality = segment(&job.committed_text);
             if job.utterance_id == 2 {
                 quality.confidence = Some(0.0);
@@ -10706,10 +10494,7 @@ mod tests {
 
     #[test]
     fn unknown_confidence_preserves_text_confirmation_correction_and_recovery() {
-        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = std::sync::Arc::clone(&prompts);
-        let decoder: QualityDecoder = Box::new(move |job, previous, _| {
-            seen.lock().unwrap().push(previous.to_owned());
+        let decoder: QualityDecoder = Box::new(move |job, _| {
             let text = match job.utterance_id {
                 3 => "corrected words",
                 4 => "recovered speech",
@@ -10755,16 +10540,6 @@ mod tests {
                 matches!(id, 1 | 8).then_some(0.0)
             );
         }
-        let seen = prompts.lock().unwrap();
-        assert_eq!(seen[2], "missing fast metadata");
-        assert_eq!(seen[3], "corrected words");
-        assert_eq!(seen[4], "recovered speech");
-        assert_eq!(seen[6], "corrected without quality confidence");
-        assert!(
-            seen[7].is_empty(),
-            "confirmed silence clears carried speech"
-        );
-        drop(seen);
 
         // The robot boundary retains the distinction between unknown drift
         // and a measured match, while both kinds retire pending jobs.
@@ -10805,98 +10580,29 @@ mod tests {
     }
 
     #[test]
-    fn capture_gap_quality_prompt_does_not_cross_queued_context_epochs() {
-        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed = std::sync::Arc::clone(&prompts);
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let decoder: QualityDecoder = Box::new(move |job, previous, _abort| {
-            observed
-                .lock()
-                .unwrap()
-                .push((job.utterance_id, previous.to_owned()));
-            if job.utterance_id == 1 {
-                started_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-            DecodeOutcome::Segments(
-                vec![segment(&job.committed_text)],
-                "injected-quality".to_owned(),
-            )
-        });
-        let lane = ConfirmLane::spawn(4, ConfirmBackpressure::Block, decoder);
-        assert!(lane.submit(fake_job(1, "old in flight"), &|| false));
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(lane.submit(fake_job(2, "old queued"), &|| false));
-        let mut first_after = fake_job(3, "new first");
-        first_after.context_epoch = 1;
-        let mut second_after = fake_job(4, "new second");
-        second_after.context_epoch = 1;
-        assert!(lane.submit(first_after, &|| false));
-        assert!(lane.submit(second_after, &|| false));
-        release_tx.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let (events, abandoned) = lane.drain_until_idle(&|| Instant::now() >= deadline);
-        assert_eq!(abandoned, 0);
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, ConfirmLaneEvent::Verdict(_)))
-                .count(),
-            4
-        );
-        assert_eq!(
-            *prompts.lock().unwrap(),
-            vec![
-                (1, String::new()),
-                (2, "old in flight".to_owned()),
-                (3, String::new()),
-                (4, "new first".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn quality_decode_parameters_honor_no_context_without_disabling_vocabulary() {
+    fn quality_decode_parameters_hold_vocabulary_but_no_earlier_text() {
         use crate::native_engine::decode::AudioCtxPolicy;
         use crate::native_engine::tokenizer::CustomVocabulary;
 
         let mut job = fake_job(1, "current utterance");
         job.language = Some("ja".to_owned());
         let vocabulary = CustomVocabulary::new(vec!["Kubernetes".to_owned()], 3.0).unwrap();
-        for (carry_prompt, previous, expected_prompt) in [
-            (true, "previous utterance", Some("previous utterance")),
-            (false, "previous utterance", None),
-            (true, "", None),
-            (false, "", None),
-        ] {
-            let params =
-                confirm_decode_params(&job, previous, carry_prompt, true, Some(&vocabulary), 3);
-            assert!(params.translate);
-            assert_eq!(params.initial_prompt.as_deref(), expected_prompt);
-            assert_eq!(params.custom_vocab.as_ref(), Some(&vocabulary));
-            assert_eq!(params.language.as_deref(), Some("ja"));
-            assert!(params.timestamps && params.bypass_transcript_cache);
-            assert_eq!(params.audio_ctx, AudioCtxPolicy::Full);
-            assert_eq!(params.n_threads, 3);
-        }
-        let defaults = confirm_decode_params(&job, "previous utterance", true, false, None, 1);
+        let params = confirm_decode_params(&job, true, Some(&vocabulary), 3);
+        assert!(params.translate);
+        assert_eq!(params.initial_prompt, None);
+        assert_eq!(params.custom_vocab.as_ref(), Some(&vocabulary));
+        assert_eq!(params.language.as_deref(), Some("ja"));
+        assert!(params.timestamps && params.bypass_transcript_cache);
+        assert_eq!(params.audio_ctx, AudioCtxPolicy::Full);
+        assert_eq!(params.n_threads, 3);
+        let defaults = confirm_decode_params(&job, false, None, 1);
         assert!(!defaults.translate);
         assert!(defaults.custom_vocab.is_none());
-        assert_eq!(
-            defaults.initial_prompt.as_deref(),
-            Some("previous utterance")
-        );
     }
 
     #[test]
     fn incomplete_quality_decode_cannot_replace_fast_text_or_poison_later_confirmation() {
-        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = std::sync::Arc::clone(&prompts);
-        let decoder: QualityDecoder = Box::new(move |job, previous, _abort| {
-            seen.lock()
-                .unwrap()
-                .push((job.utterance_id, previous.to_owned()));
+        let decoder: QualityDecoder = Box::new(move |job, _abort| {
             let mut output = live_decode_output(&[], &[]);
             output.segments = vec![segment(&job.committed_text)];
             if job.utterance_id == 2 {
@@ -10942,15 +10648,12 @@ mod tests {
         assert_eq!(warnings[0].1["dropped_windows"][0]["end_sec"], 32.0);
         assert!(!warnings[0].1.to_string().contains("surviving fragment"));
         assert!(!warnings[0].1.to_string().contains("fast words"));
-        let seen = prompts.lock().unwrap();
-        assert_eq!(seen[1].1, "trusted prior text");
-        assert_eq!(seen[2].1, "trusted prior text");
     }
 
     #[test]
     fn empty_first_window_quality_gap_never_retracts_fast_words() {
         for reason in ["window_closed_no_timestamp", "window_emitted_no_text"] {
-            let decoder: QualityDecoder = Box::new(move |job, previous, _abort| {
+            let decoder: QualityDecoder = Box::new(move |job, _abort| {
                 let mut output = live_decode_output(&[], &[]);
                 if job.utterance_id == 1 {
                     output
@@ -10964,10 +10667,6 @@ mod tests {
                             retried: false,
                         });
                 } else {
-                    assert!(
-                        previous.is_empty(),
-                        "missing quality text must not seed context"
-                    );
                     output.segments = vec![segment(&job.committed_text)];
                 }
                 DecodeOutcome::from_native_output(output, "fake-qm".to_owned())
@@ -11015,7 +10714,7 @@ mod tests {
 
     #[test]
     fn confirm_lane_corrects_beyond_wer_tolerance() {
-        let decoder: QualityDecoder = Box::new(move |_job, _prev, _abort| {
+        let decoder: QualityDecoder = Box::new(move |_job, _abort| {
             let mut quality = segment(
                 "the quick brown fox jumps over the lazy dog and then \
                  keeps running far beyond every expectation",
@@ -11068,11 +10767,8 @@ mod tests {
     }
 
     #[test]
-    fn confirm_lane_rejects_invalid_quality_times_without_advancing_prompt() {
-        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = std::sync::Arc::clone(&prompts);
-        let decoder: QualityDecoder = Box::new(move |job, previous, _abort| {
-            seen.lock().unwrap().push(previous.to_owned());
+    fn confirm_lane_rejects_invalid_quality_times_and_goes_on() {
+        let decoder: QualityDecoder = Box::new(move |job, _abort| {
             let mut quality = segment(&job.committed_text);
             if job.utterance_id == 1 {
                 quality.start_sec = Some(f64::NAN);
@@ -11080,10 +10776,7 @@ mod tests {
             DecodeOutcome::Segments(vec![quality], "fake-qm".to_owned())
         });
         let lane = ConfirmLane::spawn(2, ConfirmBackpressure::Block, decoder);
-        assert!(lane.submit(
-            fake_job(1, "invalid timing must not enter the prompt"),
-            &|| false
-        ));
+        assert!(lane.submit(fake_job(1, "invalid timing"), &|| false));
         assert!(lane.submit(fake_job(2, "valid next utterance"), &|| false));
         let events = collect(&lane, 2, 5);
         assert_eq!(events.len(), 2);
@@ -11096,7 +10789,6 @@ mod tests {
             &events[1],
             ConfirmLaneEvent::Verdict(verdict) if verdict.confirmed && verdict.utterance_id == 2
         ));
-        assert_eq!(*prompts.lock().unwrap(), vec![String::new(), String::new()]);
     }
 
     #[test]
@@ -11108,7 +10800,7 @@ mod tests {
         // worker takes job 1 and holds it in decode until released.
         let (started_tx, started_rx) = std::sync::mpsc::channel::<u32>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let decoder: QualityDecoder = Box::new(move |job, _prev, _abort| {
+        let decoder: QualityDecoder = Box::new(move |job, _abort| {
             let _ = started_tx.send(job.utterance_id);
             if job.utterance_id == 1 {
                 release_rx.recv().expect("the test releases job 1");
@@ -11203,7 +10895,7 @@ mod tests {
     fn timed_replay_confirmation_admission_does_not_wait_for_a_saturated_worker() {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
-        let decoder: QualityDecoder = Box::new(move |_job, _previous, abort| {
+        let decoder: QualityDecoder = Box::new(move |_job, abort| {
             started_tx.send(()).unwrap();
             while !abort() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -11289,7 +10981,7 @@ mod tests {
             };
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
-            let decoder: QualityDecoder = Box::new(move |_job, _previous, abort| {
+            let decoder: QualityDecoder = Box::new(move |_job, abort| {
                 started_tx.send(()).unwrap();
                 while !abort() {
                     std::thread::sleep(Duration::from_millis(5));
@@ -11443,7 +11135,7 @@ mod tests {
     fn block_backpressure_confirms_every_job_and_drains_past_the_bounded_budget() {
         // Slow quality lane + bound 1: drop-oldest would shed most of these,
         // and a 50 ms bounded drain would abandon the tail.
-        let decoder: QualityDecoder = Box::new(move |job, _prev, _abort| {
+        let decoder: QualityDecoder = Box::new(move |job, _abort| {
             std::thread::sleep(Duration::from_millis(40));
             DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
         });
@@ -11464,7 +11156,7 @@ mod tests {
 
     #[test]
     fn drain_until_idle_stops_when_cancelled() {
-        let decoder: QualityDecoder = Box::new(move |_job, _prev, abort| {
+        let decoder: QualityDecoder = Box::new(move |_job, abort| {
             while !abort() {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -11483,7 +11175,7 @@ mod tests {
     #[test]
     fn block_backpressure_observes_cancellation_without_a_queue_notification() {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let decoder: QualityDecoder = Box::new(move |_job, _prev, abort| {
+        let decoder: QualityDecoder = Box::new(move |_job, abort| {
             started_tx.send(()).expect("test receiver alive");
             while !abort() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -11519,7 +11211,7 @@ mod tests {
     #[test]
     fn confirm_drain_keeps_verdict_published_at_cancellation_boundary() {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let decoder: QualityDecoder = Box::new(move |job, _prev, _abort| {
+        let decoder: QualityDecoder = Box::new(move |job, _abort| {
             release_rx.recv().expect("release final decode");
             DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
         });
@@ -11559,7 +11251,7 @@ mod tests {
     fn dropping_idle_confirm_lane_releases_the_worker_and_loaded_state() {
         let (released_tx, released_rx) = std::sync::mpsc::channel();
         let lifetime = ConfirmWorkerLifetime(released_tx);
-        let decoder: QualityDecoder = Box::new(move |job, _prev, _abort| {
+        let decoder: QualityDecoder = Box::new(move |job, _abort| {
             let _keep_alive = &lifetime;
             DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
         });
@@ -11579,7 +11271,7 @@ mod tests {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_calls = std::sync::Arc::clone(&calls);
         let lifetime = ConfirmWorkerLifetime(released_tx);
-        let decoder: QualityDecoder = Box::new(move |_job, _prev, abort| {
+        let decoder: QualityDecoder = Box::new(move |_job, abort| {
             let _keep_alive = &lifetime;
             worker_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             started_tx.send(()).expect("test receiver alive");
@@ -11669,7 +11361,7 @@ mod tests {
 
     #[test]
     fn block_backpressure_never_strands_the_producer_when_the_worker_dies() {
-        let decoder: QualityDecoder = Box::new(move |_job, _prev, _abort| {
+        let decoder: QualityDecoder = Box::new(move |_job, _abort| {
             panic!("simulated quality-lane crash");
         });
         let lane = ConfirmLane::spawn(1, ConfirmBackpressure::Block, decoder);
@@ -11700,7 +11392,7 @@ mod tests {
                 resolve_confirm_lane(&QualityModelSetting::Explicit(spec.clone()), "tiny.en")
                     .expect("an explicit missing model must reach the lazy-load warning path");
             assert_eq!(selected, spec);
-            let decoder: QualityDecoder = Box::new(move |_job, _previous, is_abort| {
+            let decoder: QualityDecoder = Box::new(move |_job, is_abort| {
                 match resolve_listen_model_source(&selected, is_abort) {
                     Err(FwError::Cancelled(_)) => DecodeOutcome::Aborted,
                     Err(error) => DecodeOutcome::Unavailable(error.to_string()),
@@ -11738,7 +11430,7 @@ mod tests {
 
     #[test]
     fn quality_model_unavailable_disables_lane_without_killing_it() {
-        let decoder: QualityDecoder = Box::new(move |_job, _prev, _abort| {
+        let decoder: QualityDecoder = Box::new(move |_job, _abort| {
             DecodeOutcome::Unavailable("package not installed".to_owned())
         });
         let lane = ConfirmLane::spawn(4, ConfirmBackpressure::DropOldest, decoder);
@@ -11778,7 +11470,7 @@ mod tests {
     fn drain_abandons_stuck_decode_within_deadline() {
         // Decoder honors the abort flag only on its poll loop — mirrors the
         // real checkpoint behavior inside transcribe.
-        let decoder: QualityDecoder = Box::new(move |_job, _prev, is_abort| {
+        let decoder: QualityDecoder = Box::new(move |_job, is_abort| {
             loop {
                 if is_abort() {
                     return DecodeOutcome::Aborted;
@@ -11804,7 +11496,7 @@ mod tests {
         // `depth == 0` before touching the results channel and therefore discarded a
         // verdict that was already complete when session shutdown began.
         for utterance_id in 1..=10 {
-            let decoder: QualityDecoder = Box::new(move |job, _prev, _abort| {
+            let decoder: QualityDecoder = Box::new(move |job, _abort| {
                 DecodeOutcome::Segments(vec![segment(&job.committed_text)], "fake-qm".to_owned())
             });
             let lane = ConfirmLane::spawn(1, ConfirmBackpressure::DropOldest, decoder);
@@ -11974,94 +11666,6 @@ mod tests {
             cap_before,
             "steady-state operation must not reallocate"
         );
-    }
-
-    // -- prompt carry -------------------------------------------------------
-
-    #[test]
-    fn prompt_assembles_current_utterance_text() {
-        let mut b = SessionBuffer::new(cfg());
-        b.append_committed_text("hello ");
-        b.append_committed_text("world");
-        assert_eq!(b.prompt().as_deref(), Some("hello world"));
-    }
-
-    #[test]
-    fn prompt_carries_previous_utterance_tail_across_end_utterance() {
-        let mut b = SessionBuffer::new(cfg());
-        b.append_committed_text("first utterance text");
-        b.end_utterance();
-        assert_eq!(b.prompt().as_deref(), Some("first utterance text"));
-        b.append_committed_text("second begins");
-        let p = b.prompt().expect("prompt");
-        assert!(p.starts_with("first utterance text"), "got: {p}");
-        assert!(p.ends_with("second begins"), "got: {p}");
-    }
-
-    #[test]
-    fn prompt_front_truncates_at_word_boundary() {
-        let small = SessionBufferConfig {
-            prompt_cap_chars: 12,
-            ..SessionBufferConfig::default()
-        };
-        let mut b = SessionBuffer::new(small);
-        b.append_committed_text("alpha beta gamma delta");
-        let p = b.prompt().expect("prompt");
-        assert!(p.chars().count() <= 12, "cap exceeded: {p:?}");
-        // Never starts mid-word: the surviving text starts at a word start.
-        assert!(
-            "alpha beta gamma delta".contains(&format!(" {p}"))
-                || "alpha beta gamma delta".starts_with(&p),
-            "mid-word start: {p:?}"
-        );
-    }
-
-    #[test]
-    fn cross_utterance_tail_respects_its_own_cap() {
-        let c = SessionBufferConfig {
-            cross_utterance_tail_chars: 10,
-            ..SessionBufferConfig::default()
-        };
-        let mut b = SessionBuffer::new(c);
-        b.append_committed_text("one two three four five six");
-        b.end_utterance();
-        let p = b.prompt().expect("prompt");
-        assert!(p.chars().count() <= 10, "tail cap exceeded: {p:?}");
-    }
-
-    #[test]
-    fn no_context_disables_all_carry() {
-        let c = SessionBufferConfig {
-            prompt_carry: false,
-            ..SessionBufferConfig::default()
-        };
-        let mut b = SessionBuffer::new(c);
-        b.append_committed_text("ignored");
-        b.end_utterance();
-        b.append_committed_text("also ignored");
-        assert_eq!(b.prompt(), None);
-    }
-
-    #[test]
-    fn empty_prompt_is_none_not_empty_string() {
-        let b = SessionBuffer::new(cfg());
-        assert_eq!(b.prompt(), None);
-    }
-
-    #[test]
-    fn multibyte_text_never_splits_in_prompt_paths() {
-        let c = SessionBufferConfig {
-            prompt_cap_chars: 5,
-            cross_utterance_tail_chars: 5,
-            ..SessionBufferConfig::default()
-        };
-        let mut b = SessionBuffer::new(c);
-        b.append_committed_text("héllo wörld émoji");
-        b.end_utterance();
-        // Must not panic on char boundaries; result respects the char cap.
-        if let Some(p) = b.prompt() {
-            assert!(p.chars().count() <= 5, "cap exceeded: {p:?}");
-        }
     }
 
     // -----------------------------------------------------------------------

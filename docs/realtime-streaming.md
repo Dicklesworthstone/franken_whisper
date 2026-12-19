@@ -18,7 +18,7 @@ independently tested pieces:
 ```text
 capture source ──► resampler ──► SessionBuffer ──► StreamingVad ──► step decode ──► EmissionPolicy ──► NDJSON events
   (cpal mic /        (to 16 kHz     (bounded rolling   (20 ms causal     (native engine,    (AlignAtt /         (stdout,
-   ffmpeg /           mono f32)      buffer + prompt    energy VAD)       AudioCtxPolicy     EndpointCommit /    explicitly
+   ffmpeg /           mono f32)      buffer)            energy VAD)       AudioCtxPolicy     EndpointCommit /    explicitly
    stdin-pcm /                                         │                 Auto; greedy       LocalAgreement)     flushed)
    file-replay)                                        │                 + attn tap)
                                                        ▼
@@ -79,11 +79,10 @@ A segment commit moves the start of the next decode past the committed audio.
 A word commit does not: the rest of the audio would often be a fraction of a
 second with nothing before it, and Whisper fills such clips with invented
 words (bd-ncwi). Under word grain and both LocalAgreement policies every
-decode covers the open utterance from its start, prompted only with the
-utterances before it. The policy lines the new words up with those it has
-committed, by the fewest word edits and then by time, and releases what
-follows. Committed text stays as it was first written even when a later
-decode words it differently.
+decode covers the open utterance from its start. The policy lines the new
+words up with those it has committed, by the fewest word edits and then by
+time, and releases what follows. Committed text stays as it was first written
+even when a later decode words it differently.
 
 Word grain adds a DTW alignment forward to fast-lane decodes. It enables earlier
 commit boundaries within a segment but is not a measured latency improvement:
@@ -129,7 +128,7 @@ live driver instead:
 The general `DecodeParams::audio_ctx` machinery continues to be tuned in
 `bd-rt-audio-ctx-n4dj`.
 
-### 2.3 Bounded rolling buffer + prompt carry, not seek-resume
+### 2.3 Bounded rolling buffer, not seek-resume
 
 Cross-attention K/V is invalidated whenever encoder input grows, so carrying
 decoder state across ticks buys little for a large engine change
@@ -138,10 +137,9 @@ decoder state across ticks buys little for a large engine change
 - bounded 16 kHz mono rolling buffer, default cap 12 s (`--max-buffer-sec`),
   trimmed at COMMITTED word boundaries minus a 200 ms keep-back margin
   (mirroring whisper.cpp `--keep`) so a word is never clipped at the seam;
-- linguistic context crosses trims as decoder PROMPT text, not audio:
-  within-utterance committed text plus the tail (~200 chars, word-boundary
-  trimmed) of the previous confirmed utterance (`--no-context` disables).
-  String prompt carry matches whisper_streaming's proven approach;
+- neither lane is told what was said before. Given its own earlier words, a
+  greedy fast model repeats them, and the quality model gains nothing (bd-vb6o;
+  measurements in `docs/NEGATIVE_EVIDENCE.md`);
 - exact session clock: buffer index → absolute session time via a
   trimmed-samples counter in SAMPLES (never floats), consistent under
   arbitrary push/trim sequences; the resampler's sub-5 ms group delay is
@@ -234,7 +232,7 @@ and recover speech missing from the fast transcript. Live verdicts expose
 zero. Missing metadata therefore cannot manufacture a confidence correction
 or increase adaptive holdback by itself. Non-finite quality confidence remains
 a malformed decoder result and emits `confirm_job_failed`, preserving the fast
-transcript and previous trusted prompt.
+transcript.
 
 Unlimited unpaced `--source file-replay` (no `--realtime-pace`,
 `--max-seconds 0`) is the deterministic evaluation mode: a full queue makes
@@ -276,18 +274,17 @@ queue without a consumer. Cancellation during the terminal quality drain
 retains the interrupted exit status.
 
 A quality decode that omits a native window cannot confirm or replace the
-fast transcript. It emits `confirm_decode_incomplete`, keeps the fast words,
-and leaves the previous trusted quality prompt unchanged. Later utterances
-still receive quality verdicts. Its dropped-window intervals use the same
-session timebase as fast-lane warnings, including utterances after a trim.
+fast transcript. It emits `confirm_decode_incomplete` and keeps the fast
+words. Later utterances still receive quality verdicts. Its dropped-window
+intervals use the same session timebase as fast-lane warnings, including
+utterances after a trim.
 These warnings carry metadata only, with no transcript text or PCM, and
 follow the existing durable-event persistence path.
 
 The live quality tracker releases each resolved fast transcript and correction
 payload as soon as it returns the verdict. It retains unresolved comparisons,
-monotonic correction IDs, and cumulative drift/latency statistics; the worker
-separately keeps the preceding trusted utterance as its optional prompt. It
-does not keep a second transcript history for the entire session. Library
+monotonic correction IDs, and cumulative drift/latency statistics. It does not
+keep a second transcript history for the entire session. Library
 consumers can select `CorrectionHistory::PendingOnly` when they own published
 verdicts, while the batch tracker's default retains resolved history for
 inspection.
@@ -436,7 +433,7 @@ memory usage.
 | Resample | streaming resampler (`bd-rt-resampler-pbk9`) | windowed-sinc (rubato-class), NOT the linear interpolation the batch builtin decoder uses; any rate/channels → 16 kHz mono f32 |
 | Buffer | `SessionBuffer`, `src/listen.rs` | An open utterance closes before the rolling cap can evict its beginning. Both the endpoint decoder and quality lane receive the retained audio. |
 | VAD | `StreamingVad`, `src/listen.rs` | causal: running noise-floor energy pre-gate (`--vad-gate-db`, default 9 dB above floor) + state machine (`--vad-min-speech-ms` 250, `--vad-endpoint-ms` 600). A neural second tier seam exists (`VoiceClassifier`); the evaluated earshot classifier was REJECTED (passes loud harmonic music at every usable threshold — see ignored `earshot_eval_*` tests). 20 ms frames = 320 samples @16 kHz = one encoder frame; single authority for the grid shared by AlignAtt and mel framing. `--no-vad` disables gating entirely (one continuous utterance split only by `--max-utterance-sec`) |
-| Step decode | native engine, greedy | every `--step-ms` (default 300): decode the un-committed slice with timestamps ON, transcript cache bypassed (rolling audio can never hit), language pinned to the fast lane's choice, previous confirmed utterance as prompt, `suppress_nst` ON (bracket-noise markers like `[MUSIC]` are chatter on live caption streams), `record_token_attn` ON for AlignAtt |
+| Step decode | native engine, greedy | every `--step-ms` (default 300): decode the un-committed slice (the whole open utterance under word commits) with timestamps ON, transcript cache bypassed (rolling audio can never hit), language pinned to the fast lane's choice, no prompt, `suppress_nst` ON (bracket-noise markers like `[MUSIC]` are chatter on live caption streams), `record_token_attn` ON for AlignAtt |
 | Policy | `EmissionPolicy` trait | §2.1; quality gate holds all commits on steps with `no_speech_prob > 0.6` or `mean logprob < −1.0` (counted as `policy_holdbacks`) after alignatt hallucinated confident text on a music-only fixture |
 | Endpoint | utterance lifecycle (`bd-rt-endpoint-i3k2`) | every `speech_started` matched by exactly one `utterance_end` (same id, ids from 1, never nested); empty-text closes are normal (breath/cough); reaching `--max-utterance-sec` (90 seconds of source audio) emits `timeout`, and a close triggered by the rolling buffer limit emits `max_len`. Both split the speech at the quietest 100 ms of its last quarter (at most 3 s back, never before committed text) rather than at the limit itself, which usually falls inside a word; the next utterance starts at the split. Missing capture audio closes the current utterance with `capture_gap`. Ctrl+C closes open utterances with reason `session_end` and maps to exit code 130 |
 | Confirm | `ConfirmLane`, `src/listen.rs` | §2.5 |
@@ -460,9 +457,8 @@ including at fractional rates such as 44.1 kHz.
 
 At that boundary, the driver finalizes the open utterance over retained audio,
 emits `utterance_end` with reason `capture_gap`, and clears the rolling audio,
-VAD partial frame/onset, emission policy, and carried decoder context. Quality
-jobs for earlier utterances can finish, but prompt context does not cross the
-new continuity epoch. Later speech opens a new utterance at its original source
+VAD partial frame/onset, and emission policy. Quality jobs for earlier
+utterances can finish. Later speech opens a new utterance at its original source
 time. The resampler discards its old history without flushing a padded tail
 across the loss, then resumes on the same absolute output-sample grid.
 
@@ -540,7 +536,6 @@ options do not apply to framed input.
 | `--max-utterance-sec` | 90 | force-close pathologically long open speech |
 | `--no-partials` | off | suppress mutable `transcript.partial` previews (first remedy for slow consumers) |
 | `--stats-interval-sec` | 30 | `listen.session_stats` heartbeat interval (0 = final only) |
-| `--no-context` | off | disable cross-trim/cross-utterance prompt carry |
 | `--capture-buffer-sec` | 30 | capture ring capacity absorbing consumer stalls |
 | `--stdin-rate` / `--stdin-channels` / `--stdin-format` | 16000 / 1 / s16le | stdin-pcm format |
 | `--tty-require-close` | off | require a valid session close from a framed TTY audio sender |
@@ -605,11 +600,10 @@ estimate must indicate speech; this remains required with `--no-vad` and
 is separate from the live energy gate. Reported model confidence and quality
 gates exclude the vocabulary bonus.
 
-Vocabulary does not occupy the carried-prompt token budget and does not reset
-with `--no-context`. Parsed phrases are persisted with the request unless
-`--no-persist` is used; the source filename is not retained. No vocabulary is
-active by default. Domain WER, silence-hallucination rates, and latency have
-not been qualified by these model-free contract regressions.
+Parsed phrases are persisted with the request unless `--no-persist` is used;
+the source filename is not retained. No vocabulary is active by default.
+Domain WER, silence-hallucination rates, and latency have not been qualified
+by these model-free contract regressions.
 
 ## 5. Failure modes and structured diagnostics
 
@@ -619,7 +613,7 @@ never stderr prose. Taxonomy:
 | Warning | Cause | Consumer action |
 |---------|-------|-----------------|
 | `silent_input` | first seconds pure digital zeros — macOS TCC denial signature (denial delivers zeros, not errors) | remediation text names System Settings → Privacy & Security → Microphone; pre-authorize before headless/SSH use, or pipe `--source stdin-pcm` |
-| `capture_overrun` | consumer slower than capture; ring dropped frames | `detail.phase` distinguishes early detection from an ordered loss boundary; retain the exact missing interval and treat `capture_gap` as an utterance/context boundary; raise `--capture-buffer-sec` or reduce downstream backpressure |
+| `capture_overrun` | consumer slower than capture; ring dropped frames | `detail.phase` distinguishes early detection from an ordered loss boundary; retain the exact missing interval and treat `capture_gap` as an utterance boundary; raise `--capture-buffer-sec` or reduce downstream backpressure |
 | `fallback_capture_backend` | cpal could not open device; ffmpeg took over | expect higher latency; fix host audio for cpal if possible |
 | `fast_model_fallback` | tiny package missing; turbo loaded instead | `fw pull tiny` / `fw pull tiny-en`; confirm lane disabled itself |
 | `quality_model_unavailable` | turbo package missing for confirm lane | `fw pull whisper` (or accept fast-lane-only output) |

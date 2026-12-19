@@ -12,33 +12,32 @@
 //!
 //! [`whisper_cpp_native`](super::whisper_cpp_native) calls
 //! [`decode::transcribe_samples`] once over the whole clip; that function
-//! windows the audio into 30 s chunks and decodes them **sequentially**,
-//! carrying whisper's seek-continuation and a rolling text prompt across window
-//! boundaries.
+//! windows the audio into 30 s chunks and decodes them **sequentially**: each
+//! window starts where the last one ended, and with `--max-context` also sees
+//! the text decoded before it.
 //!
 //! This engine trades a *minimum* of that continuity for **throughput**: it
 //! partitions the audio into a small number of **contiguous, equally long
 //! ranges** (one per worker) and decodes the ranges **in parallel** across a
 //! worker pool. Each worker runs the **real sequential**
-//! [`decode::transcribe_samples`] over its whole contiguous span — so whisper's
-//! seek-continuation, rolling text prompt, and timestamp-seek behavior are
-//! preserved *within* a range. The per-range transcripts are then merged in
+//! [`decode::transcribe_samples`] over its whole contiguous span, so windows
+//! follow on from each other *within* a range exactly as they do in that engine.
+//! The per-range transcripts are then merged in
 //! range order, offsetting each range's timestamps by its base start time.
 //! Multilingual auto-detection chooses one source language from the selected
 //! recording before workers start, so the translation/transcription prompts
 //! in all ranges agree with the reported source language.
 //!
 //! Compared to the old design (hard per-window round-robin, one seam *per
-//! window*, no rolling prompt at all), contiguous ranges cut the discontinuities
-//! from one-per-30 s-window down to **one per worker boundary** (`n_workers - 1`
-//! seams total) and restore the rolling prompt everywhere except at those few
-//! seams. This is exactly how production chunked-batched ASR (real
-//! `insanely-fast-whisper`) trades a handful of chunk seams for parallelism.
+//! window*), contiguous ranges cut the discontinuities from one-per-30 s-window
+//! down to **one per worker boundary** (`n_workers - 1` seams total). This is
+//! exactly how production chunked-batched ASR (real `insanely-fast-whisper`)
+//! trades a handful of chunk seams for parallelism.
 //!
 //! ### Honest tradeoff
 //!
 //! The `n_workers - 1` range boundaries are hard cuts: at each seam the next
-//! range starts a fresh decode with no carried prompt. Every cut moves to the
+//! range starts a fresh decode. Every cut moves to the
 //! quietest moment nearby, because a cut inside a word leaves neither range the
 //! whole word (bd-mqe2); in speech without a pause a word may still be clipped
 //! or duplicated. With `n_workers` ranges that is `n_workers - 1` such seams for
@@ -243,8 +242,7 @@ pub(crate) fn plan_workers(
 ///
 /// Contiguity is the accuracy linchpin: each range is a single contiguous audio
 /// span that one worker decodes with the **real sequential**
-/// [`decode::transcribe_samples`], so seek-continuation and the rolling prompt
-/// are preserved within the range. Seams occur only **between** ranges
+/// [`decode::transcribe_samples`]. Seams occur only **between** ranges
 /// (`returned_len - 1` of them).
 fn plan_ranges(
     input: &RangeInput<'_>,
@@ -920,10 +918,9 @@ impl<'a> RangeInput<'a> {
 /// per-range outputs in source order.
 ///
 /// Because each worker runs the full sequential decode over a contiguous span,
-/// seek-continuation and the rolling text prompt are preserved **within** every
-/// range; the only discontinuities are the `ranges.len() - 1` seams between
-/// ranges. With a single range (1 worker) this is byte-identical to the
-/// sequential [`whisper_cpp_native`](super::whisper_cpp_native) path.
+/// the only discontinuities are the `ranges.len() - 1` seams between ranges.
+/// With a single range (1 worker) this is byte-identical to the sequential
+/// [`whisper_cpp_native`](super::whisper_cpp_native) path.
 ///
 /// The first range decodes with `first_params` (which may carry
 /// the user prompt); every other range decodes with `params`.

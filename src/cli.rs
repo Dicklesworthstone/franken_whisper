@@ -1538,10 +1538,6 @@ pub struct ListenArgs {
     #[arg(long, default_value_t = 30.0)]
     pub stats_interval_sec: f64,
 
-    /// Disable cross-trim/cross-utterance prompt carry.
-    #[arg(long)]
-    pub no_context: bool,
-
     /// Capture ring capacity in seconds (absorbs slow-consumer stalls).
     #[arg(long, default_value_t = 30.0)]
     pub capture_buffer_sec: f64,
@@ -1717,11 +1713,10 @@ impl ListenArgs {
             ListenPolicyArg::LocalAgreement => ListenPolicy::LocalAgreement,
             ListenPolicyArg::LocalAgreementWord => ListenPolicy::LocalAgreementWord,
         };
-        let mut buffer = SessionBufferConfig {
+        let buffer = SessionBufferConfig {
             max_buffer_sec: self.max_buffer_sec,
             ..SessionBufferConfig::default()
         };
-        buffer.prompt_carry = !self.no_context;
         let vad = StreamingVadConfig {
             gate_db: self.vad_gate_db,
             min_speech_ms: self.vad_min_speech_ms,
@@ -6834,7 +6829,7 @@ mod tests {
         assert_eq!(args.vad_gate_db, 9.0);
         assert_eq!(args.vad_min_speech_ms, 250);
         assert_eq!(args.vad_endpoint_ms, 600);
-        assert!(!args.no_partials && !args.no_vad && !args.no_context);
+        assert!(!args.no_partials && !args.no_vad);
         assert!(!args.list_devices && !args.realtime_pace);
         assert!(args.language.is_none() && args.fast_model.is_none());
         assert!(!args.diarize);
@@ -6865,7 +6860,6 @@ mod tests {
             "--no-partials",
             "--stats-interval-sec",
             "5",
-            "--no-context",
             "--capture-buffer-sec",
             "10",
             "--vad-gate-db",
@@ -6887,7 +6881,7 @@ mod tests {
             args.input.as_deref(),
             Some(std::path::Path::new("/tmp/a.wav"))
         );
-        assert!(args.realtime_pace && args.no_partials && args.no_context);
+        assert!(args.realtime_pace && args.no_partials);
         assert_eq!(args.language.as_deref(), Some("de"));
         assert_eq!(args.step_ms, 500);
         assert_eq!(args.vad_endpoint_ms, 800);

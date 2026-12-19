@@ -312,7 +312,8 @@ pub struct DecodeParams {
     pub translate: bool,
     /// Optional text prompt to bias the transcription (whisper `--prompt` /
     /// `initial_prompt`): tokenized via [`Tokenizer::encode`](super::tokenizer)
-    /// and given to the first window as its previous context. Later windows see
+    /// and given to the first window as its previous context, as one timed
+    /// segment when [`Self::timestamps`] is set (DISC-028). Later windows see
     /// it only with [`Self::carry_initial_prompt`], or with
     /// [`Self::max_context`] until decoded text pushes it out. `None`
     /// or an empty string is a no-op (byte-identical to no prompt). The
@@ -1250,15 +1251,35 @@ fn initial_prompt_from_env() -> Option<&'static str> {
         .as_deref()
 }
 
-/// Build the initial `prompt_past` from an optional user prompt: its BPE token
-/// ids, or empty when there is no (non-empty) prompt. Split out from
-/// [`transcribe_samples`] so the encode-and-seed step is unit-testable without
-/// the `FW_INITIAL_PROMPT` env-gate (which caches once per process).
-fn seeded_prompt_past(prompt: Option<&str>, tokenizer: &Tokenizer) -> Vec<i32> {
-    match prompt {
-        Some(p) if !p.is_empty() => tokenizer.encode(p),
-        _ => Vec::new(),
+/// Build the initial `prompt_past` from an optional user prompt; empty when
+/// there is none. Split out from [`transcribe_samples`] so the encode-and-seed
+/// step is unit-testable without the `FW_INITIAL_PROMPT` env-gate (which caches
+/// once per process).
+///
+/// A decode with timestamps gets the prompt as one timed segment, the form that
+/// earlier text had in training. Bare text teaches the model to write no
+/// timestamps, and then the window is decoded again without the prompt
+/// (bd-b5to, DISC-028). An untimed decode gets the bare tokens, like
+/// whisper.cpp.
+fn seeded_prompt_past(prompt: Option<&str>, tokenizer: &Tokenizer, timestamps: bool) -> Vec<i32> {
+    /// 20 ms timestamp steps a token takes to say: about 0.3 s.
+    const STEPS_PER_TOKEN: usize = 15;
+    /// The last timestamp of a 30 s window.
+    const LAST_STEP: usize = CHUNK_CS as usize / 2;
+
+    let prompt = prompt.unwrap_or_default();
+    if !timestamps {
+        return tokenizer.encode(prompt);
     }
+    if prompt.trim().is_empty() {
+        return Vec::new();
+    }
+    let text = tokenizer.encode(&format!(" {}", prompt.trim()));
+    let end_step = (text.len() * STEPS_PER_TOKEN).min(LAST_STEP) as i32;
+    let mut segment = vec![tokenizer.timestamp_begin];
+    segment.extend(text);
+    segment.push(tokenizer.timestamp_begin + end_step);
+    segment
 }
 
 /// Bound history, including `sot_prev`, to half the decoder context. The other
@@ -1331,14 +1352,17 @@ fn update_rolling_prompt(
     }
 }
 
-/// Default-on guard: a window that closes no timestamp (`result_len == 0`) while
-/// carrying a prompt is decoded once more without the prompt before its audio is
-/// given up. A prompt made of plain text teaches the model to write no
-/// timestamps. A user's `--prompt` is plain text, and until bd-or79 so was all
-/// carried context: that made this retry run on most windows of a long tiny.en
-/// recording, and was the cause of the lost passages in bd-r0qd. Windows
-/// without a prompt never enter it. Disable with `FW_RETRY_FAILED_WINDOW=0`
-/// (or `false`/`off`).
+/// Default-on guard: a window that yields no text while carrying a prompt is
+/// decoded once more without the prompt before its audio is given up. Either it
+/// closed no timestamp (`result_len == 0`), or it was judged silent: the prompt
+/// is part of what the no-speech probability is conditioned on, and a list of
+/// names can push it over the threshold on clear speech (bd-b5to).
+///
+/// A prompt made of bare text teaches the model to write no timestamps. Carried
+/// context was bare text until bd-or79 and `--prompt` until bd-b5to: that made
+/// this retry run on most windows of a long tiny.en recording, and was the cause
+/// of the lost passages in bd-r0qd. Windows without a prompt never enter it.
+/// Disable with `FW_RETRY_FAILED_WINDOW=0` (or `false`/`off`).
 fn retry_failed_window_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3890,7 +3914,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
     // rolling context starts empty.
     let user_prompt = initial_prompt_from_env().or(params.initial_prompt.as_deref());
     let (mut prompt_static, mut prompt_past) = split_carried_prompt(
-        seeded_prompt_past(user_prompt, &m.tokenizer),
+        seeded_prompt_past(user_prompt, &m.tokenizer, params.timestamps),
         params,
         max_prompt_ctx,
     );
@@ -4529,10 +4553,10 @@ fn transcribe_with_frontend<M: mel::MelSource>(
 
             // FW_RETRY_FAILED_WINDOW: decode this same seek once more without the
             // prompt. `force_empty_prompt` makes it fire at most once per seek.
+            // The temperature ladder drops the prompt of a failed window itself,
+            // but takes a silent one at its word.
             if retry_failed_window_enabled()
-                && !fallback_on
-                && result_len == 0
-                && !is_no_speech
+                && (is_no_speech || (result_len == 0 && !fallback_on))
                 && !force_empty_prompt
                 && prompt_carried
             {
@@ -10987,7 +11011,7 @@ mod tests {
             .expect("decode checked-in speech fixture");
         let audio = speech.repeat(5); // 40 seconds, with a 10-second second window.
         let initial = " public service".repeat(12);
-        let seed_len = seeded_prompt_past(Some(&initial), &model.tokenizer).len();
+        let seed_len = seeded_prompt_past(Some(&initial), &model.tokenizer, false).len();
         let params = DecodeParams {
             initial_prompt: Some(initial),
             carry_initial_prompt: false,
@@ -11035,20 +11059,65 @@ mod tests {
     fn gated_seeded_prompt_past_encodes_user_prompt() {
         // The initial-prompt seed (whisper `--prompt`, FW_INITIAL_PROMPT): an
         // absent/empty prompt yields an empty prompt_past (byte-identical default),
-        // and a real prompt is BPE-encoded to its exact whisper.cpp token ids and
-        // becomes the first window's carried context.
+        // and a real prompt becomes the first window's carried context. Untimed
+        // decodes get its exact whisper.cpp token ids.
         let Some(model) = load_tiny_en() else {
             eprintln!("SKIP gated_seeded_prompt: tiny.en model missing");
             return;
         };
         let tk = &model.tokenizer;
-        assert_eq!(seeded_prompt_past(None, tk), Vec::<i32>::new());
-        assert_eq!(seeded_prompt_past(Some(""), tk), Vec::<i32>::new());
-        assert_eq!(seeded_prompt_past(Some(" country"), tk), vec![1499]);
+        for timestamps in [true, false] {
+            assert!(seeded_prompt_past(None, tk, timestamps).is_empty());
+            assert!(seeded_prompt_past(Some(""), tk, timestamps).is_empty());
+        }
+        assert_eq!(seeded_prompt_past(Some(" country"), tk, false), vec![1499]);
         assert_eq!(
-            seeded_prompt_past(Some("the country"), tk),
+            seeded_prompt_past(Some("the country"), tk, false),
             vec![1169, 1499]
         );
+        // Timed decodes get one segment, however the prompt is spaced.
+        for prompt in ["country", " country", "country\n"] {
+            let seed = seeded_prompt_past(Some(prompt), tk, true);
+            assert_eq!(seed[1..seed.len() - 1], [1499], "{prompt:?}");
+            assert_eq!(tk.timestamp_sec(seed[0]), 0.0);
+            assert!((tk.timestamp_sec(seed[2]) - 0.3).abs() < 1e-6);
+        }
+        assert!(seeded_prompt_past(Some(" \n"), tk, true).is_empty());
+        let long = seeded_prompt_past(Some(&" country".repeat(150)), tk, true);
+        assert_eq!(tk.timestamp_sec(long[151]), 30.0);
+        // A prompt over the budget loses its start and keeps the closing time.
+        let params = DecodeParams {
+            carry_initial_prompt: true,
+            ..DecodeParams::default()
+        };
+        let (kept, _) = split_carried_prompt(long, &params, 4);
+        assert_eq!(kept, [1499, 1499, tk.timestamp_begin + 1500]);
+    }
+
+    #[test]
+    fn gated_a_carried_prompt_costs_no_speech_and_few_retries() {
+        // bd-b5to: as bare text this prompt made tiny.en write no timestamps,
+        // and every window was decoded again without it. As a timed segment it
+        // gets the second window judged silent, which must not lose 26 s.
+        let (Some(model), Some(jfk)) = (load_tiny_en(), load_jfk_samples()) else {
+            eprintln!("SKIP carried prompt: tiny.en model or jfk.wav missing");
+            return;
+        };
+        let params = DecodeParams {
+            initial_prompt: Some("Kennedy, Americans, inaugural address, Washington".to_owned()),
+            carry_initial_prompt: true,
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        let out = transcribe_samples(&model, &jfk.repeat(5), &params, &noop).unwrap();
+        assert!(out.work.prompt_reset_retries < out.windows.len());
+        let mut heard_to = 0.0;
+        for segment in &out.segments {
+            let (start, end) = (segment.start_sec.unwrap(), segment.end_sec.unwrap());
+            assert!(start - heard_to < 2.0, "nothing from {heard_to} to {start}");
+            heard_to = end;
+        }
+        assert!(heard_to > 50.0, "the text ends at {heard_to} s of 55");
     }
 
     #[test]

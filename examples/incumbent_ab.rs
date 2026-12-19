@@ -2520,15 +2520,6 @@ fn franken_worker_main(args: &[String]) {
     // mismeasured -- but the parent was attesting a params struct the measured
     // arm never used, and the next contract edit would have silently split them.
     let contract = IncumbentContract::for_timestamp_mode(timestamp_mode);
-    // The spawned arm inherits the parent's environment, so it re-checks the
-    // hatch that would override the contract's carry policy here rather than
-    // trusting that the parent looked.
-    assert!(
-        std::env::var_os("FW_NO_CONTEXT").is_none(),
-        "FW_NO_CONTEXT is set in the whole-job worker, overriding the contract's \
-         matched max_context={}",
-        contract.decode.max_context
-    );
     let params = DecodeParams {
         language: Some(contract.decode.language.clone()),
         translate: contract.decode.translate,
@@ -2728,18 +2719,6 @@ fn main() {
     // do retry work the incumbent's `-nf` forbids — unmatched in franken's
     // favour or against it, either way not this comparison.
     let franken_fallback_on = std::env::var_os("FW_TEMP_FALLBACK").is_some();
-    // `FW_NO_CONTEXT` is franken's env hatch for the same knob the contract now
-    // pins. An operator with it set would silently override the contract's
-    // carry policy on franken's side ONLY, leaving the incumbent at `-mc 0` and
-    // the row still claiming matched decode. The contract owns this parameter,
-    // so the hatch is a hard abort rather than a gate flag: unlike a busy CPU,
-    // no amount of extra sampling makes an unmatched decode admissible.
-    assert!(
-        std::env::var_os("FW_NO_CONTEXT").is_none(),
-        "FW_NO_CONTEXT is set, which overrides the contract's matched \
-         max_context={} on franken's arm only; unset it and re-run",
-        contract.decode.max_context
-    );
     let decode_matched = franken_fallback_on == contract.decode.temperature_fallback
         && params.beam_size == Some(contract.decode.beam_size)
         && params.max_context == Some(contract.decode.max_context)
