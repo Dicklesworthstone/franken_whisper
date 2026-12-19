@@ -4,6 +4,34 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-19 - **REVERSED — speculative mode's 3 s windows; the default is 20 s with 2 s of overlap now (bd-3obr).**
+
+Both models pad a window to 30 s. A 3 s window therefore costs as much as a long
+one, and the models hear each sentence in pieces. The corrected text suffered too,
+because the quality model works on the same windows.
+
+**Measurement.** The two LibriSpeech sets of the entry below, greedy, speaker labels
+off, Apple M5 Ultra under other load. The quality model is named; the fast model is
+the default for English. Cells are word error rate, then words wrong or missing,
+then extra words. The times are the median of three runs of the 1,677-word set: the
+first words on the screen, then all six files.
+
+| Window, overlap | tiny.en, 1,677 words | Times | large-v3-turbo, 1,677 words | Times | tiny.en, 48 min | large-v3-turbo, 48 min |
+|---|---|---|---|---|---|---|
+| 3 s, 0.5 s (old) | 13.8%, 195, 37 | 0.5 s, 62 s | 5.9%, 84, 15 | 0.4 s, 99 s | 12.6%, 797, 127 | 4.5%, 302, 31 |
+| 20 s, 0.5 s | 7.0%, 100, 17 | 0.8 s, 19 s | 2.9%, 41, 7 | 0.6 s, 63 s | 6.2%, 403, 55 | 3.5%, 239, 20 |
+| 20 s, 2 s (new) | 6.6%, 93, 17 | 0.8 s, 20 s | 2.6%, 38, 5 | 0.6 s, 65 s | 5.8%, 377, 53 | 2.6%, 176, 14 |
+| 25 s, 0.5 s | 6.6%, 91, 19 | 1.0 s, 21 s | 2.5%, 38, 4 | 0.7 s, 63 s | not run | 4.4%, 300, 20 |
+| 25 s, 2 s | 6.6%, 92, 18 | 1.0 s, 21 s | 4.2%, 65, 5 | 0.7 s, 64 s | not run | 3.1%, 209, 18 |
+| no speculation | 5.7%, 79, 17 | | 2.6%, 38, 6 | | 5.5%, 343, 60 | 2.3%, 154, 14 |
+
+**Limits.** A single window can cost a sentence: at 25 s with 2 s of overlap
+large-v3-turbo left out 23 words of one reader and stretched the next segment over
+them. Differences of a few tenths on the short set are therefore chance, and the
+long set decided. 30 s windows with 2 s of overlap do as well there (2.6%) and show
+their first words later. The speculative text is still a little worse than a plain
+run's.
+
 ## 2026-12-19 - **FIXED — the parallel engine cut words at fixed 30 s marks (bd-mqe2).**
 
 insanely-fast-native, the engine of a plain `fw transcribe` with speaker labels,
