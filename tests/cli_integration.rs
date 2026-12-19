@@ -8174,6 +8174,39 @@ fn assert_robot_run_stops_mid_backend_when_stdout_closes(batch: bool) {
     }
 }
 
+/// `fw robot schema | head -c 1`: output to a reader that has gone exits 1
+/// without a panic message (bd-cvg6).
+#[test]
+fn command_output_to_a_closed_reader_exits_without_a_panic() {
+    let state = tempdir().expect("tempdir");
+    let db = state.path().join("storage.sqlite3");
+    for args in [
+        vec!["robot", "schema"],
+        vec![
+            "runs",
+            "--format",
+            "json",
+            "--db",
+            db.to_str().expect("utf8"),
+        ],
+    ] {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_fw"))
+            .args(&args)
+            .env("FRANKEN_WHISPER_STATE_DIR", state.path())
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fw")
+            .wait_with_output()
+            .expect("wait for fw");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn robot_run_stops_mid_backend_when_stdout_closes() {

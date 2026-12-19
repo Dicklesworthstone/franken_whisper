@@ -979,8 +979,7 @@ pub fn run_youtube_search(args: &YoutubeSearchArgs) -> FwResult<()> {
     };
     let token = crate::orchestrator::CancellationToken::unbounded();
     let hits = crate::youtube::ytdlp::search(&info, &args.query, args.limit, args.flat, &token)?;
-    println!("{}", serde_json::to_string_pretty(&hits)?);
-    Ok(())
+    crate::robot::emit_pretty_value(&hits)
 }
 
 /// Run `fw youtube enrich`: probe yt-dlp, fetch each target's metadata, and
@@ -1003,8 +1002,7 @@ pub fn run_youtube_enrich(args: &YoutubeEnrichArgs) -> FwResult<()> {
     };
     let token = crate::orchestrator::CancellationToken::unbounded();
     let hits = crate::youtube::ytdlp::enrich(&info, &args.targets, &token)?;
-    println!("{}", serde_json::to_string_pretty(&hits)?);
-    Ok(())
+    crate::robot::emit_pretty_value(&hits)
 }
 
 /// Arguments for the `youtube` subcommand.

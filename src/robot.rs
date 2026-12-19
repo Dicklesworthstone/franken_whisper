@@ -342,8 +342,7 @@ pub fn emit_robot_report(report: &RunReport) -> FwResult<()> {
 /// payloads into the temporary JSON DOM instead of cloning the complete report.
 pub fn emit_pretty_run_report(report: RunReport) -> FwResult<()> {
     let value = owned_run_report_value(report)?;
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
+    emit_pretty_value(&value)
 }
 
 // ---------------------------------------------------------------------------
@@ -3978,6 +3977,16 @@ fn emit_line<T: Serialize>(value: &T) -> FwResult<()> {
     // LineWriter already flushes on '\n' today; this makes the guarantee
     // independent of that implementation detail (bd-rt-events-ghdx).
     out.flush()?;
+    Ok(())
+}
+
+/// Print one pretty JSON document. A reader that has closed the pipe is an
+/// error here, where `println!` would panic.
+pub(crate) fn emit_pretty_value<T: Serialize>(value: &T) -> FwResult<()> {
+    use std::io::Write as _;
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    std::io::stdout().lock().write_all(text.as_bytes())?;
     Ok(())
 }
 

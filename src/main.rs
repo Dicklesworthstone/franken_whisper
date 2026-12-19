@@ -30,6 +30,29 @@ use franken_whisper::{
     TranscribeRequest,
 };
 
+/// Write command output. std's `print!` panics once the reader has closed the
+/// pipe, as `fw robot schema | head` does; that exits 1 here without a message,
+/// like a robot stream whose reader is gone.
+fn write_stdout(text: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+
+    if let Err(error) = std::io::stdout().write_fmt(text) {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("error: cannot write to stdout: {error}");
+        }
+        std::process::exit(1);
+    }
+}
+
+// Every print in this binary goes through `write_stdout`.
+macro_rules! print {
+    ($($arg:tt)*) => { write_stdout(format_args!($($arg)*)) };
+}
+macro_rules! println {
+    () => { write_stdout(format_args!("\n")) };
+    ($($arg:tt)*) => { write_stdout(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
 pub(crate) fn main() {
     franken_whisper::logging::init();
 
