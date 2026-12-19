@@ -2248,10 +2248,19 @@ fn transcribe_franken_batch(
         .iter()
         .map(|samples| (*samples, params.clone()))
         .collect();
-    transcribe_samples_batch(model, &jobs, &(|| Ok(())))
+    let outputs: Vec<DecodeOutput> = transcribe_samples_batch(model, &jobs, &(|| Ok(())))
         .into_iter()
         .map(|result| result.expect("fw batch transcribe"))
-        .collect()
+        .collect();
+    // whisper.cpp decodes every input every time. A transcript-cache hit or a
+    // coalesced duplicate (`FW_BATCH_COALESCE`) reports no encoder work, and
+    // timing one against a real decode would fabricate a win.
+    assert!(
+        outputs.iter().all(|output| output.work.encoder_calls > 0),
+        "a franken result was reused instead of decoded; for duplicate inputs \
+         set FW_BATCH_COALESCE=0"
+    );
+    outputs
 }
 
 /// One franken run: transcribe with the model already resident.
@@ -2530,6 +2539,7 @@ fn franken_worker_main(args: &[String]) {
         max_text_ctx: None,
         word_timestamps: contract.decode.word_timestamps,
         model_hint: Some(model_short.to_owned()),
+        bypass_transcript_cache: true,
         ..DecodeParams::default()
     };
     let sample_refs = sample_sets.iter().map(Vec::as_slice).collect::<Vec<_>>();
@@ -2709,6 +2719,8 @@ fn main() {
         max_text_ctx: None,
         word_timestamps: contract.decode.word_timestamps,
         model_hint: Some(model_short.to_string()),
+        // The resident arm decodes the same clip every round.
+        bypass_transcript_cache: true,
         ..DecodeParams::default()
     };
     // franken's fallback ladder is env-gated and default-off. If the contract

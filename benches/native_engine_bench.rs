@@ -1111,7 +1111,9 @@ fn bench_logits_gemv_large(c: &mut Criterion) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. e2e_tiny_jfk — full transcribe_samples over the jfk fixture
+// 5. e2e_tiny_jfk — full transcribe_samples over the jfk fixture. The e2e
+// benches bypass the transcript cache: with it on, every iteration after the
+// first times a lookup.
 // ---------------------------------------------------------------------------
 
 fn bench_e2e_tiny_jfk(c: &mut Criterion) {
@@ -1135,6 +1137,7 @@ fn bench_e2e_tiny_jfk(c: &mut Criterion) {
         translate: false,
         timestamps: true,
         n_threads: 8,
+        bypass_transcript_cache: true,
         ..DecodeParams::default()
     };
     let noop = || Ok(());
@@ -1179,6 +1182,7 @@ fn bench_e2e_tiny_jfk_no_timestamps(c: &mut Criterion) {
         translate: false,
         timestamps: false,
         n_threads: 8,
+        bypass_transcript_cache: true,
         ..DecodeParams::default()
     };
     let noop = || Ok(());
@@ -1222,6 +1226,7 @@ fn bench_e2e_large_jfk(c: &mut Criterion) {
         translate: false,
         timestamps: false,
         n_threads: 8,
+        bypass_transcript_cache: true,
         ..DecodeParams::default()
     };
     let noop = || Ok(());

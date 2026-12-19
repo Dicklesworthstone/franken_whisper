@@ -61,6 +61,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         timestamps: true,
         n_threads,
         max_text_ctx: None,
+        // Each run must decode, not read back the previous run's result.
+        bypass_transcript_cache: true,
         ..DecodeParams::default()
     };
     let noop = || Ok(());

@@ -347,6 +347,8 @@ fn main() {
         max_text_ctx: None,
         word_timestamps: wordts,
         model_hint: Some(model_short.to_string()),
+        // The context A/B repeats each arm; a cached repeat is not a decode.
+        bypass_transcript_cache: true,
         ..DecodeParams::default()
     };
 

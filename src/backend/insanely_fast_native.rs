@@ -2764,7 +2764,8 @@ mod tests {
     }
 
     /// Greedy `DecodeParams` matching what [`run`] builds (timestamps on,
-    /// auto-detect language), with the given intra-op thread budget.
+    /// auto-detect language), with the given intra-op thread budget. The
+    /// transcript cache is bypassed: these tests compare separate decodes.
     fn det_params(n_threads: usize) -> decode::DecodeParams {
         decode::DecodeParams {
             language: None,
@@ -2772,6 +2773,7 @@ mod tests {
             timestamps: true,
             n_threads,
             max_text_ctx: None,
+            bypass_transcript_cache: true,
             ..decode::DecodeParams::default()
         }
     }

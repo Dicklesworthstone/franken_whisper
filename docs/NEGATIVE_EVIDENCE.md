@@ -4,6 +4,46 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-19 - **CORRECTED — bd-0ivd (July word-timing drift) was FrankenTorch's process-global softmax switch, flipped by another model's load; it was a code defect, fixed by the encoder guard in `33d7c42a` (bd-gii8).**
+
+The July entries below call the drift a libtest-only effect with no code defect
+and leave the tripwire test "armed". Both statements were wrong.
+
+**Cause.** `d6955216` (2026-07-10) turned on `ft_kernel_cpu`'s polynomial
+softmax for `large-v3-turbo` by setting a process-global switch at model load.
+A turbo load during a tiny.en decode changed tiny.en's encoder arithmetic until
+the next tiny.en load switched it back. `33d7c42a` (2026-08-09) made the choice
+per model and holds it for the whole CPU encoder pass. v0.5.0 is the only
+release with the unguarded switch.
+
+**Evidence.** tiny.en on `jfk.wav`, word timestamps, 4 threads, x86-64, int8
+encoder (the July default), same binary, `FT_SDPA_POLY_EXP` 0 / 1 / 0: the two
+"0" runs are identical; "1" ends the first "ask" at 4.58 s instead of 4.62 s
+and moves no boundary by more than 0.04 s, with the same words. Those are the
+July values. With the f32 encoder other words move and "ask" does not. This
+reproduces the signature by setting the switch, not by racing two models on the
+July binary.
+
+**Why July ruled it out.** `FW_ATTN_NO_SDPA=1` still failed 3/4, which was read
+as clearing the fused kernel. tiny.en's int8 path (`attention_from_i7_qkv`)
+calls that kernel without reading the variable, so the arm changed nothing. The
+synthetic probe loaded only tiny.en beside tiny.en, never a model that wants
+the other setting.
+
+**Why the tripwire stayed silent.** Since the transcript cache landed
+(`9e49c40c`, 2026-08-01) the test's second decode returned a copy of the first.
+The same applied to the insanely-fast determinism tests, the stage probe, the
+Criterion `e2e_*` benches, `native_ab`, `e2e_probe` and the transcribe-only
+scope of `incumbent_ab`. All now set `bypass_transcript_cache`, and
+`incumbent_ab` aborts if a franken result did no encoder work. No ledger row
+from these tools postdates the cache.
+
+**Now, with the cache off** (`e9fb57d2`, debug build, shared x86-64 host): the
+word-timing test passed alone, once in the July recipe (native_engine suite on
+4 CPUs, tiny.en only), and in two rounds with large-v3-turbo loading and
+decoding in the same process on 8 CPUs. The stage probe passed 3 of 3
+iterations. A few clean runs do not prove the absence of other races.
+
 ## 2026-10-08 - **REVERSED — the default-on quality-safe encoder int8 (2026-07-10) fails its own 0.0 WER-delta budget on a 389-utterance corpus; default is f32 again, int8 is opt-in (bd-int8-encoder-mishears-m1q9, bd-2lmj).**
 
 The 2026-07-10 promotion ("RESOLVED prior encoder-int8 default-on blocker",
@@ -2135,6 +2175,9 @@ whisper-cli + `e2e_probe` + `scratchpad/wer3.py`.
 ---
 ## 2026-07-23 - WhiteCreek: **bd-0ivd SYNTHETIC-REPRO CONVERGED (stop digging, tripwire armed) — 14/14 probe iterations bit-stable across FOUR sibling configs; the concurrent-`transcribe_samples` sibling (the last recorded ingredient) is ALSO bit-stable. The flake reproduces ONLY inside the real libtest full suite; no direct/synthetic reproduction exists, and no production-reachable nondeterminism has been demonstrated.**
 
+*(Superseded 2026-12-19, top of this file: the cause was a process-global
+softmax switch, a code defect, fixed by `33d7c42a`.)*
+
 **TRIPWIRE DATA POINT (2026-07-23 late, 64-core full suite — NOT a re-open, retry predicate NOT met):** a natural firing captured `a==c false | b==c true` — the outlier is run **a**, REVERSING the 4-core taskset's consistent `b`-outlier (6/6). So the outlier side is scheduling-dependent, not "always the 2nd run" — the earlier "canonical result, transient 2nd deviation" read was over-fit to the 4-core config. MXCSR across the 65-worker pool: widespread STICKY flags (0x1fa0 = +inexact, 0x1fb0 = +inexact+underflow) but **control bits (FTZ/DAZ/rounding) all default** ⇒ the flush-leak exoneration HOLDS and denormal-range math is confirmed present. `max |Δt| = 0.0400 s` (< the 0.1 s re-open threshold). Confirms the parked disposition; the self-diagnosing tripwire works. Still isolated-run clean (1/0); not a regression (259/1 with the 1 being this flake, across 14 commits of decode/decoder changes).
 
 **Fourth probe config (concurrent full transcribe WITH word timestamps — its own
@@ -2561,7 +2604,8 @@ not rates): ALL THREE EXONERATED — the flake survives every numeric-path swap:
   (+1 foreground rep = 5/5). The decode/record cross-attn kernel choice is NOT
   the source.
 - `FW_ATTN_NO_SDPA=1` (encoder fused SDPA off): **3/4 failed.** Fused SDPA is
-  NOT the source.
+  NOT the source. *(Wrong, 2026-12-19: tiny.en's int8 path ignores this
+  variable, so fused SDPA was still on.)*
 - `FW_SDPA_GATHER_CHUNKS=0` (legacy per-op chunking): **3/4 failed.** Reshape
   chunking is NOT the source.
 

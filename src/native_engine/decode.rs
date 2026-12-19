@@ -11950,6 +11950,8 @@ mod tests {
             max_text_ctx: None,
             word_timestamps: true,
             model_hint: Some("tiny.en".to_owned()),
+            // Without this the second call returns the cached first result.
+            bypass_transcript_cache: true,
             ..DecodeParams::default()
         };
         // bd-0ivd MXCSR diagnostics: matrixmultiply's micro-kernel sets the x86
@@ -11993,11 +11995,11 @@ mod tests {
         let mx_b = pool_mxcsr();
         let b = transcribe_samples(&model, &samples, &params, &noop).unwrap();
         if a.word_timings != b.word_timings {
-            // bd-0ivd self-diagnosis: this flakes ONLY inside a full parallel
-            // suite run (isolated + synthetic-load repro attempts all bit-stable,
-            // NEGATIVE_EVIDENCE 2026-07-22). Turn the failure into evidence: a
-            // tie-break run says which side was the outlier, and the max timing
-            // delta bounds the perturbation.
+            // The July drift came from another model in the process flipping
+            // FrankenTorch's softmax switch mid-decode; the encoder's policy
+            // guard prevents that now (NEGATIVE_EVIDENCE 2026-12-19). If it
+            // drifts again, a tie-break run says which side was the outlier and
+            // the max timing delta bounds the perturbation.
             let c = transcribe_samples(&model, &samples, &params, &noop).unwrap();
             let max_delta = |x: &DecodeOutput, y: &DecodeOutput| -> f64 {
                 let (Some(xw), Some(yw)) = (&x.word_timings, &y.word_timings) else {
@@ -12048,9 +12050,10 @@ mod tests {
     /// self-generated rayon-pool contention. Run under the canonical reproducer
     /// conditions: `taskset -c 0-3 <test-bin> --ignored --exact
     /// native_engine::decode::tests::bd_0ivd_stage_determinism_probe`.
-    /// The sibling threads mimic the full suite's in-process pool pressure
-    /// (cross-process load measured insufficient; see NEGATIVE_EVIDENCE
-    /// 2026-07-22). An assert failure NAMES the first divergent stage.
+    /// The sibling threads mimic the full suite's in-process pool pressure.
+    /// They only load tiny.en, so this cannot show one model's setting leaking
+    /// into another's decode, which was the July cause (NEGATIVE_EVIDENCE
+    /// 2026-12-19). An assert failure NAMES the first divergent stage.
     #[test]
     #[ignore = "bd-0ivd diagnosis tool — run manually under taskset oversubscription"]
     fn bd_0ivd_stage_determinism_probe() {
@@ -12081,6 +12084,9 @@ mod tests {
             max_text_ctx: None,
             word_timestamps: true,
             model_hint: Some("tiny.en".to_owned()),
+            // The cache would answer the second decode, and every sibling
+            // decode after the first.
+            bypass_transcript_cache: true,
             ..DecodeParams::default()
         };
         // Sibling load = REAL engine work sharing the global rayon pool,
@@ -12149,6 +12155,7 @@ mod tests {
                         max_text_ctx: None,
                         word_timestamps: true,
                         model_hint: Some("tiny.en".to_owned()),
+                        bypass_transcript_cache: true,
                         ..DecodeParams::default()
                     };
                     while !stopr2.load(Ordering::Relaxed) {
