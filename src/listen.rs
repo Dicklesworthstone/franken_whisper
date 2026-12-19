@@ -303,6 +303,20 @@ impl SessionBuffer {
         }
     }
 
+    /// Where to split an utterance that has reached its limit. The limit
+    /// itself usually falls inside a word, and then neither decode hears that
+    /// word whole (bd-51u0). Take the middle of the quietest 100 ms in the
+    /// last quarter of the utterance instead, at most 3 s back, and never
+    /// before the end of the text already committed.
+    fn split_point_sec(&self, utterance_t0: f64, committed_end_sec: f64) -> f64 {
+        let end = self.session_duration_sec();
+        let search_sec = ((end - utterance_t0) / 4.0).min(3.0);
+        let recent = self.window_between((end - search_sec).max(committed_end_sec), end);
+        crate::audio::quietest_moment(recent.samples).map_or(end, |middle| {
+            samples_to_seconds(recent.start_sample + middle as u64)
+        })
+    }
+
     /// Enforce the buffer cap by force-trimming from the front when the
     /// policy cannot commit (pathological continuous speech). Returns the
     /// forced-trim report when a trim happened; the driver must surface it.
@@ -5379,7 +5393,7 @@ fn run_prepared_listen_session(
             if in_speech
                 && let Some(reason) = buffer.utterance_limit(utterance_t0, config.max_utterance_sec)
             {
-                let t1 = buffer.session_duration_sec();
+                let t1 = buffer.split_point_sec(utterance_t0, committed_end_sec);
                 let (delta_start, decision) = finalize_tail!(t1, ListenDecodePhase::Endpoint);
                 if !decision.commit_text.is_empty() {
                     let delta_text = append_live_commit(
@@ -9703,6 +9717,47 @@ mod tests {
         assert_eq!(
             buffer.utterance_limit(end, 1.0),
             Some(UtteranceEndReason::Timeout)
+        );
+    }
+
+    #[test]
+    fn length_split_lands_in_the_quietest_recent_moment_after_committed_text() {
+        // 100 s into a session, 12 s of speech with three 200 ms pauses, each
+        // less quiet than the one before.
+        let mut speech = vec![0.2_f32; 12 * SAMPLE_RATE];
+        for (from_ms, level) in [(8_500, 0.0), (9_600, 0.001), (11_000, 0.01)] {
+            let from = from_ms * SAMPLE_RATE / 1_000;
+            speech[from..from + SAMPLE_RATE / 5].fill(level);
+        }
+        let mut buffer = SessionBuffer::new(cfg());
+        buffer
+            .reset_after_capture_gap(100 * SAMPLE_RATE as u64)
+            .unwrap();
+        buffer.push(&speech);
+
+        // 8.5 s is silent but too far back; 9.6 s is the quietest in reach.
+        let split = buffer.split_point_sec(100.0, 100.0);
+        assert!((109.65..=109.75).contains(&split), "{split}");
+        // Text committed through 10 s leaves only the later pause.
+        let split = buffer.split_point_sec(100.0, 110.0);
+        assert!((111.05..=111.15).contains(&split), "{split}");
+        // Less than 100 ms is left after the committed text: split at the end.
+        assert_eq!(buffer.split_point_sec(100.0, 111.95), 112.0);
+        // Equally loud throughout: the latest span wins.
+        let split = buffer.split_point_sec(100.0, 111.5);
+        assert!((111.94..=111.96).contains(&split), "{split}");
+        // A short utterance searches only its own last quarter.
+        let split = buffer.split_point_sec(111.0, 111.0);
+        assert!(split > 111.75, "{split}");
+
+        // The next utterance keeps everything after the split.
+        let split = buffer.split_point_sec(100.0, 100.0);
+        buffer.set_committed_through(split);
+        buffer.trim_to_committed();
+        assert_eq!(buffer.utterance_limit(split, 90.0), None);
+        assert_eq!(
+            buffer.window_from(split).len(),
+            (112 * SAMPLE_RATE) - seconds_to_samples(split)
         );
     }
 

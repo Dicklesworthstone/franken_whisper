@@ -17,7 +17,7 @@
 //! boundaries.
 //!
 //! This engine trades a *minimum* of that continuity for **throughput**: it
-//! partitions the audio into a small number of **contiguous 30 s-aligned
+//! partitions the audio into a small number of **contiguous, equally long
 //! ranges** (one per worker) and decodes the ranges **in parallel** across a
 //! worker pool. Each worker runs the **real sequential**
 //! [`decode::transcribe_samples`] over its whole contiguous span — so whisper's
@@ -38,12 +38,14 @@
 //! ### Honest tradeoff
 //!
 //! The `n_workers - 1` range boundaries are hard cuts: at each seam the next
-//! range starts a fresh decode with no carried prompt and re-seeks from its
-//! base offset, so a word straddling a seam may be clipped or duplicated. With
-//! `n_workers` ranges that is `n_workers - 1` such seams for the whole clip
-//! (versus `n_windows - 1` in the old per-window design — typically ~30×
-//! fewer). When *zero* discontinuity matters more than throughput, use the
-//! sequential [`whisper_cpp_native`](super::whisper_cpp_native) engine.
+//! range starts a fresh decode with no carried prompt. Every cut moves to the
+//! quietest moment nearby, because a cut inside a word leaves neither range the
+//! whole word (bd-mqe2); in speech without a pause a word may still be clipped
+//! or duplicated. With `n_workers` ranges that is `n_workers - 1` such seams for
+//! the whole clip (versus `n_windows - 1` in the old per-window design —
+//! typically ~30× fewer). When *zero* discontinuity matters more than
+//! throughput, use the sequential
+//! [`whisper_cpp_native`](super::whisper_cpp_native) engine.
 //!
 //! ### Determinism & the worker-count contract
 //!
@@ -73,7 +75,9 @@
 //! and word-level timestamps reuse that module's real attention-DTW projection
 //! with an explicit interpolation fallback when alignment is unavailable.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,7 +89,7 @@ use crate::audio::NativeTranscriptionInput;
 use crate::error::{FwError, FwResult};
 use crate::model::{BackendKind, TranscribeRequest, TranscriptionResult, TranscriptionSegment};
 use crate::native_engine::dtw::WordTiming;
-use crate::native_engine::mel::N_SAMPLES_30S;
+use crate::native_engine::mel::{N_SAMPLES_30S, SAMPLE_RATE};
 use crate::native_engine::{self, NativeWhisperModel, decode};
 
 use super::native_audio::analyze_wav_with_token;
@@ -102,9 +106,8 @@ const SCHEMA_VERSION: &str = "native-v2";
 /// one — matches the historical insanely-fast default.
 const DEFAULT_BATCH_SIZE: usize = 24;
 
-/// One 30 s window in seconds, used to align contiguous ranges to whole 30 s
-/// window boundaries (whisper decodes in 30 s chunks internally).
-const WINDOW_SECONDS: f64 = 30.0;
+/// How far a cut between two ranges may move to land in a pause.
+const CUT_REACH: usize = 2 * SAMPLE_RATE;
 
 /// Minimum intra-op threads a worker must be able to keep for window-range
 /// parallelism to be worth enabling.
@@ -184,13 +187,9 @@ fn n_windows(n_samples: usize) -> usize {
     n_samples.div_ceil(N_SAMPLES_30S)
 }
 
-/// Sample bounds of one contiguous half-open window range. The same bounds
-/// select resident samples and seekable PCM, including a partial final window.
-fn range_sample_bounds(n_samples: usize, range: (usize, usize)) -> (usize, usize) {
-    let (start, end) = range;
-    let lo = start.saturating_mul(N_SAMPLES_30S).min(n_samples);
-    let hi = end.saturating_mul(N_SAMPLES_30S).min(n_samples);
-    (lo, hi.max(lo))
+/// Where sample `index` lies in the selected audio, in seconds.
+fn sample_sec(index: usize) -> f64 {
+    index as f64 / SAMPLE_RATE as f64
 }
 
 /// Worker-pool sizing: pure, tested. Returns `(n_workers, threads_per_worker)`.
@@ -237,32 +236,40 @@ pub(crate) fn plan_workers(
     (n_workers, threads_per_worker)
 }
 
-/// Partition `n_windows` 30 s windows into `n_workers` **contiguous** ranges of
-/// whole windows. Returns each range as `[window_start, window_end)` (half-open,
-/// in window indices). Earlier ranges get the extra window when the split is
-/// uneven (`ceil` distribution), and empty trailing ranges are dropped so the
-/// returned vec length is `min(n_workers, n_windows)`.
+/// Split the audio into at most `n_workers` **contiguous** spans of samples that
+/// cover all of it. The spans are equally long, except that every cut moves to
+/// the quietest moment within [`CUT_REACH`] (bd-mqe2). Fewer spans than workers
+/// come back when more would not lower the windows each worker decodes.
 ///
 /// Contiguity is the accuracy linchpin: each range is a single contiguous audio
 /// span that one worker decodes with the **real sequential**
 /// [`decode::transcribe_samples`], so seek-continuation and the rolling prompt
 /// are preserved within the range. Seams occur only **between** ranges
 /// (`returned_len - 1` of them).
-pub(crate) fn plan_ranges(n_windows: usize, n_workers: usize) -> Vec<(usize, usize)> {
-    if n_windows == 0 {
-        return Vec::new();
+fn plan_ranges(
+    input: &RangeInput<'_>,
+    n_workers: usize,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Vec<Range<usize>>> {
+    let n_samples = input.n_samples();
+    let windows = n_windows(n_samples);
+    if windows == 0 {
+        return Ok(Vec::new());
     }
-    let n_workers = n_workers.max(1);
-    // ceil-divide windows across workers so earlier ranges absorb the remainder.
-    let per = n_windows.div_ceil(n_workers);
-    let mut ranges = Vec::with_capacity(n_workers);
-    let mut start = 0usize;
-    while start < n_windows {
-        let end = (start + per).min(n_windows);
-        ranges.push((start, end));
-        start = end;
+    let count = windows.div_ceil(windows.div_ceil(n_workers.max(1)));
+    let mut cuts = vec![0];
+    for index in 1..count {
+        // Whole centiseconds, like every decoder time. At least 15 s lie on
+        // either side of a cut, so its reach stays inside the audio.
+        let even = n_samples / count * index;
+        let even = even - even % (SAMPLE_RATE / 100);
+        let from = even - CUT_REACH;
+        let nearby = input.read(from..even + CUT_REACH, checkpoint)?;
+        let cut = crate::audio::quietest_moment(&nearby).map_or(even, |pause| from + pause);
+        cuts.push(cut);
     }
-    ranges
+    cuts.push(n_samples);
+    Ok(cuts.windows(2).map(|pair| pair[0]..pair[1]).collect())
 }
 
 /// Resolve the total intra-op thread budget for a request (request override,
@@ -306,7 +313,8 @@ fn decode_params(request: &TranscribeRequest, threads_per_worker: usize) -> deco
             .decoding
             .as_ref()
             .and_then(|d| d.max_context),
-        timestamps: !request.backend_params.no_timestamps,
+        // `--no-timestamps` hides the times afterwards (bd-ez5c).
+        timestamps: true,
         n_threads: threads_per_worker,
         max_text_ctx: None,
         word_timestamps: want_dtw,
@@ -354,11 +362,10 @@ fn pin_batch_language(
     Ok(probe.execution)
 }
 
-/// One contiguous range's decode result, tagged with its starting window index
-/// (the range's base time offset is `start_window * 30 s`) for the ordered merge.
+/// One contiguous range's decode result, tagged with the sample it starts at
+/// for the ordered merge. Its times count from there.
 struct RangeResult {
-    /// Starting window index of the range; its base offset is `start_window * 30 s`.
-    start_window: usize,
+    start_sample: usize,
     output: decode::DecodeOutput,
 }
 
@@ -371,7 +378,7 @@ struct RangeWindow {
 }
 
 struct RangeStreamState {
-    start_window: usize,
+    start_sample: usize,
     windows: VecDeque<RangeWindow>,
     finished: bool,
 }
@@ -390,12 +397,12 @@ struct OrderedRangeStream<'a> {
 }
 
 impl<'a> OrderedRangeStream<'a> {
-    fn new(ranges: &[(usize, usize)], projector: NativeStreamProjector<'a>) -> Self {
+    fn new(ranges: &[Range<usize>], projector: NativeStreamProjector<'a>) -> Self {
         Self {
             ranges: ranges
                 .iter()
-                .map(|&(start_window, _)| RangeStreamState {
-                    start_window,
+                .map(|range| RangeStreamState {
+                    start_sample: range.start,
                     windows: VecDeque::new(),
                     finished: false,
                 })
@@ -440,7 +447,7 @@ impl<'a> OrderedRangeStream<'a> {
                     "insanely-fast streaming received a window after range completion".to_owned(),
                 ));
             }
-            let offset = range.start_window as f64 * WINDOW_SECONDS;
+            let offset = sample_sec(range.start_sample);
             let mut window = RangeWindow {
                 segments: segments.to_vec(),
                 timings: timings.map(|values| values.to_vec()),
@@ -689,7 +696,7 @@ fn run_in_compute_pool(
     }
 
     // Size the worker pool from the 30 s-window count, then partition the clip
-    // into that many CONTIGUOUS, 30 s-aligned ranges (one per worker).
+    // into that many CONTIGUOUS ranges, cut in pauses (one per worker).
     let win_count = n_windows(audio.n_samples());
     let batch_size = request
         .backend_params
@@ -697,7 +704,7 @@ fn run_in_compute_pool(
         .and_then(|v| usize::try_from(v).ok());
     let total_threads = total_threads_for(request);
     let (n_workers, threads_per_worker) = plan_workers(win_count, batch_size, total_threads);
-    let ranges = plan_ranges(win_count, n_workers);
+    let ranges = plan_ranges(&RangeInput::from(&audio), n_workers, &checkpoint)?;
 
     let mut params = decode_params(request, threads_per_worker);
     let detection_execution = pin_batch_language(
@@ -848,12 +855,32 @@ impl<'a> RangeInput<'a> {
         }
     }
 
-    fn subrange(&self, range: (usize, usize)) -> FwResult<Self> {
-        let (start, end) = range_sample_bounds(self.n_samples(), range);
+    fn subrange(&self, range: Range<usize>) -> FwResult<Self> {
         match self {
-            Self::Samples(samples) => Ok(Self::Samples(&samples[start..end])),
+            Self::Samples(samples) => Ok(Self::Samples(&samples[range])),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Source(source) => source.subrange(start, end).map(Self::Source),
+            Self::Source(source) => source.subrange(range.start, range.end).map(Self::Source),
+        }
+    }
+
+    /// The samples of one short range, read from the file when they are not in
+    /// memory already.
+    fn read(
+        &self,
+        range: Range<usize>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Cow<'a, [f32]>> {
+        checkpoint()?;
+        match self.subrange(range)? {
+            Self::Samples(samples) => Ok(Cow::Borrowed(samples)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Source(mut source) => {
+                use crate::native_engine::mel::PcmSource as _;
+
+                let mut samples = vec![0.0; source.n_samples()];
+                source.read_samples(0, &mut samples, checkpoint)?;
+                Ok(Cow::Owned(samples))
+            }
         }
     }
 
@@ -890,8 +917,7 @@ impl<'a> RangeInput<'a> {
 /// sequential** [`NativeWhisperModel::transcribe`]
 /// ([`decode::transcribe_samples`]) over the range's contiguous audio span on
 /// the **shared** `Arc<NativeWhisperModel>` (weights are read-only). Returns the
-/// per-range outputs in arbitrary completion order (the caller sorts by start
-/// window).
+/// per-range outputs in source order.
 ///
 /// Because each worker runs the full sequential decode over a contiguous span,
 /// seek-continuation and the rolling text prompt are preserved **within** every
@@ -899,7 +925,7 @@ impl<'a> RangeInput<'a> {
 /// ranges. With a single range (1 worker) this is byte-identical to the
 /// sequential [`whisper_cpp_native`](super::whisper_cpp_native) path.
 ///
-/// The range starting at window 0 decodes with `first_params` (which may carry
+/// The first range decodes with `first_params` (which may carry
 /// the user prompt); every other range decodes with `params`.
 ///
 /// Cancellation + first-error: a shared [`AtomicBool`] short-circuits remaining
@@ -909,7 +935,7 @@ impl<'a> RangeInput<'a> {
 fn decode_ranges_parallel(
     model: &NativeWhisperModel,
     input: RangeInput<'_>,
-    ranges: &[(usize, usize)],
+    ranges: &[Range<usize>],
     params: &decode::DecodeParams,
     first_params: &decode::DecodeParams,
     token: Option<&crate::orchestrator::CancellationToken>,
@@ -929,10 +955,11 @@ fn decode_ranges_parallel(
     let results: Mutex<Vec<RangeResult>> = Mutex::new(Vec::with_capacity(ranges.len()));
 
     native_engine::plat::scope(|scope| {
-        for (range_index, &(start_window, end_window)) in ranges.iter().enumerate() {
+        for (range_index, range) in ranges.iter().enumerate() {
             let first_error = &first_error;
             let results = &results;
-            let mut span = match input.subrange((start_window, end_window)) {
+            let start_sample = range.start;
+            let mut span = match input.subrange(range.clone()) {
                 Ok(span) => span,
                 Err(error) => {
                     record_range_failure(error, first_error, stop);
@@ -953,7 +980,7 @@ fn decode_ranges_parallel(
                 }
                 continue;
             }
-            let params = if start_window == 0 {
+            let params = if start_sample == 0 {
                 first_params
             } else {
                 params
@@ -987,29 +1014,31 @@ fn decode_ranges_parallel(
                             .and_then(|()| coordinator.push_window(range_index, segments, timings));
                         preserve_stream_failure(result, first_error, stop)
                     };
-                let output = span.transcribe(
-                    model,
-                    params,
-                    &checkpoint,
-                    stream.map(|_| &window_hook as decode::WindowHook<'_>),
-                )
-                .and_then(|output| {
-                    if let Some(stream) = stream {
-                        let mut coordinator = stream
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let result = checkpoint().and_then(|()| coordinator.finish_range(range_index));
-                        preserve_stream_failure(result, first_error, stop)?;
-                    }
-                    Ok(output)
-                });
+                let output = span
+                    .transcribe(
+                        model,
+                        params,
+                        &checkpoint,
+                        stream.map(|_| &window_hook as decode::WindowHook<'_>),
+                    )
+                    .and_then(|output| {
+                        if let Some(stream) = stream {
+                            let mut coordinator = stream
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let result =
+                                checkpoint().and_then(|()| coordinator.finish_range(range_index));
+                            preserve_stream_failure(result, first_error, stop)?;
+                        }
+                        Ok(output)
+                    });
                 match output {
                     Ok(output) => {
                         crate::native_engine::perf_span(
                             "if_worker",
                             worker_t0.elapsed().as_secs_f64() * 1e3,
                             &format!(
-                                "\"start_window\":{start_window},\"end_window\":{end_window},\"samples\":{}",
+                                "\"start_sample\":{start_sample},\"samples\":{}",
                                 span.n_samples()
                             ),
                         );
@@ -1017,7 +1046,7 @@ fn decode_ranges_parallel(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push(RangeResult {
-                                start_window,
+                                start_sample,
                                 output,
                             });
                     }
@@ -1034,7 +1063,7 @@ fn decode_ranges_parallel(
     }
 
     let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
-    results.sort_by_key(|r| r.start_window);
+    results.sort_by_key(|r| r.start_sample);
     Ok(results)
 }
 
@@ -1082,17 +1111,17 @@ struct MergedOutput {
 
 /// Merge per-range decode outputs in range order. Each range decodes its
 /// contiguous span with timestamps *relative to the range start*, so every
-/// segment/window-stat is offset by `start_window * 30 s` to map it back into
+/// segment/window-stat is offset by the range's start to map it back into
 /// whole-clip time. All reported source languages must agree.
 ///
-/// Seam semantics: ranges are simply concatenated in start-window order. Each
+/// Seam semantics: ranges are simply concatenated in source order. Each
 /// range's internal segments already carry whisper's seek-continuation; the
 /// `ranges.len() - 1` boundaries between ranges are plain concatenation points
 /// (no de-duplication is attempted — a word straddling a seam may appear in both
 /// adjacent ranges, the documented chunked-batcher behavior).
 ///
 /// This is the determinism linchpin: because ranges are merged strictly by their
-/// start window, the merged result does not depend on which worker decoded which
+/// start, the merged result does not depend on which worker decoded which
 /// range or in what order they finished — for a fixed range partition.
 fn merge_ranges(results: &[RangeResult]) -> FwResult<MergedOutput> {
     let mut segments = Vec::new();
@@ -1113,21 +1142,20 @@ fn merge_ranges(results: &[RangeResult]) -> FwResult<MergedOutput> {
             && timings.len() > result.output.segments.len()
         {
             return Err(FwError::InvalidRequest(format!(
-                "dtw projection normalization [FW-DTW-PROJECTION-EXTRA-SEGMENTS]: range starting at window {} has {} timing vectors for {} engine segments",
-                result.start_window,
+                "dtw projection normalization [FW-DTW-PROJECTION-EXTRA-SEGMENTS]: range starting at {:.2} s has {} timing vectors for {} engine segments",
+                sample_sec(result.start_sample),
                 timings.len(),
                 result.output.segments.len()
             )));
         }
-        let offset = result.start_window as f64 * WINDOW_SECONDS;
+        let offset = sample_sec(result.start_sample);
         if let Some(range_language) = &result.output.language {
             if language
                 .as_ref()
                 .is_some_and(|first| first != range_language)
             {
                 return Err(FwError::ContractViolation(format!(
-                    "insanely-fast range starting at window {} reported conflicting source language {range_language:?}",
-                    result.start_window
+                    "insanely-fast range starting at {offset:.2} s reported conflicting source language {range_language:?}"
                 )));
             }
             language.get_or_insert_with(|| range_language.clone());
@@ -1182,7 +1210,7 @@ fn merge_ranges(results: &[RangeResult]) -> FwResult<MergedOutput> {
                 ..window.clone()
             }
         }));
-        let offset_ms = (result.start_window as u64).saturating_mul(30_000);
+        let offset_ms = result.start_sample as u64 * 1_000 / SAMPLE_RATE as u64;
         speaker_turns_ms.extend(
             result
                 .output
@@ -1238,11 +1266,9 @@ fn shift_merged_output(merged: &mut MergedOutput, offset_sec: f64) {
 /// The honest raw-output metadata JSON for a real-inference parallel
 /// contiguous-range run.
 ///
-/// Schema stays `native-v2`-compatible: every legacy field is retained
-/// (`parallel_windows`, `workers`, `threads_per_worker`, `windows`, …) and the
-/// new range/seam fields are **additive** — `ranges` (the contiguous
-/// `[start_window, end_window)` partition) and `seams` (the count of hard cuts
-/// between ranges, `ranges.len() - 1`).
+/// The `native-v2` fields (`parallel_windows`, `workers`, `threads_per_worker`,
+/// `windows`, …) plus `ranges` (the contiguous partition, in seconds of the
+/// selected audio) and `seams` (the cuts between ranges, `ranges.len() - 1`).
 #[allow(clippy::too_many_arguments)]
 fn raw_output_json(
     spec: &str,
@@ -1251,7 +1277,7 @@ fn raw_output_json(
     parallel_windows: usize,
     workers: usize,
     threads_per_worker: usize,
-    ranges: &[(usize, usize)],
+    ranges: &[Range<usize>],
     seams: usize,
     windows: &[decode::WindowStats],
     word_mode: WordTimestampMode,
@@ -1276,11 +1302,10 @@ fn raw_output_json(
         .collect();
     let ranges_json: Vec<Value> = ranges
         .iter()
-        .map(|&(start, end)| {
+        .map(|range| {
             json!({
-                "start_window": start,
-                "end_window": end,
-                "start_sec": start as f64 * WINDOW_SECONDS,
+                "start_sec": sample_sec(range.start),
+                "end_sec": sample_sec(range.end),
             })
         })
         .collect();
@@ -1353,7 +1378,6 @@ mod tests {
     use crate::model::{
         BackendKind, BackendParams, InputSource, TranscribeRequest, TranscriptionSegment,
     };
-    use crate::native_engine::mel::SAMPLE_RATE;
     use crate::orchestrator::CancellationToken;
 
     use super::*;
@@ -1455,6 +1479,7 @@ mod tests {
         assert!(decode_params(&req, 2).word_timestamps);
         req.backend_params.no_timestamps = true;
         let params = decode_params(&req, 2);
+        assert!(params.timestamps, "hidden times still steer the decoder");
         assert!(!params.word_timestamps);
         assert!(params.model_hint.is_none());
     }
@@ -1608,46 +1633,70 @@ mod tests {
         assert_eq!(n_windows(N_SAMPLES_30S), 1); // exactly 30 s.
         assert_eq!(n_windows(N_SAMPLES_30S + 1), 2); // 30 s + 1.
         assert_eq!(n_windows(N_SAMPLES_30S * 3), 3);
-        assert_eq!(
-            range_sample_bounds(usize::MAX, (0, n_windows(usize::MAX))),
-            (0, usize::MAX),
-        );
+    }
+
+    /// Consecutive ranges between `cuts`, which are whole 30 s windows.
+    fn window_ranges(cuts: &[usize]) -> Vec<Range<usize>> {
+        cuts.windows(2)
+            .map(|pair| pair[0] * N_SAMPLES_30S..pair[1] * N_SAMPLES_30S)
+            .collect()
+    }
+
+    fn ranges_of(samples: &[f32], n_workers: usize) -> Vec<Range<usize>> {
+        plan_ranges(&RangeInput::Samples(samples), n_workers, &|| Ok(())).unwrap()
     }
 
     #[test]
-    fn plan_ranges_single_worker_is_whole_clip() {
-        // 1 worker => exactly one range spanning all windows (the byte-exact
-        // sequential contract).
-        assert_eq!(plan_ranges(5, 1), vec![(0, 5)]);
-        assert_eq!(plan_ranges(1, 1), vec![(0, 1)]);
-    }
-
-    #[test]
-    fn plan_ranges_contiguous_cover_no_gaps() {
-        // Ranges are contiguous, half-open, and cover [0, n_windows) exactly.
-        for (n, workers) in [(10, 3), (7, 2), (240, 4), (5, 8)] {
-            let ranges = plan_ranges(n, workers);
-            assert_eq!(ranges.first().map(|r| r.0), Some(0));
-            assert_eq!(ranges.last().map(|r| r.1), Some(n));
+    fn plan_ranges_cover_the_clip_once_in_spans_of_similar_length() {
+        assert!(ranges_of(&[], 4).is_empty());
+        for (seconds, workers, count) in [
+            (5, 8, 1),
+            (150, 1, 1),
+            (31, 8, 2),
+            (119, 4, 4),
+            // Two windows each is what three ranges need as well as four.
+            (150, 4, 3),
+            (290, 3, 3),
+        ] {
+            let samples = vec![0.1_f32; seconds * SAMPLE_RATE + 17];
+            let ranges = ranges_of(&samples, workers);
+            assert_eq!(ranges.len(), count, "{seconds} s, {workers} workers");
+            assert_eq!(ranges[0].start, 0);
+            assert_eq!(ranges[count - 1].end, samples.len());
             for pair in ranges.windows(2) {
-                assert_eq!(pair[0].1, pair[1].0, "ranges must be contiguous");
+                assert_eq!(pair[0].end, pair[1].start);
+                assert_eq!(pair[1].start % (SAMPLE_RATE / 100), 0);
             }
-            // never more ranges than workers or windows.
-            assert!(ranges.len() <= workers.min(n).max(1));
+            for range in &ranges {
+                let off = range.len().abs_diff(samples.len() / count);
+                assert!(off <= 2 * CUT_REACH, "{range:?} of {}", samples.len());
+            }
         }
     }
 
     #[test]
-    fn plan_ranges_empty_clip_is_empty() {
-        assert!(plan_ranges(0, 4).is_empty());
+    fn plan_ranges_cut_in_the_quietest_moment_within_reach() {
+        // Cuts fall at 30 s and 60 s in an even split of 90 s.
+        let mut samples = vec![0.2_f32; 90 * SAMPLE_RATE];
+        for (from_ms, level) in [(27_500, 0.0), (28_600, 0.01), (30_900, 0.001)] {
+            let from = from_ms * SAMPLE_RATE / 1_000;
+            samples[from..from + SAMPLE_RATE / 5].fill(level);
+        }
+        let ranges = ranges_of(&samples, 3);
+        // 27.5 s is silent but out of reach; 30.9 s is the quietest within it.
+        let cut = sample_sec(ranges[1].start);
+        assert!((30.95..=31.05).contains(&cut), "{cut}");
+        let cut = sample_sec(ranges[2].start);
+        assert!((58.0..=62.0).contains(&cut), "{cut}");
     }
 
     #[test]
     fn resident_range_input_borrows_the_exact_contiguous_span() {
-        // 30 s + 5 s clip, range [1, 2) => the 5 s remainder.
         let samples = vec![0.1f32; N_SAMPLES_30S + 5 * SAMPLE_RATE];
         let input = RangeInput::Samples(&samples);
-        let span = input.subrange((1, 2)).expect("partial final range");
+        let span = input
+            .subrange(N_SAMPLES_30S..samples.len())
+            .expect("the 5 s remainder");
         assert_eq!(span.n_samples(), 5 * SAMPLE_RATE);
         match span {
             RangeInput::Samples(span) => {
@@ -1657,12 +1706,10 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             RangeInput::Source(_) => panic!("resident input must remain a borrowed slice"),
         }
-        // range [0, 1) => the first full 30 s window.
-        assert_eq!(input.subrange((0, 1)).unwrap().n_samples(), N_SAMPLES_30S);
-        // whole-clip range [0, 2) => all samples.
-        assert_eq!(input.subrange((0, 2)).unwrap().n_samples(), samples.len());
-        // Out-of-range and reversed windows preserve the empty-range contract.
-        assert_eq!(input.subrange((usize::MAX, 0)).unwrap().n_samples(), 0);
+        assert!(matches!(
+            input.read(5..9, &|| Ok(())).unwrap(),
+            Cow::Borrowed([_, _, _, _])
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1691,6 +1738,8 @@ mod tests {
         file.set_len(44 + u64::from(data_bytes)).unwrap();
         let markers = [
             (0, -32_768_i16),
+            // The last 10 ms that the first cut may move into.
+            (1_631_990, 555),
             (4 * N_SAMPLES_30S - 1, 111),
             (4 * N_SAMPLES_30S, 222),
             (8 * N_SAMPLES_30S - 1, 333),
@@ -1715,8 +1764,18 @@ mod tests {
         assert_eq!(audio.n_samples(), selected_samples);
         assert!(matches!(audio, NativeTranscriptionInput::Source(_)));
         let input = RangeInput::from(&audio);
-        let ranges = plan_ranges(n_windows(input.n_samples()), 3);
-        assert_eq!(ranges, [(0, 4), (4, 8), (8, 11)]);
+        // Cuts are found in the file too: at the end of the silence in reach,
+        // which the marker shortens by one step at the first cut.
+        assert_eq!(
+            plan_ranges(&input, 3, &|| Ok(())).unwrap(),
+            [
+                0..1_631_040,
+                1_631_040..3_231_200,
+                3_231_200..selected_samples
+            ]
+        );
+        let mut ranges = window_ranges(&[0, 4, 8]);
+        ranges.push(8 * N_SAMPLES_30S..selected_samples);
         let expected = [(-32_768_i16, 111_i16), (222, 333), (444, 32_767)];
         for (range, (first, last)) in ranges.into_iter().zip(expected) {
             let RangeInput::Source(mut source) = input.subrange(range).unwrap() else {
@@ -1786,7 +1845,7 @@ mod tests {
         let emitted = Mutex::new(Vec::new());
         let callback = |segment| emitted.lock().unwrap().push(segment);
         let mut stream = OrderedRangeStream::new(
-            &[(0, 2), (2, 3)],
+            &window_ranges(&[0, 2, 3]),
             NativeStreamProjector::new(&request, None, &callback, 0.123),
         );
         let mut first = out_with_segment(0.25, 1.75, "first", 0.0);
@@ -1810,11 +1869,11 @@ mod tests {
             &request,
             &[
                 RangeResult {
-                    start_window: 0,
+                    start_sample: 0,
                     output: first,
                 },
                 RangeResult {
-                    start_window: 2,
+                    start_sample: 2 * N_SAMPLES_30S,
                     output: later,
                 },
             ],
@@ -1864,7 +1923,7 @@ mod tests {
             let emitted = Mutex::new(Vec::new());
             let callback = |segment| emitted.lock().unwrap().push(segment);
             let mut stream = OrderedRangeStream::new(
-                &[(0, 1), (1, 2)],
+                &window_ranges(&[0, 1, 2]),
                 NativeStreamProjector::new(&request, None, &callback, 0.123),
             );
             stream
@@ -1883,11 +1942,11 @@ mod tests {
                 &request,
                 &[
                     RangeResult {
-                        start_window: 0,
+                        start_sample: 0,
                         output: first,
                     },
                     RangeResult {
-                        start_window: 1,
+                        start_sample: N_SAMPLES_30S,
                         output: later,
                     },
                 ],
@@ -1922,7 +1981,7 @@ mod tests {
         let emitted = Mutex::new(Vec::new());
         let callback = |segment| emitted.lock().unwrap().push(segment);
         let mut stream = OrderedRangeStream::new(
-            &[(0, 1), (1, 2), (2, 3)],
+            &window_ranges(&[0, 1, 2, 3]),
             NativeStreamProjector::new(&request, None, &callback, 1.001),
         );
         stream.push_window(2, &last.segments, None).unwrap();
@@ -1940,15 +1999,15 @@ mod tests {
             &request,
             &[
                 RangeResult {
-                    start_window: 0,
+                    start_sample: 0,
                     output: first,
                 },
                 RangeResult {
-                    start_window: 1,
+                    start_sample: N_SAMPLES_30S,
                     output: middle,
                 },
                 RangeResult {
-                    start_window: 2,
+                    start_sample: 2 * N_SAMPLES_30S,
                     output: last,
                 },
             ],
@@ -1966,7 +2025,7 @@ mod tests {
         let emitted = Mutex::new(Vec::new());
         let callback = |segment| emitted.lock().unwrap().push(segment);
         let mut stream = OrderedRangeStream::new(
-            &[(0, 1), (1, 3), (3, 4)],
+            &window_ranges(&[0, 1, 3, 4]),
             NativeStreamProjector::new(&request, None, &callback, 0.001),
         );
         let mut cached = out_with_segment(0.2, 1.0, "first", 0.0);
@@ -1983,7 +2042,7 @@ mod tests {
         let expected = projected_range_segments(
             &request,
             &[RangeResult {
-                start_window: 1,
+                start_sample: N_SAMPLES_30S,
                 output: cached,
             }],
             0.001,
@@ -2006,7 +2065,7 @@ mod tests {
         let emitted = Mutex::new(Vec::new());
         let callback = |segment| emitted.lock().unwrap().push(segment);
         let mut stream = OrderedRangeStream::new(
-            &[(0, 1), (1, 2), (2, 3)],
+            &window_ranges(&[0, 1, 2, 3]),
             NativeStreamProjector::new(&request, None, &callback, 0.0),
         );
         stream
@@ -2062,7 +2121,7 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
         };
         let mut stream = OrderedRangeStream::new(
-            &[(0, 1), (1, 3)],
+            &window_ranges(&[0, 1, 3]),
             NativeStreamProjector::new(&request, None, &callback, 0.0),
         );
         stream.stop = Arc::clone(&stop);
@@ -2089,7 +2148,7 @@ mod tests {
         let emitted = Mutex::new(Vec::new());
         let callback = |segment| emitted.lock().unwrap().push(segment);
         let mut stream = OrderedRangeStream::new(
-            &[(0, 1), (1, 2)],
+            &window_ranges(&[0, 1, 2]),
             NativeStreamProjector::new(&request, Some(&token), &callback, 0.0),
         );
         stream
@@ -2102,18 +2161,16 @@ mod tests {
     }
 
     #[test]
-    fn merge_ranges_offsets_by_start_window_times_30s() {
-        // Two contiguous ranges: range 0 starts at window 0 (offset 0 s); range 1
-        // starts at window 2 (offset 60 s). Each range's decode emits its
-        // segments RELATIVE to the range start, so the merge offsets range 1 by
-        // 60 s.
+    fn merge_ranges_offsets_each_range_by_its_start() {
+        // Each range's decode emits its segments RELATIVE to the range start, so
+        // the merge offsets the second one by its 60 s.
         let results = vec![
             RangeResult {
-                start_window: 0,
+                start_sample: 0,
                 output: out_with_segment(0.0, 5.0, "first", 0.0),
             },
             RangeResult {
-                start_window: 2,
+                start_sample: 2 * N_SAMPLES_30S,
                 output: out_with_segment(1.0, 4.0, "second", 0.0),
             },
         ];
@@ -2121,7 +2178,6 @@ mod tests {
         assert_eq!(merged.segments.len(), 2);
         // Range 0's segment is unshifted.
         assert_eq!(merged.segments[0].start_sec, Some(0.0));
-        // Range 1's segment is offset by 2 * 30 s = 60 s.
         assert_eq!(merged.segments[1].start_sec, Some(61.0));
         assert_eq!(merged.segments[1].end_sec, Some(64.0));
         // Window stats offset too.
@@ -2204,11 +2260,11 @@ mod tests {
         second.language = Some("es".into());
         let ranges = [
             RangeResult {
-                start_window: 0,
+                start_sample: 0,
                 output: first,
             },
             RangeResult {
-                start_window: 1,
+                start_sample: N_SAMPLES_30S,
                 output: second,
             },
         ];
@@ -2226,11 +2282,11 @@ mod tests {
         second.speaker_turns_ms = vec![1_500, 12_340];
         let results = [
             RangeResult {
-                start_window: 0,
+                start_sample: 0,
                 output: first,
             },
             RangeResult {
-                start_window: 2,
+                start_sample: 2 * N_SAMPLES_30S,
                 output: second,
             },
         ];
@@ -2282,11 +2338,11 @@ mod tests {
         second.work.encoder_executions.record(metal);
         let merged = merge_ranges(&[
             RangeResult {
-                start_window: 0,
+                start_sample: 0,
                 output: first,
             },
             RangeResult {
-                start_window: 2,
+                start_sample: 2 * N_SAMPLES_30S,
                 output: second,
             },
         ])
@@ -2302,11 +2358,11 @@ mod tests {
     fn windowed_merge_moves_segments_and_windows_into_source_time() {
         let results = vec![
             RangeResult {
-                start_window: 0,
+                start_sample: 0,
                 output: out_with_segment(0.5, 2.0, "first", 0.0),
             },
             RangeResult {
-                start_window: 1,
+                start_sample: N_SAMPLES_30S,
                 output: out_with_segment(1.0, 4.0, "second", 0.0),
             },
         ];
@@ -2352,15 +2408,15 @@ mod tests {
         middle.work.temperature_fallback_retries = 4;
         let results = vec![
             RangeResult {
-                start_window: 0,
+                start_sample: 0,
                 output: first,
             },
             RangeResult {
-                start_window: 2,
+                start_sample: 2 * N_SAMPLES_30S,
                 output: middle,
             },
             RangeResult {
-                start_window: 4,
+                start_sample: 4 * N_SAMPLES_30S,
                 output: out_with_segment(0.0, 2.0, "epsilon", 0.0),
             },
         ];
@@ -2411,7 +2467,7 @@ mod tests {
         let mut output = out_with_segment(0.0, 2.0, "one", 0.0);
         output.word_timings = Some(vec![Vec::new(), Vec::new()]);
         let error = merge_ranges(&[RangeResult {
-            start_window: 0,
+            start_sample: 0,
             output,
         }])
         .expect_err("an extra vector could steal the next range's segment");
@@ -2557,7 +2613,7 @@ mod tests {
     #[test]
     fn raw_output_carries_parallel_range_metadata() {
         // 4 windows split into 2 contiguous ranges => 1 seam.
-        let ranges = vec![(0usize, 2usize), (2, 4)];
+        let ranges = [0..61 * SAMPLE_RATE, 61 * SAMPLE_RATE..4 * N_SAMPLES_30S];
         let json = raw_output_json(
             "tiny.en",
             Path::new("/models/ggml-tiny.en.bin"),
@@ -2580,14 +2636,14 @@ mod tests {
         assert_eq!(json["workers"].as_u64(), Some(2));
         assert_eq!(json["threads_per_worker"].as_u64(), Some(4));
         assert_eq!(json["word_timestamps"].as_str(), Some("interpolated"));
-        // Additive native-v2 fields: ranges + seams.
         assert_eq!(json["seams"].as_u64(), Some(1));
-        let ranges_json = json["ranges"].as_array().expect("ranges array");
-        assert_eq!(ranges_json.len(), 2);
-        assert_eq!(ranges_json[0]["start_window"].as_u64(), Some(0));
-        assert_eq!(ranges_json[0]["end_window"].as_u64(), Some(2));
-        assert_eq!(ranges_json[1]["start_window"].as_u64(), Some(2));
-        assert_eq!(ranges_json[1]["start_sec"].as_f64(), Some(60.0));
+        assert_eq!(
+            json["ranges"],
+            json!([
+                { "start_sec": 0.0, "end_sec": 61.0 },
+                { "start_sec": 61.0, "end_sec": 120.0 },
+            ])
+        );
     }
 
     // ── Gated end-to-end against the real tiny.en model + jfk.wav ─────────
@@ -2790,7 +2846,7 @@ mod tests {
     ) -> (String, Vec<(f64, f64)>, usize, usize) {
         let win_count = n_windows(samples.len());
         let (n_workers, tpw) = plan_workers(win_count, batch_size, total_threads);
-        let ranges = plan_ranges(win_count, n_workers);
+        let ranges = ranges_of(samples, n_workers);
         let params = det_params(tpw);
         let results = decode_ranges_parallel(
             model,
@@ -2955,10 +3011,10 @@ mod tests {
             assert!(*end + 1e-6 >= *start, "segment end {end} >= start {start}");
             prev_end = *end;
         }
-        // The second range (>= 30 s) is present.
+        let second = sample_sec(ranges_of(&long, 2)[1].start);
         assert!(
-            bounds_a.iter().any(|(s, _)| *s >= 30.0 - 1e-6),
-            "expected segments in the second range (>= 30 s): {bounds_a:?}"
+            bounds_a.iter().any(|&(start, _)| start >= second),
+            "expected segments in the second range ({second} s on): {bounds_a:?}"
         );
     }
 

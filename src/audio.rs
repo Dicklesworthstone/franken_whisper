@@ -276,6 +276,24 @@ pub fn normalize_to_wav_with_cancel(
     normalize_to_wav_with_timeout(input, work_dir, ffmpeg_timeout(), Some(token))
 }
 
+/// Middle of the quietest 100 ms of 16 kHz mono `samples`, the latest such
+/// moment on a tie; `None` when there are fewer samples than that. It is where
+/// a cut is least likely to leave half a word on each side.
+pub(crate) fn quietest_moment(samples: &[f32]) -> Option<usize> {
+    const STEP: usize = crate::native_engine::mel::SAMPLE_RATE / 100;
+    const STEPS: usize = 10;
+    let energy: Vec<f64> = samples
+        .chunks_exact(STEP)
+        .map(|step| step.iter().map(|&sample| f64::from(sample).powi(2)).sum())
+        .collect();
+    energy
+        .windows(STEPS)
+        .map(|span| span.iter().sum::<f64>())
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(index, _)| (index + STEPS / 2) * STEP)
+}
+
 /// Decode an already-normalized 16 kHz mono PCM WAV for an in-process model.
 pub fn read_normalized_wav_16k_mono(path: &Path) -> FwResult<Vec<f32>> {
     read_normalized_wav_16k_mono_with_checkpoint(path, &|| Ok(()))

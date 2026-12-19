@@ -26,8 +26,8 @@
 //! - **Seek / window advance**: `seek += seek_delta`, with `seek_delta` driven
 //!   by the last in-window timestamp token (`2*(tid - token_beg)` centiseconds,
 //!   whisper.cpp 7362-7375), the single-timestamp-ending whole-chunk skip
-//!   (7753-7760), and the full-chunk advance when no timestamps closed a
-//!   segment.
+//!   (7753-7760, except when speech goes on after that timestamp: DISC-025),
+//!   and the full-chunk advance when no timestamps closed a segment.
 //! - **Segment building** from timestamp pairs, including the final open-tail
 //!   segment, ported from whisper.cpp 7624-7730.
 //! - **Failed-window / no-speech heuristic**: `no_speech_prob > 0.6 &&
@@ -1263,6 +1263,14 @@ fn condition_on_prev_disabled() -> bool {
     use std::sync::OnceLock;
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("FW_NO_CONTEXT").is_some())
+}
+
+/// Measurement switch for bd-or79, to be removed with its verdict:
+/// `FW_CONTEXT_TS=0` drops timestamp tokens from the carried context again.
+fn context_keeps_timestamps() -> bool {
+    use std::sync::OnceLock;
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("FW_CONTEXT_TS").as_deref() != Ok("0"))
 }
 
 /// Preserve the historical carried-context policy for tiny.en segment timestamps.
@@ -2948,6 +2956,51 @@ fn accepted_result_ends_window(
         && single_timestamp_ending(accepted, timestamp_begin, timestamps, user_budget)
 }
 
+/// How much audio after a window's last timestamp must be as loud as speech
+/// before that timestamp counts as premature: 1 s of 10 ms frames. On a 3 h 46 min
+/// call, every skip that lost speech held at least 1.4 s; no other held over 0.8 s.
+const CONTINUED_SPEECH_FRAMES: usize = 100;
+
+/// Power ratio (12 dB) below the transcribed speech that still counts as speech.
+const CONTINUED_SPEECH_RANGE: f32 = 15.85;
+
+/// A premature close this early in its window made too little progress to repeat
+/// without limit: each one costs a whole encoder pass.
+const STALLED_CLOSE_CS: i64 = 500;
+
+/// Consecutive early closes to decode past before giving up on the window.
+const MAX_STALLED_CLOSES: u32 = 2;
+
+/// Whether speech goes on after `close`, the frame of a window's lone closing
+/// timestamp. Upstream takes such a close to mean that nothing follows and skips
+/// the rest of the window, but the model also closes that way mid-speech (bd-m1fa).
+///
+/// `window` holds the window's recorded frames as normalized log-mel rows.
+fn speech_continues(window: &super::Mat, close: usize) -> bool {
+    if close == 0 || window.rows < close + CONTINUED_SPEECH_FRAMES {
+        return false;
+    }
+    // Undo `(log10(power) + 4) / 4` and add up each frame's power.
+    let levels: Vec<f32> = (0..window.rows)
+        .map(|frame| {
+            let bins = window.row(frame).iter();
+            bins.map(|&v| 10.0_f32.powf(4.0 * v - 4.0)).sum()
+        })
+        .collect();
+    let percentile = |levels: &[f32], percent: usize| {
+        let mut levels = levels.to_vec();
+        let at = levels.len() * percent / 100;
+        *levels.select_nth_unstable_by(at, f32::total_cmp).1
+    };
+    // Speech has pauses. A steady level is noise, a tone or digital silence.
+    if percentile(&levels, 90) < percentile(&levels, 10) * CONTINUED_SPEECH_RANGE {
+        return false;
+    }
+    let (decoded, rest) = levels.split_at(close);
+    let audible = percentile(decoded, 80) / CONTINUED_SPEECH_RANGE;
+    rest.iter().filter(|&&level| level > audible).count() >= CONTINUED_SPEECH_FRAMES
+}
+
 /// Whether a timestamp-mode decode with no closed timestamp may retain its text.
 ///
 /// A short first window can legitimately reach EOT after `<|0.00|>` plus text;
@@ -4129,6 +4182,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         // decoders by sequence score and keeps the winner).
         let mut cand_idx: usize = 0;
         let mut rung_best: Option<WindowCandidate> = None;
+        // Windows in a row that closed early with speech still to come.
+        let mut stalled_closes: u32 = 0;
         // Only a retry at this same seek can take ownership of this state.
         let mut retry_state: Option<(DecoderState, Option<RetryPrefill>)> = None;
         while seek_cs + DELTA_MIN < seek_end_cs {
@@ -4657,8 +4712,28 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 params.timestamps,
                 user_max_tokens,
             );
-            let seek_advance_cs = if single_ts_ending {
-                (seek_end_cs - seek_cs).min(cfg.window_cs)
+            // Departure from upstream (bd-m1fa): when speech goes on after the
+            // close, decode on from there like after any other timestamp.
+            let window_left_cs = (seek_end_cs - seek_cs).min(cfg.window_cs);
+            let speech_left = single_ts_ending
+                && !is_no_speech
+                && window_left_cs - seek_delta_cs >= CONTINUED_SPEECH_FRAMES as i64
+                && speech_continues(
+                    &full_mel.time_major_window(
+                        frame_offset,
+                        usize::try_from(window_left_cs).unwrap_or(0),
+                        checkpoint,
+                    )?,
+                    usize::try_from(seek_delta_cs).unwrap_or(0),
+                );
+            stalled_closes = if speech_left && seek_delta_cs < STALLED_CLOSE_CS {
+                stalled_closes + 1
+            } else {
+                0
+            };
+            let gives_up = stalled_closes > MAX_STALLED_CLOSES;
+            let seek_advance_cs = if single_ts_ending && (!speech_left || gives_up) {
+                window_left_cs
             } else {
                 seek_delta_cs
             };
@@ -4768,7 +4843,11 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     &mut prompt_past,
                     &prompt[..sot_position],
                     prompt_static.len(),
-                    result_tokens.iter().copied().filter(|&t| !tk.is_special(t)),
+                    // Timestamps too, like upstream: a context without them
+                    // teaches the next window to write none (bd-or79).
+                    result_tokens.iter().copied().filter(|&t| {
+                        t != tk.eot && (!tk.is_special(t) || context_keeps_timestamps())
+                    }),
                     max_prompt_ctx,
                 );
             } else if is_no_speech {
@@ -4778,13 +4857,25 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             // Advance the window (whisper.cpp 7763) with the (possibly chunk-skip
             // adjusted) advance, NOT the emission delta (fix #5).
             let next_seek_cs = seek_cs + seek_advance_cs.max(DELTA_MIN);
+            let next_seek_sec = next_seek_cs.min(seek_end_cs) as f64 / 100.0;
             if let Some(gap) = dropped_window_if_unemitted(
                 &stats,
                 &segments[first_segment..],
                 is_no_speech,
-                next_seek_cs.min(seek_end_cs) as f64 / 100.0,
+                next_seek_sec,
                 was_prompt_reset_retry,
-            ) {
+            )
+            .or_else(|| {
+                gives_up.then(|| DroppedWindow {
+                    start_sec: (seek_cs + seek_delta_cs) as f64 / 100.0,
+                    end_sec: next_seek_sec,
+                    reason: "speech_after_last_timestamp",
+                    no_speech_prob,
+                    avg_logprob,
+                    retried: was_prompt_reset_retry,
+                })
+            }) {
+                stalled_closes = 0;
                 tracing::warn!(
                     target: "franken_whisper::native_engine::decode",
                     seek_sec = gap.start_sec,
@@ -8294,6 +8385,53 @@ mod tests {
         // Degenerate lengths.
         assert!(!single_timestamp_ending(&[beg + 10], beg, true, None));
         assert!(!single_timestamp_ending(&[], beg, true, None));
+    }
+
+    #[test]
+    fn speech_continues_only_when_enough_of_the_rest_is_as_loud_as_the_decoded_part() {
+        // Each run is (frames, level in dB). Levels alternate by 1 dB inside a
+        // run, so percentiles never sit on ties.
+        let window = |runs: &[(usize, f32)]| {
+            let rows: Vec<f32> = runs
+                .iter()
+                .flat_map(|&(frames, db)| (0..frames).map(move |f| db + (f % 2) as f32))
+                .flat_map(|db| [(db / 10.0 + 4.0) / 4.0; 80])
+                .collect();
+            super::super::Mat::from_vec(rows.len() / 80, 80, rows)
+        };
+        let (speech, pause) = (0.0, -25.0);
+        // Two seconds transcribed, a pause, and speech to the end of the window.
+        let goes_on = window(&[(200, speech), (50, pause), (500, speech)]);
+        assert!(speech_continues(&goes_on, 200));
+        // A second speaker 9 dB down is speech; a murmur 20 dB down is not.
+        let quieter = window(&[(200, speech), (50, pause), (500, speech - 9.0)]);
+        assert!(speech_continues(&quieter, 200));
+        let murmur = window(&[(200, speech), (50, pause), (500, speech - 20.0)]);
+        assert!(!speech_continues(&murmur, 200));
+        // The rest is silent, or holds only a cough.
+        assert!(!speech_continues(
+            &window(&[(200, speech), (2_800, pause)]),
+            200
+        ));
+        let cough = window(&[(200, speech), (900, pause), (80, speech), (900, pause)]);
+        assert!(!speech_continues(&cough, 200));
+        // One sentence late in a long pause is still speech.
+        let late = window(&[(200, speech), (2_000, pause), (150, speech), (600, pause)]);
+        assert!(speech_continues(&late, 200));
+        // Text invented over a quiet start does not hide the speech after it.
+        assert!(speech_continues(
+            &window(&[(300, pause), (500, speech)]),
+            300
+        ));
+        // A steady level is noise or silence, however loud.
+        for db in [speech, pause, -100.0] {
+            assert!(!speech_continues(&window(&[(3_000, db)]), 100));
+        }
+        // Too little is left to judge, and degenerate bounds.
+        assert!(!speech_continues(&goes_on, 651));
+        assert!(!speech_continues(&goes_on, 750));
+        assert!(!speech_continues(&goes_on, 0));
+        assert!(!speech_continues(&super::super::Mat::zeros(0, 80), 0));
     }
 
     #[test]

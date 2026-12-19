@@ -767,7 +767,9 @@ fn decode_params(
             .decoding
             .as_ref()
             .and_then(|d| d.max_context),
-        timestamps: !request.backend_params.no_timestamps,
+        // Untimed decoding moves on 30 s at a time and loses whatever a window's
+        // text did not reach (bd-ez5c), so `--no-timestamps` only hides the times.
+        timestamps: true,
         n_threads,
         // No request field maps to whisper's text-context cap today; use the
         // decoder default (`n_text_ctx/2 - 4`). Plumbed here so a future knob
@@ -2028,6 +2030,10 @@ mod tests {
         );
         request.backend_params.no_timestamps = true;
         assert!(!request_needs_dtw(&request), "timestamp suppression wins");
+        assert!(
+            decode_params(&request, false, "tiny.en").timestamps,
+            "hidden times still steer the decoder"
+        );
     }
 
     #[test]

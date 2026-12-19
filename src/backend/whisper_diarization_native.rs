@@ -122,7 +122,8 @@ fn decode_params(request: &TranscribeRequest) -> decode::DecodeParams {
             .decoding
             .as_ref()
             .and_then(|d| d.max_context),
-        timestamps: !request.backend_params.no_timestamps,
+        // `--no-timestamps` hides the times afterwards (bd-ez5c).
+        timestamps: true,
         n_threads,
         max_text_ctx: None,
         word_timestamps: want_dtw,
@@ -738,6 +739,10 @@ mod tests {
         req.backend_params.timestamp_level = Some(crate::model::TimestampLevel::Word);
         assert!(decode_params(&req).word_timestamps);
         req.backend_params.no_timestamps = true;
+        assert!(
+            decode_params(&req).timestamps,
+            "hidden times still steer the decoder"
+        );
         assert!(!decode_params(&req).word_timestamps);
         assert!(decode_params(&req).model_hint.is_none());
     }

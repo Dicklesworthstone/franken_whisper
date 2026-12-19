@@ -20,8 +20,9 @@
 # is `Primary` = native-PREFERRED (backend/mod.rs), so `fw transcribe` already uses
 # native normally — but Primary can silently FALL BACK to the whisper.cpp bridge if
 # native errors; `sole` removes that fallback so a bench can never accidentally time
-# the bridge. no-timestamps on both (the content-comparable path; note tiny.en *TS*
-# drops ~50% unless FW_RETRY_FAILED_WINDOW=1, so compare in no_ts or set that flag).
+# the bridge. Both sides decode WITH timestamps and the times are dropped before
+# scoring: `fw --no-timestamps` only hides them (bd-ez5c), while `whisper-cli -nt`
+# is a different decoding mode that loses passages of long recordings.
 #
 # Env:
 #   FW         franken_whisper `fw` binary   (default: $CARGO_TARGET_DIR/release/fw)
@@ -73,7 +74,7 @@ print(' '.join(out))
 PY
 }
 
-echo "== franken_whisper native vs whisper.cpp FAITHFULNESS  (no_ts, threads=$THREADS) =="
+echo "== franken_whisper native vs whisper.cpp FAITHFULNESS  (timed decode, threads=$THREADS) =="
 echo "== $(date -u '+%Y-%m-%dT%H:%M:%SZ')  host=$(hostname)  load:$(uptime | grep -oE 'load average.*') =="
 printf '%-22s %8s %8s %8s %8s %10s %s\n' LABEL fw_words wc_words fw_5rep wc_5rep agree% WER%_fw/wc
 for spec in "$@"; do
@@ -83,8 +84,9 @@ for spec in "$@"; do
     FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL="$mp" \
     "$FW" transcribe --input "$clip" --no-timestamps --no-persist \
     >"$TMP/fw.txt" 2>/dev/null || { printf '%-22s FW FAILED\n' "$label"; continue; }
-  "$WC" -m "$mp" -f "$clip" -t "$THREADS" -nt >"$TMP/wc.txt" 2>/dev/null \
+  "$WC" -m "$mp" -f "$clip" -t "$THREADS" >"$TMP/wc_timed.txt" 2>/dev/null \
     || { printf '%-22s WC FAILED\n' "$label"; continue; }
+  sed 's/^\[[^]]*\]//' "$TMP/wc_timed.txt" >"$TMP/wc.txt"
   read -r fww wcw fwr wcr agr werf werw < <(metrics "$TMP/fw.txt" "$TMP/wc.txt" ${gt:+"$gt"})
   printf '%-22s %8s %8s %8s %8s %9s%% %s\n' \
     "$label" "$fww" "$wcw" "$fwr" "$wcr" "$agr" "${werf:+$werf/$werw}"

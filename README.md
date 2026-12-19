@@ -169,7 +169,7 @@ franken_whisper robot run --input meeting.mp3 --backend auto
 
 # Speculative streaming: fast partial transcripts with quality-model corrections
 franken_whisper robot run --input meeting.mp3 --speculative \
-  --fast-model tiny.en --quality-model large-v3
+  --fast-model tiny.en --quality-model large-v3-turbo
 
 # Select the built-in acoustic fallback explicitly (no Python or HF token)
 franken_whisper transcribe --input meeting.mp3 \
@@ -1505,7 +1505,7 @@ franken_whisper transcribe [OPTIONS]
 | `--no-speech-threshold <F>` | — | No-speech probability threshold |
 | `--max-context <N>` | — | Max context tokens from prior segment |
 | `--max-segment-length <N>` | — | Max segment length (characters) |
-| `--no-timestamps` | `false` | Suppress timestamps. The text then gets no speaker labels either, so add `--no-diarize` to skip speaker detection |
+| `--no-timestamps` | `false` | Leave timestamps out of the result; the words stay the same. The text then gets no speaker labels either, so add `--no-diarize` to skip speaker detection |
 | `--detect-language-only` | `false` | Detect language and exit |
 | `--split-on-word` | `false` | Split segments on word boundaries |
 | `--no-fallback` | `false` | Disable temperature fallback |
@@ -1846,13 +1846,16 @@ franken_whisper robot routing-history [--run-id <ID>] [--limit 20]
 | `youtube.skipped` / `youtube.failed` | Explicit terminal disposition for an unprocessed or failed video |
 | `youtube.source_failed` | A URL, playlist, or batch file could not be resolved. Other sources continue by default. The terminal summary lists these inputs in `failed_sources` and the CLI exits nonzero. |
 
+With `robot run --speculative`, the five speculative `transcript.*` events arrive inside `stage` events: `stage` is `speculation`, `code` names the event, and `payload` holds it. `robot listen` emits its `transcript.*` events directly.
+
 **Stage Codes.** Each pipeline stage emits paired `*.start` / `*.ok` codes (or `*.error` on failure, `*.skip` when not needed, `*.cancelled` on token fire, `*.timeout` on budget overrun):
 
 `ingest.start`, `ingest.ok`, `normalize.start`, `normalize.ok`, `vad.start`, `vad.ok`, `separate.start`, `separate.ok`, `backend.start`, `backend.ok`, `backend.routing.decision_contract`, `backend.dropped_windows`, `backend.gpu_failures`, `acceleration.start`, `acceleration.ok`, `align.start`, `align.ok`, `punctuate.start`, `punctuate.ok`, `diarize.rollout`, `diarize.start`, `diarize.ok`, `persist.start`, `persist.ok`, `orchestration.budgets`, `orchestration.threads_clamped`, `orchestration.latency_profile`
 
 `backend.dropped_windows` fires when a native decode window advances without
 transcript text and was not classified as silence. First windows, short clips,
-and accepted control-only output are covered. The same omission is recorded in
+accepted control-only output, and windows whose text stops while speech goes on
+are covered. The same omission is recorded in
 `result.raw_output.dropped_windows` and in the run's `warnings`. A live quality
 pass with an omission preserves the fast transcript and emits
 `confirm_decode_incomplete` instead of an authoritative correction.
@@ -3714,7 +3717,6 @@ franken_whisper transcribe --input audio.mp3 \
   --backend whisper-cpp \
   --model tiny.en \
   --no-persist \
-  --no-timestamps \
   --no-diarize \
   --json
 ```
@@ -3724,7 +3726,7 @@ franken_whisper transcribe --input audio.mp3 \
 ```bash
 franken_whisper transcribe --input meeting.mp3 \
   --backend whisper-cpp \
-  --model large-v3 \
+  --model large-v3-turbo \
   --diarize \
   --diarization-engine acoustic \
   --vad \
@@ -3779,7 +3781,7 @@ scp /tmp/frames.ndjson gpu-server:/tmp/
 
 # On GPU server (has whisper, fast inference):
 cat /tmp/frames.ndjson | franken_whisper tty-audio decode --output /tmp/audio.wav
-franken_whisper transcribe --input /tmp/audio.wav --backend whisper-cpp --model large-v3 --json
+franken_whisper transcribe --input /tmp/audio.wav --backend whisper-cpp --model large-v3-turbo --json
 ```
 
 ### Release Binary Optimization
@@ -4651,8 +4653,8 @@ franken_whisper robot routing-history --limit 20 2>/dev/null \
 
 # Track correction rates in speculative mode
 franken_whisper robot run --input audio.mp3 --speculative \
-  --fast-model tiny.en --quality-model large-v3 2>/dev/null \
-  | jq 'select(.event == "transcript.speculation_stats")'
+  --fast-model tiny.en --quality-model large-v3-turbo 2>/dev/null \
+  | jq 'select(.code == "transcript.speculation_stats") | .payload'
 ```
 
 ---
@@ -5428,7 +5430,7 @@ The orchestrator treats backend output as untrusted JSON: it must parse correctl
 | Use case | Configuration sketch |
 |----------|----------------------|
 | **Meeting transcription with speakers** | `transcribe --input meeting.mp3 --json` (native Whisper plus native Sortformer by default; explicit count hints remain optional) |
-| **Podcast batch processing** | `for f in podcasts/*.mp3; do franken_whisper transcribe --input "$f" --backend whisper-cpp --model large-v3 --json; done` |
+| **Podcast batch processing** | `for f in podcasts/*.mp3; do franken_whisper transcribe --input "$f" --backend whisper-cpp --model large-v3-turbo --json; done` |
 | **Live transcription dashboard** | `fw robot listen --source stdin-pcm` piped to a Server-Sent Events translator — true-live deltas, not batch stage events |
 | **Voicemail archival** | `transcribe --stdin --backend auto --json` invoked from a mail-handler hook |
 | **Live event captioning over SSH** | `tty-audio encode --input mic.wav` ➜ SSH ➜ `tty-audio decode --output a.wav && franken_whisper transcribe --input a.wav --json` |
@@ -5742,7 +5744,7 @@ Force-pick when you know better than the router:
 
 ```bash
 # Always use whisper.cpp on Apple Silicon (Metal is fast, batching doesn't help)
-franken_whisper transcribe --input a.mp3 --backend whisper-cpp --model large-v3
+franken_whisper transcribe --input a.mp3 --backend whisper-cpp --model large-v3-turbo
 
 # Always use the external insanely-fast-whisper on a CUDA box doing batch jobs
 FRANKEN_WHISPER_NATIVE_EXECUTION=0 franken_whisper transcribe --input a.mp3 \
@@ -6067,7 +6069,7 @@ Idiomatic patterns for common one-off tasks.
 
 ```bash
 for f in videos/*.mp4; do
-  franken_whisper transcribe --input "$f" --backend whisper-cpp --model large-v3 \
+  franken_whisper transcribe --input "$f" --backend whisper-cpp --model large-v3-turbo \
     --output-srt --json > /dev/null
 done
 # Artifacts land in the current directory, named after each input's stem

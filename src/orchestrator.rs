@@ -3286,9 +3286,6 @@ async fn execute_backend(
     let backend_budget_ms = stage_budgets.backend_ms;
     let cancel_token = pcx.named_stage_token("backend", backend_budget_ms); // ubs:ignore — token is not a secret
     let stream_segments = log.event_tx.is_some();
-    // A private observer preserves accepted source-timed windows on interruption.
-    // Untimed batch jobs keep their independent-window parallel decode path.
-    let observe_windows = stream_segments || !backend_request.backend_params.no_timestamps;
     let mut native_prefix = NativeWindowPrefix::default();
     let mut stream_attempt = 0;
     let execution_result = run_stage_with_token_budget_streaming(
@@ -3302,7 +3299,9 @@ async fn execute_backend(
             native_prefix.observe(event);
         },
         move |publish| {
-            let observer = observe_windows.then_some(backend::BackendObserver {
+            // Not only for live output: it keeps the accepted windows when the
+            // run is interrupted.
+            let observer = Some(backend::BackendObserver {
                 publish: publish.as_ref(),
                 live: stream_segments,
             });

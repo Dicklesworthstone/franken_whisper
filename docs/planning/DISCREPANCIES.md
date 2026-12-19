@@ -674,3 +674,53 @@ quality and downstream transcription accuracy require separate evaluations.
 
 - **Tracked by:** GitHub issue #12.
 - **Review date:** 2026-12-08
+
+## DISC-025: A lone closing timestamp does not skip speech that follows it
+
+- **Reference:** When a window's output ends in one unpaired timestamp, whisper.cpp
+  (and OpenAI's decoder) takes it to mean that nothing follows and moves on to the
+  end of the 30 s window.
+- **Problem:** The model also ends that way in the middle of speech. On a 3 h 46 min
+  call with large-v3-turbo, 12 of 489 windows skipped more than 2 s like this,
+  118 s in all. Speaker detection marked 109 s of it as speech, and another run of
+  the same recording has 402 words there. The worst window returned five tokens for
+  its first second and skipped 29 s. Nothing reported it, because each window had
+  returned some text. Eleven of the twelve had an average log-probability above
+  -0.3, so whisper.cpp's quality retry would not have caught them either.
+- **Our behavior:** The decoder compares the rest of the window with the part it
+  transcribed. If at least 1 s of the rest is within 12 dB of that speech, and the
+  window has quiet moments as speech does, decoding continues from the timestamp.
+  Otherwise the rest is skipped as upstream does. After three closes in a row
+  within 5 s of their window's start, the decoder gives up on that window and
+  reports the rest in `dropped_windows`.
+- **Thresholds:** In that call, skips that lost speech held at least 1.4 s of audio
+  that loud and harmless skips at most 0.8 s. They come from one recording.
+- **Scope:** Timestamp mode, greedy and beam. The engine's no-timestamp mode
+  (`DecodeParams::timestamps = false`) has no timestamp to continue from.
+- **Tests:** `speech_continues_only_when_enough_of_the_rest_is_as_loud_as_the_decoded_part`.
+- **Review date:** 2026-12-19
+
+## DISC-026: `--no-timestamps` hides the times and leaves decoding alone
+
+- **Reference:** `whisper-cli -nt` switches the decoder to no-timestamp mode. It
+  then has no timestamp to resume from and moves on 30 s at a time, so whatever a
+  window's text did not reach is lost. Nothing reports it.
+- **Previous behavior:** The native engines did the same. On six LibriSpeech
+  test-clean readers (1,677 words) it cost whole passages of 30 to 60 words:
+
+  | Word errors | default | `--no-timestamps` |
+  |---|---|---|
+  | fw, large-v3-turbo | 2.6%, 71 s | 15.7%, 68 s |
+  | fw, tiny.en | 5.7%, 12 s | 16.2%, 10 s |
+  | whisper.cpp, tiny.en, matched greedy | 5.9%, 13 s | 16.8% (`-nt`), 11 s |
+
+- **Our behavior:** The native engines decode with timestamps and remove the times
+  from the result, so the words are those of the default run. Speculative runs
+  already did this.
+- **Unchanged:** `DecodeParams::timestamps = false` remains the engine's
+  no-timestamp mode for library callers, benches and `PROBE_NO_TS=1`. The matched
+  ratios against `whisper-cli -nt` were measured there. The external whisper.cpp
+  bridge still passes `-nt`.
+- **Tests:** `gated_hiding_the_times_does_not_change_the_text`, and the decoder
+  setup test of each native engine.
+- **Review date:** 2026-12-19

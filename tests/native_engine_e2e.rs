@@ -1557,6 +1557,28 @@ fn gated_speculative_runs_return_phrases() {
     }
 }
 
+/// bd-ez5c: hiding the times leaves the words alone. The decoder's own untimed
+/// mode punctuates this clip differently and loses passages of longer ones.
+#[test]
+fn gated_hiding_the_times_does_not_change_the_text() {
+    if !tiny_en_available() {
+        eprintln!("SKIP gated_hiding_the_times_does_not_change_the_text: tiny.en model missing");
+        return;
+    }
+    let result = |options: &[&str]| {
+        let mut args = vec!["--language", "en", "--model", "tiny.en", "--no-diarize"];
+        args.extend(options);
+        jfk_report_and_model_loads(&args).0["result"].clone()
+    };
+    let (timed, untimed) = (result(&[]), result(&["--no-timestamps"]));
+    assert_eq!(untimed["transcript"], timed["transcript"]);
+    let segments = untimed["segments"].as_array().expect("segments");
+    assert!(!segments.is_empty());
+    for segment in segments {
+        assert!(segment["start_sec"].is_null() && segment["end_sec"].is_null());
+    }
+}
+
 /// bd-6en7: an option only an external engine reads is named on stderr, where a
 /// terminal user sees it, and in the report.
 #[test]

@@ -39,8 +39,10 @@ hit replays the cached segments exactly once; an uncached run must not replay it
 already delivered segments at completion. Callback cancellation and projection
 errors stop decoding before another window is accepted.
 
-Native insanely-fast retains its existing contiguous-range partition and worker
-budget. Workers may finish out of order, but callbacks publish only the completed
+Native insanely-fast decodes one contiguous range per worker. The ranges are
+equally long, except that each cut moves to the quietest moment within 2 s, so
+that it rarely falls inside a word (bd-mqe2); `raw_output.ranges` lists them in
+seconds. Workers may finish out of order, but callbacks publish only the completed
 source-ordered prefix. Later ranges buffer their windows without waiting for an
 earlier worker; the shared compute pool must remain free to schedule that worker.
 One projection state spans every range, so word timings, interpolation fallback,
@@ -536,7 +538,7 @@ request that passes none of them decodes byte-identically to the default
 | `--audio-ctx N` (N > 0) | fixed encoder context (`AudioCtxPolicy::fixed`); 0 = full window |
 | `--max-segment-length N` | whisper.cpp `-ml N` when no explicit word-timestamp params are given: 1 = one word per segment, N > 1 = segments of at most N characters regrouped at word boundaries (like `-ml N -sow`). Native engines share attention-DTW projection, with explicitly tagged interpolation when no DTW observations are available. Streaming keeps unfinished groups across window and worker boundaries. |
 | `--detect-language-only` | every native backend returns the detected language and its top-10 posterior with no transcript; downstream speaker stages skip |
-| `--prompt TEXT` | seeds the first window's carried context (insanely-fast-native: the range starting at window 0) |
+| `--prompt TEXT` | seeds the first window's carried context (insanely-fast-native: the first range) |
 | `--carry-initial-prompt` | `DecodeParams::carry_initial_prompt`: the prompt's last `max(1, ctx - 1)` tokens prefix every window's carried prompt and the rolling decoded context fills the rest (whisper.cpp `prompt_past0`); the short-tail clear drops both, and tiny.en's segment-timestamp policy drops only the rolling part |
 | `--timestamp-level word` | one segment per word on whisper.cpp-native and insanely-fast-native; the diarization backend keeps engine segments and warns |
 
@@ -816,19 +818,20 @@ distinguished from `"f32"`.
 
 ### 9.4 `dropped_windows[]` element (bd-nqzf)
 
-A decode window that was not classified as silence but advanced through audio
-without emitting transcript text. This includes first and later windows, short
-clips, and independent no-timestamp windows. Accepted control tokens alone do
-not establish successful transcription. The entry reports an omission; it does
-not prove that the omitted audio contained speech. Each entry is mirrored into
+Audio the decoder advanced through without emitting transcript text, although
+it was not classified as silence. Usually this is a whole window: first and
+later windows, short clips, and independent no-timestamp windows all count. It
+can also be the rest of a window whose text ended early (DISC-025). Accepted
+control tokens alone do not establish successful transcription. The entry
+reports an omission; it does not prove that the omitted audio contained speech. Each entry is mirrored into
 `RunReport.warnings`, the evidence ledger (`native_decode_dropped_windows`),
 and a `backend.dropped_windows` stage event by the orchestrator.
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `start_sec` | number | Window start, source timebase. |
+| `start_sec` | number | Start of the skipped audio, source timebase. |
 | `end_sec` | number | End of the skipped decoder advance, clamped to the decoder's audio end. |
-| `reason` | string | `"window_closed_no_timestamp"` when no tokens were accepted; `"window_emitted_no_text"` when accepted tokens produced no transcript text. |
+| `reason` | string | `"window_closed_no_timestamp"` when no tokens were accepted; `"window_emitted_no_text"` when accepted tokens produced no transcript text; `"speech_after_last_timestamp"` when three windows in a row ended early and the decoder gave up on the rest of the third. |
 | `no_speech_prob` | number | No-speech probability of the discarded window. |
 | `avg_logprob` | number | Mean token log-probability of the discarded window. |
 | `retried` | bool | Whether the default-on prompt-reset retry (`FW_RETRY_FAILED_WINDOW`) already re-attempted the window. |

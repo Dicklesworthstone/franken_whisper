@@ -3077,6 +3077,15 @@ pub fn robot_schema_value() -> serde_json::Value {
                     "reset_rule": "discard all previews for the named attempt before accepting any replacement attempt",
                     "authority": "previews precede postprocessing; run_complete replaces them with the final transcript and segments; run_error never commits previews",
                 },
+                "speculative_transcript_stream": {
+                    "enabled_by": "robot run --speculative",
+                    "stage": "speculation",
+                    "codes": [
+                        "transcript.partial", "transcript.confirm", "transcript.retract",
+                        "transcript.correct", "transcript.speculation_stats"
+                    ],
+                    "payload": "the catalog event named by code; robot run never emits these as events of their own",
+                },
                 "example": json!({
                     "event": "stage",
                     "schema_version": ROBOT_SCHEMA_VERSION,

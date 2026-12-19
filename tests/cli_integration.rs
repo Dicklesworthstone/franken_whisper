@@ -7063,9 +7063,10 @@ fn assert_native_file_previews_match_batch(backend: BackendKind) {
     if parallel {
         let raw = &report["result"]["raw_output"];
         assert_eq!(raw["workers"], 2, "fixture must exercise parallel workers");
-        assert_eq!(raw["ranges"].as_array().unwrap().len(), 2);
-        assert_eq!(raw["ranges"][0]["start_window"], 0);
-        assert_eq!(raw["ranges"][1]["start_window"], 1);
+        let ranges = raw["ranges"].as_array().unwrap();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0]["start_sec"], 0.0);
+        assert_eq!(ranges[0]["end_sec"], ranges[1]["start_sec"]);
     }
     if parallel || pending_speakers {
         let raw = &report["result"]["raw_output"];
