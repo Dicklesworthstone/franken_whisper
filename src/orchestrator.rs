@@ -7223,8 +7223,11 @@ async fn execute_diarize_with_projection_basis(
                             if fallback_policy == DiarizationFallbackPolicy::Acoustic
                                 && sortformer_acoustic_fallback_eligible(&error) =>
                         {
-                            fallback_reason =
-                                Some(sortformer_fallback_reason(&error, samples.len()));
+                            fallback_reason = Some(sortformer_fallback_reason(
+                                &error,
+                                samples.len(),
+                                &acoustic_request,
+                            ));
                             run_native_acoustic_fallback(
                                 diarization::AcousticDiarizationInput {
                                     samples: &samples,
@@ -7962,13 +7965,30 @@ fn sortformer_acoustic_fallback_eligible(error: &FwError) -> bool {
 /// Run warning saying why speaker labels did not come from Sortformer. These
 /// are path-free sentences; the paired `native_acoustic_fallback` diagnostic is
 /// the stable machine-readable code.
-fn sortformer_fallback_reason(error: &FwError, sample_count: usize) -> &'static str {
+fn sortformer_fallback_reason(
+    error: &FwError,
+    sample_count: usize,
+    request: &DiarizationRequest,
+) -> &'static str {
     if sample_count > crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES {
         return "Sortformer speaker labels unavailable: the recording is over the 8-hour limit; used the less accurate acoustic method";
     }
     match error {
         FwError::MissingArtifact(_) | FwError::BackendUnavailable(_) => {
             "Sortformer speaker labels unavailable: the model could not be loaded (try `fw pull sortformer`); used the less accurate acoustic method"
+        }
+        _ if matches!(request.speaker_count, SpeakerCountRequest::Prior { .. }) => {
+            "Sortformer speaker labels unavailable: it cannot use a speaker-count prior; used the less accurate acoustic method"
+        }
+        _ if !sortformer_count_request_is_capacity_eligible(&request.speaker_count) => {
+            "Sortformer speaker labels unavailable: it separates at most four speakers and this request needs more; used the less accurate acoustic method"
+        }
+        _ if request
+            .known_intervals
+            .iter()
+            .any(|hint| hint.policy != KnownSpeakerPolicy::HardMustLink) =>
+        {
+            "Sortformer speaker labels unavailable: it cannot use soft speaker intervals; used the less accurate acoustic method"
         }
         _ => {
             "Sortformer speaker labels unavailable: it could not run for this request; used the less accurate acoustic method"
@@ -19778,12 +19798,38 @@ mod tests {
         let limit = crate::sortformer_inference::SORTFORMER_MAX_AUDIO_SAMPLES;
         let refused = FwError::InvalidRequest("sortformer.frontend_pcm_duration".to_owned());
         let missing = FwError::MissingArtifact("/private/model.safetensors".into());
-        for (error, samples, expected) in [
-            (&refused, limit + 1, "over the 8-hour limit"),
-            (&missing, limit, "fw pull sortformer"),
-            (&refused, limit, "could not run for this request"),
+        let plain = DiarizationRequest::default();
+        let count = |speaker_count| DiarizationRequest {
+            speaker_count,
+            ..DiarizationRequest::default()
+        };
+        let five = count(SpeakerCountRequest::HardConstraint { count: 5 });
+        let five_or_more = count(SpeakerCountRequest::Range {
+            minimum: 5,
+            maximum: 8,
+        });
+        let prior = count(SpeakerCountRequest::Prior { bins: Vec::new() });
+        let soft = DiarizationRequest {
+            known_intervals: vec![KnownSpeakerInterval {
+                speaker_ref: "speaker_a".to_owned(),
+                start_ms: 0,
+                end_ms: 1_000,
+                confidence: 0.8,
+                policy: KnownSpeakerPolicy::SoftEnrollment,
+                provenance: None,
+            }],
+            ..DiarizationRequest::default()
+        };
+        for (error, samples, request, expected) in [
+            (&refused, limit + 1, &five, "over the 8-hour limit"),
+            (&missing, limit, &plain, "fw pull sortformer"),
+            (&refused, limit, &five, "at most four speakers"),
+            (&refused, limit, &five_or_more, "at most four speakers"),
+            (&refused, limit, &prior, "speaker-count prior"),
+            (&refused, limit, &soft, "soft speaker intervals"),
+            (&refused, limit, &plain, "could not run for this request"),
         ] {
-            let reason = super::sortformer_fallback_reason(error, samples);
+            let reason = super::sortformer_fallback_reason(error, samples, request);
             assert!(reason.starts_with("Sortformer speaker labels unavailable: "));
             assert!(reason.contains(expected), "{reason}");
             assert!(!reason.contains("/private"), "{reason}");
