@@ -1509,42 +1509,47 @@ fn gated_speculative_windows_share_one_model_load() {
     assert_eq!(loads, 1, "one load for {windows} windows in two lanes");
 }
 
-/// bd-n91r: the native backend gives the diarizer one segment per word. A
-/// speculative run used to return those words as its segments and captions.
+/// bd-n91r: overlapping windows are joined word by word, and the words become
+/// phrases again in segments and captions. bd-n88q: that holds without
+/// diarization too, so asking for speakers does not change the text.
 #[test]
-fn gated_speculative_diarization_returns_phrases() {
+fn gated_speculative_runs_return_phrases() {
     if !tiny_en_available() {
-        eprintln!("SKIP gated_speculative_diarization_returns_phrases: tiny.en model missing");
+        eprintln!("SKIP gated_speculative_runs_return_phrases: tiny.en model missing");
         return;
     }
-    let (report, _) = jfk_report_and_model_loads(&[
-        "--diarize",
-        "--diarization-engine",
-        "acoustic",
-        "--speculative",
-        "--language",
-        "en",
-        "--model",
-        "tiny.en",
-    ]);
-    let result = &report["result"];
-    assert!(result["diarization"].is_object(), "diarization must run");
-    let segments: Vec<&str> = result["segments"]
-        .as_array()
-        .expect("segments")
-        .iter()
-        .map(|segment| segment["text"].as_str().expect("text").trim())
-        .collect();
-    let words = segments.join(" ").split_whitespace().count();
-    assert!(
-        words >= 2 * segments.len(),
-        "{words} words in {} segments: {segments:?}",
-        segments.len()
-    );
+    let transcript = |diarization: &[&str]| {
+        let mut args = vec!["--speculative", "--language", "en", "--model", "tiny.en"];
+        args.extend(diarization);
+        let (report, _) = jfk_report_and_model_loads(&args);
+        let result = &report["result"];
+        assert_eq!(
+            result["diarization"].is_object(),
+            diarization.contains(&"--diarize")
+        );
+        let segments: Vec<&str> = result["segments"]
+            .as_array()
+            .expect("segments")
+            .iter()
+            .map(|segment| segment["text"].as_str().expect("text").trim())
+            .collect();
+        let words = segments.join(" ").split_whitespace().count();
+        assert!(
+            words >= 2 * segments.len(),
+            "{words} words in {} segments: {segments:?}",
+            segments.len()
+        );
+        let transcript = result["transcript"].as_str().expect("transcript").trim();
+        assert_eq!(
+            segments.join(" "),
+            transcript,
+            "rejoining words must neither repeat nor lose any"
+        );
+        transcript.to_owned()
+    };
     assert_eq!(
-        segments.join(" "),
-        result["transcript"].as_str().expect("transcript").trim(),
-        "rejoining words must neither repeat nor lose any"
+        transcript(&["--no-diarize"]),
+        transcript(&["--diarize", "--diarization-engine", "acoustic"])
     );
 }
 

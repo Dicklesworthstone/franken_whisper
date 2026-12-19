@@ -458,10 +458,13 @@ pub(crate) fn request_word_timestamp_mode(request: &TranscribeRequest) -> WordTi
 /// Whether this native request needs the decoder's attention-DTW observations.
 /// Every in-process diarizer projects an independent turn timeline onto ASR
 /// words; explicit word output and subtitle length limits need the same data.
+/// Speculative windows overlap, and only words can be assigned to one window:
+/// merging whole phrases repeats whatever both windows decoded.
 pub(crate) fn request_needs_dtw(request: &TranscribeRequest) -> bool {
     !request.backend_params.no_timestamps
         && (request_word_timestamp_mode(request) != WordTimestampMode::None
             || request.backend_params.split_on_word
+            || request.backend_params.speculative.is_some()
             || native_acoustic_diarization_requested(request))
 }
 
@@ -2010,6 +2013,13 @@ mod tests {
             .engine = DiarizationEngine::External;
         assert!(!native_acoustic_diarization_requested(&request));
         assert!(!request_needs_dtw(&request));
+
+        request.backend_params.speculative = Some(crate::model::SpeculativeRequest::default());
+        assert!(
+            request_needs_dtw(&request),
+            "overlapping windows are joined word by word"
+        );
+        request.backend_params.speculative = None;
 
         request.backend_params.timestamp_level = Some(TimestampLevel::Word);
         assert!(
