@@ -2225,6 +2225,8 @@ impl EmissionPolicy for AlignAttPolicy {
 pub struct LocalAgreementPolicy {
     /// Segment texts of the previous step decode over the current origin.
     prev_segments: Option<Vec<String>>,
+    /// Why `prev_segments` is empty, for the step log.
+    reset_cause: &'static str,
     word_grain: bool,
 }
 
@@ -2233,6 +2235,7 @@ impl LocalAgreementPolicy {
     pub fn new() -> Self {
         Self {
             prev_segments: None,
+            reset_cause: "utterance",
             word_grain: false,
         }
     }
@@ -2300,6 +2303,7 @@ impl EmissionPolicy for LocalAgreementPolicy {
             // Two identical incomplete hypotheses must never agree a hole
             // into durable history. A later complete decode starts fresh.
             self.prev_segments = None;
+            self.reset_cause = "incomplete_decode";
             let mut held = Self::decision(out, 0);
             held.holdback = true;
             return held;
@@ -2321,6 +2325,7 @@ impl EmissionPolicy for LocalAgreementPolicy {
             let mut decision = Self::decision(out, 0);
             decision.holdback = true;
             self.prev_segments = None;
+            self.reset_cause = "low_confidence";
             tracing::debug!(
                 slice_sec,
                 no_speech,
@@ -2328,7 +2333,7 @@ impl EmissionPolicy for LocalAgreementPolicy {
                 agreed_prefix_segments = 0,
                 prev_len = 0,
                 cur_len = out.segments.len(),
-                reset_cause = "none",
+                reset_cause = self.reset_cause,
                 "localagreement step: low-confidence slice, commits held"
             );
             return decision;
@@ -2339,27 +2344,18 @@ impl EmissionPolicy for LocalAgreementPolicy {
             .iter()
             .map(|s| s.text.trim().to_owned())
             .collect();
-        let (segment_decision, reset_cause) = match &self.prev_segments {
-            Some(prev) => (
-                crate::live_policy::local_agreement_segment_step(
-                    prev,
-                    out,
-                    slice_sec,
-                    self.word_grain,
-                ),
-                "none",
-            ),
-            // First decode after an utterance open / stale invalidation:
-            // nothing to agree with yet (this is LA's +1-step lag).
-            None => (
-                crate::live_policy::local_agreement_segment_step(
-                    &[],
-                    out,
-                    slice_sec,
-                    self.word_grain,
-                ),
-                "stale_offset",
-            ),
+        // The first decode after a reset has nothing to agree with yet (this is
+        // LA's +1-step lag).
+        let segment_decision = crate::live_policy::local_agreement_segment_step(
+            self.prev_segments.as_deref().unwrap_or_default(),
+            out,
+            slice_sec,
+            self.word_grain,
+        );
+        let reset_cause = if self.prev_segments.is_some() {
+            "none"
+        } else {
+            self.reset_cause
         };
         tracing::debug!(
             slice_sec,
@@ -2379,6 +2375,7 @@ impl EmissionPolicy for LocalAgreementPolicy {
         let decision = PolicyDecision::from(word_decision.unwrap_or(segment_decision));
         // A commit moves the slice origin and invalidates this hypothesis.
         self.prev_segments = decision.commit_text.is_empty().then_some(cur);
+        self.reset_cause = "stale_offset";
         decision
     }
 
@@ -2393,6 +2390,7 @@ impl EmissionPolicy for LocalAgreementPolicy {
 
     fn reset(&mut self) {
         self.prev_segments = None;
+        self.reset_cause = "utterance";
     }
 
     fn name(&self) -> &'static str {
@@ -12683,6 +12681,8 @@ mod localagreement_tests {
         assert_eq!(d2.commit_text, "hello");
         assert_eq!(d2.commit_through_sec, Some(2.0));
         // Origin advanced -> stored history invalidated for next step.
+        assert_eq!(policy.prev_segments, None);
+        assert_eq!(policy.reset_cause, "stale_offset");
         let d3 = EmissionPolicy::step(&mut policy, &out(&[(2.0, 4.0, "world")]), 4.0);
         assert!(
             d3.commit_text.is_empty(),
@@ -12792,6 +12792,8 @@ mod localagreement_tests {
         let mut policy = LocalAgreementPolicy::new();
         let _ = EmissionPolicy::step(&mut policy, &out(&[(0.0, 1.0, "alpha")]), 1.0);
         EmissionPolicy::reset(&mut policy);
+        assert_eq!(policy.prev_segments, None);
+        assert_eq!(policy.reset_cause, "utterance");
         let d = EmissionPolicy::step(&mut policy, &out(&[(0.0, 1.0, "alpha")]), 1.0);
         assert!(
             d.commit_text.is_empty(),
