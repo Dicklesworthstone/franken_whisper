@@ -4239,7 +4239,7 @@ local receipts before publication.
 
 ## Troubleshooting
 
-### `FW-BACKEND-UNAVAILABLE: native Whisper package is missing`
+### `FW-BACKEND-UNAVAILABLE: no usable copy of the default Whisper model`
 
 The all-native default requires the compiled-hash-pinned release package. Run
 `fw pull all` to provision both default models, or `fw pull whisper` for a

@@ -11675,8 +11675,7 @@ mod tests {
                 budget_ms: 1,
             })
         })
-        .err()
-        .expect("an expired budget stops the package check");
+        .expect_err("an expired budget stops the package check");
         assert!(
             matches!(error, FwError::StageTimeout { budget_ms: 1, .. }),
             "{error:?}"
