@@ -753,6 +753,13 @@ quality and downstream transcription accuracy require separate evaluations.
 
   Without timestamps 98 of tiny.en's 113 windows were decoded twice; with them,
   none. The extra words are mostly a phrase or sentence repeated over and over.
+
+  A 3 h 46 min two-person call, large-v3-turbo, sequential engine, one build
+  (0d7a8870): with nothing carried, 40,555 words in 506 windows; with everything
+  carried (`--max-context -1`), 13,874 words in 659 windows. The call opens with
+  24 s that the model tags as a sound effect, and with the tag carried, every
+  later window wrote the same tag every 2 s to the end: 13,836 of 13,874
+  segments. No window was decoded again and nothing warned.
   whisper.cpp's own defaults (beam 5, fallback) bring turbo to 2.5%, still above
   greedy decoding without context.
 - **Our behavior:** Nothing is carried unless the request sets `--max-context`.
