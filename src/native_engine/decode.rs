@@ -11207,7 +11207,7 @@ mod tests {
         let speech: Vec<&str> = out
             .segments
             .iter()
-            .filter(|s| s.start_sec.unwrap() >= 63.0)
+            .filter(|s| s.start_sec.is_some_and(|t| t >= 63.0))
             .map(|s| s.text.as_str())
             .collect();
         let heard = speech.concat().matches("Americans").count();
