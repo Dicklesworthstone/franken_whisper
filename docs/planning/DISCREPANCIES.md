@@ -762,3 +762,40 @@ quality and downstream transcription accuracy require separate evaluations.
   for every model was worth more than that.
 - **Tests:** `gated_decoded_text_is_carried_only_on_request_and_with_its_timestamps`.
 - **Review date:** 2026-12-19
+
+## DISC-028: A window that a prompt leaves without text is decoded again without it
+
+- **Reference:** whisper.cpp puts `--prompt` before the first window as bare text
+  tokens, and before every window with `--carry-initial-prompt`. It keeps what the
+  window yields: a window judged silent is dropped, and one that closes no
+  timestamp only goes through the temperature fallback, which is off here
+  (DISC-005).
+- **Problem:** The prompt is part of what the model hears. Bare text teaches
+  tiny.en to write no timestamps. A list of names pushed one reader's no-speech
+  probability to 0.62 against a threshold of 0.6, and 30 s of clear speech were
+  dropped without a warning. Under a carried prompt tiny.en also wrote two words
+  and closed them 23 s later.
+- **Our behavior:** A window that carries a prompt and comes out silent, closes no
+  timestamp, or writes less than a token a second over 5 s or more is decoded once
+  more without the prompt. `FW_RETRY_FAILED_WINDOW=0` turns this off. Windows
+  without a prompt never enter it. The prompt stays bare tokens: given as one timed
+  segment instead, a list of names made large-v3-turbo count from 1 to 14 over 29 s
+  of speech, and on 24 starts in mid-speech it lost more words than the bare prompt.
+- **Measurement:** Six LibriSpeech test-clean readers, 48 minutes, 7,355 words,
+  greedy, no fallback, a prompt of ten names that the readers say 11 times. Cells
+  are word error rate, then windows decoded twice, then names written correctly.
+
+  | | tiny.en | large-v3-turbo |
+  |---|---|---|
+  | no prompt | 5.5%, none, 8 | 2.3%, none, 9 |
+  | `--prompt`, before | 5.5%, 4 of 109 | 2.3%, none |
+  | `--prompt`, now | 5.5%, 4 of 109, 8 | 2.3%, none, 9 |
+  | `--carry-initial-prompt`, before | 8.1%, 71 of 113 | 2.3%, none |
+  | `--carry-initial-prompt`, now | 5.8%, 72 of 110, 9 | 2.3%, none, 9 |
+
+  With the prompt carried, tiny.en also writes 2 names where nobody says one.
+- **Cost:** Most windows of a carried prompt are decoded twice with tiny.en, and a
+  prompted window that is really silent is decoded twice with any model.
+- **Tests:** `gated_a_carried_prompt_costs_no_speech`,
+  `a_few_words_over_many_seconds_are_next_to_nothing`.
+- **Review date:** 2026-12-19

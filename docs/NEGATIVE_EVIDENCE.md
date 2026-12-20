@@ -4,6 +4,42 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-19 - **FIXED — a prompt cost speech without a warning; the timed prompt that was meant to fix it is REVERSED (bd-b5to, DISC-028).**
+
+Under `--prompt`, a window that the prompt left silent or without a timestamp was
+given up. The first fix gave the prompt to the model as one timed segment. That
+cured tiny.en's failed windows, but large-v3-turbo then counted from 1 to 14 over
+29 s of speech on a recording that starts in mid-sentence. The prompt is bare text
+again, and windows it leaves silent, unfinished or nearly empty are decoded once
+more without it. A window whose last timestamp comes too early for its text is
+taken as finished (DISC-025), because decoding on from there wrote whole paragraphs
+twice.
+
+**Measurement.** Six LibriSpeech test-clean readers, 48 minutes, 7,355 words,
+greedy, no fallback, ten names as the prompt. Cells are word error rate, then
+windows decoded twice. The middle columns are 24 starts of 60 s in mid-speech,
+words missing and added against the text of the same start without a prompt from
+the build before these changes.
+
+| | tiny.en, 48 min | large-v3-turbo, 48 min | tiny.en, 24 starts | large-v3-turbo, 24 starts |
+|---|---|---|---|---|
+| no prompt | 5.5%, none | 2.3%, none | | |
+| `--prompt`, bare, before | 5.5%, 4 of 109 | 2.3%, none | 101, 115 | 46, 36 |
+| `--prompt`, timed | 5.5%, none | 2.3%, none | 132, 62 | 53, 41 |
+| `--prompt`, now | 5.5%, 4 of 109 | 2.3%, none | 19, 42 | 46, 36 |
+| carried, bare, before | 8.1%, 71 of 113 | 2.3%, none | | |
+| carried, timed | 7.1%, 3 of 117 | 2.5%, none | | |
+| carried, now | 5.8%, 72 of 110 | 2.3%, none | | |
+
+A prompt that is one sentence instead of names: 24 starts with tiny.en, 299 words
+missing and 165 added before, 129 and 96 now; large-v3-turbo 102 and 33 before and
+now.
+
+**Limits.** The bead asks that a carried prompt decode at most 5% of windows twice
+and cost at most 0.3 points: with tiny.en it decodes two windows in three twice and
+costs 0.37. large-v3-turbo meets both. The thresholds of the second decodes come
+from these readers.
+
 ## 2026-12-19 - **REVERSED — speculative mode's 3 s windows; the default is 20 s with 2 s of overlap now (bd-3obr).**
 
 Both models pad a window to 30 s. A 3 s window therefore costs as much as a long
