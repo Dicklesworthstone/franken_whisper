@@ -2902,9 +2902,9 @@ fn speech_continues(window: &super::Mat, close: usize) -> bool {
 /// a second, and 30 to spare because a word or two proves nothing. The text then
 /// covers the audio after the timestamp, and decoding on from there would write it
 /// again (bd-m1fa). Under a prompt tiny.en closed whole paragraphs after 0.7 to 7 s,
-/// at 50 letters a second or more. In 1,900 other windows, a third of them from a
-/// fast talker, nobody passed 18. Tokens would not do: some scripts take several
-/// a letter.
+/// at 50 letters a second or more. In 1,900 other windows, from six readers and
+/// three runs of a call with a fast talker, none passed 18. Tokens would not do:
+/// some scripts take several a letter.
 fn closes_before_its_text(text: &str, covered_cs: i64) -> bool {
     let letters = text.chars().filter(|ch| ch.is_alphanumeric()).count();
     letters as i64 * 4 > covered_cs + 120
