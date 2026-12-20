@@ -11190,11 +11190,15 @@ mod tests {
             eprintln!("SKIP tag in carried context: tiny.en model or jfk.wav missing");
             return;
         };
+        // Rounded to 16 bits, as a file holds them: unrounded, the beeps
+        // did not poison the context on x86, and the CLI decodes every
+        // input as 16-bit samples.
         let mut audio: Vec<f32> = (0..64 * SAMPLE_RATE)
             .map(|i| {
                 let t = i as f64 / SAMPLE_RATE as f64;
                 let on = if t % 2.0 < 0.6 { 0.0375 } else { 0.0 };
-                (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32
+                let x = (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32;
+                (x * 32_768.0).round() / 32_768.0
             })
             .collect();
         audio.extend(jfk.repeat(5));

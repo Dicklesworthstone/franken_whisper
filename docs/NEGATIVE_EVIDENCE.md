@@ -4,6 +4,44 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-20 - **FIXED — carried context could turn a whole recording into one tag (bd-7w9j, DISC-027, DISC-028).**
+
+With `--max-context -1` each window sees the text decoded before it. A call of
+3 h 46 min opens with 24 s that large-v3-turbo tags as a sound effect, and every
+later window copied the tag every 2 s to the end, without a warning. whisper.cpp
+has a test for such a window: the entropy of its last 32 tokens is below 2.4. It
+uses the test only to raise the temperature, which is off here (DISC-005). Now a
+window that carried a prompt or context and fails the test is decoded once more
+without it, by the retry of DISC-028, and the next window's context comes from
+that second decode.
+
+**Measurement.** The call, large-v3-turbo, sequential engine, greedy, no
+fallback, Apple M5 Ultra under other load:
+
+| | words | windows | decoded twice | tag written until |
+|---|---|---|---|---|
+| nothing carried | 40,555 | 506 | 0 | 22 s |
+| `--max-context -1`, before (0d7a8870) | 13,874 | 659 | 0 | 13,603 s |
+| `--max-context -1`, now | 41,366 | 679 | 5 | 22 s |
+
+Six LibriSpeech test-clean readers, 48 minutes, both models, each run four ways
+(no prompt, `--prompt`, `--carry-initial-prompt`, `--max-context -1`): all 48
+transcripts are byte for byte what they were, and so are four JFK clips with
+tiny.en.
+
+A public reproduction: 64 s of a 1 kHz tone, on for 0.6 s of every 2 s at a peak
+of 0.0375, then the JFK clip five times; tiny.en with `--max-context -1`. Before,
+none of the five sentences after the beeps is written. Now all five are, with one
+window decoded twice; with `FW_RETRY_FAILED_WINDOW=0`, none again. On x86 (an
+AMD server) the new build does the same with the retry on and off.
+
+**Limits.** The test sees only the last 32 tokens, so a passage of 30 words
+written three times passes it: turbo's 106 extra words with `--max-context -1`
+on the readers are still there (DISC-027), and carried context is still no safe
+way to get fillers back. Of the call's 811 words more than without context, none
+were checked. The first window after the beeps differs from whisper.cpp's for
+another reason (bd-erli).
+
 ## 2026-12-20 - **FIXED — live listening wrote phrases twice (bd-vb6o, bd-ncwi, bd-51u0).**
 
 Three causes. Each decode got the fast lane's earlier words as its prompt, and a
