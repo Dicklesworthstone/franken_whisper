@@ -192,37 +192,46 @@ impl LoadedModel {
         model: GgmlModel,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
+        Self::from_ggml_inner(model, None, checkpoint)
+    }
+
+    /// Build inference weights with an explicit caller-selected encoder CPU
+    /// arithmetic path (`false` = default `f32`, `true` = opt-in quality-safe
+    /// `int8`), bypassing process-global encoder precision environment flags.
+    pub(crate) fn from_ggml_with_explicit_encoder_int8(
+        model: GgmlModel,
+        use_quality_safe_int8: bool,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
+        Self::from_ggml_inner(model, Some(use_quality_safe_int8), checkpoint)
+    }
+
+    fn from_ggml_inner(
+        model: GgmlModel,
+        explicit_encoder_int8: Option<bool>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
         checkpoint()?;
         let hparams = model.hparams; // `Copy`, so `model` stays whole for the borrows below.
-        // The encoder (~180 ms) and decoder (~102 ms) weight builds are independent
-        // and neither saturates RAM bandwidth (~14 GB/s vs ~100+ aggregate), so run
-        // them concurrently — the decoder hides behind the encoder (MEASURED ~1.2×
-        // on the weights build). Bit-identical (disjoint tensors → separate
-        // structs); `rayon::join` runs serially on a 1-thread pool, so it is safe
-        // everywhere.
-        // The weight build runs in the run's compute pool (`--threads`,
-        // bd-threads-flag-unbounded-f4pq). FW_LOAD_WORKERS=N below that width
-        // opts into a capped N-worker pool for the build — both builds'
-        // internal layer `into_par_iter`s run inside it, so a single cap covers
-        // the whole load (incl. the decoder's ~133 MB token embedding). A smaller
-        // N caps the live per-tensor load buffers — under the streaming loader
-        // each in-flight tensor holds a pooled read buffer, so fewer concurrent loaders
-        // cut peak RSS, traded against a longer load. See `load_worker_cap`.
-        // Byte-exact for any width (thread count never changes the built weights).
+        let build_encoder = || match explicit_encoder_int8 {
+            Some(use_int8) => {
+                EncoderWeights::from_ggml_with_explicit_cpu_plan(&model, use_int8, checkpoint)
+            }
+            None => EncoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
+        };
         let build_weights = || {
             // wasm32: both builds stay on the calling thread (the tensor host
             // hook is thread-confined; see encoder::from_ggml's note). A
             // sequential pair, not a join that may hop one side to a Worker.
             if cfg!(target_arch = "wasm32") {
                 (
-                    EncoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
+                    build_encoder(),
                     DecoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
                 )
             } else {
-                rayon::join(
-                    || EncoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
-                    || DecoderWeights::from_ggml_with_checkpoint(&model, checkpoint),
-                )
+                rayon::join(build_encoder, || {
+                    DecoderWeights::from_ggml_with_checkpoint(&model, checkpoint)
+                })
             }
         };
         // wasm32: a dedicated pool cannot spawn OS threads (`build()` fails at
