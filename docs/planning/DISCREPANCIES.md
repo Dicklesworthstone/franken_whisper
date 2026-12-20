@@ -783,11 +783,14 @@ quality and downstream transcription accuracy require separate evaluations.
   dropped without a warning. Under a carried prompt tiny.en also wrote two words
   and closed them 23 s later.
 - **Our behavior:** A window that carries a prompt and comes out silent, closes no
-  timestamp, or writes less than a token a second over 5 s or more is decoded once
-  more without the prompt. `FW_RETRY_FAILED_WINDOW=0` turns this off. Windows
-  without a prompt never enter it. The prompt stays bare tokens: given as one timed
-  segment instead, a list of names made large-v3-turbo count from 1 to 14 over 29 s
-  of speech, and on 24 starts in mid-speech it lost more words than the bare prompt.
+  timestamp, writes less than a token a second over 5 s or more, or loops is
+  decoded once more without the prompt. A window loops when its last 32 tokens
+  fail whisper.cpp's entropy test (below 2.4), the test its temperature fallback
+  uses; carried context can make every window copy one tag (DISC-027, bd-7w9j).
+  `FW_RETRY_FAILED_WINDOW=0` turns this off. Windows without a prompt never enter
+  it. The prompt stays bare tokens: given as one timed segment instead, a list of
+  names made large-v3-turbo count from 1 to 14 over 29 s of speech, and on 24
+  starts in mid-speech it lost more words than the bare prompt.
 - **Measurement:** Six LibriSpeech test-clean readers, 48 minutes, 7,355 words,
   greedy, no fallback, a prompt of ten names that the readers say 11 times. Cells
   are word error rate, then windows decoded twice, then names written correctly.
@@ -804,5 +807,7 @@ quality and downstream transcription accuracy require separate evaluations.
 - **Cost:** Most windows of a carried prompt are decoded twice with tiny.en, and a
   prompted window that is really silent is decoded twice with any model.
 - **Tests:** `gated_a_carried_prompt_costs_no_speech`,
-  `a_few_words_over_many_seconds_are_next_to_nothing`.
-- **Review date:** 2026-12-19
+  `a_few_words_over_many_seconds_are_next_to_nothing`,
+  `a_tag_copied_from_carried_context_loops_and_speech_does_not`,
+  `gated_a_tag_in_carried_context_cannot_replace_the_speech_after_it`.
+- **Review date:** 2026-12-20

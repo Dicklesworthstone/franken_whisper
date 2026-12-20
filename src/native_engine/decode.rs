@@ -1339,6 +1339,13 @@ fn update_rolling_prompt(
 /// what the no-speech probability is conditioned on, and a list of names can push
 /// it over the threshold on clear speech (bd-b5to, DISC-028).
 ///
+/// A window that loops under its prompt is decoded again too, by the test
+/// whisper.cpp's temperature fallback uses ([`ENTROPY_THRESHOLD`]; the
+/// fallback is off by default here, DISC-005). Carried context can copy a
+/// non-speech tag over speech that follows: on a 3 h 46 min call with
+/// `--max-context -1`, the tag written for its first 24 s replaced the rest of
+/// the call (bd-7w9j, DISC-027).
+///
 /// A prompt made of bare text teaches the model to write no timestamps. Carried
 /// context was bare text until bd-or79, which made this retry run on most windows
 /// of a long tiny.en recording and was the cause of the lost passages in bd-r0qd.
@@ -4514,8 +4521,9 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             // unique id in a 33+-token tail moves the entropy negligibly.
             let tail_entropy = {
                 let take = result_len.min(decoded.len());
-                // Only priced when the gate is on: the default path never counts.
-                if fallback_on && take > ENTROPY_WINDOW {
+                // Priced only for the temperature ladder or a window that
+                // carried a prompt: the default path never counts.
+                if (fallback_on || prompt_carried) && take > ENTROPY_WINDOW {
                     Some(token_tail_entropy(&decoded[..take]))
                 } else {
                     None
@@ -4557,9 +4565,11 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             // The temperature ladder drops the prompt of a failed window itself,
             // but takes a silent one, or one with next to no text, at its word.
             let covered_cs = seek_delta_cs.min(seek_end_cs - seek_cs);
+            let loops = tail_entropy.is_some_and(|entropy| entropy < gates.entropy);
             if retry_failed_window_enabled()
                 && (is_no_speech
                     || (result_len == 0 && !fallback_on)
+                    || (loops && !fallback_on)
                     || (params.timestamps && writes_next_to_nothing(result_len, covered_cs)))
                 && !force_empty_prompt
                 && prompt_carried
@@ -7877,6 +7887,40 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_copied_from_carried_context_loops_and_speech_does_not() {
+        // bd-7w9j: carried context made each window of a call repeat one
+        // non-speech tag every 2 s: <|0.00|> *Taple*<|2.00|><|2.00|> *Taple*...
+        // However the tag splits into tokens, the window fails the loop test
+        // that sends it back to be decoded without the context.
+        let ts = |i: i32| 50_364 + 100 * i;
+        for tag_tokens in 1..=6 {
+            let mut window = Vec::new();
+            for i in 0..15 {
+                window.push(ts(i));
+                window.extend(1_000..1_000 + tag_tokens);
+                window.push(ts(i + 1));
+            }
+            let entropy = token_tail_entropy(&window);
+            assert!(
+                entropy < ENTROPY_THRESHOLD,
+                "{tag_tokens} tokens: {entropy}"
+            );
+        }
+        // Speech: sentences of ten words between timestamp pairs, a few
+        // common words recurring.
+        let mut window = Vec::new();
+        for i in 0..6 {
+            window.push(ts(i));
+            for w in 0..10 {
+                window.push(if w % 4 == 0 { 262 } else { 2_000 + 10 * i + w });
+            }
+            window.push(ts(i + 1));
+        }
+        let entropy = token_tail_entropy(&window);
+        assert!(entropy > ENTROPY_THRESHOLD, "{entropy}");
+    }
+
+    #[test]
     fn token_tail_entropy_matches_whisper_cpp_reference() {
         // Faithful to whisper.cpp 6597-6617: Shannon entropy (nats) over the
         // token-id counts of the LAST 32 entries only.
@@ -11134,6 +11178,43 @@ mod tests {
             heard_to = end;
         }
         assert!(heard_to > 50.0, "the text ends at {heard_to} s of 55");
+    }
+
+    #[test]
+    fn gated_a_tag_in_carried_context_cannot_replace_the_speech_after_it() {
+        // bd-7w9j: tiny.en writes "(beeping)" every 2 s over 64 s of beeps.
+        // With all earlier text carried, each later window copied the tag
+        // and the 55 s of speech after the beeps came out as tags. Those
+        // windows loop, so each is decoded again without the context.
+        let (Some(model), Some(jfk)) = (load_tiny_en(), load_jfk_samples()) else {
+            eprintln!("SKIP tag in carried context: tiny.en model or jfk.wav missing");
+            return;
+        };
+        let mut audio: Vec<f32> = (0..64 * SAMPLE_RATE)
+            .map(|i| {
+                let t = i as f64 / SAMPLE_RATE as f64;
+                let on = if t % 2.0 < 0.6 { 0.0375 } else { 0.0 };
+                (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32
+            })
+            .collect();
+        audio.extend(jfk.repeat(5));
+        let params = DecodeParams {
+            max_context: Some(-1),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        let out = transcribe_samples(&model, &audio, &params, &noop).unwrap();
+        let speech: Vec<&str> = out
+            .segments
+            .iter()
+            .filter(|s| s.start_sec.unwrap() >= 63.0)
+            .map(|s| s.text.as_str())
+            .collect();
+        let heard = speech.concat().matches("Americans").count();
+        assert!(
+            heard >= 4,
+            "{heard} of 5 sentences after the beeps: {speech:?}"
+        );
     }
 
     #[test]
