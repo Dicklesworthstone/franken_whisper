@@ -4,6 +4,50 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-20 - **FIXED — live listening wrote phrases twice (bd-vb6o, bd-ncwi, bd-51u0).**
+
+Three causes. Each decode got the fast lane's earlier words as its prompt, and a
+greedy model repeats what it is given (bd-vb6o). The decode that closes an
+utterance used the shortened encoder window meant for the steps, against the docs;
+on it the model can write a phrase twice, and a close commits all its text
+(bd-ncwi, bd-51u0). A step could commit such a phrase as well. Now neither lane
+gets earlier text, the close uses the full window with six median steps of time,
+and a step holds back a phrase of three or more words that comes back right after
+itself.
+
+**Measurement.** Six LibriSpeech test-clean readers, 1,677 words, unpaced file
+replay on an Apple M5 Ultra under other load. Cells are the fast text's word error
+rate, extra words and mean step time; with tiny.en also the text after large-v3-turbo
+corrected it. "Before" is a build of Dec 19 morning with `--no-context` still
+available; "now" is 2861401d to c9c9b42c.
+
+large-v3-turbo as the fast model, which a Mac without the tiny.en package uses:
+
+| | default | `--alignatt-grain word` | `local-agreement` | `local-agreement-word` |
+|---|---|---|---|---|
+| before | 16.1%, 221, 543 ms | 12.6%, 151, 745 ms | not run | 21.2%, 298, 952 ms |
+| before, `--no-context` | 6.2%, 54, 377 ms | 6.4%, 55, 486 ms | not run | 6.1%, 44, 523 ms |
+| now | 3.1%, 4, 347 ms | 3.9%, 13, 433 ms | 3.3%, 6, 392 ms | 3.7%, 6, 411 ms |
+
+tiny.en as the fast model:
+
+| | default | `--alignatt-grain word` | `local-agreement` | `local-agreement-word` |
+|---|---|---|---|---|
+| before | 13.8%, 126, 147 ms; 3.5% | 22.2%, 249, 102 ms; 3.3% | not run | 19.6%, 208, 83 ms; 4.0% |
+| before, `--no-context` | 8.3%, 27, 139 ms; 4.7% | 19.2%, 207, 87 ms; 3.3% | not run | 18.4%, 199, 86 ms; 3.7% |
+| now | 7.0%, 17, 64 ms; 3.2% | 8.4%, 26, 78 ms; 3.5% | 7.2%, 19, 58 ms; 3.0% | 7.6%, 24, 63 ms; 3.6% |
+
+Phrases of three or more words that the text says twice in a row and the reading
+does not: before, 69 in the default mode with large-v3-turbo, 54 and 58 in the two
+word modes, 32 in each word mode with tiny.en; now none in any mode with either
+model. Every utterance's pieces join to its text in every run.
+
+**Limits.** Step times come from runs at different load and say little. With
+tiny.en and word grain the corrected text has 3 more errors than before (3.5%
+against 3.3%). The repeat rule holds back a phrase that a speaker really repeats
+until a later step or the close (bd-7pr4). Not yet measured: closes that run out of
+time when the audio arrives at its own pace.
+
 ## 2026-12-19 - **FIXED — a prompt cost speech without a warning; the timed prompt that was meant to fix it is REVERSED (bd-b5to, DISC-028).**
 
 Under `--prompt`, a window that the prompt left silent or without a timestamp was
