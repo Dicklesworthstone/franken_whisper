@@ -52,8 +52,10 @@ model. Every utterance's pieces join to its text in every run.
 **Limits.** Step times come from runs at different load and say little. With
 tiny.en and word grain the corrected text has 3 more errors than before (3.5%
 against 3.3%). The repeat rule holds back a phrase that a speaker really repeats
-until a later step or the close (bd-7pr4). Paced replay sends `forced_trim` on
-nearly every read once the buffer is full, before and now (bd-28y7).
+until a later step or the close (bd-7pr4). Paced replay sent `forced_trim` on
+nearly every read once the buffer was full, for audio already closed; since
+bd-28y7 it reports only audio the open utterance loses. These replays send none,
+paced or not, and unpaced they write the same text as before, byte for byte.
 
 ## 2026-12-19 - **FIXED — a prompt cost speech without a warning; the timed prompt that was meant to fix it is REVERSED (bd-b5to, DISC-028).**
 
