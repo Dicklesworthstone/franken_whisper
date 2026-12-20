@@ -40,9 +40,9 @@ tiny.en as the fast model:
 **Paced like a microphone** (`--realtime-pace`), where a close that runs out of
 time keeps only the words committed so far: large-v3-turbo, default mode, 13.8%
 (156 wrong, 76 extra) on 1244b39d (earlier text already off; the close on the
-short window with twice the median step's time), with three closes out of time, one of them costing a reader about
-100 words; now 3.2% (48, 5) and none. tiny.en now 7.5% fast and 3.2% corrected,
-none out of time.
+short window with twice the median step's time). Three closes ran out of time
+there, two of them on one reader, who lost about 100 words. Now 3.2% (48, 5) and
+none. tiny.en now 7.5% fast and 3.2% corrected, none out of time.
 
 Phrases of three or more words that the text says twice in a row and the reading
 does not: before, 69 in the default mode with large-v3-turbo, 54 and 58 in the two
