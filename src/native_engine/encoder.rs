@@ -868,6 +868,59 @@ impl EncoderWeights {
         quality_safe_int8: bool,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
+        let (plan, cpu_precision_source) = enc_quant_plan(
+            super::enc_int8_enabled(),
+            super::enc_int8_attn_in(),
+            quality_safe_int8,
+            super::enc_int8_fc1_only(),
+        );
+        Self::from_ggml_with_plan(model, plan, cpu_precision_source, checkpoint)
+    }
+
+    /// Build encoder weights using an explicit caller-selected CPU arithmetic
+    /// plan (`false` = exact `f32`, `true` = quality-safe `int8` with full-i8
+    /// `attn.out`), completely ignoring ambient `FRANKEN_WHISPER_ENC_INT8` /
+    /// `FW_ENC_INT8_*` process environment overrides so default and opt-in
+    /// int8 qualification paths are never pooled.
+    pub(crate) fn from_ggml_with_explicit_cpu_plan(
+        model: &GgmlModel,
+        use_quality_safe_int8: bool,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
+        let (plan, cpu_precision_source) = if use_quality_safe_int8 {
+            (
+                EncQuantPlan {
+                    q: true,
+                    k: true,
+                    v: true,
+                    out: OutQuant::I8,
+                    fc: true,
+                    proj: true,
+                },
+                "admitted_opt_in_int8",
+            )
+        } else {
+            (
+                EncQuantPlan {
+                    q: false,
+                    k: false,
+                    v: false,
+                    out: OutQuant::F32,
+                    fc: false,
+                    proj: false,
+                },
+                "admitted_default_f32",
+            )
+        };
+        Self::from_ggml_with_plan(model, plan, cpu_precision_source, checkpoint)
+    }
+
+    fn from_ggml_with_plan(
+        model: &GgmlModel,
+        plan: EncQuantPlan,
+        cpu_precision_source: &'static str,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Self> {
         checkpoint()?;
         let hp: &WhisperHParams = &model.hparams;
         let n_mels = positive(hp.n_mels, "n_mels")?;
@@ -929,14 +982,6 @@ impl EncoderWeights {
         let free_f32_now = false;
         #[cfg(not(target_os = "macos"))]
         let free_f32_now = super::enc_free_f32() && super::enc_weight_roundtrip().is_none();
-        // Which linears get which quant — the EXACT per-branch policy the former
-        // post-load pass applied (see the flag docs at each `enc_linear` call site).
-        let (plan, cpu_precision_source) = enc_quant_plan(
-            super::enc_int8_enabled(),
-            super::enc_int8_attn_in(),
-            quality_safe_int8,
-            super::enc_int8_fc1_only(),
-        );
 
         // Fan the per-layer weight build across the ambient rayon pool. The load
         // concurrency (and thus the transient per-tensor load-buffer footprint,

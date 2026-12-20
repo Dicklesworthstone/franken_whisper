@@ -24,6 +24,263 @@ const REVIEWED_LEGACY_ENV: &str = "FRANKEN_WHISPER_REVIEWED_LEGACY_ARTIFACTS";
 const QUARANTINED_PERF_PATH: &str = "tests/artifacts/perf/20260606t2341z-scale-baseline";
 const SCHEMA_VERSION: &str = "repository-privacy-guard-v2";
 
+/// Exact content-bound allowlist entry for deterministic public QA media
+/// fixtures derived byte-for-byte from whisper.cpp's public `samples/jfk.wav`
+/// (`sha256:59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e`,
+/// 16 kHz mono signed 16-bit PCM). Matches strictly by exact full-blob byte
+/// length and SHA-256 digest — never by filename, extension, or directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PublicQaMediaFixture {
+    byte_len: u64,
+    sha256: &'static str,
+}
+
+const PUBLIC_QA_MEDIA_FIXTURES: &[PublicQaMediaFixture] = &[
+    // tests/fixtures/native/jfk2_tiled.bin (2x whisper.cpp public jfk.wav PCM)
+    PublicQaMediaFixture {
+        byte_len: 704_044,
+        sha256: "e3afcc776d33f8d9b83741758d0e1c62d2a89ef94c93e2dde94c1a7c11b1b74e",
+    },
+    // tests/fixtures/native/jfk3_tiled.bin (3x whisper.cpp public jfk.wav PCM)
+    PublicQaMediaFixture {
+        byte_len: 1_056_044,
+        sha256: "cef8a5463c6e91178ea72c6fe35e53666b3250ec8419a45e8c50d059f15ddc57",
+    },
+    // tests/fixtures/native/jfk_cut30.bin (first 30s of 3x whisper.cpp public jfk.wav PCM)
+    PublicQaMediaFixture {
+        byte_len: 960_044,
+        sha256: "712169d8a78022fdda7d946aa478e3bbeea7f7dc75608d7327b4cc2a65a266cb",
+    },
+    // tests/fixtures/native/jfk_cut8.bin (first 8s of whisper.cpp public jfk.wav PCM)
+    PublicQaMediaFixture {
+        byte_len: 256_044,
+        sha256: "43e6a960b344dd5408628ca2f11ee444291790f0e52a5b44ea11e98fcc47f591",
+    },
+    // tests/fixtures/native/jfk_tail3.bin (last 3s of whisper.cpp public jfk.wav PCM)
+    PublicQaMediaFixture {
+        byte_len: 96_044,
+        sha256: "52d0410e23d860d17ff4614b7444e807db44c5c39ce4669a66c78cb8fef14cbf",
+    },
+];
+
+fn public_qa_media_candidate_size(size: u64) -> bool {
+    PUBLIC_QA_MEDIA_FIXTURES
+        .iter()
+        .any(|fixture| fixture.byte_len == size)
+}
+
+fn is_pinned_public_qa_media(size: u64, sha256_hex: &str) -> bool {
+    PUBLIC_QA_MEDIA_FIXTURES
+        .iter()
+        .any(|fixture| fixture.byte_len == size && fixture.sha256 == sha256_hex)
+}
+
+/// Minimal dependency-free RFC 6234 SHA-256 streaming hasher so the standalone
+/// privacy guard can bind public QA fixtures strictly by full-blob content.
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    const H0: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H0,
+            block: [0_u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], chunk: &[u8; 64]) {
+        let mut w = [0_u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (dst, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *dst = dst.wrapping_add(delta);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let block = self.block;
+                Self::compress(&mut self.state, &block);
+                self.block_len = 0;
+            }
+        }
+        let chunks = data.chunks_exact(64);
+        let remainder = chunks.remainder();
+        for chunk in chunks {
+            let mut block = [0_u8; 64];
+            block.copy_from_slice(chunk);
+            Self::compress(&mut self.state, &block);
+        }
+        if !remainder.is_empty() {
+            self.block[..remainder.len()].copy_from_slice(remainder);
+            self.block_len = remainder.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let total_bits = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..].fill(0);
+            let block = self.block;
+            Self::compress(&mut self.state, &block);
+            self.block.fill(0);
+        } else {
+            self.block[self.block_len..56].fill(0);
+        }
+        self.block[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let block = self.block;
+        Self::compress(&mut self.state, &block);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            for byte in word.to_be_bytes() {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                hex.push(HEX[(byte >> 4) as usize] as char);
+                hex.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+        hex
+    }
+}
+
+struct Sha256Sink {
+    hasher: Sha256,
+}
+
+impl Write for Sha256Sink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanMode {
     Tracked,
@@ -55,6 +312,7 @@ struct ContentInspection {
     blob_prefixes_inspected: usize,
     blobs_fully_inspected: usize,
     non_blob_entries_inspected: usize,
+    public_qa_media_fixtures_verified: usize,
 }
 
 fn main() -> ExitCode {
@@ -135,7 +393,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<bool, ()> {
     })?;
     let authority_fingerprint = authority_fingerprint(&reviewed_specs);
     println!(
-        "{{\"event\":\"privacy_guard.ok\",\"schema_version\":\"{}\",\"semantic_text_scope\":\"artifact-and-corpus-roots\",\"index_entries_considered\":{},\"paths_inspected\":{},\"content_phase_entries\":{},\"blob_prefixes_inspected\":{},\"blobs_fully_inspected\":{},\"non_blob_entries_inspected\":{},\"authority_entries\":{},\"reviewed_exemptions\":{},\"authority_fingerprint_fnv1a64\":\"{}\"}}",
+        "{{\"event\":\"privacy_guard.ok\",\"schema_version\":\"{}\",\"semantic_text_scope\":\"artifact-and-corpus-roots\",\"index_entries_considered\":{},\"paths_inspected\":{},\"content_phase_entries\":{},\"blob_prefixes_inspected\":{},\"blobs_fully_inspected\":{},\"non_blob_entries_inspected\":{},\"public_qa_media_fixtures_verified\":{},\"authority_entries\":{},\"reviewed_exemptions\":{},\"authority_fingerprint_fnv1a64\":\"{}\"}}",
         SCHEMA_VERSION,
         paths.len(),
         paths.len().saturating_sub(reviewed_paths.len()),
@@ -143,6 +401,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<bool, ()> {
         inspection.blob_prefixes_inspected,
         inspection.blobs_fully_inspected,
         inspection.non_blob_entries_inspected,
+        inspection.public_qa_media_fixtures_verified,
         reviewed_specs.len(),
         reviewed_paths.len(),
         authority_fingerprint
@@ -536,13 +795,30 @@ fn inspect_contents(entries: &[&IndexEntry]) -> io::Result<ContentInspection> {
             let mut bytes = vec![0_u8; capture_size];
             reader.read_exact(&mut bytes)?;
             let remaining = size.saturating_sub(capture_size as u64);
-            let drained = io::copy(&mut reader.by_ref().take(remaining), &mut io::sink())?;
-            if drained != remaining {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated git blob",
-                ));
-            }
+            let candidate_public_qa = media_magic(&bytes) && public_qa_media_candidate_size(size);
+            let full_blob_sha256 = if candidate_public_qa {
+                let mut sink = Sha256Sink {
+                    hasher: Sha256::new(),
+                };
+                sink.hasher.update(&bytes);
+                let drained = io::copy(&mut reader.by_ref().take(remaining), &mut sink)?;
+                if drained != remaining {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated git blob",
+                    ));
+                }
+                Some(sink.hasher.finalize_hex())
+            } else {
+                let drained = io::copy(&mut reader.by_ref().take(remaining), &mut io::sink())?;
+                if drained != remaining {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated git blob",
+                    ));
+                }
+                None
+            };
             let mut terminator = [0_u8; 1];
             reader.read_exact(&mut terminator)?;
             if terminator != [b'\n'] {
@@ -551,7 +827,15 @@ fn inspect_contents(entries: &[&IndexEntry]) -> io::Result<ContentInspection> {
                     "invalid git batch terminator",
                 ));
             }
-            if let Some(finding) = inspect_blob(entry, size, &bytes) {
+            if candidate_public_qa
+                && full_blob_sha256
+                    .as_deref()
+                    .is_some_and(|digest| is_pinned_public_qa_media(size, digest))
+            {
+                inspection.public_qa_media_fixtures_verified += 1;
+            } else if let Some(finding) =
+                inspect_blob_with_digest(entry, size, &bytes, full_blob_sha256.as_deref())
+            {
                 inspection.findings.push(finding);
             }
         }
@@ -571,9 +855,22 @@ fn inspect_contents(entries: &[&IndexEntry]) -> io::Result<ContentInspection> {
     Ok(inspection)
 }
 
+#[cfg(test)]
 fn inspect_blob(entry: &IndexEntry, size: u64, bytes: &[u8]) -> Option<Finding> {
+    inspect_blob_with_digest(entry, size, bytes, None)
+}
+
+fn inspect_blob_with_digest(
+    entry: &IndexEntry,
+    size: u64,
+    bytes: &[u8],
+    full_blob_sha256: Option<&str>,
+) -> Option<Finding> {
     let path = &entry.path;
     if media_magic(bytes) {
+        if full_blob_sha256.is_some_and(|digest| is_pinned_public_qa_media(size, digest)) {
+            return None;
+        }
         return Some(finding(path, "FW-PRIVACY-MEDIA-CONTENT"));
     }
     if model_artifact_magic(bytes) {
@@ -920,7 +1217,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        IndexEntry, ReviewedSpec, inspect_blob, inspect_path, looks_like_transcript, media_magic,
+        CONTENT_MAGIC_PREFIX_BYTES, IndexEntry, ReviewedSpec, Sha256, inspect_blob,
+        inspect_blob_with_digest, inspect_path, looks_like_transcript, media_magic,
         model_artifact_magic, parse_index_entries, parse_reviewed_specs, read_bounded_prefix,
         reviewed_spec_matches,
     };
@@ -1263,5 +1561,124 @@ mod tests {
             offset: 0,
         };
         assert_eq!(read_bounded_prefix(&mut reader).expect("prefix"), expected);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_exact_public_jfk_fixtures() {
+        let hash = |bytes: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(bytes);
+            h.finalize_hex()
+        };
+        assert_eq!(
+            hash(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hash(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hash(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+
+        // Verify streaming update across arbitrary chunk splits matches one-shot.
+        let mut streamed = Sha256::new();
+        for chunk in b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            .chunks(13)
+        {
+            streamed.update(chunk);
+        }
+        assert_eq!(
+            streamed.finalize_hex(),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+    }
+
+    #[test]
+    fn public_qa_media_policy_binds_exact_content_and_rejects_mutations_and_planted_recordings() {
+        let jfk_entry = IndexEntry {
+            path: "tests/fixtures/native/jfk_cut8.bin".into(),
+            mode: "100644".to_owned(),
+            oid: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        };
+
+        // 1. Exact pinned public JFK bytes pass content inspection.
+        let jfk_bytes = std::fs::read("tests/fixtures/native/jfk_cut8.bin")
+            .expect("tracked public jfk_cut8.bin fixture");
+        let mut hasher = Sha256::new();
+        hasher.update(&jfk_bytes);
+        let exact_digest = hasher.finalize_hex();
+        assert_eq!(
+            exact_digest,
+            "43e6a960b344dd5408628ca2f11ee444291790f0e52a5b44ea11e98fcc47f591"
+        );
+        assert!(
+            inspect_blob_with_digest(
+                &jfk_entry,
+                jfk_bytes.len() as u64,
+                &jfk_bytes[..CONTENT_MAGIC_PREFIX_BYTES],
+                Some(&exact_digest),
+            )
+            .is_none(),
+            "exact pinned public JFK content must pass"
+        );
+
+        // 2. Mutating a single byte far past the 8 KiB magic prefix MUST fail closed.
+        let mut mutated = jfk_bytes.clone();
+        let last = mutated.len() - 1;
+        mutated[last] ^= 0x01;
+        let mut mutated_hasher = Sha256::new();
+        mutated_hasher.update(&mutated);
+        let mutated_digest = mutated_hasher.finalize_hex();
+        assert_eq!(
+            inspect_blob_with_digest(
+                &jfk_entry,
+                mutated.len() as u64,
+                &mutated[..CONTENT_MAGIC_PREFIX_BYTES],
+                Some(&mutated_digest),
+            )
+            .expect("1-byte mutated fixture must be rejected")
+            .code,
+            "FW-PRIVACY-MEDIA-CONTENT"
+        );
+
+        // 3. Planting an unrelated WAV recording of the EXACT same length under the
+        //    exact same fixture filename MUST fail closed (no filename/dir exemption).
+        let mut planted = vec![0_u8; jfk_bytes.len()];
+        planted[..16].copy_from_slice(b"RIFF\x24\xe8\x03\x00WAVEfmt ");
+        planted[16..32].copy_from_slice(b"unrelated-audio!");
+        let mut planted_hasher = Sha256::new();
+        planted_hasher.update(&planted);
+        let planted_digest = planted_hasher.finalize_hex();
+        assert_eq!(
+            inspect_blob_with_digest(
+                &jfk_entry,
+                planted.len() as u64,
+                &planted[..CONTENT_MAGIC_PREFIX_BYTES],
+                Some(&planted_digest),
+            )
+            .expect("planted unrelated recording under same filename must be rejected")
+            .code,
+            "FW-PRIVACY-MEDIA-CONTENT"
+        );
+
+        // 4. Media extensions and private directories remain rejected in path phase
+        //    even if carrying the exact JFK fixture name.
+        assert_eq!(
+            inspect_path(Path::new("tests/fixtures/native/jfk_cut8.wav"))
+                .expect("wav extension must still fail path phase")
+                .code,
+            "FW-PRIVACY-MEDIA-PATH"
+        );
+        assert_eq!(
+            inspect_path(Path::new("private/jfk_cut8.bin"))
+                .expect("private dir must still fail path phase")
+                .code,
+            "FW-PRIVACY-PRIVATE-DIRECTORY"
+        );
     }
 }
