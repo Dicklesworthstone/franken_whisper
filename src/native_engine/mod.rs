@@ -33,6 +33,8 @@ pub mod decode;
 pub mod decoder;
 pub mod dtw;
 pub mod encoder;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod encoder_state;
 pub mod ggml;
 pub mod mel;
 #[cfg(not(target_arch = "wasm32"))]

@@ -518,6 +518,389 @@ impl AdmittedModel {
             output,
         })
     }
+
+    /// Execute caller-bounded CPU inference work inside this model's admitted
+    /// worker grant and revocation checks, exposing the immutable
+    /// [`LoadedModel`] reference strictly for the duration of the operation.
+    pub(crate) fn run_admitted_compute<R: Send>(
+        &self,
+        requested_workers: usize,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        work: impl FnOnce(&LoadedModel, usize, &(dyn Fn() -> FwResult<()> + Sync)) -> FwResult<R> + Send,
+    ) -> FwResult<R> {
+        let operation = self.admission.begin(requested_workers)?;
+        let guarded = || {
+            self.admission.check()?;
+            checkpoint()?;
+            self.admission.check()
+        };
+        guarded()?;
+        let workers = operation.workers;
+        let result = operation.run(|| work(&self.inner.loaded, workers, &guarded))?;
+        guarded()?;
+        Ok(result)
+    }
+
+    /// Check that this model's admission grant has not been revoked.
+    pub(crate) fn check_admitted(&self) -> FwResult<()> {
+        self.admission.check()
+    }
+}
+
+/// Build a deterministic, non-trivial, self-contained Whisper GGML model blob
+/// suitable for offline reproducible qualification of [`AdmittedModel`] and
+/// immutable speech encoder-state sharing without external multi-MB downloads.
+///
+/// Uses `n_vocab = 51864` (matching `tiny.en`), `n_mels = 16`,
+/// `n_audio_ctx = 1500`, `n_audio_state = 16`, `n_audio_head = 2`,
+/// `n_audio_layer = 2`, `n_text_ctx = 32`, `n_text_state = 16`,
+/// `n_text_head = 2`, `n_text_layer = 1`, `ftype = 0` (`f32`), a non-zero
+/// triangular mel filterbank (`16 x 201`), and deterministic non-trivial
+/// encoder/decoder weights so distinct PCM inputs yield distinct log-mel
+/// spectrograms, distinct encoder frames, and distinct decoder logits.
+#[must_use]
+pub fn synthetic_qualification_ggml_bytes() -> Vec<u8> {
+    const GGML_MAGIC: u32 = 0x6767_6d6c;
+    const N_VOCAB: i32 = 51_864;
+    const N_AUDIO_CTX: i32 = 1500;
+    const N_AUDIO_STATE: i32 = 16;
+    const N_AUDIO_HEAD: i32 = 2;
+    const N_AUDIO_LAYER: i32 = 2;
+    const N_TEXT_CTX: i32 = 32;
+    const N_TEXT_STATE: i32 = 16;
+    const N_TEXT_HEAD: i32 = 2;
+    const N_TEXT_LAYER: i32 = 1;
+    const N_MELS: i32 = 16;
+    const N_FFT_BINS: i32 = 201;
+    const FILE_VOCAB: usize = 64;
+
+    let n_state = N_AUDIO_STATE as usize;
+    let n_mels = N_MELS as usize;
+    let n_audio_ctx = N_AUDIO_CTX as usize;
+    let n_text_ctx = N_TEXT_CTX as usize;
+    let n_vocab = N_VOCAB as usize;
+    let mlp_hidden = 4 * n_state;
+    let conv_k = 3usize;
+
+    fn det_val(index: usize, salt: u64, scale: f32) -> f32 {
+        let mixed = (index as u64)
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add(salt.wrapping_mul(40_503))
+            % 1009;
+        (((mixed as f32) / 1009.0) - 0.5) * scale
+    }
+
+    fn push_tensor(
+        out: &mut Vec<u8>,
+        name: &str,
+        logical_shape: &[usize],
+        salt: u64,
+        scale: f32,
+        bias_offset: f32,
+    ) {
+        out.extend_from_slice(&(logical_shape.len() as i32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as i32).to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes()); // f32
+        for &d in logical_shape.iter().rev() {
+            out.extend_from_slice(&(d as i32).to_le_bytes());
+        }
+        out.extend_from_slice(name.as_bytes());
+        let n_elements: usize = logical_shape.iter().product();
+        for i in 0..n_elements {
+            let v = bias_offset + det_val(i, salt, scale);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    let mut b = Vec::with_capacity(4 * 1024 * 1024);
+    b.extend_from_slice(&GGML_MAGIC.to_le_bytes());
+    for v in [
+        N_VOCAB,
+        N_AUDIO_CTX,
+        N_AUDIO_STATE,
+        N_AUDIO_HEAD,
+        N_AUDIO_LAYER,
+        N_TEXT_CTX,
+        N_TEXT_STATE,
+        N_TEXT_HEAD,
+        N_TEXT_LAYER,
+        N_MELS,
+        0, // ftype = f32
+    ] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // Triangular mel filterbank spanning 201 FFT bins across 16 mel bands.
+    b.extend_from_slice(&N_MELS.to_le_bytes());
+    b.extend_from_slice(&N_FFT_BINS.to_le_bytes());
+    let bins = N_FFT_BINS as usize;
+    for mel_idx in 0..n_mels {
+        let center = ((mel_idx + 1) * (bins - 2)) / (n_mels + 1);
+        let half_width = (bins / (n_mels + 1)).max(3);
+        for bin in 0..bins {
+            let dist = bin.abs_diff(center);
+            let weight = if dist < half_width {
+                1.0 - (dist as f32) / (half_width as f32)
+            } else {
+                0.0
+            };
+            b.extend_from_slice(&weight.to_le_bytes());
+        }
+    }
+
+    // Printable word-like ASCII vocabulary tokens for readable deterministic decodes.
+    b.extend_from_slice(&(FILE_VOCAB as i32).to_le_bytes());
+    for i in 0..FILE_VOCAB {
+        let tok = format!(" w{i:02}");
+        b.extend_from_slice(&(tok.len() as u32).to_le_bytes());
+        b.extend_from_slice(tok.as_bytes());
+    }
+
+    // Encoder tensors.
+    push_tensor(
+        &mut b,
+        "encoder.conv1.weight",
+        &[n_state, n_mels, conv_k],
+        11,
+        0.25,
+        0.0,
+    );
+    push_tensor(&mut b, "encoder.conv1.bias", &[n_state], 13, 0.05, 0.0);
+    push_tensor(
+        &mut b,
+        "encoder.conv2.weight",
+        &[n_state, n_state, conv_k],
+        17,
+        0.25,
+        0.0,
+    );
+    push_tensor(&mut b, "encoder.conv2.bias", &[n_state], 19, 0.05, 0.0);
+    push_tensor(
+        &mut b,
+        "encoder.positional_embedding",
+        &[n_audio_ctx, n_state],
+        23,
+        0.15,
+        0.0,
+    );
+    for i in 0..(N_AUDIO_LAYER as usize) {
+        let s = 100 + (i as u64) * 31;
+        let p = |k: &str| format!("encoder.blocks.{i}.{k}");
+        push_tensor(&mut b, &p("attn_ln.weight"), &[n_state], s + 1, 0.1, 1.0);
+        push_tensor(&mut b, &p("attn_ln.bias"), &[n_state], s + 2, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("attn.query.weight"),
+            &[n_state, n_state],
+            s + 3,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("attn.query.bias"), &[n_state], s + 4, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("attn.key.weight"),
+            &[n_state, n_state],
+            s + 5,
+            0.2,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("attn.value.weight"),
+            &[n_state, n_state],
+            s + 6,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("attn.value.bias"), &[n_state], s + 7, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("attn.out.weight"),
+            &[n_state, n_state],
+            s + 8,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("attn.out.bias"), &[n_state], s + 9, 0.05, 0.0);
+        push_tensor(&mut b, &p("mlp_ln.weight"), &[n_state], s + 10, 0.1, 1.0);
+        push_tensor(&mut b, &p("mlp_ln.bias"), &[n_state], s + 11, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("mlp.0.weight"),
+            &[mlp_hidden, n_state],
+            s + 12,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("mlp.0.bias"), &[mlp_hidden], s + 13, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("mlp.2.weight"),
+            &[n_state, mlp_hidden],
+            s + 14,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("mlp.2.bias"), &[n_state], s + 15, 0.05, 0.0);
+    }
+    push_tensor(&mut b, "encoder.ln_post.weight", &[n_state], 401, 0.1, 1.0);
+    push_tensor(&mut b, "encoder.ln_post.bias", &[n_state], 403, 0.05, 0.0);
+
+    // Decoder tensors.
+    push_tensor(
+        &mut b,
+        "decoder.token_embedding.weight",
+        &[n_vocab, n_state],
+        501,
+        0.2,
+        0.0,
+    );
+    push_tensor(
+        &mut b,
+        "decoder.positional_embedding",
+        &[n_text_ctx, n_state],
+        503,
+        0.1,
+        0.0,
+    );
+    push_tensor(&mut b, "decoder.ln.weight", &[n_state], 509, 0.1, 1.0);
+    push_tensor(&mut b, "decoder.ln.bias", &[n_state], 511, 0.05, 0.0);
+    for i in 0..(N_TEXT_LAYER as usize) {
+        let s = 600 + (i as u64) * 37;
+        let p = |k: &str| format!("decoder.blocks.{i}.{k}");
+        push_tensor(&mut b, &p("attn_ln.weight"), &[n_state], s + 1, 0.1, 1.0);
+        push_tensor(&mut b, &p("attn_ln.bias"), &[n_state], s + 2, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("attn.query.weight"),
+            &[n_state, n_state],
+            s + 3,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("attn.query.bias"), &[n_state], s + 4, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("attn.key.weight"),
+            &[n_state, n_state],
+            s + 5,
+            0.2,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("attn.value.weight"),
+            &[n_state, n_state],
+            s + 6,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("attn.value.bias"), &[n_state], s + 7, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("attn.out.weight"),
+            &[n_state, n_state],
+            s + 8,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("attn.out.bias"), &[n_state], s + 9, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("cross_attn_ln.weight"),
+            &[n_state],
+            s + 10,
+            0.1,
+            1.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("cross_attn_ln.bias"),
+            &[n_state],
+            s + 11,
+            0.05,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("cross_attn.query.weight"),
+            &[n_state, n_state],
+            s + 12,
+            0.2,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("cross_attn.query.bias"),
+            &[n_state],
+            s + 13,
+            0.05,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("cross_attn.key.weight"),
+            &[n_state, n_state],
+            s + 14,
+            0.2,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("cross_attn.value.weight"),
+            &[n_state, n_state],
+            s + 15,
+            0.2,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("cross_attn.value.bias"),
+            &[n_state],
+            s + 16,
+            0.05,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("cross_attn.out.weight"),
+            &[n_state, n_state],
+            s + 17,
+            0.2,
+            0.0,
+        );
+        push_tensor(
+            &mut b,
+            &p("cross_attn.out.bias"),
+            &[n_state],
+            s + 18,
+            0.05,
+            0.0,
+        );
+        push_tensor(&mut b, &p("mlp_ln.weight"), &[n_state], s + 19, 0.1, 1.0);
+        push_tensor(&mut b, &p("mlp_ln.bias"), &[n_state], s + 20, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("mlp.0.weight"),
+            &[mlp_hidden, n_state],
+            s + 21,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("mlp.0.bias"), &[mlp_hidden], s + 22, 0.05, 0.0);
+        push_tensor(
+            &mut b,
+            &p("mlp.2.weight"),
+            &[n_state, mlp_hidden],
+            s + 23,
+            0.2,
+            0.0,
+        );
+        push_tensor(&mut b, &p("mlp.2.bias"), &[n_state], s + 24, 0.05, 0.0);
+    }
+
+    b
 }
 
 /// Canonical audio prepared using the host's named preprocessing recipe.
