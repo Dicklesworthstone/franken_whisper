@@ -634,7 +634,7 @@ never stderr prose. Taxonomy:
 | `diarization_audio_invalid` / `diarization_resource_limit` | invalid PCM/clock or allocation failure | retain the transcript and finalized speaker prefix; inspect the stable cause |
 | `diarization_decode_failed` / `diarization_worker_failed` | speaker inference returned an error or the worker panicked | lane stays disabled; the warning contains an error code or stable cause, without model paths or raw inference text |
 | `diarization_cancelled` / `diarization_drain_timeout` | cancellation or terminal speaker-drain deadline | no further speaker updates; the uncovered suffix remains unknown |
-| `forced_trim` | the rolling buffer evicted older audio outside the current utterance | use `dropped_sec` to track how much history the cap removed |
+| `forced_trim` | the rolling buffer dropped audio of the open utterance. The length limit closes an utterance with `max_len` before that can happen, so this marks a fault; trimming silence and closed utterances is routine and sends nothing | the utterance's text may miss `t0_sec` to `t1_sec` (`dropped_sec` long); `utterance_id` names it |
 | `decode_behind` | step decodes lagging real time | reduce encode cost (quiet host, fewer threads competing); larger `--step-ms` |
 | `persist_degraded` | storage sink failed an atomic flush; its exact pending batch is retained within a bounded buffer | check disk/space; continued failure at the buffer limit ends the session with a storage error; use `--no-persist` if history is optional |
 | `endpoint_flush_timeout` | final fast decode reached its deadline at an inference checkpoint | the utterance closes with its committed words; the warning identifies the unfinished audio interval and budget |

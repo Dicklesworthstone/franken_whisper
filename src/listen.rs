@@ -58,13 +58,18 @@ impl Default for SessionBufferConfig {
     }
 }
 
-/// Report of a forced front-trim under the buffer cap (pathological
-/// continuous speech the policy could not commit). The driver surfaces this
-/// as `listen.warning {reason: "forced_trim"}` and counts it in
-/// `session_stats`.
+/// Audio of the open utterance that the buffer cap dropped. The driver
+/// splits an utterance before it outgrows the cap, so this marks a broken
+/// invariant rather than long speech. The driver surfaces it as
+/// `listen.warning {reason: "forced_trim"}`. Trims of closed utterances and
+/// silence are routine and produce no report (bd-28y7).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ForcedTrim {
-    /// Audio dropped from the front, in seconds.
+    /// Session time where the lost audio of the open utterance starts.
+    pub t0_sec: f64,
+    /// Session time where the retained audio now starts.
+    pub t1_sec: f64,
+    /// `t1_sec - t0_sec`: seconds of the open utterance lost.
     pub dropped_sec: f64,
 }
 
@@ -84,7 +89,7 @@ pub struct SessionBuffer {
     committed_through: u64,
     /// Largest buffered length observed (for `session_stats`).
     high_water_samples: usize,
-    /// Total forced-trim events (for `session_stats`).
+    /// Trims that dropped audio of the open utterance.
     forced_trims: u64,
 }
 
@@ -224,7 +229,7 @@ impl SessionBuffer {
         samples_to_seconds(self.high_water_samples as u64)
     }
 
-    /// Count of forced trims (for `session_stats`).
+    /// Count of trims that dropped audio of the open utterance.
     #[must_use]
     pub fn forced_trims(&self) -> u64 {
         self.forced_trims
@@ -284,29 +289,33 @@ impl SessionBuffer {
         })
     }
 
-    /// Enforce the buffer cap by force-trimming from the front when the
-    /// policy cannot commit (pathological continuous speech). Returns the
-    /// forced-trim report when a trim happened; the driver must surface it.
-    pub fn enforce_cap(&mut self) -> Option<ForcedTrim> {
+    /// Enforce the buffer cap by trimming from the front. `open_from_sec` is
+    /// the start of the open utterance, or `None` between utterances. Audio
+    /// before it is silence or belongs to closed utterances, whose audio the
+    /// quality job has already copied, so trimming it is routine and goes
+    /// unreported. Returns a report only when the trim reaches into the open
+    /// utterance; the driver must surface it.
+    pub fn enforce_cap(&mut self, open_from_sec: Option<f64>) -> Option<ForcedTrim> {
         let cap = seconds_to_samples(self.cfg.max_buffer_sec);
         if self.samples.len() <= cap {
             return None;
         }
+        let before = self.trimmed;
         let excess = (self.samples.len() - cap) as u64;
-        let target_start = self.trimmed + excess;
-        let dropped = self.trim_front_to(target_start);
-        if dropped > 0.0 {
-            self.forced_trims += 1;
-            // Audio ahead of the watermark was dropped: move the watermark up
-            // so later trims/mappings stay consistent (the text for this
-            // audio comes from the last partial — degraded but honest).
-            self.committed_through = self.committed_through.max(self.trimmed);
-            Some(ForcedTrim {
-                dropped_sec: dropped,
-            })
-        } else {
-            None
+        self.trim_front_to(before + excess);
+        // Audio ahead of the watermark may have gone: move the watermark up
+        // so later trims and mappings stay consistent.
+        self.committed_through = self.committed_through.max(self.trimmed);
+        let open_from = (seconds_to_samples(open_from_sec?.max(0.0)) as u64).max(before);
+        if self.trimmed <= open_from {
+            return None;
         }
+        self.forced_trims += 1;
+        Some(ForcedTrim {
+            t0_sec: samples_to_seconds(open_from),
+            t1_sec: samples_to_seconds(self.trimmed),
+            dropped_sec: samples_to_seconds(self.trimmed - open_from),
+        })
     }
 
     /// Trim the buffer front so it starts at absolute sample
@@ -5290,19 +5299,31 @@ fn run_prepared_listen_session(
             }
 
             // -- buffer cap ----------------------------------------------------
-            if let Some(forced) = buffer.enforce_cap() {
-                // Trimming old silence or already-committed audio leaves the
-                // next decode's origin intact. Only eviction into its window
-                // makes the previous LocalAgreement hypothesis incomparable.
-                if buffer.trimmed > seconds_to_samples(committed_end_sec) as u64 {
-                    policy.reset();
-                }
+            // The length limit above splits an utterance before it outgrows
+            // the cap, so the cap normally trims only silence and closed
+            // utterances, a little on each capture read.
+            let trimmed_before = buffer.trimmed;
+            let forced = buffer.enforce_cap(in_speech.then_some(utterance_t0));
+            // Trimming old silence or already-committed audio leaves the
+            // next decode's origin intact. Only eviction into its window
+            // makes the previous LocalAgreement hypothesis incomparable.
+            if buffer.trimmed > trimmed_before
+                && buffer.trimmed > seconds_to_samples(committed_end_sec) as u64
+            {
+                policy.reset();
+            }
+            if let Some(forced) = forced {
                 emit_seq!(robot::listen_warning_value(
                     &run_id,
                     seq,
                     &now_ts(),
                     "forced_trim",
-                    serde_json::json!({"dropped_sec": forced.dropped_sec}),
+                    serde_json::json!({
+                        "utterance_id": utterance_id,
+                        "t0_sec": forced.t0_sec,
+                        "t1_sec": forced.t1_sec,
+                        "dropped_sec": forced.dropped_sec,
+                    }),
                 ));
             }
 
@@ -9501,15 +9522,18 @@ mod tests {
             max_buffer_sec: 2.0,
             ..cfg()
         });
-        // Leading silence may be trimmed without closing speech early.
+        // Leading silence may be trimmed without closing speech early, and
+        // trimming it is no loss to report.
         buffer.push(&vec![0.0; SAMPLE_RATE * 2]);
         let start = buffer.session_duration_sec();
         buffer.push(&vec![0.25; SAMPLE_RATE]);
         assert_eq!(buffer.utterance_limit(start, 90.0), None);
-        buffer.enforce_cap().unwrap();
+        assert_eq!(buffer.enforce_cap(Some(start)), None);
+        assert_eq!(buffer.session_offset_sec(), 1.0);
         buffer.push(&vec![0.25; SAMPLE_RATE]);
         assert_eq!(buffer.utterance_limit(start, 90.0), None);
-        buffer.enforce_cap().unwrap();
+        assert_eq!(buffer.enforce_cap(Some(start)), None);
+        assert_eq!(buffer.session_offset_sec(), start);
 
         buffer.push(&[0.5]);
         assert_eq!(
@@ -9583,7 +9607,9 @@ mod tests {
         });
         buffer.push(&vec![0.1; SAMPLE_RATE * 3]);
         buffer.push(&vec![0.2; SAMPLE_RATE * 2]);
-        buffer.enforce_cap().expect("evict first three seconds");
+        buffer
+            .enforce_cap(Some(0.0))
+            .expect("evict the open utterance's first three seconds");
 
         let mut decoded = decode_listen_window(&buffer, 0.0, 5.0, |pcm| {
             assert_eq!(pcm, vec![0.2; SAMPLE_RATE * 2]);
@@ -10061,7 +10087,9 @@ mod tests {
             ..cfg()
         });
         buffer.push(&vec![0.1; SAMPLE_RATE * 5]);
-        buffer.enforce_cap().expect("evict first three seconds");
+        buffer
+            .enforce_cap(Some(0.0))
+            .expect("evict the open utterance's first three seconds");
         let event = match ConfirmJob::from_buffer(
             &buffer,
             7,
@@ -10305,7 +10333,7 @@ mod tests {
                 b.set_committed_through(commit_sec);
                 b.trim_to_committed();
             }
-            let _ = b.enforce_cap();
+            let _ = b.enforce_cap(None);
             // Invariant: offset + buffered == total pushed, exactly.
             let total = b.session_offset_sec() + b.buffer_sec();
             let expected = pushed as f64 / SAMPLE_RATE as f64;
@@ -10317,15 +10345,78 @@ mod tests {
     }
 
     #[test]
-    fn cap_enforcement_force_trims_and_reports() {
+    fn cap_reports_only_the_audio_the_open_utterance_loses() {
+        // Between utterances the cap trims without a report.
         let mut b = SessionBuffer::new(cfg());
         b.push(&vec![0.0; SAMPLE_RATE * 15]); // 15 s > 12 s cap
-        let forced = b.enforce_cap().expect("cap must force a trim");
-        assert!((forced.dropped_sec - 3.0).abs() < 1e-9);
-        assert!((b.buffer_sec() - 12.0).abs() < 1e-9);
+        assert_eq!(b.enforce_cap(None), None);
+        assert_eq!((b.session_offset_sec(), b.buffer_sec()), (3.0, 12.0));
+        assert_eq!(b.forced_trims(), 0);
+
+        // An utterance opened at 1 s loses its first 2 s.
+        let mut b = SessionBuffer::new(cfg());
+        b.push(&vec![0.0; SAMPLE_RATE * 15]);
+        let forced = b.enforce_cap(Some(1.0)).expect("open utterance trimmed");
+        assert_eq!(
+            (forced.t0_sec, forced.t1_sec, forced.dropped_sec),
+            (1.0, 3.0, 2.0)
+        );
         assert_eq!(b.forced_trims(), 1);
         // Under cap: no-op.
-        assert!(b.enforce_cap().is_none());
+        assert_eq!(b.enforce_cap(Some(1.0)), None);
+        assert_eq!(b.forced_trims(), 1);
+
+        // An utterance opened before audio already trimmed counts only what
+        // this trim takes.
+        b.push(&vec![0.0; SAMPLE_RATE]);
+        let forced = b.enforce_cap(Some(1.0)).expect("open utterance trimmed");
+        assert_eq!(
+            (forced.t0_sec, forced.t1_sec, forced.dropped_sec),
+            (3.0, 4.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn a_buffer_held_at_its_cap_by_small_reads_drops_no_open_speech() {
+        // Mirrors the driver's order on each 20 ms read: push, split an
+        // utterance at its length limit, then enforce the cap. One minute of
+        // speech after a second of silence keeps the cap trimming on most
+        // reads, and none of those trims reaches the open utterance.
+        let read = SAMPLE_RATE / 50;
+        let mut b = SessionBuffer::new(cfg());
+        let mut open: Option<f64> = None;
+        let mut splits = 0;
+        let mut trimming_reads = 0;
+        for n in 0..(61 * 50) {
+            b.push(&vec![if n < 50 { 0.0 } else { 0.25 }; read]);
+            if n == 50 {
+                open = Some(b.session_duration_sec() - 0.02);
+            }
+            if let Some(t0) = open
+                && b.utterance_limit(t0, 90.0).is_some()
+            {
+                let t1 = b.session_duration_sec();
+                b.set_committed_through(t1);
+                b.trim_to_committed();
+                open = Some(t1);
+                splits += 1;
+            }
+            let before = b.session_offset_sec();
+            assert_eq!(b.enforce_cap(open), None, "read {n}");
+            if b.session_offset_sec() > before {
+                trimming_reads += 1;
+            }
+            assert!(b.buffer_sec() <= 12.0 + 1e-9);
+            let t0 = open.unwrap_or(b.session_offset_sec());
+            assert_eq!(
+                b.window_from(t0).len(),
+                ((b.session_duration_sec() - t0) * SAMPLE_RATE as f64).round() as usize,
+                "read {n}: the open utterance lost audio"
+            );
+        }
+        assert_eq!(splits, 4);
+        assert!(trimming_reads > 10, "{trimming_reads}");
+        assert_eq!(b.forced_trims(), 0);
     }
 
     #[test]
@@ -10753,7 +10844,12 @@ mod tests {
             ..cfg()
         });
         buffer.push(&vec![0.1; SAMPLE_RATE * 8]);
-        buffer.enforce_cap().expect("trim earlier session audio");
+        assert_eq!(
+            buffer.enforce_cap(Some(6.5)),
+            None,
+            "earlier session audio goes without a report"
+        );
+        assert_eq!(buffer.session_offset_sec(), 6.0);
         let job = ConfirmJob::from_buffer(
             &buffer,
             7,
@@ -11664,7 +11760,7 @@ mod tests {
         let mut b = SessionBuffer::new(cfg());
         for _ in 0..60 {
             b.push(&vec![0.0; SAMPLE_RATE]); // 1 s at a time
-            let _ = b.enforce_cap();
+            assert_eq!(b.enforce_cap(None), None);
             assert!(b.buffer_sec() <= 12.0 + 1e-9);
         }
         assert!((b.session_duration_sec() - 60.0).abs() < 1e-9);
@@ -11675,13 +11771,13 @@ mod tests {
     fn allocation_stability_after_warmup() {
         let mut b = SessionBuffer::new(cfg());
         b.push(&vec![0.0; SAMPLE_RATE * 12]);
-        let _ = b.enforce_cap();
+        let _ = b.enforce_cap(None);
         let cap_before = b.samples.capacity();
         for _ in 0..50 {
             b.push(&vec![0.0; SAMPLE_RATE / 2]);
             b.set_committed_through(b.session_duration_sec() - 0.5);
             b.trim_to_committed();
-            let _ = b.enforce_cap();
+            let _ = b.enforce_cap(None);
         }
         assert_eq!(
             b.samples.capacity(),
