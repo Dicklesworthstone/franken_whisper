@@ -249,9 +249,11 @@ arm has is 9, and a third transcript of the call does not have those either. The
 difference is spread over the hour in bits of one to four words. Of 491 such
 words, 308 are fillers ("um", "like", "you know") and 53 are restarts.
 
-**What it costs.** Without context large-v3-turbo leaves out more fillers, so a
-verbatim transcript of conversation is better with `--max-context -1`. tiny.en is
-half a point worse than with timed text. It had no context before either, so its
+**What it costs.** Without context large-v3-turbo leaves out more fillers. On
+that hour `--max-context -1` kept them, but on the whole call, which opens with
+24 s of noise, it lost everything after them to one repeated tag (DISC-027,
+bd-7w9j). It is no safe way to get fillers back. tiny.en is half a point worse
+than with timed text. It had no context before either, so its
 default result does not change.
 
 **What it does to older ratios.** `scripts/whisper_cpp_ab.sh` ran whisper.cpp
