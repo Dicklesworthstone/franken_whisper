@@ -37,6 +37,13 @@ tiny.en as the fast model:
 | before, `--no-context` | 8.3%, 27, 139 ms; 4.7% | 19.2%, 207, 87 ms; 3.3% | not run | 18.4%, 199, 86 ms; 3.7% |
 | now | 7.0%, 17, 64 ms; 3.2% | 8.4%, 26, 78 ms; 3.5% | 7.2%, 19, 58 ms; 3.0% | 7.6%, 24, 63 ms; 3.6% |
 
+**Paced like a microphone** (`--realtime-pace`), where a close that runs out of
+time keeps only the words committed so far: large-v3-turbo, default mode, 13.8%
+(156 wrong, 76 extra) on 1244b39d (earlier text already off; the close on the
+short window with twice the median step's time), with three closes out of time, one of them costing a reader about
+100 words; now 3.2% (48, 5) and none. tiny.en now 7.5% fast and 3.2% corrected,
+none out of time.
+
 Phrases of three or more words that the text says twice in a row and the reading
 does not: before, 69 in the default mode with large-v3-turbo, 54 and 58 in the two
 word modes, 32 in each word mode with tiny.en; now none in any mode with either
@@ -45,8 +52,8 @@ model. Every utterance's pieces join to its text in every run.
 **Limits.** Step times come from runs at different load and say little. With
 tiny.en and word grain the corrected text has 3 more errors than before (3.5%
 against 3.3%). The repeat rule holds back a phrase that a speaker really repeats
-until a later step or the close (bd-7pr4). Not yet measured: closes that run out of
-time when the audio arrives at its own pace.
+until a later step or the close (bd-7pr4). Paced replay sends `forced_trim` on
+nearly every read once the buffer is full, before and now (bd-28y7).
 
 ## 2026-12-19 - **FIXED — a prompt cost speech without a warning; the timed prompt that was meant to fix it is REVERSED (bd-b5to, DISC-028).**
 
