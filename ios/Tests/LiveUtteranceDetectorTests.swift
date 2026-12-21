@@ -264,39 +264,115 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertNil(detector.flush())
     }
 
+    func testLengthCutLandsInTheQuietestRecentMoment() {
+        var detector = LiveUtteranceDetector()
+        // Dips at 20.2 s (deepest, but too far back), 26.2 s and 27.7 s, each of
+        // 120 ms. The one at 26.2 s is the quietest within 3 s of the limit.
+        var talk = speech(frames: 28 * 50)
+        for (dip, amplitude) in [(1_010, Float(0)), (1_310, 0.01), (1_385, 0.02)] {
+            talk.replaceSubrange(
+                dip * frame..<(dip + 6) * frame, with: samples(amplitude: amplitude, frames: 6))
+        }
+        let cut = (1_310 + 3) * frame
+        XCTAssertEqual(detector.push(talk), [Array(talk[..<cut])])
+        // The rest opens the next utterance, so no word loses its start.
+        XCTAssertEqual(detector.activeUtterance, Array(talk[cut...]))
+        XCTAssertEqual(detector.flush(), Array(talk[cut...]))
+    }
+
+    func testSoftSpeechInANoisyRoomDoesNotShutOutTheSpeechAfterIt() {
+        var detector = LiveUtteranceDetector()
+        let room = samples(amplitude: 0.0084, frames: 100)
+        // Words of 400 ms with 80 ms of the room between them. Averaging the
+        // soft ones into the noise once raised the gate over the normal ones,
+        // which then raised it further.
+        func words(_ amplitude: Float, count: Int) -> [Float] {
+            let word = samples(amplitude: amplitude, frames: 20) + samples(amplitude: 0.0084, frames: 4)
+            return Array(repeating: word, count: count).flatMap { $0 }
+        }
+        let talk = words(0.05, count: 40)
+        XCTAssertTrue(detector.push(room + words(0.02, count: 10)).isEmpty)
+        let heard = detector.push(talk + samples(amplitude: 0.0084, frames: 40))
+        XCTAssertEqual(heard.count, 1)
+        XCTAssertGreaterThanOrEqual(heard.first?.count ?? 0, talk.count)
+    }
+
+    func testSteadyNoiseIsLearnedAndOpensNothingAfterwards() {
+        for level: Float in [0.0084, 0.02, 0.084] {
+            var detector = LiveUtteranceDetector()
+            // A sudden loud hum can pass for speech until the gate has risen.
+            XCTAssertLessThanOrEqual(detector.push(samples(amplitude: level, frames: 5 * 50)).count, 1)
+            XCTAssertFalse(detector.isInSpeech, "\(level)")
+            XCTAssertTrue(detector.push(samples(amplitude: level, frames: 60 * 50)).isEmpty, "\(level)")
+            XCTAssertFalse(detector.isInSpeech, "\(level)")
+        }
+    }
+
+    func testLengthCutLandsWhereRecentFinalTextEnds() {
+        var talk = speech(frames: 28 * 50)
+        talk.replaceSubrange(26 * 50 * frame..<(26 * 50 + 6) * frame, with: samples(amplitude: 0, frames: 6))
+        let pause = (26 * 50 + 3) * frame
+        // Final text up to 27 s and a bit: split there, on a whole frame, so
+        // that audio is neither decoded twice nor cut before its text.
+        // Final text that ends more than 3 s back leaves the choice to the pause.
+        for (committed, cut) in [(27 * 16_000 + 100, 27 * 16_000), (28 * 16_000, 28 * 16_000), (24 * 16_000, pause)] {
+            var detector = LiveUtteranceDetector()
+            XCTAssertTrue(detector.push(Array(talk.dropLast(frame))).isEmpty)
+            XCTAssertEqual(
+                detector.push(Array(talk.suffix(frame)), committedSamples: committed), [Array(talk[..<cut])])
+            XCTAssertEqual(detector.flush(), cut == talk.count ? nil : Array(talk[cut...]))
+        }
+    }
+
+    func testFinalTextOfOneUtteranceDoesNotMoveTheCutOfTheNext() {
+        var detector = LiveUtteranceDetector()
+        let even = speech(frames: 28 * 50)
+        XCTAssertTrue(detector.push(Array(even.dropLast(frame))).isEmpty)
+        let completed = detector.push(
+            Array(even.suffix(frame)) + even, committedSamples: 26 * 16_000)
+        XCTAssertEqual(completed.map(\.count), [26 * 16_000, evenCut])
+    }
+
+    /// Where `speech` is cut: its dips tie, and the last one ends at the limit.
+    private let evenCut = (28 * 50 - 3) * 320
+
     func testForcedCutPreservesAShortContinuationAndSubframeFinish() {
-        let block = samples(amplitude: 0.04, frames: 28 * 50)
+        let block = speech(frames: 28 * 50)
         let tail = [Float](repeating: 0.08, count: 137)
         for suffix in [tail, samples(amplitude: 0.08, frames: 3) + tail] {
             var detector = LiveUtteranceDetector()
             // The audio callback straddles the 28-second decoder boundary.
             XCTAssertTrue(detector.push(Array(block.dropLast(71))).isEmpty)
-            XCTAssertEqual(detector.push(Array(block.suffix(71)) + suffix), [block])
-            XCTAssertEqual(detector.flush(), suffix)
+            XCTAssertEqual(detector.push(Array(block.suffix(71)) + suffix), [Array(block[..<evenCut])])
+            XCTAssertEqual(detector.flush(), Array(block[evenCut...]) + suffix)
             XCTAssertNil(detector.flush())
         }
     }
 
     func testForcedCutRetainsAnInternalPauseAndEndpointsTheShortSuffix() {
         var detector = LiveUtteranceDetector()
-        let block = samples(amplitude: 0.04, frames: 28 * 50 - 5) + samples(amplitude: 0, frames: 5)
+        let block = speech(frames: 28 * 50 - 5) + samples(amplitude: 0, frames: 5)
         let continuation = samples(amplitude: 0, frames: 4) + samples(amplitude: 0.08, frames: 2)
         let completed = detector.push(block + continuation + samples(amplitude: 0, frames: 35))
-        XCTAssertEqual(completed, [block, continuation + samples(amplitude: 0, frames: 8)])
+        XCTAssertEqual(completed, [
+            Array(block[..<evenCut]),
+            Array(block[evenCut...]) + continuation + samples(amplitude: 0, frames: 8),
+        ])
         XCTAssertNil(detector.flush())
     }
 
     func testForcedCutAtFinishDoesNotQueueASilenceOnlyDecode() {
         var detector = LiveUtteranceDetector()
-        let block = samples(amplitude: 0.04, frames: 28 * 50)
-        XCTAssertEqual(detector.push(block + block + Array(repeating: Float(0), count: 513)), [block, block])
+        let block = speech(frames: 28 * 50 - 6) + samples(amplitude: 0, frames: 6)
+        XCTAssertEqual(
+            detector.push(block + Array(repeating: Float(0), count: 513)), [Array(block[..<evenCut])])
         XCTAssertNil(detector.flush())
     }
 
     func testPauseSpanningTheCutRestoresNormalSpeechOnset() {
         var detector = LiveUtteranceDetector()
-        let block = samples(amplitude: 0.04, frames: 28 * 50 - 15) + samples(amplitude: 0, frames: 15)
-        XCTAssertEqual(detector.push(block), [block])
+        let block = speech(frames: 28 * 50 - 15) + samples(amplitude: 0, frames: 15)
+        XCTAssertEqual(detector.push(block), [Array(block[..<evenCut])])
         // Silence on both sides of the split completes one acoustic endpoint.
         XCTAssertTrue(detector.push(samples(amplitude: 0, frames: 20)).isEmpty)
         XCTAssertTrue(detector.push(samples(amplitude: 0.08, frames: 12)).isEmpty)
@@ -507,5 +583,11 @@ final class LiveUtteranceDetectorTests: XCTestCase {
 
     private func samples(amplitude: Float, frames: Int) -> [Float] {
         Array(repeating: amplitude, count: frame * frames)
+    }
+
+    /// A level the detector keeps hearing: it dips for 20 ms every half second,
+    /// where an unbroken tone is learned as background noise.
+    private func speech(frames: Int) -> [Float] {
+        (0..<frames).flatMap { samples(amplitude: $0 % 25 == 24 ? 0.001 : 0.04, frames: 1) }
     }
 }
