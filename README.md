@@ -3613,8 +3613,13 @@ The interactive TUI (`--features tui`) provides a three-pane interface:
 | macOS | `avfoundation` | `:0` | First audio input device |
 | Windows | `dshow` | `audio=default` | DirectShow |
 
+`--mic-device` takes the microphone's name, such as `"MacBook Pro Microphone"`
+(`fw robot listen --list-devices` prints them), or ffmpeg's own form, such as
+`":1"` on macOS and `"audio=NAME"` on Windows. With a name that does not exist,
+live capture on macOS stops with an error that lists the microphones that do.
+
 Live ffmpeg capture also works on Windows. Install ffmpeg on `PATH`, then use
-`fw robot listen --capture-backend ffmpeg --mic-device "audio=YOUR_DIRECTSHOW_DEVICE"`,
+`fw robot listen --capture-backend ffmpeg --mic-device "YOUR_DIRECTSHOW_DEVICE"`,
 replacing the device placeholder with the name reported by
 `ffmpeg -list_devices true -f dshow -i dummy`. The live source delivers PCM while
 ffmpeg is running, reports its stderr tail if capture fails, and terminates the

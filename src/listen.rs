@@ -683,9 +683,9 @@ impl VoiceBand {
         } else {
             0.0
         };
-        let y = 0.967_227_282_714_777 * (x - 2.0 * self.x1 + self.x2)
-            + 1.933_380_225_879_930 * self.y1
-            - 0.935_528_904_979_178 * self.y2;
+        let y = 0.967_227_282_714_777_3 * (x - 2.0 * self.x1 + self.x2)
+            + 1.933_380_225_879_930_4 * self.y1
+            - 0.935_528_904_979_178_6 * self.y2;
         (self.x2, self.x1) = (self.x1, x);
         (self.y2, self.y1) = (self.y1, y);
         y
@@ -2582,6 +2582,15 @@ fn open_capture_source(config: &ListenConfig) -> FwResult<OpenedCapture> {
                         config.capture_buffer_sec,
                     ) {
                         Ok(source) => Ok((Box::new(source), "cpal", device_label, None)),
+                        // ffmpeg knows a Mac's microphones by the same names, so
+                        // it cannot find this one either, and its error does not
+                        // list the others. A name with a colon is ffmpeg's own.
+                        Err(error @ FwError::InvalidRequest(_))
+                            if cfg!(target_os = "macos")
+                                && device.as_deref().is_some_and(|name| !name.contains(':')) =>
+                        {
+                            Err(error)
+                        }
                         Err(cpal_error) => {
                             let source = crate::capture::FfmpegCaptureSource::open(
                                 device.as_deref(),
@@ -5925,6 +5934,26 @@ mod tests {
         source.stop().unwrap();
         let stopped = source.read(&mut out, Duration::ZERO).unwrap();
         assert_eq!((stopped.frames, stopped.ended), (0, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missing_microphone_is_reported_with_the_ones_that_exist() {
+        let config = ListenConfig {
+            source: ListenSource::Mic {
+                device: Some("Imaginary USB Mic 9000".to_owned()),
+                backend: CaptureBackend::Auto,
+            },
+            ..ListenConfig::default()
+        };
+        let Err(error) = open_capture_source(&config) else {
+            panic!("opened a microphone that does not exist");
+        };
+        assert_eq!(error.error_code(), "FW-INVALID-REQUEST");
+        assert!(
+            error.to_string().contains("available input devices"),
+            "{error}"
+        );
     }
 
     fn live_decode_output(

@@ -501,6 +501,8 @@ enum CpalSetup {
         channels: u16,
         format: &'static str,
     },
+    /// No input device has the requested name.
+    NoDevice(FwError),
     Failed(String),
 }
 
@@ -535,9 +537,7 @@ impl CpalCaptureSource {
                     let requested = device_name_owned.as_deref().unwrap_or("<default>");
                     // Actionable taxonomy (bd-rt-device-probe-wh02): name the
                     // request AND what exists.
-                    let _ = setup_tx.send(CpalSetup::Failed(
-                        device_not_found_error(requested).to_string(),
-                    ));
+                    let _ = setup_tx.send(CpalSetup::NoDevice(device_not_found_error(requested)));
                     return;
                 };
                 let supported = match device.default_input_config() {
@@ -666,6 +666,10 @@ impl CpalCaptureSource {
                 )
             })?;
         match setup {
+            CpalSetup::NoDevice(error) => {
+                let _ = join.join();
+                Err(error)
+            }
             CpalSetup::Failed(message) => {
                 let _ = join.join();
                 Err(FwError::BackendUnavailable(format!(
@@ -3712,6 +3716,16 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("Imaginary USB Mic 9000"));
         assert!(message.contains("available input devices"), "{message}");
+
+        // Opening it says the same, not that capture is unavailable.
+        let Err(opened) = CpalCaptureSource::open(Some("Imaginary USB Mic 9000"), 1.0) else {
+            panic!("opened a microphone that does not exist");
+        };
+        assert_eq!(opened.error_code(), "FW-INVALID-REQUEST");
+        assert!(
+            opened.to_string().contains("available input devices"),
+            "{opened}"
+        );
     }
 
     #[test]

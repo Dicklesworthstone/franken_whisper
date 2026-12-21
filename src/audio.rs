@@ -2487,30 +2487,33 @@ pub(crate) fn microphone_defaults(
         ));
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        Ok(("alsa".to_owned(), device.unwrap_or("default").to_owned()))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        Ok(("avfoundation".to_owned(), device.unwrap_or(":0").to_owned()))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        Ok((
-            "dshow".to_owned(),
-            device.unwrap_or("audio=default").to_owned(),
-        ))
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = device;
-        Err(FwError::Unsupported(
+    let (format, default) = if cfg!(target_os = "linux") {
+        ("alsa", "default")
+    } else if cfg!(target_os = "macos") {
+        ("avfoundation", ":0")
+    } else if cfg!(target_os = "windows") {
+        ("dshow", "audio=default")
+    } else {
+        return Err(FwError::Unsupported(
             "microphone capture defaults are not implemented for this OS".to_owned(),
-        ))
+        ));
+    };
+    let source = device.map_or_else(
+        || default.to_owned(),
+        |name| ffmpeg_microphone_source(format, name),
+    );
+    Ok((format.to_owned(), source))
+}
+
+/// What ffmpeg calls the microphone the system calls `name`. AVFoundation
+/// reads `[[VIDEO]:[AUDIO]]` and DirectShow `audio=NAME`: a bare name asks the
+/// first for a camera and is an error to the second. A `name` already in that
+/// syntax is kept.
+fn ffmpeg_microphone_source(format: &str, name: &str) -> String {
+    match format {
+        "avfoundation" if !name.contains(':') => format!(":{name}"),
+        "dshow" if !name.contains('=') => format!("audio={name}"),
+        _ => name.to_owned(),
     }
 }
 
@@ -5224,6 +5227,21 @@ exit {status}
         let (format, source) = microphone_defaults(Some(":1"), None, None).expect("custom device");
         assert_eq!(format, "avfoundation");
         assert_eq!(source, ":1");
+    }
+
+    #[test]
+    fn a_microphone_name_never_asks_ffmpeg_for_a_camera() {
+        for (format, name, source) in [
+            ("avfoundation", "Studio Mic", ":Studio Mic"),
+            ("avfoundation", "1", ":1"),
+            ("avfoundation", ":1", ":1"),
+            ("avfoundation", "none:Studio Mic", "none:Studio Mic"),
+            ("dshow", "Studio Mic", "audio=Studio Mic"),
+            ("dshow", "audio=Studio Mic", "audio=Studio Mic"),
+            ("alsa", "hw:1,0", "hw:1,0"),
+        ] {
+            assert_eq!(super::ffmpeg_microphone_source(format, name), source);
+        }
     }
 
     #[cfg(target_os = "windows")]
