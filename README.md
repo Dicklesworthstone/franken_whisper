@@ -158,6 +158,9 @@ Agent workflows make the problem worse. Modern LLM agents need **structured**, *
 # MP3 / FLAC / OGG / AAC are decoded in process; no ffmpeg is needed.
 franken_whisper transcribe --input meeting.mp3 --json
 
+# The meeting as a conversation to read, with speakers and times: ./meeting.md
+franken_whisper transcribe --input meeting.mp3 --output-md
+
 # Skip diarization when only a transcript is needed.
 franken_whisper transcribe --input meeting.mp3 --no-diarize --json
 
