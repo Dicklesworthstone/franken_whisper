@@ -161,9 +161,37 @@ See [DISCREPANCIES.md](../docs/planning/DISCREPANCIES.md) for intentional deviat
 - [x] ~~No fixture for extremely long segments (> 10 minutes)~~ → `long_segment_duration.json` (10 min), `very_long_segment_15min.json` (15 min)
 - [x] ~~Word-level timestamp conformance is minimal~~ → `word_level_boundary_cases.json` added (single-char words, punctuation segments)
 
+## Live Stream (`fw robot listen`)
+
+Contract: `docs/realtime-streaming.md`. The tests are in
+`tests/listen_e2e_tests.rs` and `tests/listen_persist_tests.rs`. Every line of
+stdout must be JSON, and the e2e tests hold a successful stream to
+`NdjsonStreamValidator` (order, pairing, append-only text). They need the model
+packages and skip without them.
+
+| Clause | Test |
+|--------|------|
+| Every policy keeps the whole speech (WER at most 0.15) | `live_transcript_keeps_all_speech_for_every_policy` |
+| Word grain and local agreement keep the same contract | `word_grain_e2e_preserves_the_append_only_listen_contract`, `local_agreement_e2e_stream_is_contract_valid_and_labeled` |
+| Previews follow the audio's clock | `unpaced_replay_publishes_partials_on_the_audio_step_clock` |
+| `--no-partials` changes no final text | `no_partials_leaves_the_final_text_as_it_was` |
+| `--no-vad` makes one utterance | `no_vad_makes_the_recording_one_utterance` |
+| Speech cut off by the end of the stream is written | `speech_cut_off_by_the_end_of_the_stream_is_still_written` |
+| Ctrl-C commits what was heard and exits 130 | `ctrl_c_mid_speech_commits_the_words_heard_so_far` |
+| `--max-seconds` ends an endless stream | `max_seconds_bounds_an_endless_stdin_stream` |
+| A torn PCM stream ends in `run_error` | `stdin_pcm_ending_inside_a_sample_fails_the_session` |
+| A missing microphone is an invalid request that lists the others | `a_missing_microphone_ends_the_session_with_the_ones_that_exist` |
+| The confirm lane checks closed utterances only, or is off | `confirm_lane_e2e_turbo_verifies_fast_lane_utterances`, `confirm_lane_e2e_quality_model_none_emits_zero_verdicts` |
+| Both lanes stay within the thread budget (Linux) | `live_lanes_together_never_run_more_compute_workers_than_the_default_width` |
+| The TTY relay restores the stream | `live_listen_tty_relay_round_trips_through_the_receiver_cli` |
+| Sessions are saved, survive SIGKILL and share the database; `--no-persist` writes none | `listen_persist_tests.rs` |
+
 ## Commands
 
 ```bash
+# Run the live stream tests; a missing model fails instead of skipping
+FW_REQUIRE_LISTEN_E2E=1 cargo test --test listen_e2e_tests
+
 # Run full conformance suite
 rch exec -- cargo test --test conformance_harness
 
