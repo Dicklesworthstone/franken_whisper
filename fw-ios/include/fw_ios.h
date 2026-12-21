@@ -240,8 +240,8 @@ int32_t fw_run_prepared(FwEngine *engine,
  * commit in the SAME utterance, including its endpoint: "" preserves adjacent
  * Unicode groups, other strings preserve source whitespace, null selects the
  * ordinary space separator. Empty held steps keep the saved value unchanged.
- * custom_vocab has the same meaning and limits as fw_run_prepared.
  * Reset it at a new utterance; queued endpoints retain their own saved value.
+ * custom_vocab has the same meaning and limits as fw_run_prepared.
  *
  * `alignatt_holdback_ms` is bounded to 0..300000 and 0 retains a one-frame
  * safety floor, matching the core live driver.

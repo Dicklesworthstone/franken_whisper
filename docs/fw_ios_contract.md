@@ -114,12 +114,20 @@ response's offset themselves.
 `fw_live_decode_pcm` is the iOS equivalent of the core live driver's step-decode
 and emission-policy seam. The host retains continuous microphone ownership and
 VAD because iOS keyboard extensions cannot capture audio. For every step it
-passes only the currently uncommitted 16 kHz mono slice. Rust uses
+passes 16 kHz mono audio: in segment grain only the slice not yet committed, in
+word grain the utterance from its start. Rust uses
 `AudioCtxPolicy::Auto`, bypasses the batch transcript cache, records the real
 alignment-head attention tap, and applies the same AlignAtt decision as
 `fw robot listen`. The result keeps mutable `partial_tail` separate from
 append-only `commit_text`; `commit_through_sec` is relative to the supplied
 slice so the host can advance its exact sample cursor.
+
+In word grain the call itself keeps nothing between steps. Each result carries
+`committed_words`, and the host passes that value back, unread, with the next
+call for the same utterance and with its endpoint; null starts an utterance.
+Rust lines the new decode up with those words and releases only what follows.
+The utterance's own committed words stay out of `initial_prompt`. Segment grain
+returns null and refuses anything else with code 4.
 
 Word-grain decisions include `continuation_separator`: the exact source
 whitespace before the held continuation, or `""` for adjacent Unicode groups.
