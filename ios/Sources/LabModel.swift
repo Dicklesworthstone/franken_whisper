@@ -1538,7 +1538,7 @@ final class LabModel {
     private func consumeLiveSamples(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
         let wasInSpeech = liveDetector.isInSpeech
-        let completed = liveDetector.push(samples)
+        let completed = liveDetector.push(samples, committedSamples: activeLiveCommittedSamples)
         if !wasInSpeech, (liveDetector.isInSpeech || !completed.isEmpty) {
             beginLiveUtteranceTracking()
         }
