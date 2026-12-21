@@ -3611,7 +3611,7 @@ The interactive TUI (`--features tui`) provides a three-pane interface:
 |----|--------------|----------------|-------|
 | Linux | `alsa` | `default` | ALSA subsystem |
 | macOS | `avfoundation` | `:default` | The input chosen in System Settings |
-| Windows | `dshow` | `audio=default` | DirectShow |
+| Windows | `dshow` | `audio=NAME` | DirectShow, with the name of the system's default input |
 
 `--mic-device` takes the microphone's name, such as `"MacBook Pro Microphone"`
 (`fw robot listen --list-devices` prints them), or ffmpeg's own form, such as

@@ -2487,35 +2487,48 @@ pub(crate) fn microphone_defaults(
         ));
     }
 
-    let (format, default) = if cfg!(target_os = "linux") {
-        ("alsa", "default")
+    let format = if cfg!(target_os = "linux") {
+        "alsa"
     } else if cfg!(target_os = "macos") {
-        // Not `:0`, which is whichever device macOS lists first.
-        ("avfoundation", ":default")
+        "avfoundation"
     } else if cfg!(target_os = "windows") {
-        ("dshow", "audio=default")
+        "dshow"
     } else {
         return Err(FwError::Unsupported(
             "microphone capture defaults are not implemented for this OS".to_owned(),
         ));
     };
-    let source = device.map_or_else(
-        || default.to_owned(),
-        |name| ffmpeg_microphone_source(format, name),
-    );
+    let system_default = || {
+        let inputs = crate::capture::enumerate_input_devices().ok()?;
+        let default = inputs.into_iter().find(|input| input.is_default)?;
+        Some(default.name)
+    };
+    let source = ffmpeg_microphone_source(format, device, system_default).ok_or_else(|| {
+        FwError::BackendUnavailable(
+            "the system has no default microphone; choose one with --mic-device".to_owned(),
+        )
+    })?;
     Ok((format.to_owned(), source))
 }
 
-/// What ffmpeg calls the microphone the system calls `name`. AVFoundation
-/// reads `[[VIDEO]:[AUDIO]]` and DirectShow `audio=NAME`: a bare name asks the
-/// first for a camera and is an error to the second. A `name` already in that
-/// syntax is kept.
-fn ffmpeg_microphone_source(format: &str, name: &str) -> String {
-    match format {
-        "avfoundation" if !name.contains(':') => format!(":{name}"),
-        "dshow" if !name.contains('=') => format!("audio={name}"),
-        _ => name.to_owned(),
-    }
+/// What ffmpeg calls the microphone the system calls `name`, or its default
+/// one. AVFoundation reads `[[VIDEO]:[AUDIO]]` and DirectShow `audio=NAME`: a
+/// bare name asks the first for a camera and is an error to the second. A
+/// `name` already in that syntax is kept. DirectShow has no word for the
+/// default, so it is asked for by name.
+fn ffmpeg_microphone_source(
+    format: &str,
+    name: Option<&str>,
+    system_default: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    Some(match (format, name) {
+        ("avfoundation", Some(name)) if !name.contains(':') => format!(":{name}"),
+        // Not `:0`, which is whichever device macOS lists first.
+        ("avfoundation", None) => ":default".to_owned(),
+        ("dshow", Some(name)) if !name.contains('=') => format!("audio={name}"),
+        ("dshow", None) => format!("audio={}", system_default()?),
+        (_, name) => name.unwrap_or("default").to_owned(),
+    })
 }
 
 pub(crate) fn ffmpeg_timeout() -> Duration {
@@ -5231,26 +5244,39 @@ exit {status}
     }
 
     #[test]
-    fn a_microphone_name_never_asks_ffmpeg_for_a_camera() {
+    fn ffmpeg_is_asked_for_a_microphone_in_its_own_words() {
         for (format, name, source) in [
-            ("avfoundation", "Studio Mic", ":Studio Mic"),
-            ("avfoundation", "1", ":1"),
-            ("avfoundation", ":1", ":1"),
-            ("avfoundation", "none:Studio Mic", "none:Studio Mic"),
-            ("dshow", "Studio Mic", "audio=Studio Mic"),
-            ("dshow", "audio=Studio Mic", "audio=Studio Mic"),
-            ("alsa", "hw:1,0", "hw:1,0"),
+            ("avfoundation", Some("Studio Mic"), ":Studio Mic"),
+            ("avfoundation", Some("1"), ":1"),
+            ("avfoundation", Some(":1"), ":1"),
+            ("avfoundation", Some("none:Studio Mic"), "none:Studio Mic"),
+            ("avfoundation", None, ":default"),
+            ("dshow", Some("Studio Mic"), "audio=Studio Mic"),
+            ("dshow", Some("audio=Studio Mic"), "audio=Studio Mic"),
+            ("dshow", None, "audio=Built-in Mic"),
+            ("alsa", Some("hw:1,0"), "hw:1,0"),
+            ("alsa", None, "default"),
         ] {
-            assert_eq!(super::ffmpeg_microphone_source(format, name), source);
+            let system_default = || Some("Built-in Mic".to_owned());
+            assert_eq!(
+                super::ffmpeg_microphone_source(format, name, system_default).as_deref(),
+                Some(source),
+                "{format} {name:?}"
+            );
         }
+        assert_eq!(
+            super::ffmpeg_microphone_source("dshow", None, || None),
+            None
+        );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_microphone_defaults_use_dshow() {
-        let (format, source) = microphone_defaults(None, None, None).expect("windows defaults");
+        let (format, source) =
+            microphone_defaults(Some("Studio Mic"), None, None).expect("custom device");
         assert_eq!(format, "dshow");
-        assert_eq!(source, "audio=default");
+        assert_eq!(source, "audio=Studio Mic");
     }
 
     // ── InvalidRequest error variant matching ──
