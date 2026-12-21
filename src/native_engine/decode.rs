@@ -2934,6 +2934,24 @@ fn writes_next_to_nothing(tokens: usize, covered_cs: i64) -> bool {
     covered_cs >= 500 && tokens as i64 * 100 < covered_cs
 }
 
+/// Whether a prompt or carried text spoiled its window, which is then decoded once
+/// more without it ([`retry_failed_window_enabled`]): the window came out silent,
+/// closed no timestamp, loops, or wrote next to nothing over the `covered_cs` it
+/// covers (`None` without timestamps). The temperature ladder (`fallback_on`) drops
+/// the prompt of a failed window itself, but takes a silent one, or one with next
+/// to no text, at its word.
+fn prompt_spoiled_window(
+    is_no_speech: bool,
+    result_len: usize,
+    loops: bool,
+    covered_cs: Option<i64>,
+    fallback_on: bool,
+) -> bool {
+    is_no_speech
+        || (!fallback_on && (result_len == 0 || loops))
+        || covered_cs.is_some_and(|covered| writes_next_to_nothing(result_len, covered))
+}
+
 /// Whether a timestamp-mode decode with no closed timestamp may retain its text.
 ///
 /// A short first window can legitimately reach EOT after `<|0.00|>` plus text;
@@ -4571,17 +4589,18 @@ fn transcribe_with_frontend<M: mel::MelSource>(
 
             // FW_RETRY_FAILED_WINDOW: decode this same seek once more without the
             // prompt. `force_empty_prompt` makes it fire at most once per seek.
-            // The temperature ladder drops the prompt of a failed window itself,
-            // but takes a silent one, or one with next to no text, at its word.
             let covered_cs = seek_delta_cs.min(seek_end_cs - seek_cs);
             let loops = tail_entropy.is_some_and(|entropy| entropy < gates.entropy);
             if retry_failed_window_enabled()
-                && (is_no_speech
-                    || (result_len == 0 && !fallback_on)
-                    || (loops && !fallback_on)
-                    || (params.timestamps && writes_next_to_nothing(result_len, covered_cs)))
                 && !force_empty_prompt
                 && prompt_carried
+                && prompt_spoiled_window(
+                    is_no_speech,
+                    result_len,
+                    loops,
+                    params.timestamps.then_some(covered_cs),
+                    fallback_on,
+                )
             {
                 force_empty_prompt = true;
                 work.prompt_reset_retries += 1;
@@ -7898,10 +7917,13 @@ mod tests {
     #[test]
     fn a_tag_copied_from_carried_context_loops_and_speech_does_not() {
         // bd-7w9j: carried context made each window of a call repeat one
-        // non-speech tag every 2 s: <|0.00|> *Taple*<|2.00|><|2.00|> *Taple*...
-        // However the tag splits into tokens, the window fails the loop test
-        // that sends it back to be decoded without the context.
+        // non-speech tag every 2 s: <|0.00|> (tag)<|2.00|><|2.00|> (tag)...
+        // However the tag splits into tokens, the window fails the loop test,
+        // and only that test sends it back to be decoded without the context.
         let ts = |i: i32| 50_364 + 100 * i;
+        let sent_back = |window: &[i32], loops: bool, fallback_on: bool| {
+            prompt_spoiled_window(false, window.len(), loops, Some(3_000), fallback_on)
+        };
         for tag_tokens in 1..=6 {
             let mut window = Vec::new();
             for i in 0..15 {
@@ -7914,6 +7936,10 @@ mod tests {
                 entropy < ENTROPY_THRESHOLD,
                 "{tag_tokens} tokens: {entropy}"
             );
+            assert!(sent_back(&window, true, false), "{tag_tokens} tokens");
+            assert!(!sent_back(&window, false, false), "{tag_tokens} tokens");
+            // The temperature ladder drops the prompt of a looping window itself.
+            assert!(!sent_back(&window, true, true), "{tag_tokens} tokens");
         }
         // Speech: sentences of ten words between timestamp pairs, a few
         // common words recurring.
@@ -11192,12 +11218,11 @@ mod tests {
     #[test]
     fn gated_a_tag_in_carried_context_cannot_replace_the_speech_after_it() {
         // bd-7w9j: tiny.en writes "(beeping)" every 2 s over the beeps. With
-        // all earlier text carried, later windows copied the tag over the 55 s
-        // of speech that follow; those windows loop, so each is decoded again
-        // without the context. Which intro does this depends on near-ties that
-        // vary by platform, so three are tried. Without the retry the CLI lost
-        // every sentence after the 64 s intro on a Mac and after all three on
-        // x86.
+        // all earlier text carried and no retry, the CLI copied the tag over
+        // the 55 s of speech that follow, on a Mac and on x86. This is no proof
+        // of the retry: called from this test on x86, the decoder kept the
+        // speech without it too. The rule itself is held by
+        // `a_tag_copied_from_carried_context_loops_and_speech_does_not`.
         let (Some(model), Some(jfk)) = (load_tiny_en(), load_jfk_samples()) else {
             eprintln!("SKIP tag in carried context: tiny.en model or jfk.wav missing");
             return;
@@ -11207,26 +11232,21 @@ mod tests {
             bypass_transcript_cache: true,
             ..e2e_params()
         };
-        for intro_sec in [64, 90, 120] {
-            // 16-bit samples, as the CLI hands them to the decoder.
-            let mut audio: Vec<f32> = (0..intro_sec * SAMPLE_RATE)
-                .map(|i| {
-                    let t = i as f64 / SAMPLE_RATE as f64;
-                    let on = if t % 2.0 < 0.6 { 0.0375 } else { 0.0 };
-                    let x = (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32;
-                    (x * 32_768.0).round() / 32_768.0
-                })
-                .collect();
-            audio.extend(jfk.repeat(5));
-            let out = transcribe_samples(&model, &audio, &params, &noop).unwrap();
-            // The beeps never come out as words, so count in the whole text.
-            let text: String = out.segments.iter().map(|s| s.text.as_str()).collect();
-            let heard = text.matches("Americans").count();
-            assert!(
-                heard >= 4,
-                "{heard} of 5 sentences after {intro_sec} s of beeps: {text}"
-            );
-        }
+        // 16-bit samples, as the CLI hands them to the decoder.
+        let mut audio: Vec<f32> = (0..64 * SAMPLE_RATE)
+            .map(|i| {
+                let t = i as f64 / SAMPLE_RATE as f64;
+                let on = if t % 2.0 < 0.6 { 0.0375 } else { 0.0 };
+                let x = (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32;
+                (x * 32_768.0).round() / 32_768.0
+            })
+            .collect();
+        audio.extend(jfk.repeat(5));
+        let out = transcribe_samples(&model, &audio, &params, &noop).unwrap();
+        // The beeps never come out as words, so count in the whole text.
+        let text: String = out.segments.iter().map(|s| s.text.as_str()).collect();
+        let heard = text.matches("Americans").count();
+        assert!(heard >= 4, "{heard} of 5 sentences after the beeps: {text}");
     }
 
     #[test]
