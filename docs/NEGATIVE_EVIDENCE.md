@@ -48,7 +48,10 @@ same without flash attention. Temperature fallback recovers it (bd-erli).
 Whether context spoils this clip at all hangs on the sample scale (bd-daxy). The
 CLI writes its normalized WAV times 32767 and reads it over 32768. With
 `FRANKEN_WHISPER_WAV_PASSTHROUGH=1`, which skips that step, the first window writes
-37 tokens instead of 7 and all five sentences survive without the retry.
+37 tokens instead of 7 and all five sentences survive without the retry. In
+general the scale does not matter: over the six readers with tiny.en the CLI makes
+403 word errors by default and 406 with the step skipped, of 7,355, though none of
+the six texts is the same. The default stays.
 
 ## 2026-12-20 - **FIXED — live listening wrote phrases twice (bd-vb6o, bd-ncwi, bd-51u0).**
 

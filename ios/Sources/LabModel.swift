@@ -1691,9 +1691,11 @@ final class LabModel {
 
     /// The text a decode continues from. One that starts at the beginning of an
     /// utterance must not be shown the words already committed from it: pass
-    /// the offset of their first character.
+    /// the offset of their first character. The offset counts the space before
+    /// it, and Rust encodes a prompt as it comes, so that space is cut here.
     private func livePrompt(before firstCharacter: Int?) -> String {
-        String(liveDictationText.prefix(firstCharacter ?? liveDictationText.count).suffix(240))
+        liveDictationText.prefix(firstCharacter ?? liveDictationText.count).suffix(240)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func processNextLiveUtterance() {

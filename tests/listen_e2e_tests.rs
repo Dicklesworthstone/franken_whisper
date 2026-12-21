@@ -650,6 +650,96 @@ fn max_seconds_bounds_an_endless_stdin_stream() {
     );
 }
 
+/// bd-rt-e2e-0zo5: Ctrl-C is how a microphone session usually ends. Pressed
+/// while someone is talking, it commits the words heard so far, closes the
+/// stream like any other session, and exits 130 with the pipe still open.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_mid_speech_commits_the_words_heard_so_far() {
+    use std::io::Write as _;
+
+    if !require_fast_model() {
+        return;
+    }
+    let wav = std::fs::read(jfk_wav()).expect("read jfk.wav");
+    let data = wav
+        .windows(4)
+        .position(|chunk| chunk == b"data")
+        .expect("jfk.wav has a data chunk")
+        + 8;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fw"))
+        .args(["robot", "listen", "--source", "stdin-pcm"])
+        .args(["--fast-model", "tiny.en", "--language", "en"])
+        .args(["--quality-model", "none", "--no-persist"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fw robot listen");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let (stop_feed, feed_stopped) = std::sync::mpsc::channel::<()>();
+    let feeder = std::thread::spawn(move || {
+        // The clip over and over at real speed, so the session does not end by
+        // itself. The cap of five minutes keeps a regression from hanging the
+        // suite: the session then exits 0 and the test fails.
+        for chunk in wav[data..].chunks(3_200).cycle().take(3_000) {
+            if stdin.write_all(chunk).is_err()
+                || feed_stopped.recv_timeout(Duration::from_millis(100))
+                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                return;
+            }
+        }
+    });
+
+    let pid = child.id().to_string();
+    let first_word = |text: &serde_json::Value| -> Option<String> {
+        text.as_str()?
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|word| !word.is_empty())
+            .map(str::to_lowercase)
+    };
+    let mut events = Vec::new();
+    // The open utterance at Ctrl-C and the first word it shows as not final.
+    let mut pending: Option<(serde_json::Value, String)> = None;
+    for line in BufReader::new(child.stdout.take().expect("piped stdout"))
+        .lines()
+        .map_while(Result::ok)
+    {
+        let event: serde_json::Value = serde_json::from_str(&line).expect("one JSON event a line");
+        if pending.is_none()
+            && event["event"] == "transcript.partial"
+            && let Some(word) = first_word(&event["text"])
+        {
+            let status = Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .expect("invoke kill -INT");
+            assert!(status.success(), "deliver SIGINT");
+            pending = Some((event["utterance_id"].clone(), word));
+        }
+        events.push(event);
+    }
+    let code = child.wait().expect("wait for fw").code();
+    drop(stop_feed);
+    feeder.join().expect("stdin feeder");
+
+    let (utterance, word) = pending.unwrap_or_else(|| panic!("no partial text: {events:?}"));
+    assert_eq!(code, Some(130), "Ctrl-C exits 130: {events:?}");
+    NdjsonStreamValidator::new(StreamOutcome::Success)
+        .validate(&events)
+        .unwrap_or_else(|err| panic!("{err}: {events:?}"));
+    let committed: String = events
+        .iter()
+        .filter(|event| event["event"] == "transcript.delta" && event["utterance_id"] == utterance)
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert!(
+        committed.to_lowercase().contains(&word),
+        "`{word}` was shown but not committed: {events:?}"
+    );
+}
+
 #[test]
 fn normalized_wer_counts_dropped_phrases() {
     assert_eq!(normalized_wer(JFK_REFERENCE, JFK_REFERENCE), 0.0);
