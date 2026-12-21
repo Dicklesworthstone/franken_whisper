@@ -1,20 +1,14 @@
-//! Model-gated end-to-end tests for the live confirm lane
-//! (bd-rt-confirm-lane-3okr).
+//! End-to-end tests of `fw robot listen` (bd-rt-e2e-0zo5): the real binary
+//! over a public clip, its stdout held to the event contract. Most sessions
+//! run faster than real time, so no result depends on the clock.
 //!
-//! Runs the REAL `fw` binary over an in-repo fixture via unpaced
-//! file-replay (no wall-clock in the loop — CI-safe) and asserts the
-//! confirm-lane contract on the captured NDJSON stream. Skips gracefully
-//! (the standard model-gated pattern: report missing prerequisites instead
-//! of fabricating a pass) when the required model packages are not cached.
-//!
-//! NOTE (bd-rt-e2e-0zo5): the full listen e2e suite (golden streams, error
-//! paths, mutation teeth) extends this file once Waves 3 (persist) and 4
-//! (local-agreement) land; this file exists now because the confirm-lane
-//! acceptance requires its own model-gated contract test.
+//! Without the model packages a test prints SKIP and passes: read the output
+//! (`--nocapture`) before taking a green run for proof. Persistence has its
+//! own file, `listen_persist_tests.rs`.
 
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use franken_whisper::robot::{NdjsonStreamValidator, StreamOutcome};
@@ -159,52 +153,61 @@ fn live_listen_tty_relay_round_trips_through_the_receiver_cli() {
     );
 }
 
-/// Spawn `fw robot listen` over the fixture (unpaced replay), capture all
-/// stdout NDJSON lines plus stderr (for failure artifacts), and return
-/// (parsed events, exit code, stderr tail).
-fn run_listen(extra_args: &[&str]) -> (Vec<serde_json::Value>, i32, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fw"));
-    cmd.args(["robot", "listen"])
-        .arg("--source")
-        .arg("file-replay")
-        .arg("--input")
-        .arg(jfk_wav())
-        .args(extra_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn fw robot listen");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    // Drain stderr on a helper thread so the child never blocks on a full
-    // pipe; keep only the tail for failure diagnostics.
-    let stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
-    let stderr_handle = std::thread::spawn({
-        let stderr_tail = std::sync::Arc::clone(&stderr_tail);
-        move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let mut tail = stderr_tail.lock().expect("stderr tail lock");
-                tail.push(line);
-                if tail.len() > 40 {
-                    let excess = tail.len() - 40;
-                    tail.drain(..excess);
-                }
-            }
-        }
+/// Read a session to its end: (events, exit code, stderr). Both streams are
+/// kept in files; the test harness shows where only when the test fails.
+fn finish_listen(mut child: Child) -> (Vec<serde_json::Value>, i32, String) {
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    // On its own thread, so the child never blocks on a full pipe.
+    let stderr = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
     });
     let deadline = Instant::now() + Duration::from_secs(600);
-    let mut events = Vec::new();
-    for line in BufReader::new(stdout).lines() {
-        let Ok(line) = line else { break };
-        events.push(robot_event(&line));
+    let mut timed_out = false;
+    let mut lines = Vec::new();
+    for line in BufReader::new(child.stdout.take().expect("piped stdout"))
+        .lines()
+        .map_while(Result::ok)
+    {
+        lines.push(line);
         if Instant::now() > deadline {
+            timed_out = true;
             let _ = child.kill();
-            panic!("fw robot listen exceeded 600 s (unpaced replay must not hang)");
+            break;
         }
     }
     let status = child.wait().expect("wait for fw");
-    stderr_handle.join().expect("stderr drain thread");
-    let stderr_text = stderr_tail.lock().expect("stderr tail lock").join("\n");
-    (events, status.code().unwrap_or(-1), stderr_text)
+    let stderr = stderr.join().expect("stderr reader");
+
+    let test = std::thread::current();
+    let kept = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("listen-e2e")
+        .join(test.name().unwrap_or("main"));
+    std::fs::create_dir_all(&kept).expect("create the folder for the streams");
+    std::fs::write(kept.join("stdout.ndjson"), lines.join("\n")).expect("keep stdout");
+    std::fs::write(kept.join("stderr.txt"), &stderr).expect("keep stderr");
+    eprintln!("stdout.ndjson and stderr.txt are in {}", kept.display());
+
+    assert!(!timed_out, "fw robot listen exceeded 600 s");
+    let events = lines.iter().map(|line| robot_event(line)).collect();
+    (events, status.code().unwrap_or(-1), stderr)
+}
+
+/// Run `fw robot listen` over the fixture, as fast as it goes and without
+/// writing to a run database.
+fn run_listen(extra_args: &[&str]) -> (Vec<serde_json::Value>, i32, String) {
+    finish_listen(
+        Command::new(env!("CARGO_BIN_EXE_fw"))
+            .args(["robot", "listen", "--source", "file-replay", "--input"])
+            .arg(jfk_wav())
+            .arg("--no-persist")
+            .args(extra_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fw robot listen"),
+    )
 }
 
 fn verdict_event_ids(events: &[serde_json::Value]) -> Vec<u32> {
@@ -434,7 +437,6 @@ fn unpaced_replay_publishes_partials_on_the_audio_step_clock() {
         "--quality-model",
         "none",
         "--no-vad",
-        "--no-persist",
         "--policy",
         "endpoint-commit",
         "--step-ms",
@@ -513,7 +515,6 @@ fn live_transcript_keeps_all_speech_for_every_policy() {
             "en",
             "--quality-model",
             "none",
-            "--no-persist",
             "--policy",
             policy,
         ]);
@@ -550,24 +551,156 @@ fn run_stdin_listen(
         .args(extra_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn fw robot listen");
     let stdin = child.stdin.take().expect("piped stdin");
     let feeder = std::thread::spawn(move || feed(stdin));
-    let stdout = child.stdout.take().expect("piped stdout");
-    let events: Vec<serde_json::Value> = BufReader::new(stdout)
-        .lines()
-        .map_while(Result::ok)
-        .map(|line| robot_event(&line))
-        .collect();
-    let status = child.wait().expect("wait for fw");
+    let (events, code, _) = finish_listen(child);
     feeder.join().expect("stdin feeder");
-    (
-        events,
-        status.code().unwrap_or(-1),
-        started.elapsed().as_secs_f64(),
-    )
+    (events, code, started.elapsed().as_secs_f64())
+}
+
+/// The fixture's samples: 16 kHz mono s16le.
+fn jfk_pcm() -> Vec<u8> {
+    let mut wav = std::fs::read(jfk_wav()).expect("read jfk.wav");
+    let data = wav
+        .windows(4)
+        .position(|chunk| chunk == b"data")
+        .expect("jfk.wav has a data chunk")
+        + 8;
+    wav.split_off(data)
+}
+
+/// bd-rt-e2e-0zo5: the stream ends while someone is talking ("ask what you |
+/// can do"). What was heard is still written, up to the last sample.
+#[test]
+fn speech_cut_off_by_the_end_of_the_stream_is_still_written() {
+    if !require_fast_model() {
+        return;
+    }
+    let mut pcm = jfk_pcm();
+    pcm.truncate(9 * 32_000);
+    let (events, code, _) = run_stdin_listen(&[], move |mut stdin| {
+        use std::io::Write as _;
+        let _ = stdin.write_all(&pcm);
+    });
+    assert_eq!(code, 0, "{events:?}");
+    NdjsonStreamValidator::new(StreamOutcome::Success)
+        .validate(&events)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let last = events
+        .iter()
+        .rfind(|event| event["event"] == "utterance_end")
+        .unwrap_or_else(|| panic!("no utterance: {events:?}"));
+    assert_eq!(last["reason"], "session_end", "{last}");
+    assert_eq!(last["t1_sec"], 9.0_f64, "{last}");
+    let text = last["text"].as_str().unwrap_or_default().to_lowercase();
+    assert!(text.contains("ask what"), "{last}");
+}
+
+/// bd-rt-e2e-0zo5: `--no-partials` leaves out the previews and nothing else.
+#[test]
+fn no_partials_leaves_the_final_text_as_it_was() {
+    if !require_fast_model() {
+        return;
+    }
+    let run = |flags: &[&str]| {
+        let mut args = vec!["--fast-model", "tiny.en", "--language", "en"];
+        args.extend(["--quality-model", "none"]);
+        args.extend(flags);
+        let (events, code, stderr) = run_listen(&args);
+        assert_eq!(code, 0, "{flags:?}: {stderr}");
+        NdjsonStreamValidator::new(StreamOutcome::Success)
+            .validate(&events)
+            .unwrap_or_else(|error| panic!("{flags:?}: {error}"));
+        events
+    };
+    let texts = |events: &[serde_json::Value], kind: &str| -> Vec<String> {
+        events
+            .iter()
+            .filter(|event| event["event"] == kind)
+            .filter_map(|event| event["text"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let with = run(&[]);
+    let without = run(&["--no-partials"]);
+    assert!(!texts(&with, "transcript.partial").is_empty());
+    assert!(texts(&without, "transcript.partial").is_empty());
+    for kind in ["transcript.delta", "utterance_end"] {
+        let expected = texts(&with, kind);
+        assert!(!expected.is_empty(), "{with:?}");
+        assert_eq!(texts(&without, kind), expected);
+    }
+}
+
+/// bd-rt-e2e-0zo5: `--no-vad` keeps a recording in one utterance, pauses
+/// included, from its first sample to its last.
+#[test]
+fn no_vad_makes_the_recording_one_utterance() {
+    if !require_fast_model() {
+        return;
+    }
+    let (events, code, _) = run_stdin_listen(&["--no-vad"], |mut stdin| {
+        use std::io::Write as _;
+        let _ = stdin.write_all(&jfk_pcm());
+    });
+    assert_eq!(code, 0, "{events:?}");
+    NdjsonStreamValidator::new(StreamOutcome::Success)
+        .validate(&events)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "utterance_end")
+        .collect();
+    let [end] = ends[..] else {
+        panic!("expected one utterance: {ends:?}");
+    };
+    assert_eq!(end["reason"], "session_end");
+    assert_eq!(end["t0_sec"], 0.0_f64, "{end}");
+    assert_eq!(end["t1_sec"], 11.0_f64, "{end}");
+    let text = end["text"].as_str().unwrap_or_default().to_lowercase();
+    assert!(
+        text.contains("fellow americans") && text.contains("for your country"),
+        "{end}"
+    );
+}
+
+/// bd-obl5: a microphone name that does not exist is the caller's to fix, so
+/// the session ends with the names that do. macOS must say so by itself: its
+/// ffmpeg fallback looked for a camera of that name.
+#[test]
+fn a_missing_microphone_ends_the_session_with_the_ones_that_exist() {
+    if !require_fast_model() {
+        return;
+    }
+    let backend = if cfg!(target_os = "macos") {
+        "auto"
+    } else {
+        "cpal"
+    };
+    let (events, code, stderr) = finish_listen(
+        Command::new(env!("CARGO_BIN_EXE_fw"))
+            .args(["robot", "listen", "--no-persist"])
+            .args(["--fast-model", "tiny.en", "--language", "en"])
+            .args(["--quality-model", "none", "--capture-backend", backend])
+            .args(["--mic-device", "Imaginary USB Mic 9000"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fw robot listen"),
+    );
+    assert_eq!(code, 1, "{events:?}\n{stderr}");
+    let [error] = &events[..] else {
+        panic!("expected only the error: {events:?}");
+    };
+    assert_eq!(error["event"], "run_error");
+    assert_eq!(error["code"], "FW-INVALID-REQUEST", "{error}");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Imaginary USB Mic 9000") && message.contains("available input devices"),
+        "{error}"
+    );
 }
 
 /// bd-rt-e2e-0zo5 error path: a stdin stream that ends inside a PCM frame is
@@ -665,12 +798,7 @@ fn ctrl_c_mid_speech_commits_the_words_heard_so_far() {
     if !require_fast_model() {
         return;
     }
-    let wav = std::fs::read(jfk_wav()).expect("read jfk.wav");
-    let data = wav
-        .windows(4)
-        .position(|chunk| chunk == b"data")
-        .expect("jfk.wav has a data chunk")
-        + 8;
+    let pcm = jfk_pcm();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fw"))
         .args(["robot", "listen", "--source", "stdin-pcm"])
         .args(["--fast-model", "tiny.en", "--language", "en"])
@@ -686,7 +814,7 @@ fn ctrl_c_mid_speech_commits_the_words_heard_so_far() {
         // The clip over and over at real speed, so the session does not end by
         // itself. The cap of five minutes keeps a regression from hanging the
         // suite: the session then exits 0 and the test fails.
-        for chunk in wav[data..].chunks(3_200).cycle().take(3_000) {
+        for chunk in pcm.chunks(3_200).cycle().take(3_000) {
             if stdin.write_all(chunk).is_err()
                 || feed_stopped.recv_timeout(Duration::from_millis(100))
                     != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -782,6 +910,7 @@ fn live_lanes_together_never_run_more_compute_workers_than_the_default_width() {
             "en",
             "--quality-model",
             "large-v3-turbo",
+            "--no-persist",
         ])
         .env("RAYON_NUM_THREADS", DEFAULT_WIDTH.to_string())
         .stdout(Stdio::piped())
