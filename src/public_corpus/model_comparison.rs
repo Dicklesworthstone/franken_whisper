@@ -2324,10 +2324,167 @@ fn sample_process_group_rss_bytes(
     root_pid: u32,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> FwResult<Option<u64>> {
+    sample_linux_procfs_group_rss_bytes_in(Path::new("/proc"), root_pid, is_cancelled, || {
+        match i32::try_from(root_pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            Some(process_group) => match rustix::process::test_kill_process_group(process_group) {
+                Err(error) if error == rustix::io::Errno::SRCH => Ok(false),
+                _ => Ok(true),
+            },
+            None => Err(model_comparison_error(
+                "worker_resource",
+                "the procfs worker group identity was invalid",
+            )),
+        }
+    })
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxTaskGroupRssProbe {
+    /// All sibling tasks are terminal (or no sibling tasks remain); leader holds no memory.
+    Terminal,
+    /// The process directory vanished while enumerating its task table.
+    Vanished,
+    /// At least one live sibling task exists and reported the shared address-space `VmRSS` in KiB.
+    LiveRssKib(u64),
+}
+
+/// Inspect `/proc/<pid>/task/` when a matched group member's thread-group leader is
+/// terminal (`Z`/`X`/`x` or `PF_EXITING`) and lacks a `VmRSS` line in `/proc/<pid>/status`.
+///
+/// On Linux, a multi-threaded process whose thread-group leader exits (`pthread_exit` /
+/// `SYS_exit`) while sibling threads remain alive reports state `Z` (and `PF_EXITING`)
+/// with no `VmRSS` line on `/proc/<pid>/status`, yet live sibling threads under
+/// `/proc/<pid>/task/<tid>` still hold the shared `mm` and expose `VmRSS` in
+/// `/proc/<pid>/task/<tid>/status`.
+///
+/// Every sibling entry is inspected (for order-independent validation), valid live
+/// sibling `VmRSS` is counted once per thread group (`max` across siblings rather than
+/// multiplied by thread count), and unreadable task directories, malformed task stats,
+/// or live siblings missing `VmRSS` fail closed.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn sample_terminal_leader_task_rss_kib(
+    process_root: &Path,
+    leader_pid: u32,
+    started: Instant,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> FwResult<LinuxTaskGroupRssProbe> {
+    let task_root = process_root.join("task");
+    let entries = match std::fs::read_dir(&task_root) {
+        Ok(entries) => entries,
+        Err(_) if matches!(process_root.try_exists(), Ok(false)) => {
+            return Ok(LinuxTaskGroupRssProbe::Vanished);
+        }
+        Err(_) => {
+            return Err(model_comparison_error(
+                "worker_resource",
+                "a matched procfs zombie or exiting leader could not enumerate its task directory",
+            ));
+        }
+    };
+
+    let mut live_rss_kib: Option<u64> = None;
+    for entry in entries {
+        cancellation_checkpoint(is_cancelled)?;
+        if started.elapsed()
+            >= Duration::from_millis(MODEL_COMPARISON_PROCESS_TREE_RSS_PROBE_TIMEOUT_MS)
+        {
+            return Err(model_comparison_error(
+                "worker_resource",
+                "the procfs RSS probe exceeded its fixed observation budget",
+            ));
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if matches!(process_root.try_exists(), Ok(false)) => {
+                return Ok(LinuxTaskGroupRssProbe::Vanished);
+            }
+            Err(_) => {
+                return Err(model_comparison_error(
+                    "worker_resource",
+                    "a matched procfs zombie or exiting leader encountered an unreadable task entry",
+                ));
+            }
+        };
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if tid == leader_pid {
+            continue;
+        }
+        let task_path = entry.path();
+        let task_stat = match std::fs::read_to_string(task_path.join("stat")) {
+            Ok(stat) => stat,
+            Err(_) if matches!(task_path.try_exists(), Ok(false)) => continue,
+            Err(_) if matches!(process_root.try_exists(), Ok(false)) => {
+                return Ok(LinuxTaskGroupRssProbe::Vanished);
+            }
+            Err(_) => {
+                return Err(model_comparison_error(
+                    "worker_resource",
+                    "a matched procfs zombie or exiting leader task could not provide state",
+                ));
+            }
+        };
+        if linux_stat_process_state(&task_stat).is_none() {
+            return Err(model_comparison_error(
+                "worker_resource",
+                "a matched procfs zombie or exiting leader task provided malformed stat",
+            ));
+        }
+        if linux_stat_process_is_terminal(&task_stat) {
+            continue;
+        }
+        let task_status = match std::fs::read_to_string(task_path.join("status")) {
+            Ok(status) => status,
+            Err(_) if matches!(task_path.try_exists(), Ok(false)) => continue,
+            Err(_) if matches!(process_root.try_exists(), Ok(false)) => {
+                return Ok(LinuxTaskGroupRssProbe::Vanished);
+            }
+            Err(_) => {
+                return Err(model_comparison_error(
+                    "worker_resource",
+                    "a live sibling task under a zombie or exiting leader could not provide status",
+                ));
+            }
+        };
+        let Some(rss_kib) = linux_status_rss_kib(&task_status) else {
+            return Err(model_comparison_error(
+                "worker_resource",
+                "a live sibling task under a zombie or exiting leader did not provide a valid VmRSS field",
+            ));
+        };
+        live_rss_kib = Some(live_rss_kib.map_or(rss_kib, |previous| previous.max(rss_kib)));
+    }
+
+    Ok(live_rss_kib.map_or(
+        LinuxTaskGroupRssProbe::Terminal,
+        LinuxTaskGroupRssProbe::LiveRssKib,
+    ))
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn sample_linux_procfs_group_rss_bytes_in<F>(
+    proc_root: &Path,
+    root_pid: u32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    group_still_exists: F,
+) -> FwResult<Option<u64>>
+where
+    F: FnOnce() -> FwResult<bool>,
+{
     let started = Instant::now();
     let mut total_kib = 0u64;
     let mut matched_member = false;
-    let entries = std::fs::read_dir("/proc").map_err(|_| {
+    let mut saw_live_member = false;
+    let entries = std::fs::read_dir(proc_root).map_err(|_| {
         model_comparison_error(
             "worker_resource",
             "the procfs RSS probe could not enumerate",
@@ -2349,7 +2506,7 @@ fn sample_process_group_rss_bytes(
                 "the procfs RSS probe encountered an unreadable directory entry",
             )
         })?;
-        let Some(_pid) = entry
+        let Some(pid) = entry
             .file_name()
             .to_str()
             .and_then(|value| value.parse::<u32>().ok())
@@ -2381,15 +2538,35 @@ fn sample_process_group_rss_bytes(
                 ));
             }
         };
-        let Some(rss_kib) = linux_status_rss_kib(&status) else {
-            if terminal_process {
-                matched_member = true;
-                continue;
+        let rss_kib = match linux_status_rss_kib(&status) {
+            Some(rss_kib) => {
+                saw_live_member = true;
+                rss_kib
             }
-            return Err(model_comparison_error(
-                "worker_resource",
-                "a matched live procfs process did not provide a valid VmRSS field",
-            ));
+            None if terminal_process => {
+                match sample_terminal_leader_task_rss_kib(
+                    &process_root,
+                    pid,
+                    started,
+                    is_cancelled,
+                )? {
+                    LinuxTaskGroupRssProbe::Terminal => {
+                        matched_member = true;
+                        continue;
+                    }
+                    LinuxTaskGroupRssProbe::Vanished => continue,
+                    LinuxTaskGroupRssProbe::LiveRssKib(task_rss_kib) => {
+                        saw_live_member = true;
+                        task_rss_kib
+                    }
+                }
+            }
+            None => {
+                return Err(model_comparison_error(
+                    "worker_resource",
+                    "a matched live procfs process did not provide a valid VmRSS field",
+                ));
+            }
         };
         matched_member = true;
         total_kib = total_kib.checked_add(rss_kib).ok_or_else(|| {
@@ -2397,24 +2574,16 @@ fn sample_process_group_rss_bytes(
         })?;
     }
     if matched_member && total_kib == 0 {
-        return Ok(None);
+        return Ok(if saw_live_member { Some(0) } else { None });
     }
     if !matched_member {
-        return match i32::try_from(root_pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            Some(process_group) => match rustix::process::test_kill_process_group(process_group) {
-                Err(error) if error == rustix::io::Errno::SRCH => Ok(None),
-                _ => Err(model_comparison_error(
-                    "worker_resource",
-                    "the live procfs worker group produced no complete RSS sample",
-                )),
-            },
-            None => Err(model_comparison_error(
+        return if group_still_exists()? {
+            Err(model_comparison_error(
                 "worker_resource",
-                "the procfs worker group identity was invalid",
-            )),
+                "the live procfs worker group produced no complete RSS sample",
+            ))
+        } else {
+            Ok(None)
         };
     }
     total_kib.checked_mul(1_024).map(Some).ok_or_else(|| {
@@ -5361,6 +5530,478 @@ mod tests {
         .expect("bounded process group must be observable");
         assert!(output.status.success());
         assert!(sampler.finish().unwrap().is_some_and(|bytes| bytes > 0));
+    }
+
+    fn write_fake_proc_entry(
+        dir: &Path,
+        pid: u32,
+        stat: &str,
+        status: &str,
+        tasks: Option<&[(u32, &str, Option<&str>)]>,
+    ) {
+        let proc_dir = dir.join(pid.to_string());
+        std::fs::create_dir_all(&proc_dir).expect("create fake pid dir");
+        std::fs::write(proc_dir.join("stat"), stat).expect("write fake stat");
+        std::fs::write(proc_dir.join("status"), status).expect("write fake status");
+        if let Some(entries) = tasks {
+            let task_dir = proc_dir.join("task");
+            std::fs::create_dir_all(&task_dir).expect("create fake task dir");
+            for &(tid, task_stat, task_status) in entries {
+                let tid_dir = task_dir.join(tid.to_string());
+                std::fs::create_dir_all(&tid_dir).expect("create fake tid dir");
+                std::fs::write(tid_dir.join("stat"), task_stat).expect("write fake task stat");
+                if let Some(body) = task_status {
+                    std::fs::write(tid_dir.join("status"), body).expect("write fake task status");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn procfs_rss_probe_treats_genuine_zombie_without_live_tasks_as_terminal() {
+        let fake_proc = tempfile::tempdir().expect("fake proc root");
+        let pgrp = 500u32;
+        let zombie_stat = "500 (worker) Z 1 500 500 0 -1 4227084 0 0 0 0";
+        let zombie_status = "Name:\tworker\nState:\tZ (zombie)\nThreads:\t1\n";
+        // Genuine zombie: only the zombie leader itself exists in /proc/500/task.
+        write_fake_proc_entry(
+            fake_proc.path(),
+            500,
+            zombie_stat,
+            zombie_status,
+            Some(&[(500, zombie_stat, Some(zombie_status))]),
+        );
+
+        let sample =
+            sample_linux_procfs_group_rss_bytes_in(fake_proc.path(), pgrp, &|| false, || Ok(false))
+                .expect("genuine zombie without live tasks is terminal");
+        assert_eq!(sample, None);
+
+        // Alongside a live sibling process in the same pgrp, the genuine zombie adds 0.
+        write_fake_proc_entry(
+            fake_proc.path(),
+            501,
+            "501 (child) S 500 500 500 0 -1 4194368 0 0 0 0",
+            "Name:\tchild\nState:\tS (sleeping)\nVmRSS:\t2048 kB\n",
+            None,
+        );
+        let sample_with_child =
+            sample_linux_procfs_group_rss_bytes_in(fake_proc.path(), pgrp, &|| false, || Ok(true))
+                .expect("live child plus genuine zombie must succeed");
+        assert_eq!(sample_with_child, Some(2_048 * 1_024));
+    }
+
+    #[test]
+    fn procfs_rss_probe_counts_zombie_or_exiting_leader_live_sibling_once() {
+        let fake_proc = tempfile::tempdir().expect("fake proc root");
+        let pgrp = 600u32;
+        let leader_zombie_stat = "600 (zleader) Z 1 600 600 0 -1 4227084 0 0 0 0";
+        let leader_zombie_status = "Name:\tzleader\nState:\tZ (zombie)\nThreads:\t3\n";
+        let live_sibling_1_stat = "601 (zleader) S 1 600 600 0 -1 4194368 0 0 0 0";
+        let live_sibling_2_stat = "602 (zleader) R 1 600 600 0 -1 4194368 0 0 0 0";
+        let live_sibling_status = "Name:\tzleader\nState:\tS (sleeping)\nVmRSS:\t16384 kB\n";
+        write_fake_proc_entry(
+            fake_proc.path(),
+            600,
+            leader_zombie_stat,
+            leader_zombie_status,
+            Some(&[
+                (600, leader_zombie_stat, Some(leader_zombie_status)),
+                (601, live_sibling_1_stat, Some(live_sibling_status)),
+                (602, live_sibling_2_stat, Some(live_sibling_status)),
+            ]),
+        );
+        // Also test a PF_EXITING leader (state R, flags 0x40044c = 4195404) with a live sibling.
+        let exiting_leader_stat = "610 (exiting) R 1 600 600 0 -1 4195404 0 0 0 0";
+        let exiting_leader_status = "Name:\texiting\nState:\tR (running)\nThreads:\t2\n";
+        let exiting_sibling_stat = "611 (exiting) S 1 600 600 0 -1 4194368 0 0 0 0";
+        let exiting_sibling_status = "Name:\texiting\nState:\tS (sleeping)\nVmRSS:\t4096 kB\n";
+        write_fake_proc_entry(
+            fake_proc.path(),
+            610,
+            exiting_leader_stat,
+            exiting_leader_status,
+            Some(&[
+                (610, exiting_leader_stat, Some(exiting_leader_status)),
+                (611, exiting_sibling_stat, Some(exiting_sibling_status)),
+            ]),
+        );
+
+        let sample =
+            sample_linux_procfs_group_rss_bytes_in(fake_proc.path(), pgrp, &|| false, || Ok(true))
+                .expect("zombie/exiting leaders with live siblings must report shared VmRSS");
+        // Process 600 counts 16384 KiB ONCE (not 2 * 16384), plus process 610's 4096 KiB.
+        assert_eq!(sample, Some((16_384 + 4_096) * 1_024));
+    }
+
+    #[test]
+    fn procfs_rss_probe_fails_closed_when_zombie_leader_has_incomplete_or_unreadable_tasks() {
+        let pgrp = 700u32;
+        let leader_stat = "700 (zleader) Z 1 700 700 0 -1 4227084 0 0 0 0";
+        let leader_status = "Name:\tzleader\nState:\tZ (zombie)\nThreads:\t2\n";
+        let live_sibling_stat = "701 (zleader) S 1 700 700 0 -1 4194368 0 0 0 0";
+        let good_child_stat = "702 (child) S 700 700 700 0 -1 4194368 0 0 0 0";
+        let good_child_status = "Name:\tchild\nState:\tS (sleeping)\nVmRSS:\t8192 kB\n";
+
+        // Case 1: live sibling lacks VmRSS — must fail the entire pass even with a valid child
+        // and even when another live sibling under the same zombie leader DOES have VmRSS
+        // (order-independent across both tid orderings).
+        for siblings in [
+            [
+                (700, leader_stat, Some(leader_status)),
+                (701, live_sibling_stat, Some("Name:\tzleader\nState:\tS\n")),
+                (
+                    703,
+                    "703 (zleader) S 1 700 700 0 -1 4194368 0 0 0 0",
+                    Some("Name:\tzleader\nState:\tS (sleeping)\nVmRSS:\t16384 kB\n"),
+                ),
+            ],
+            [
+                (700, leader_stat, Some(leader_status)),
+                (
+                    701,
+                    live_sibling_stat,
+                    Some("Name:\tzleader\nState:\tS (sleeping)\nVmRSS:\t16384 kB\n"),
+                ),
+                (
+                    703,
+                    "703 (zleader) S 1 700 700 0 -1 4194368 0 0 0 0",
+                    Some("Name:\tzleader\nState:\tS\n"),
+                ),
+            ],
+        ] {
+            let fake_missing_rss = tempfile::tempdir().expect("fake proc missing rss");
+            write_fake_proc_entry(
+                fake_missing_rss.path(),
+                700,
+                leader_stat,
+                leader_status,
+                Some(&siblings),
+            );
+            write_fake_proc_entry(
+                fake_missing_rss.path(),
+                702,
+                good_child_stat,
+                good_child_status,
+                None,
+            );
+            let missing_err = sample_linux_procfs_group_rss_bytes_in(
+                fake_missing_rss.path(),
+                pgrp,
+                &|| false,
+                || Ok(true),
+            )
+            .expect_err("live sibling without VmRSS must fail incomplete, never substitute 0");
+            assert!(
+                missing_err.to_string().contains("live sibling task"),
+                "unexpected cause: {missing_err}"
+            );
+            let mut sampler = ProcessTreeRssSampler::new();
+            let retained = sampler
+                .retain_observation(Err(missing_err))
+                .expect_err("sampler must fail closed and preserve inner cause");
+            assert!(
+                retained.to_string().contains("live sibling task"),
+                "sampler dropped inner cause: {retained}"
+            );
+            assert!(sampler.failed());
+            assert!(sampler.finish().is_err());
+        }
+
+        // Case 2: missing or unreadable /proc/<pid>/task while <pid> still exists -> fail closed.
+        let fake_no_task = tempfile::tempdir().expect("fake proc no task dir");
+        write_fake_proc_entry(fake_no_task.path(), 700, leader_stat, leader_status, None);
+        write_fake_proc_entry(
+            fake_no_task.path(),
+            702,
+            good_child_stat,
+            good_child_status,
+            None,
+        );
+        let no_task_err =
+            sample_linux_procfs_group_rss_bytes_in(fake_no_task.path(), pgrp, &|| false, || {
+                Ok(true)
+            })
+            .expect_err("missing task directory must fail closed, never classify terminal");
+        assert!(
+            no_task_err
+                .to_string()
+                .contains("could not enumerate its task directory"),
+            "unexpected cause: {no_task_err}"
+        );
+
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        if rustix::process::geteuid().as_raw() != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            struct RestoreMode {
+                path: PathBuf,
+            }
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ = std::fs::set_permissions(
+                        &self.path,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+            }
+
+            let fake_denied_task = tempfile::tempdir().expect("fake proc denied task dir");
+            write_fake_proc_entry(
+                fake_denied_task.path(),
+                700,
+                leader_stat,
+                leader_status,
+                Some(&[(
+                    701,
+                    live_sibling_stat,
+                    Some("Name:\tzleader\nState:\tS (sleeping)\nVmRSS:\t4096 kB\n"),
+                )]),
+            );
+            let task_dir = fake_denied_task.path().join("700").join("task");
+            let _restore = RestoreMode {
+                path: task_dir.clone(),
+            };
+            std::fs::set_permissions(&task_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 task dir");
+            let denied_err = sample_linux_procfs_group_rss_bytes_in(
+                fake_denied_task.path(),
+                pgrp,
+                &|| false,
+                || Ok(true),
+            )
+            .expect_err("permission-denied task directory must fail closed");
+            assert!(
+                denied_err
+                    .to_string()
+                    .contains("could not enumerate its task directory"),
+                "unexpected cause: {denied_err}"
+            );
+        }
+
+        // Case 3: malformed sibling task stat -> fail closed even if status has VmRSS.
+        let fake_bad_stat = tempfile::tempdir().expect("fake proc bad task stat");
+        write_fake_proc_entry(
+            fake_bad_stat.path(),
+            700,
+            leader_stat,
+            leader_status,
+            Some(&[(701, "malformed", Some("Name:\tzleader\nVmRSS:\t4096 kB\n"))]),
+        );
+        let bad_stat_err =
+            sample_linux_procfs_group_rss_bytes_in(fake_bad_stat.path(), pgrp, &|| false, || {
+                Ok(true)
+            })
+            .expect_err("malformed sibling task stat must fail closed");
+        assert!(
+            bad_stat_err.to_string().contains("malformed stat"),
+            "unexpected cause: {bad_stat_err}"
+        );
+
+        // Case 4: live sibling reporting VmRSS: 0 kB alone cannot produce a positive sample.
+        let fake_zero_rss = tempfile::tempdir().expect("fake proc zero rss");
+        write_fake_proc_entry(
+            fake_zero_rss.path(),
+            700,
+            leader_stat,
+            leader_status,
+            Some(&[(
+                701,
+                live_sibling_stat,
+                Some("Name:\tzleader\nVmRSS:\t0 kB\n"),
+            )]),
+        );
+        let zero_sample =
+            sample_linux_procfs_group_rss_bytes_in(fake_zero_rss.path(), pgrp, &|| false, || {
+                Ok(true)
+            })
+            .expect("returns explicit zero observation rather than disappearing None");
+        assert_eq!(zero_sample, Some(0));
+        let mut zero_sampler = ProcessTreeRssSampler::new();
+        assert!(zero_sampler.retain_observation(Ok(zero_sample)).is_err());
+        assert!(zero_sampler.failed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_live_zombie_thread_group_leader_with_live_siblings_reports_shared_rss_once() {
+        use std::os::unix::process::CommandExt as _;
+
+        // Real Linux kernel fixture: main thread spawns two worker threads (one touches
+        // 16 MiB of resident pages; both hold alive until `release_path` appears) and then
+        // exits via `pthread_exit(NULL)`, producing a genuine `'Z'` thread-group leader in
+        // `/proc/<pid>/stat` with no `VmRSS` line in `/proc/<pid>/status` while its live
+        // sibling threads retain the shared address space under `/proc/<pid>/task/<tid>`.
+        const HELPER_C: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static const char *g_ready_path = NULL;
+static const char *g_release_path = NULL;
+
+static void wait_for_release(void) {
+    for (int i = 0; i < 3000; ++i) {
+        if (g_release_path != NULL && access(g_release_path, F_OK) == 0) {
+            break;
+        }
+        usleep(10000);
+    }
+}
+
+static void *allocator_worker(void *arg) {
+    (void)arg;
+    const size_t sz = 16u * 1024u * 1024u;
+    volatile unsigned char *buf = (volatile unsigned char *)malloc(sz);
+    if (buf == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < sz; i += 4096u) {
+        buf[i] = (unsigned char)((i >> 12) ^ 0x5au);
+    }
+    if (g_ready_path != NULL) {
+        FILE *f = fopen(g_ready_path, "wb");
+        if (f != NULL) {
+            fputs("ready", f);
+            fclose(f);
+        }
+    }
+    wait_for_release();
+    volatile unsigned char sink = buf[sz - 4096u];
+    (void)sink;
+    free((void *)buf);
+    return NULL;
+}
+
+static void *sleeper_worker(void *arg) {
+    (void)arg;
+    wait_for_release();
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        return 2;
+    }
+    g_ready_path = argv[1];
+    g_release_path = argv[2];
+    pthread_t t1, t2;
+    if (pthread_create(&t1, NULL, allocator_worker, NULL) != 0) {
+        return 1;
+    }
+    if (pthread_create(&t2, NULL, sleeper_worker, NULL) != 0) {
+        return 1;
+    }
+    for (int i = 0; i < 1000; ++i) {
+        if (access(g_ready_path, F_OK) == 0) {
+            break;
+        }
+        usleep(2000);
+    }
+    pthread_exit(NULL);
+}
+"#;
+        struct ChildGuard {
+            child: std::process::Child,
+            release_path: PathBuf,
+            reaped: bool,
+        }
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.release_path, b"stop");
+                if !self.reaped {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir for live zombie leader helper");
+        let src_path = dir.path().join("zleader.c");
+        let fixture_executable = dir.path().join("zleader");
+        let ready_path = dir.path().join("ready");
+        let release_path = dir.path().join("release");
+        std::fs::write(&src_path, HELPER_C).expect("write zleader.c");
+
+        let compile = std::process::Command::new("cc")
+            .args(["-O1", "-pthread"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&fixture_executable)
+            .status()
+            .expect("invoke cc for live zombie leader fixture");
+        assert!(
+            compile.success(),
+            "cc must compile live zombie leader fixture"
+        );
+
+        let mut cmd = std::process::Command::new(&fixture_executable);
+        cmd.arg(&ready_path)
+            .arg(&release_path)
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd.spawn().expect("spawn live zombie leader process group");
+        let root_pid = child.id();
+        let mut guard = ChildGuard {
+            child,
+            release_path: release_path.clone(),
+            reaped: false,
+        };
+
+        // Wait for the real kernel to report leader state 'Z' with no VmRSS on `/proc/<pid>/status`.
+        let proc_root = PathBuf::from(format!("/proc/{root_pid}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut confirmed_zombie_leader = false;
+        while Instant::now() < deadline {
+            if ready_path.exists()
+                && let Ok(stat) = std::fs::read_to_string(proc_root.join("stat"))
+                && let Ok(status) = std::fs::read_to_string(proc_root.join("status"))
+                && linux_stat_process_state(&stat) == Some('Z')
+                && linux_stat_process_is_terminal(&stat)
+                && linux_status_rss_kib(&status).is_none()
+            {
+                confirmed_zombie_leader = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            confirmed_zombie_leader,
+            "real Linux kernel must report zombie leader 'Z' without VmRSS while workers remain alive"
+        );
+
+        let sampled = sample_process_group_rss_bytes(root_pid, &|| false)
+            .expect("zombie leader with live sibling threads must yield a complete RSS sample")
+            .expect("live sibling threads hold resident memory and must not be reported as None");
+        // Worker 1 faulted 16 MiB and Worker 2 shares the exact same mm: RSS must include the
+        // 16 MiB allocation and must NOT be double-counted across the two live sibling threads.
+        assert!(
+            sampled >= 14 * 1024 * 1024,
+            "expected at least 14 MiB from live sibling threads, observed {sampled} bytes"
+        );
+        assert!(
+            sampled < 28 * 1024 * 1024,
+            "expected shared mm counted once (not multiplied across 2 live siblings), observed {sampled} bytes"
+        );
+
+        let mut sampler = ProcessTreeRssSampler::new();
+        sampler
+            .observe(root_pid, &|| false)
+            .expect("ProcessTreeRssSampler must observe zombie-leader group cleanly");
+        assert!(
+            sampler
+                .finish()
+                .expect("sampler finish must succeed")
+                .is_some_and(|bytes| bytes >= 14 * 1024 * 1024)
+        );
+
+        std::fs::write(&release_path, b"stop").expect("release live sibling threads");
+        let status = guard.child.wait().expect("reap live zombie leader helper");
+        guard.reaped = true;
+        assert!(status.success(), "helper must exit cleanly after release");
     }
 
     #[test]
