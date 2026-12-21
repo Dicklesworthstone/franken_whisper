@@ -8855,6 +8855,68 @@ fn live_confirm_lane_events_validate_against_the_event_schema() {
 
 #[cfg(unix)]
 #[test]
+fn a_call_becomes_a_page_whose_speakers_can_be_named_later() {
+    let dir = tempdir().expect("tempdir");
+    generate_voiced_wav_without_ffmpeg(&dir.path().join("call.wav"), 500);
+    let stub = write_whisper_cpp_stub_binary(dir.path());
+    let fw = |args: &[&str]| {
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+            .current_dir(dir.path())
+            .args(args)
+            .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub)
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+            .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .env_remove("FRANKEN_WHISPER_DB")
+            .output()
+            .expect("run franken_whisper");
+        let text = |bytes| String::from_utf8(bytes).expect("UTF-8 output");
+        let (stdout, stderr) = (text(output.stdout), text(output.stderr));
+        assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
+        (stdout, stderr)
+    };
+    let transcribe = [
+        "transcribe",
+        "--input",
+        "call.wav",
+        "--no-diarize",
+        "--backend",
+        "whisper-cpp",
+    ];
+    let transcript = "[00:00:00.000 --> 00:00:00.500]  [SPEAKER_00] stub transcript\n";
+    let page = |title: &str, speaker: &str| {
+        format!("# {title}\n\n**{speaker}** *(0:00)*: stub transcript\n")
+    };
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).expect("page");
+
+    let (stdout, stderr) = fw(&[&transcribe[..], &["--output-md"]].concat());
+    assert_eq!(stdout, transcript);
+    assert_eq!(read("call.md"), page("call", "SPEAKER_00"));
+    let after = |start: &str| stderr.lines().find_map(|line| line.strip_prefix(start));
+    assert!(after("Wrote ").is_some_and(|path| path.ends_with("/call.md")));
+    let run_id = after("Saved as run ").expect("run ID");
+
+    let export = ["runs", "--id", run_id, "--export", "md"];
+    let names = [
+        "--output-prefix",
+        "named",
+        "--speaker-name",
+        "SPEAKER_00=Ann",
+    ];
+    fw(&[&export[..], &names].concat());
+    assert_eq!(read("named.md"), page("named", "Ann"));
+
+    // Nothing was written or saved, so nothing is announced.
+    let (stdout, stderr) = fw(&[&transcribe[..], &["--no-persist"]].concat());
+    assert_eq!(stdout, transcript);
+    assert!(
+        !stderr.contains("Wrote ") && !stderr.contains("Saved "),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn transcript_exports_preserve_input_lists_and_recordings_before_asr() {
     let dir = tempdir().expect("tempdir");
     let recordings = dir.path().join("recordings");

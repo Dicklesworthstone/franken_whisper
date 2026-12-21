@@ -656,6 +656,24 @@ fn write_human_recovery(
     Ok(())
 }
 
+/// Print the transcript, and say on stderr which files were written and how to
+/// find the run again.
+fn print_human_report(report: &RunReport) {
+    print!(
+        "{}",
+        franken_whisper::export::render_console_transcript(&report.result)
+    );
+    // Without a requested format the list can name a backend's temporary files.
+    if !report.request.backend_params.output_formats.is_empty() {
+        for path in &report.result.artifact_paths {
+            eprintln!("Wrote {path}");
+        }
+    }
+    if report.request.persist {
+        eprintln!("Saved as run {}", report.run_id);
+    }
+}
+
 fn checkpoint_interrupt() -> FwResult<()> {
     if ShutdownController::is_shutting_down() {
         Err(FwError::Cancelled(
@@ -794,10 +812,7 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
                     if reused {
                         println!("Resumed stored run {} (no inference).", report.run_id);
                     }
-                    print!(
-                        "{}",
-                        franken_whisper::export::render_console_transcript(&report.result)
-                    );
+                    print_human_report(&report);
                 }
             }
             Err(error) => {
@@ -1044,10 +1059,7 @@ fn run(cli: Cli) -> FwResult<()> {
             if json {
                 emit_pretty_run_report(report)?;
             } else {
-                print!(
-                    "{}",
-                    franken_whisper::export::render_console_transcript(&report.result)
-                );
+                print_human_report(&report);
             }
             Ok(())
         }

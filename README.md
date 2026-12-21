@@ -5610,7 +5610,7 @@ full JSON inventory includes only the successfully published artifacts.
 **SPEAKER_01** *(0:05)*: All clear on my end.
 ```
 
-Audio the decoder could not transcribe is listed at the top with its times. A run from the history needs no second transcription, and its speakers can get their names once you know who is who (`fw runs` lists the run IDs):
+Audio the decoder could not transcribe is listed at the top with its times. A run from the history needs no second transcription, and its speakers can get their names once you know who is who. `fw transcribe` ends with the run's ID on stderr, and `fw runs` lists them all:
 
 ```bash
 fw runs --id RUN_ID --export md --output-prefix meeting \
