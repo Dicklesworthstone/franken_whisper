@@ -189,12 +189,23 @@ enum LiveCommitGrain: String, Encodable {
     case segment, word
 }
 
+/// The words Rust has committed from one utterance. In word grain every decode
+/// takes the utterance from its start, because the audio left after a word is
+/// too short to recognize, and Rust needs these to release only what is new.
+/// Swift hands them back unread.
+struct LiveCommittedWords: Codable, Equatable {
+    var units: [String]
+    var throughSec: Double
+}
+
 struct LiveDecodeOptions: Encodable {
     var language: String?
     var initialPrompt: String?
     var endOfUtterance: Bool
     var alignattHoldbackMs: UInt64 = 200
     var alignattGrain: LiveCommitGrain = .segment
+    /// Word grain only: the previous result's value for the same utterance.
+    var committedWords: LiveCommittedWords?
     var nThreads: Int = 4
     var customVocab: DomainVocabulary?
 
@@ -221,6 +232,8 @@ struct LiveDecodeResult: Decodable, Equatable {
     /// Exact separator before the next commit in this utterance. Empty means
     /// adjacent Unicode units; nil retains the ordinary segment separator.
     var continuationSeparator: String?
+    /// Word grain only: pass it with the next decode of this utterance.
+    var committedWords: LiveCommittedWords?
 
     var hasFinalGap: Bool { endOfUtterance && droppedWindows > 0 }
 
@@ -394,9 +407,10 @@ actor Engine {
         return try Self.takeJSON(Transcription.self, code: code, out: out)
     }
 
-    /// One true-live step over the host's currently uncommitted utterance
-    /// slice. Rust owns dynamic-context decode and the shared AlignAtt policy;
-    /// Swift owns capture, VAD, and the exact sample cursor.
+    /// One true-live step: in segment grain over the utterance's uncommitted
+    /// audio, in word grain over all of it. Rust owns dynamic-context decode
+    /// and the shared AlignAtt policy; Swift owns capture, VAD, and the exact
+    /// sample cursor.
     func liveDecode(
         pcm samples: [Float], options: LiveDecodeOptions,
         cancellation: LiveDecodeCancellation? = nil

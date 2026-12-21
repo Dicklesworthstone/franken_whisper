@@ -326,8 +326,53 @@ fn main() {
     fw_reset_cancel();
     unsafe { fw_live_cancel_free(independent) };
     let word_endpoint = take_json(code, out, "independently cancellable live endpoint");
-    assert_eq!(word_endpoint, live_endpoint, "endpoint grain parity");
-    println!("PASS live AlignAtt segment + word previews and endpoint parity");
+    assert_eq!(
+        word_endpoint["commit_text"], live_endpoint["commit_text"],
+        "endpoint grain parity"
+    );
+
+    // One utterance word by word, as the app drives it: every call takes the
+    // audio from the start and the previous call's committed_words. Nothing
+    // may be repeated or left out.
+    let (code, _) = live_decode(
+        engine,
+        &pcm,
+        r#"{"committed_words":{"units":[],"through_sec":0.0}}"#,
+    );
+    assert_eq!(
+        code, 4,
+        "segment grain must refuse words it would not honor"
+    );
+    let mut state = serde_json::Value::Null;
+    let mut spoken = String::new();
+    let mut commits = 0;
+    for end in (1..=11).map(|second| second * 16_000) {
+        let last = end == pcm.len();
+        let options = serde_json::json!({
+            "alignatt_grain": "word", "committed_words": state, "end_of_utterance": last,
+        });
+        let (code, step) = live_decode(engine, &pcm[..end], &options.to_string());
+        assert_eq!(code, 0, "word step: {}", last_error());
+        let mut step = step.expect("word step json");
+        let fresh = step["commit_text"].as_str().expect("commit text");
+        commits += usize::from(!fresh.is_empty() && !last);
+        spoken = format!("{spoken} {fresh}");
+        state = step["committed_words"].take();
+    }
+    let words = |text: &str| -> Vec<String> {
+        text.split_whitespace()
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    assert_eq!(
+        words(&spoken),
+        words(live_endpoint["commit_text"].as_str().expect("text")),
+        "words committed one by one"
+    );
+    assert!(commits >= 3, "only {commits} commits before the endpoint");
+    println!("PASS live AlignAtt segment + word previews, word-by-word commits, endpoint parity");
 
     fw_request_cancel();
     let mut cancelled_out = std::ptr::null_mut();

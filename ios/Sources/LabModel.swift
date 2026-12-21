@@ -381,6 +381,7 @@ final class LabModel {
     private(set) var previousQualityHistory: DictationQualityHistory?
     private var activeLiveFirstCharacter: Int?
     private var activeLiveContinuationSeparator: String?
+    private var activeLiveCommittedWords: LiveCommittedWords?
     private var qualityPausedForPressure = false
     private var liveDetector = LiveUtteranceDetector()
     private var liveCaptureTask: Task<Void, Never>?
@@ -1205,6 +1206,7 @@ final class LabModel {
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
         activeLiveContinuationSeparator = nil
+        activeLiveCommittedWords = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1420,6 +1422,7 @@ final class LabModel {
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
         activeLiveContinuationSeparator = nil
+        activeLiveCommittedWords = nil
         activeLiveLastScheduledSamples = 0
         liveQueuedUtterances = 0
         // A quick new Start can finish reviewing the retained previous text.
@@ -1557,6 +1560,7 @@ final class LabModel {
         activeLiveFirstCharacter = nil
         activeLiveCommittedSamples = 0
         activeLiveContinuationSeparator = nil
+        activeLiveCommittedWords = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1586,7 +1590,8 @@ final class LabModel {
         let admitted = liveQueue.admit(
             pcm, committedSamples: activeLiveCommittedSamples, utteranceID: id,
             firstCommittedCharacter: first, qualitySkipReason: skipReason,
-            continuationSeparator: activeLiveContinuationSeparator)
+            continuationSeparator: activeLiveContinuationSeparator,
+            committedWords: activeLiveCommittedWords)
         if !admitted {
             qualityReviewer.releaseReservation(id)
         } else if activeLiveCommittedSamples >= pcm.count {
@@ -1600,6 +1605,7 @@ final class LabModel {
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
         activeLiveContinuationSeparator = nil
+        activeLiveCommittedWords = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false
@@ -1631,7 +1637,8 @@ final class LabModel {
               let utteranceID = activeLiveUtteranceID,
               let fullPCM = liveDetector.activeUtterance
         else { return }
-        let start = min(activeLiveCommittedSamples, fullPCM.count)
+        let committed = activeLiveCommittedSamples
+        let start = liveCommitGrain == .word ? 0 : min(committed, fullPCM.count)
         let available = fullPCM.count - start
         let newlyCaptured = fullPCM.count - activeLiveLastScheduledSamples
         guard available >= 16_000, newlyCaptured >= 4_800 else { return }
@@ -1639,13 +1646,14 @@ final class LabModel {
         let pcm = Array(fullPCM[start...])
         activeLiveLastScheduledSamples = fullPCM.count
         liveIsPreviewDecoding = true
-        let prompt = String(liveDictationText.suffix(240))
+        let prompt = livePrompt(before: liveCommitGrain == .word ? activeLiveFirstCharacter : nil)
         let language = self.language == "auto" ? nil : self.language
         let options = LiveDecodeOptions(
             language: language,
             initialPrompt: prompt.isEmpty ? nil : prompt,
             endOfUtterance: false,
             alignattGrain: liveCommitGrain,
+            committedWords: activeLiveCommittedWords,
             customVocab: liveVocabulary)
         let inferenceEngine = Self.usesFastLiveModel ? liveEngine : engine
 
@@ -1654,7 +1662,7 @@ final class LabModel {
                 let decision = try await inferenceEngine.liveDecode(
                     pcm: pcm, options: options, cancellation: cancellation)
                 if self.activeLiveUtteranceID == utteranceID,
-                   self.activeLiveCommittedSamples == start
+                   self.activeLiveCommittedSamples == committed
                 {
                     self.activeLiveContinuationSeparator = self.applyLiveDecision(
                         decision, baseSample: start, sliceSamples: pcm.count,
@@ -1681,6 +1689,13 @@ final class LabModel {
         }
     }
 
+    /// The text a decode continues from. One that starts at the beginning of an
+    /// utterance must not be shown the words already committed from it: pass
+    /// the offset of their first character.
+    private func livePrompt(before firstCharacter: Int?) -> String {
+        String(liveDictationText.prefix(firstCharacter ?? liveDictationText.count).suffix(240))
+    }
+
     private func processNextLiveUtterance() {
         guard liveDecodeTask == nil, let cancellation = liveFastCancellation,
               let entry = liveQueue.popFirst() else { return }
@@ -1688,11 +1703,13 @@ final class LabModel {
         let sessionID = liveSessionID
         liveQueuedUtterances = liveQueue.count + 1
         let language = self.language == "auto" ? nil : self.language
-        let prompt = String(liveDictationText.suffix(240))
+        let prompt = livePrompt(before: entry.committedWords == nil ? nil : entry.firstCommittedCharacter)
         let options = LiveDecodeOptions(
             language: language,
             initialPrompt: prompt.isEmpty ? nil : prompt,
             endOfUtterance: true,
+            alignattGrain: entry.committedWords == nil ? .segment : .word,
+            committedWords: entry.committedWords,
             customVocab: liveVocabulary)
 
         let inferenceEngine = Self.usesFastLiveModel ? liveEngine : engine
@@ -1749,6 +1766,7 @@ final class LabModel {
         livePartialText = decision.partialTail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         livePolicyHoldingBack = decision.holdback
         let commit = decision.commitText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !decision.endOfUtterance { activeLiveCommittedWords = decision.committedWords }
         if let through = decision.commitThroughSec, !decision.endOfUtterance {
             let advance = Int((through * 16_000).rounded())
             activeLiveCommittedSamples = min(baseSample + max(0, advance), baseSample + sliceSamples)
@@ -1922,6 +1940,7 @@ final class LabModel {
         activeLiveUtteranceID = nil
         activeLiveCommittedSamples = 0
         activeLiveContinuationSeparator = nil
+        activeLiveCommittedWords = nil
         activeLiveLastScheduledSamples = 0
         livePartialText = ""
         livePolicyHoldingBack = false

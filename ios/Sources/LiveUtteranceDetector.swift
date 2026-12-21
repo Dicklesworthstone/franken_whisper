@@ -140,9 +140,10 @@ struct LiveCaptureWatchdog {
     }
 }
 
-/// Endpoint audio waiting behind the one native decode in flight. Only the
-/// still-uncommitted suffix needs an endpoint decode. Limit both latency from
-/// many small jobs and memory from long phrases (60 s at mono 16 kHz).
+/// Endpoint audio waiting behind the one native decode in flight. In segment
+/// grain only the still-uncommitted suffix needs an endpoint decode; words
+/// committed one by one need the phrase whole. Limit both latency from many
+/// small jobs and memory from long phrases (60 s at mono 16 kHz).
 struct LiveEndpointQueue {
     private static let maxPhrases = 8
     private static let maxSamples = 60 * 16_000
@@ -152,6 +153,7 @@ struct LiveEndpointQueue {
         let firstCommittedCharacter: Int?
         let qualitySkipReason: String?
         let continuationSeparator: String?
+        let committedWords: LiveCommittedWords?
     }
     private var phrases: [Entry] = []
     private(set) var sampleCount = 0
@@ -168,16 +170,16 @@ struct LiveEndpointQueue {
     mutating func admit(
         _ pcm: [Float], committedSamples: Int, utteranceID: Int = 0,
         firstCommittedCharacter: Int? = nil, qualitySkipReason: String? = nil,
-        continuationSeparator: String? = nil
+        continuationSeparator: String? = nil, committedWords: LiveCommittedWords? = nil
     ) -> Bool {
-        let start = min(max(0, committedSamples), pcm.count)
+        guard committedSamples < pcm.count else { return true }
+        let start = committedWords == nil ? max(0, committedSamples) : 0
         let remaining = pcm.count - start
-        guard remaining > 0 else { return true }
         guard count < Self.maxPhrases, remaining <= Self.maxSamples - sampleCount else { return false }
         phrases.append(Entry(
             pcm: start == 0 ? pcm : Array(pcm[start...]), utteranceID: utteranceID,
             firstCommittedCharacter: firstCommittedCharacter, qualitySkipReason: qualitySkipReason,
-            continuationSeparator: continuationSeparator))
+            continuationSeparator: continuationSeparator, committedWords: committedWords))
         sampleCount += remaining
         return true
     }

@@ -197,6 +197,35 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertEqual(try grain(), "word")
     }
 
+    func testCommittedWordsGoBackToRustAsTheyCame() throws {
+        let words = #"{"units":["and","so"],"through_sec":0.62}"#
+        let result = try Engine.decoder().decode(LiveDecodeResult.self, from: Data(#"""
+        {"commit_text": "And so", "commit_tokens": 2, "holdback": true, "dropped_windows": 0,
+         "end_of_utterance": false, "committed_words": \#(words)}
+        """#.utf8))
+        let options = LiveDecodeOptions(
+            endOfUtterance: true, alignattGrain: .word, committedWords: result.committedWords)
+        let sent = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(options.json.utf8)) as? [String: Any])
+        let expected = try JSONSerialization.jsonObject(with: Data(words.utf8)) as? NSDictionary
+        XCTAssertEqual(sent["committed_words"] as? NSDictionary, expected)
+        XCTAssertNotNil(expected)
+    }
+
+    func testAPhraseWithCommittedWordsIsQueuedWhole() throws {
+        let words = LiveCommittedWords(units: ["and", "so"], throughSec: 2 / 16_000)
+        var queue = LiveEndpointQueue()
+        XCTAssertTrue(queue.admit([1, 2, 3], committedSamples: 2, utteranceID: 1, committedWords: words))
+        XCTAssertEqual(queue.sampleCount, 3)
+        // Nothing is left to decode once the words reach the end.
+        XCTAssertTrue(queue.admit([4, 5], committedSamples: 2, utteranceID: 2, committedWords: words))
+        let entry = try XCTUnwrap(queue.popFirst())
+        XCTAssertEqual(entry.pcm, [1, 2, 3])
+        XCTAssertEqual(entry.committedWords, words)
+        XCTAssertTrue(queue.isEmpty)
+        XCTAssertEqual(queue.sampleCount, 0)
+    }
+
     private let frame = 320
 
     func testSilenceDoesNotProduceAnUtterance() {

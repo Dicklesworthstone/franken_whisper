@@ -206,28 +206,35 @@ int32_t fw_run_prepared(FwEngine *engine,
                         const char *options_json,
                         char **out_json);
 
-/* Decode the currently UNCOMMITTED slice of one live utterance. The host owns
- * capture, VAD, and its session clock; Rust owns decoding and the exact
- * AlignAtt durability decision shared with `fw robot listen`.
+/* Decode one live utterance: in segment grain only its currently UNCOMMITTED
+ * slice, in word grain all of it from its start. The host owns capture, VAD,
+ * and its session clock; Rust owns decoding and the exact AlignAtt durability
+ * decision shared with `fw robot listen`.
  *
  * options_json (NULL or "" = defaults; unknown keys rejected):
  *   {"language":null,"initial_prompt":null,"custom_vocab":null,"end_of_utterance":false,
- *    "alignatt_holdback_ms":200,"alignatt_grain":"segment","n_threads":4}
+ *    "alignatt_holdback_ms":200,"alignatt_grain":"segment","committed_words":null,"n_threads":4}
  *
  * Mid-utterance calls use dynamic AudioCtx and the real attention tap. The
  * result separates append-only `commit_text` from mutable `partial_tail` and
  * reports `commit_through_sec` relative to THIS PCM slice. Endpoint calls use
  * full encoder context and commit the complete remaining transcript. Result:
  *   {language, commit_text, commit_through_sec, partial_tail, commit_tokens,
- *    commit_confidence, holdback, continuation_separator, end_of_utterance,
- *    dropped_windows}
+ *    commit_confidence, holdback, continuation_separator, committed_words,
+ *    end_of_utterance, dropped_windows}
  * dropped_window_details gives their times relative to the supplied PCM slice.
  * dropped_windows counts omitted windows in THIS decode. Subsequent previews
  * can recover them. A nonzero endpoint count means commit_text contains only
  * the surviving words and can be empty.
  *
  * `alignatt_grain` accepts "segment" (default) or "word". Word mode runs DTW
- * during previews so stable words can commit before their segment ends.
+ * so stable words can commit before their segment ends. The audio left after
+ * a word is too short to recognize by itself, so every word-mode call takes
+ * the utterance from its start and releases only the words that are new. Pass
+ * each result's committed_words, unread, with the next call for the SAME
+ * utterance, including its endpoint; null starts an utterance. Keep the
+ * utterance's own committed words out of initial_prompt. Segment mode returns
+ * null and rejects anything else.
  * Both modes finalize the complete remainder at the endpoint.
  * Save continuation_separator after a nonempty commit for the next nonempty
  * commit in the SAME utterance, including its endpoint: "" preserves adjacent

@@ -546,7 +546,10 @@ pub fn finalize(out: &DecodeOutput) -> LivePolicyDecision {
 /// hear a fraction of a second with nothing before it, and Whisper fills such
 /// clips with invented words (bd-ncwi). Each decode is lined up with the
 /// committed words instead, and only what follows them is released.
-#[derive(Debug, Clone, Default)]
+///
+/// The Apple host keeps this between its C calls as opaque JSON.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommittedWords {
     /// The committed stretch as the latest committing decode spelled it.
     units: Vec<String>,

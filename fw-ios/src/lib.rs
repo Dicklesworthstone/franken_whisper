@@ -1111,9 +1111,10 @@ struct RunOptions {
     n_threads: Option<usize>,
 }
 
-/// A single low-latency decode over the currently uncommitted utterance
-/// slice. Capture, VAD, and the exact session clock stay host-owned; decode
-/// and the AlignAtt durability decision stay engine-owned.
+/// A single low-latency decode: in segment grain of the utterance's
+/// uncommitted audio, in word grain of all of it. Capture, VAD, and the exact
+/// session clock stay host-owned; decode and the AlignAtt durability decision
+/// stay engine-owned.
 #[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct LiveDecodeOptions {
@@ -1123,6 +1124,9 @@ struct LiveDecodeOptions {
     end_of_utterance: bool,
     alignatt_holdback_ms: u64,
     alignatt_grain: crate::live_policy::AlignAttGrain,
+    /// Word grain only: what the previous call for this utterance returned
+    /// under the same name. None starts an utterance.
+    committed_words: Option<crate::live_policy::CommittedWords>,
     n_threads: usize,
 }
 
@@ -1140,6 +1144,7 @@ impl Default for LiveDecodeOptions {
             end_of_utterance: false,
             alignatt_holdback_ms: 200,
             alignatt_grain: crate::live_policy::AlignAttGrain::Segment,
+            committed_words: None,
             n_threads: 4,
         }
     }
@@ -1167,9 +1172,13 @@ fn run_live_decode(
             "alignatt_holdback_ms must be at most {MAX_LIVE_HOLDBACK_MS} milliseconds"
         )));
     }
+    let word_grain = opts.alignatt_grain == crate::live_policy::AlignAttGrain::Word;
+    if opts.committed_words.is_some() && !word_grain {
+        return Err(FwError::InvalidRequest(
+            "committed_words needs alignatt_grain \"word\"".to_string(),
+        ));
+    }
     check()?;
-    let align_words =
-        !opts.end_of_utterance && opts.alignatt_grain == crate::live_policy::AlignAttGrain::Word;
     let params = DecodeParams {
         language: opts
             .language
@@ -1190,19 +1199,24 @@ fn run_live_decode(
         suppress_nst: true,
         bypass_transcript_cache: true,
         record_token_attn: !opts.end_of_utterance,
-        record_token_attn_text: align_words,
-        word_timestamps: align_words,
+        record_token_attn_text: word_grain && !opts.end_of_utterance,
+        word_timestamps: word_grain,
         ..DecodeParams::default()
     };
     let out = decode::transcribe_samples(&engine.model, samples, &params, check)?;
     check()?;
-    let decision = if opts.end_of_utterance {
+    let mut decision = if opts.end_of_utterance {
         crate::live_policy::finalize(&out)
     } else {
         let frames = ((opts.alignatt_holdback_ms / 20).max(1)) as u32;
         opts.alignatt_grain
             .step(&out, samples.len() as f64 / 16_000.0, frames)
     };
+    let committed_words = word_grain.then(|| {
+        let mut committed = opts.committed_words.clone().unwrap_or_default();
+        decision = committed.release(&out, std::mem::take(&mut decision));
+        committed
+    });
     Ok(serde_json::json!({
         "language": out.language,
         "commit_text": decision.commit_text,
@@ -1212,6 +1226,7 @@ fn run_live_decode(
         "commit_confidence": decision.commit_confidence,
         "holdback": decision.holdback,
         "continuation_separator": decision.continuation_separator,
+        "committed_words": committed_words,
         "end_of_utterance": opts.end_of_utterance,
         "dropped_windows": out.dropped_windows.len(),
         "dropped_window_details": crate::native_engine::dropped_window_details(&out.dropped_windows, 0.0),
@@ -1219,8 +1234,9 @@ fn run_live_decode(
     .to_string())
 }
 
-/// Decode one host-owned live utterance slice and return the exact AlignAtt
-/// commit/preview decision used by the CLI live driver.
+/// Decode one host-owned live utterance, or in segment grain what is left of
+/// it, and return the exact AlignAtt commit/preview decision used by the CLI
+/// live driver.
 ///
 /// # Safety
 /// `engine` must be a live serialized handle; `pcm` must point to `len`
