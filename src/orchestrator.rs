@@ -679,6 +679,21 @@ impl RunCancel {
     }
 }
 
+/// How far a run is, for a display while it works. The run's report, events
+/// and history entry are the same with and without a listener.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunProgress {
+    /// The recording is readable and lasts this long.
+    Length { seconds: f64 },
+    /// This pipeline stage began, or began again after a failed backend.
+    Stage { name: String },
+    /// The current stage has worked through the recording up to here.
+    Reached { seconds: f64 },
+}
+
+/// Receives [`RunProgress`] on the run's own threads, so it must not block.
+pub type ProgressSink = Arc<dyn Fn(RunProgress) + Send + Sync>;
+
 #[derive(Debug, Clone, Copy)]
 pub struct CancellationToken {
     deadline: Option<chrono::DateTime<Utc>>,
@@ -1943,7 +1958,16 @@ impl FrankenWhisperEngine {
     }
 
     pub fn transcribe(&self, request: TranscribeRequest) -> FwResult<RunReport> {
-        self.transcribe_internal(request, None, None)
+        self.transcribe_internal(request, None, None, None)
+    }
+
+    /// [`Self::transcribe`], reporting to `progress` how far the run is.
+    pub fn transcribe_with_progress(
+        &self,
+        request: TranscribeRequest,
+        progress: ProgressSink,
+    ) -> FwResult<RunReport> {
+        self.transcribe_internal(request, None, None, Some(progress))
     }
 
     pub fn transcribe_with_stream(
@@ -1951,7 +1975,7 @@ impl FrankenWhisperEngine {
         request: TranscribeRequest,
         event_tx: Sender<StreamedRunEvent>,
     ) -> FwResult<RunReport> {
-        self.transcribe_internal(request, Some(event_tx), None)
+        self.transcribe_internal(request, Some(event_tx), None, None)
     }
 
     /// [`Self::transcribe_with_stream`], stopped at its next checkpoint once
@@ -1966,7 +1990,7 @@ impl FrankenWhisperEngine {
         event_tx: Sender<StreamedRunEvent>,
         cancel: RunCancel,
     ) -> FwResult<RunReport> {
-        self.transcribe_internal(request, Some(event_tx), Some(cancel))
+        self.transcribe_internal(request, Some(event_tx), Some(cancel), None)
     }
 
     fn transcribe_internal(
@@ -1974,6 +1998,7 @@ impl FrankenWhisperEngine {
         request: TranscribeRequest,
         event_tx: Option<Sender<StreamedRunEvent>>,
         run_cancel: Option<RunCancel>,
+        progress: Option<ProgressSink>,
     ) -> FwResult<RunReport> {
         let state_root = self.state_root.clone();
         let config = self.pipeline_config.clone();
@@ -1981,7 +2006,15 @@ impl FrankenWhisperEngine {
             .runtime
             .handle()
             .spawn(crate::with_caller_cx(async move {
-                run_pipeline(request, &state_root, event_tx, &config, run_cancel).await
+                run_pipeline(
+                    request,
+                    &state_root,
+                    event_tx,
+                    &config,
+                    run_cancel,
+                    progress,
+                )
+                .await
             }));
 
         self.runtime.block_on(handle)
@@ -2033,7 +2066,16 @@ impl BatchTranscriber {
     /// an unwinding build, as used by the shipped CLI. Library embedders that
     /// choose `panic = "abort"` cannot recover panics.
     pub fn transcribe(&self, request: TranscribeRequest) -> FwResult<RunReport> {
-        self.run(request, None)
+        self.run(request, None, None)
+    }
+
+    /// [`Self::transcribe`], reporting to `progress` how far the input is.
+    pub fn transcribe_with_progress(
+        &self,
+        request: TranscribeRequest,
+        progress: ProgressSink,
+    ) -> FwResult<RunReport> {
+        self.run(request, None, Some(progress))
     }
 
     /// Transcribe one batch input, streaming its stage events to `event_tx`.
@@ -2043,13 +2085,14 @@ impl BatchTranscriber {
         request: TranscribeRequest,
         event_tx: Sender<StreamedRunEvent>,
     ) -> FwResult<RunReport> {
-        self.run(request, Some(event_tx))
+        self.run(request, Some(event_tx), None)
     }
 
     fn run(
         &self,
         request: TranscribeRequest,
         event_tx: Option<Sender<StreamedRunEvent>>,
+        progress: Option<ProgressSink>,
     ) -> FwResult<RunReport> {
         if self.cancel.is_cancelled() {
             return Err(RunCancel::error());
@@ -2057,7 +2100,7 @@ impl BatchTranscriber {
         backend::reset_router_state();
         isolate_input_panic(|| {
             self.engine
-                .transcribe_internal(request, event_tx, Some(self.cancel))
+                .transcribe_internal(request, event_tx, Some(self.cancel), progress)
         })
     }
 }
@@ -2109,6 +2152,7 @@ async fn run_pipeline(
     event_tx: Option<Sender<StreamedRunEvent>>,
     pipeline_config: &PipelineConfig,
     run_cancel: Option<RunCancel>,
+    progress: Option<ProgressSink>,
 ) -> FwResult<RunReport> {
     if !request.backend_params.output_formats.is_empty() {
         let prefix = artifact_output_prefix(&request.input, Path::new(""));
@@ -2144,6 +2188,7 @@ async fn run_pipeline(
 
     let trace_id_str = pcx.trace_id().to_string();
     let mut log = EventLog::new(run_id.clone(), trace_id_str.clone(), event_tx);
+    log.progress = progress;
 
     let stage_labels: Vec<&str> = pipeline_config.stages().iter().map(|s| s.label()).collect();
     log.push(
@@ -3118,6 +3163,10 @@ async fn execute_normalize(
         }),
     );
 
+    if let Some(seconds) = normalized_duration {
+        log.report_progress(RunProgress::Length { seconds });
+    }
+
     inter.normalized_wav = Some(normalized_wav);
     inter.normalized_duration = normalized_duration;
     inter.normalized_input_sha256 = normalized_input_sha256;
@@ -3302,6 +3351,7 @@ async fn execute_backend(
         backend_budget_ms,
         cancel_token,
         &mut |event: backend::BackendStreamEvent| {
+            log.report_backend_progress(&event);
             if stream_segments {
                 log.push_backend_progress(event.clone(), &mut stream_attempt);
             }
@@ -7412,6 +7462,7 @@ async fn execute_diarize_with_projection_basis(
         })
         .unwrap_or_default();
     let compute_threads = crate::backend::request_compute_threads(request);
+    let progress = log.progress.clone();
 
     let diarize_result = run_compute_stage_with_token_budget(
         "diarize",
@@ -7468,6 +7519,7 @@ async fn execute_diarize_with_projection_basis(
                             word_aligned,
                             &acoustic_request,
                             &|| diarize_token.checkpoint(),
+                            progress.as_deref(),
                         )
                     } else {
                         Err(FwError::InvalidRequest(
@@ -8304,6 +8356,7 @@ fn run_native_sortformer_diarization(
     word_aligned: bool,
     request: &DiarizationRequest,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    progress: Option<&(dyn Fn(RunProgress) + Send + Sync)>,
 ) -> FwResult<(DiarizationReport, diarization::DiarizationProjection)> {
     checkpoint()?;
     let audio_duration_ms = normalized_pcm_duration_ms(samples.len())?;
@@ -8312,9 +8365,14 @@ fn run_native_sortformer_diarization(
         audio_duration_ms,
     )?;
     let session = resident_sortformer_session(checkpoint)?;
-    let output = session.diarize_with_checkpoint(
+    let output = session.diarize_with_progress(
         crate::sortformer_inference::SortformerPcm::mono_16khz(samples),
         checkpoint,
+        &|seconds| {
+            if let Some(progress) = progress {
+                progress(RunProgress::Reached { seconds });
+            }
+        },
     )?;
     project_native_sortformer_output(
         &output,
@@ -9588,6 +9646,8 @@ struct EventLog {
     seq: u64,
     events: Vec<RunEvent>,
     event_tx: Option<Sender<StreamedRunEvent>>,
+    /// Told where the run is; nothing it hears is kept in `events`.
+    progress: Option<ProgressSink>,
     /// Wall-clock instant of the most recent `mark_stage_start()` call.
     stage_start: Option<std::time::Instant>,
 }
@@ -9600,7 +9660,30 @@ impl EventLog {
             seq: 0,
             events: Vec::new(),
             event_tx,
+            progress: None,
             stage_start: None,
+        }
+    }
+
+    fn report_progress(&self, progress: RunProgress) {
+        if let Some(sink) = &self.progress {
+            sink(progress);
+        }
+    }
+
+    fn report_backend_progress(&self, event: &backend::BackendStreamEvent) {
+        match event {
+            backend::BackendStreamEvent::Segment { segment, .. } => {
+                if let Some(seconds) = segment.end_sec {
+                    self.report_progress(RunProgress::Reached { seconds });
+                }
+            }
+            // The next backend starts at the beginning again.
+            backend::BackendStreamEvent::Reset { .. } => {
+                self.report_progress(RunProgress::Stage {
+                    name: "backend".to_owned(),
+                });
+            }
         }
     }
 
@@ -9704,6 +9787,12 @@ impl EventLog {
             }
         }
 
+        if code.strip_suffix(".start") == Some(stage) {
+            self.report_progress(RunProgress::Stage {
+                name: stage.to_owned(),
+            });
+        }
+
         self.seq += 1;
         let event = RunEvent {
             seq: self.seq,
@@ -9731,7 +9820,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::hint::black_box;
     use std::path::PathBuf;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     use asupersync::runtime::RuntimeBuilder;
@@ -9755,10 +9844,10 @@ mod tests {
     #[allow(unused_imports)]
     use super::{
         AlignConfig, AlignmentReport, CancellationToken, DiarizeReport, EventLog, Finalizer,
-        FinalizerRegistry, PipelineConfig, PipelineCx, PipelineStage, PunctuateReport,
-        SeparateReport, SpeakerEmbedding, StageBudgetPolicy, VadConfig, VadRegionMs, VadReport,
-        acceleration_cancellation_fence_payload, acceleration_context_payload,
-        acceleration_stream_owner_id, align_transcription_result,
+        FinalizerRegistry, PipelineConfig, PipelineCx, PipelineStage, ProgressSink,
+        PunctuateReport, RunProgress, SeparateReport, SpeakerEmbedding, StageBudgetPolicy,
+        VadConfig, VadRegionMs, VadReport, acceleration_cancellation_fence_payload,
+        acceleration_context_payload, acceleration_stream_owner_id, align_transcription_result,
         apply_native_diarization_projection, apply_padding, artifact_output_prefix,
         budget_duration, checkpoint_or_emit, clamp_diarization_turns_to_duration_ms,
         ctc_forced_align, diarize_segments, emit_diarization_report_events, event_elapsed_ms,
@@ -10317,7 +10406,7 @@ mod tests {
             });
 
             let error = runtime
-                .block_on(run_pipeline(request, dir.path(), None, &config, None))
+                .block_on(run_pipeline(request, dir.path(), None, &config, None, None))
                 .expect_err("requested artifact failure must fail the run");
             let message = error.to_string();
             assert_eq!(error.error_code(), "FW-IO");
@@ -10359,6 +10448,111 @@ mod tests {
                 assert!(!message.contains("saved as run"));
             }
         }
+    }
+
+    /// A sink that remembers what it was told.
+    fn listener() -> (ProgressSink, Arc<Mutex<Vec<RunProgress>>>) {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let memory = Arc::clone(&heard);
+        let sink: ProgressSink = Arc::new(move |progress| memory.lock().unwrap().push(progress));
+        (sink, heard)
+    }
+
+    fn stage_progress(name: &str) -> RunProgress {
+        RunProgress::Stage {
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_run_reports_its_stages_and_the_length_of_the_recording() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("two_seconds.wav");
+        write_pcm16_mono_wav_for_vad(&path, 16_000, &[0; 32_000]);
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let config = PipelineConfig::new(vec![PipelineStage::Ingest, PipelineStage::Normalize]);
+        let codes = |progress| {
+            let request = TranscribeRequest {
+                input: InputSource::File { path: path.clone() },
+                backend: BackendKind::Auto,
+                model: None,
+                language: None,
+                translate: false,
+                diarize: false,
+                persist: false,
+                db_path: dir.path().join("unused.sqlite3"),
+                timeout_ms: None,
+                backend_params: BackendParams::default(),
+            };
+            let report = runtime
+                .block_on(run_pipeline(
+                    request,
+                    dir.path(),
+                    None,
+                    &config,
+                    None,
+                    progress,
+                ))
+                .expect("reading a WAV needs no backend");
+            report
+                .events
+                .into_iter()
+                .map(|event| event.code)
+                .collect::<Vec<_>>()
+        };
+
+        let (sink, heard) = listener();
+        assert_eq!(codes(Some(sink)), codes(None));
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                stage_progress("ingest"),
+                stage_progress("normalize"),
+                RunProgress::Length { seconds: 2.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_follows_the_accepted_words_and_stays_out_of_the_events() {
+        use crate::backend::{BackendImplementation, BackendStreamEvent};
+        let (sink, heard) = listener();
+        let mut log = EventLog::new("run".to_owned(), "trace".to_owned(), None);
+        log.progress = Some(sink);
+        log.push("backend", "backend.start", "starting", json!({}));
+        for end_sec in [Some(31.0), None] {
+            log.report_backend_progress(&BackendStreamEvent::Segment {
+                backend: BackendKind::WhisperCpp,
+                implementation: BackendImplementation::Native,
+                segment_index: 0,
+                segment: TranscriptionSegment {
+                    start_sec: None,
+                    end_sec,
+                    text: "words".to_owned(),
+                    speaker: None,
+                    confidence: None,
+                },
+            });
+        }
+        log.report_backend_progress(&BackendStreamEvent::Reset {
+            backend: BackendKind::WhisperCpp,
+            implementation: BackendImplementation::Native,
+            discarded_segments: 2,
+            reason: "FW-BACKEND-UNAVAILABLE",
+        });
+        log.push("backend", "backend.ok", "completed", json!({}));
+
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                stage_progress("backend"),
+                RunProgress::Reached { seconds: 31.0 },
+                stage_progress("backend"),
+            ]
+        );
+        assert_eq!(log.events.len(), 2, "only what the run logged itself");
     }
 
     #[test]
@@ -10411,6 +10605,7 @@ mod tests {
                 None,
                 &persist_config,
                 None,
+                None,
             ))
             .expect("persist-only pipeline should succeed");
         assert_eq!(
@@ -10450,6 +10645,7 @@ mod tests {
                 None,
                 &persist_config,
                 None,
+                None,
             ))
             .expect("disabled persistence should return a report");
         assert_eq!(
@@ -10468,6 +10664,7 @@ mod tests {
                 dir.path(),
                 None,
                 &PipelineConfig::new(Vec::new()),
+                None,
                 None,
             ))
             .expect("empty pipeline should return a report");
@@ -10523,6 +10720,7 @@ mod tests {
                 seq: 20,
                 events,
                 event_tx: None,
+                progress: None,
                 stage_start: None,
             }
         }
@@ -11183,6 +11381,7 @@ mod tests {
             Some(tx),
             &PipelineConfig::default(),
             None,
+            None,
         ));
         assert!(result.is_err());
 
@@ -11224,6 +11423,7 @@ mod tests {
                 root,
                 Some(tx),
                 &PipelineConfig::default(),
+                None,
                 None,
             ));
             let error = result.expect_err("pipeline should fail ingest on missing input");
@@ -11286,6 +11486,7 @@ mod tests {
             dir.path(),
             Some(tx),
             &PipelineConfig::default(),
+            None,
             None,
         ));
         let error = result.expect_err("pipeline should cancel at checkpoint");
@@ -11435,6 +11636,7 @@ mod tests {
                 root,
                 Some(tx),
                 &PipelineConfig::default(),
+                None,
                 None,
             ));
             let error = result.expect_err("pipeline should cancel at checkpoint");
@@ -15122,6 +15324,7 @@ mod tests {
             Some(tx),
             &PipelineConfig::default(),
             None,
+            None,
         ));
         assert!(result.is_err());
 
@@ -15171,6 +15374,7 @@ mod tests {
             dir.path(),
             Some(tx),
             &PipelineConfig::default(),
+            None,
             None,
         ));
         let error = result.expect_err("pipeline should cancel at checkpoint");

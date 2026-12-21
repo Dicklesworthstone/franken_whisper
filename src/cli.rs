@@ -1181,6 +1181,7 @@ impl YoutubeArgs {
             } else {
                 crate::youtube::pipeline::YoutubeRobotEvents::Off
             },
+            show_progress: !(self.robot || self.json_summary),
         })
     }
 }

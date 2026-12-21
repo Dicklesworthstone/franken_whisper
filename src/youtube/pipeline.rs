@@ -624,6 +624,8 @@ pub struct YoutubeRunOptions {
     /// bd-27v1.1: destination for robot-mode NDJSON `youtube.*` events
     /// (`--robot` selects [`YoutubeRobotEvents::Stdout`]).
     pub robot_events: YoutubeRobotEvents,
+    /// Show on the terminal how far each transcription is.
+    pub show_progress: bool,
 }
 
 impl YoutubeRunOptions {
@@ -2330,7 +2332,9 @@ fn transcribe_and_render(
         backend_params: params.cloned().unwrap_or_default(),
     };
 
-    let report = engine.transcribe(request)?;
+    let line = crate::logging::ProgressLine::start(opts.show_progress);
+    let report = engine.transcribe_with_progress(request, line.sink())?;
+    drop(line);
     let wall_ms = started_instant.elapsed().as_millis() as u64;
     crate::native_engine::perf_span("yt.transcribe", wall_ms as f64, "");
     let segments: &[TranscriptionSegment] = &report.result.segments;
@@ -2537,6 +2541,7 @@ mod tests {
             batch_size: 0,
             naming_style: naming::NamingStyle::Slug,
             robot_events: YoutubeRobotEvents::Off,
+            show_progress: false,
         }
     }
 

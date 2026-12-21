@@ -2538,6 +2538,17 @@ impl SortformerSession {
         pcm: SortformerPcm<'_>,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<SortformerDiarizationOutput> {
+        self.diarize_with_progress(pcm, checkpoint, &|_| {})
+    }
+
+    /// [`Self::diarize_with_checkpoint`], calling `reached` after every chunk
+    /// with the seconds of the recording worked through so far.
+    pub fn diarize_with_progress(
+        &self,
+        pcm: SortformerPcm<'_>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        reached: &dyn Fn(f64),
+    ) -> FwResult<SortformerDiarizationOutput> {
         // Quantize the physical duration to the floor-truncated millisecond
         // grid the report layer validates against. Clamping to the raw
         // fractional duration would let a boundary turn round to 1 ms past
@@ -2554,6 +2565,7 @@ impl SortformerSession {
                     state, features, frames, left, right, checkpoint,
                 )
             },
+            reached,
         )?;
         let frames = probabilities.len() / SORTFORMER_SPEAKER_LANES;
         let activity = sortformer_activity_output(&probabilities, frames)?;
@@ -2575,6 +2587,7 @@ fn infer_finite_recording(
     pcm: SortformerPcm<'_>,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     infer: &mut StreamingChunkInference<'_>,
+    reached: &dyn Fn(f64),
 ) -> FwResult<Vec<f32>> {
     validate_pcm(pcm, checkpoint)?;
     let (valid_frames, _) = frame_geometry(pcm.samples.len())?;
@@ -2610,6 +2623,7 @@ fn infer_finite_recording(
             checkpoint,
         )?);
         central_start = central_end;
+        reached((central_end * SORTFORMER_HOP_SAMPLES) as f64 / SORTFORMER_SAMPLE_RATE_HZ as f64);
     }
     if probabilities.len() != expected_values {
         return Err(reference_error(
@@ -7001,6 +7015,7 @@ mod tests {
             let whole = frontend.compute(pcm).expect("complete mel tensor");
             assert_eq!(whole.valid_frames, frames);
             let mut central_start = 0;
+            let reached = std::cell::RefCell::new(Vec::new());
             let probabilities = infer_finite_recording(
                 &frontend,
                 pcm,
@@ -7035,9 +7050,17 @@ mod tests {
                         checkpoint,
                     )
                 },
+                &|seconds| reached.borrow_mut().push(seconds),
             )
             .expect("chunked inference");
             assert_eq!(central_start, frames, "every frame is central exactly once");
+            let reached = reached.into_inner();
+            assert_eq!(
+                reached.len(),
+                frames.div_ceil(STREAM_CENTRAL_FEATURE_FRAMES)
+            );
+            assert!(reached.is_sorted());
+            assert_eq!(reached.last(), Some(&(frames as f64 / 100.0)));
             assert_eq!(
                 probabilities.len(),
                 frames.div_ceil(SORTFORMER_SUBSAMPLING_FACTOR) * SORTFORMER_SPEAKER_LANES

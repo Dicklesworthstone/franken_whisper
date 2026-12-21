@@ -13,6 +13,7 @@ use franken_whisper::cli::{
     ReviewOutputFormat, RobotCommand, RobotDocsCommand, RunsOutputFormat, ShutdownController,
     SyncCommand, TtyAudioCommand, TtyAudioControlCommand, TuiCommand,
 };
+use franken_whisper::logging::ProgressLine;
 use franken_whisper::model::{StoredRunDetails, StreamedRunEvent};
 use franken_whisper::robot::{
     BatchItem, BatchTally, backends_discovery_value, batch_complete_value, batch_error_value,
@@ -794,7 +795,8 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             warn_if_threads_clamped(request);
         }
         match run_checkpointed_input(&mut checkpoint, request, |request| {
-            Ok(transcriber.transcribe(request))
+            let line = ProgressLine::start(!json);
+            Ok(transcriber.transcribe_with_progress(request, line.sink()))
         })? {
             Ok((report, reused)) => {
                 tally.succeeded += 1;
@@ -1042,7 +1044,8 @@ fn run(cli: Cli) -> FwResult<()> {
                 let request = (*args).into_request()?;
                 warn_if_threads_clamped(&request);
                 let engine = FrankenWhisperEngine::new()?;
-                engine.transcribe(request)
+                let line = ProgressLine::start(!json);
+                engine.transcribe_with_progress(request, line.sink())
             })();
             let report = match outcome {
                 Ok(report) => report,

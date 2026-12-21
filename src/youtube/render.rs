@@ -150,7 +150,7 @@ pub struct RenderInput<'a> {
 ///
 /// `m:ss` below one hour (e.g. `1:23`), `h:mm:ss` at or after one hour
 /// (e.g. `1:01:01`). Negative / non-finite inputs are clamped to zero.
-fn format_timestamp_label(seconds: f64) -> String {
+pub(crate) fn format_timestamp_label(seconds: f64) -> String {
     let total = floor_secs(seconds);
     let h = total / 3600;
     let m = (total % 3600) / 60;
