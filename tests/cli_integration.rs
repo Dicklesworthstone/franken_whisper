@@ -3034,6 +3034,7 @@ fn transcribe_args_rejects_no_input() {
         no_persist: false,
         timeout: None,
         json: false,
+        output_md: false,
         output_txt: false,
         output_vtt: false,
         output_srt: false,
@@ -3134,6 +3135,7 @@ fn transcribe_args_rejects_multiple_inputs() {
         no_persist: false,
         timeout: None,
         json: false,
+        output_md: false,
         output_txt: false,
         output_vtt: false,
         output_srt: false,
@@ -3949,6 +3951,7 @@ fn transcribe_args_maps_output_formats_to_backend_params() {
         no_persist: false,
         timeout: None,
         json: false,
+        output_md: false,
         output_txt: true,
         output_vtt: false,
         output_srt: true,
@@ -5201,6 +5204,7 @@ fn transcribe_args_maps_mic_line_in_envelope_into_request() {
         no_persist: true,
         timeout: Some(30),
         json: false,
+        output_md: false,
         output_txt: false,
         output_vtt: false,
         output_srt: false,
@@ -6473,6 +6477,7 @@ fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
         ]);
         if surface != "no-exports" {
             args.extend([
+                "--output-md",
                 "--output-txt",
                 "--output-vtt",
                 "--output-srt",
@@ -6504,7 +6509,7 @@ fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
             if matches!(surface, "first-window" | "no-exports") {
                 0
             } else {
-                6
+                7
             }
         );
         assert_eq!(output.status.code(), Some(1), "surface {surface}");
@@ -6515,7 +6520,7 @@ fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
                 "{stdout}"
             );
             assert!(!stdout.contains("fast preview"));
-            assert_eq!(stdout.matches("Incomplete artifact: ").count(), 6);
+            assert_eq!(stdout.matches("Incomplete artifact: ").count(), 7);
             continue;
         }
         let events = ndjson_lines(&output);
@@ -6540,13 +6545,14 @@ fn speculative_failure_recovers_only_reviewed_windows_on_every_cli_surface() {
             assert!(report["warnings"].as_array().unwrap().is_empty());
             let run_id = recovery["run_id"].as_str().unwrap();
             let paths = report["artifact_paths"].as_array().unwrap();
-            assert_eq!(paths.len(), 6);
-            for extension in ["txt", "vtt", "srt", "csv", "json_full", "lrc"] {
+            assert_eq!(paths.len(), 7);
+            for extension in ["md", "txt", "vtt", "srt", "csv", "json_full", "lrc"] {
                 let path = output_dir.join(format!("recording.{run_id}.partial.{extension}"));
                 assert!(paths.iter().any(|entry| entry.as_str() == path.to_str()));
                 let text = std::fs::read_to_string(&path).unwrap();
                 assert!(text.contains("reviewed words") && !text.contains("fast preview"));
                 match extension {
+                    "md" => assert!(text.contains("> Incomplete: ")),
                     "srt" => assert!(text.contains("00:00:00,250 --> 00:00:00,750")),
                     "vtt" => assert!(text.contains("00:00:00.250 --> 00:00:00.750")),
                     "lrc" => assert!(text.contains("[00:00.25]")),

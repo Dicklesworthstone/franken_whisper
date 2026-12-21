@@ -1963,6 +1963,11 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Also write the transcript as a conversation to read: a Markdown paragraph
+    /// per speaker turn, with the speaker and the time.
+    #[arg(long)]
+    pub output_md: bool,
+
     // -- Phase 3: whisper.cpp output format controls --
     /// Also produce plain-text output (whisper.cpp).
     #[arg(long)]
@@ -2959,6 +2964,9 @@ impl TranscribeArgs {
 
         // Build output format list from individual flags.
         let mut output_formats = Vec::new();
+        if self.output_md {
+            output_formats.push(OutputFormat::Md);
+        }
         if self.output_txt {
             output_formats.push(OutputFormat::Txt);
         }
@@ -3525,6 +3533,7 @@ mod tests {
             no_persist: false,
             timeout: None,
             json: false,
+            output_md: false,
             output_txt: false,
             output_vtt: false,
             output_srt: false,
@@ -4915,6 +4924,7 @@ mod tests {
     #[test]
     fn output_formats_collects_all_enabled_flags() {
         let mut args = minimal_args();
+        args.output_md = true;
         args.output_txt = true;
         args.output_vtt = true;
         args.output_srt = true;
@@ -4923,15 +4933,19 @@ mod tests {
         args.output_lrc = true;
         args.output_rttm = true;
         let request = args.to_request().expect("should succeed");
-        let formats = &request.backend_params.output_formats;
-        assert_eq!(formats.len(), 7);
-        assert_eq!(formats[0], OutputFormat::Txt);
-        assert_eq!(formats[1], OutputFormat::Vtt);
-        assert_eq!(formats[2], OutputFormat::Srt);
-        assert_eq!(formats[3], OutputFormat::Csv);
-        assert_eq!(formats[4], OutputFormat::JsonFull);
-        assert_eq!(formats[5], OutputFormat::Lrc);
-        assert_eq!(formats[6], OutputFormat::Rttm);
+        assert_eq!(
+            request.backend_params.output_formats,
+            [
+                OutputFormat::Md,
+                OutputFormat::Txt,
+                OutputFormat::Vtt,
+                OutputFormat::Srt,
+                OutputFormat::Csv,
+                OutputFormat::JsonFull,
+                OutputFormat::Lrc,
+                OutputFormat::Rttm,
+            ]
+        );
     }
 
     #[test]

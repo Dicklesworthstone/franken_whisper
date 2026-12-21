@@ -10,6 +10,7 @@ use crate::model::{OutputFormat, TranscriptionResult, TranscriptionSegment};
 
 fn artifact_path(prefix: &Path, format: OutputFormat) -> PathBuf {
     let extension = match format {
+        OutputFormat::Md => ".md",
         OutputFormat::Txt => ".txt",
         OutputFormat::Vtt => ".vtt",
         OutputFormat::Srt => ".srt",
@@ -157,6 +158,14 @@ pub(crate) fn write_artifacts_from_snapshot(
     let result = export_result.as_ref().unwrap_or(result);
 
     write_artifact_set(&artifacts, true, |format, path| match format {
+        OutputFormat::Md => write_md(
+            path,
+            output_prefix,
+            None,
+            &result.transcript,
+            &result.segments,
+            result.raw_output.get("dropped_windows"),
+        ),
         OutputFormat::Txt => write_txt(path, &result.transcript, &result.segments),
         OutputFormat::Vtt => write_vtt(path, &result.segments),
         OutputFormat::Srt => write_srt(path, &result.segments),
@@ -220,7 +229,7 @@ pub(crate) fn write_recovery_artifacts(
         let destination = artifact_path(prefix, format);
         let published = protected.check_destination(&destination).and_then(|()| {
             write_artifact_set(&[(format, destination.clone())], false, |_, staging| {
-                write_recovery_format(format, staging, recovery, segments_cover_text)
+                write_recovery_format(format, staging, prefix, recovery, segments_cover_text)
             })
         });
         match published {
@@ -239,6 +248,7 @@ pub(crate) fn write_recovery_artifacts(
 fn write_recovery_format(
     format: OutputFormat,
     path: &Path,
+    prefix: &Path,
     recovery: &RecoverableTranscript,
     segments_cover_text: bool,
 ) -> FwResult<()> {
@@ -265,12 +275,18 @@ fn write_recovery_format(
             "source timestamps are unavailable for some recovered text".to_owned(),
         ));
     }
+    // Untimed formats keep all the words even where the segments do not.
+    let covering: &[TranscriptionSegment] = if segments_cover_text { segments } else { &[] };
     match format {
-        OutputFormat::Txt => write_txt(
+        OutputFormat::Md => write_md(
             path,
+            prefix,
+            Some("Incomplete: the run stopped before it was finished."),
             &recovery.transcript,
-            if segments_cover_text { segments } else { &[] },
+            covering,
+            None,
         ),
+        OutputFormat::Txt => write_txt(path, &recovery.transcript, covering),
         OutputFormat::Vtt => write_vtt(path, segments),
         OutputFormat::Srt => write_srt(path, segments),
         OutputFormat::Csv => write_csv(path, segments),
@@ -471,6 +487,24 @@ fn write_rttm_turns(
         )?;
     }
     Ok(())
+}
+
+/// The transcript as a conversation, titled with the recording's name.
+fn write_md(
+    path: &Path,
+    prefix: &Path,
+    note: Option<&str>,
+    transcript: &str,
+    segments: &[TranscriptionSegment],
+    dropped: Option<&serde_json::Value>,
+) -> FwResult<()> {
+    let title = prefix.file_name().unwrap_or_default().to_string_lossy();
+    let page =
+        crate::youtube::render::render_conversation(&title, note, transcript, segments, dropped)?;
+    write_atomic(path, |file| {
+        file.write_all(page.as_bytes())?;
+        Ok(())
+    })
 }
 
 fn write_txt(path: &Path, transcript: &str, segments: &[TranscriptionSegment]) -> FwResult<()> {
@@ -874,12 +908,23 @@ mod tests {
         recovery.transcript.push_str(" with unmatched tail");
         let prefix = dir.path().join("incomplete-segments.partial");
         let report = write_recovery_artifacts(
-            &[OutputFormat::Srt, OutputFormat::Txt, OutputFormat::Json],
+            &[
+                OutputFormat::Srt,
+                OutputFormat::Txt,
+                OutputFormat::Json,
+                OutputFormat::Md,
+            ],
             &prefix,
             &recovery,
             &protected,
         );
-        assert_eq!(report.artifact_paths.len(), 2);
+        assert_eq!(report.artifact_paths.len(), 3);
+        assert_eq!(
+            fs::read_to_string(artifact_path(&prefix, OutputFormat::Md)).unwrap(),
+            "# incomplete-segments.partial\n\n\
+             > Incomplete: the run stopped before it was finished.\n\n\
+             surviving words with unmatched tail\n"
+        );
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("do not cover"));
         assert!(!artifact_path(&prefix, OutputFormat::Srt).exists());
@@ -928,6 +973,7 @@ mod tests {
         let prefix = dir.path().join("meeting.part1");
         let mut protected = super::ProtectedInputPaths::default();
         for (format, ext) in [
+            (OutputFormat::Md, "md"),
             (OutputFormat::Txt, "txt"),
             (OutputFormat::Vtt, "vtt"),
             (OutputFormat::Srt, "srt"),
@@ -1214,6 +1260,7 @@ mod tests {
             artifact_paths: Vec::new(),
         };
         let formats = [
+            (OutputFormat::Md, "md"),
             (OutputFormat::Txt, "txt"),
             (OutputFormat::Vtt, "vtt"),
             (OutputFormat::Srt, "srt"),
@@ -1241,7 +1288,7 @@ mod tests {
             std::fs::read_dir(directory.path())
                 .expect("list outputs")
                 .count(),
-            14
+            16
         );
     }
 

@@ -11,6 +11,9 @@
 //! - a machine-facing **JSON** document ([`render_json`]) following the epic
 //!   schema (`video` / `run` / `utterances`).
 //!
+//! `transcribe --output-md` writes the same paragraphs for other recordings
+//! (`render_conversation`).
+//!
 //! Both are written to disk via [`write_atomic`] (temp file in the same
 //! directory + atomic rename, so a crash never leaves a half-written file in
 //! place of a good one).
@@ -147,7 +150,6 @@ pub struct RenderInput<'a> {
 ///
 /// `m:ss` below one hour (e.g. `1:23`), `h:mm:ss` at or after one hour
 /// (e.g. `1:01:01`). Negative / non-finite inputs are clamped to zero.
-#[cfg(test)]
 fn format_timestamp_label(seconds: f64) -> String {
     let total = floor_secs(seconds);
     let h = total / 3600;
@@ -527,8 +529,9 @@ fn paragraph_text(p: &Paragraph<'_>) -> String {
 ///
 /// Returns whether at least one non-empty segment was written. Whitespace
 /// between non-empty segments is collapsed to one ASCII space, matching the
-/// historical temporary-`String` path.
-fn push_paragraph_text(out: &mut String, p: &Paragraph<'_>) -> bool {
+/// historical temporary-`String` path. `opens_block` says that nothing stands
+/// before the text on its line.
+fn push_paragraph_text(out: &mut String, p: &Paragraph<'_>, opens_block: bool) -> bool {
     let mut wrote_text = false;
     for seg in p.segments {
         let piece = seg.text.trim();
@@ -538,10 +541,81 @@ fn push_paragraph_text(out: &mut String, p: &Paragraph<'_>) -> bool {
         if wrote_text {
             out.push(' ');
         }
-        push_inert_markdown(out, piece);
+        if opens_block && !wrote_text {
+            push_inert_markdown_block(out, piece);
+        } else {
+            push_inert_markdown(out, piece);
+        }
         wrote_text = true;
     }
     wrote_text
+}
+
+/// Append every paragraph that has words, each opened by what `push_lead`
+/// writes for it. Returns whether there was one.
+fn push_paragraphs(
+    out: &mut String,
+    segments: &[TranscriptionSegment],
+    push_lead: impl Fn(&mut String, &Paragraph<'_>),
+) -> bool {
+    let mut wrote_any = false;
+    for p in &group_paragraphs(segments) {
+        let paragraph_start = out.len();
+        push_lead(out, p);
+        let opens_block = out.len() == paragraph_start;
+        if !push_paragraph_text(out, p, opens_block) {
+            out.truncate(paragraph_start);
+            continue;
+        }
+        out.push_str("\n\n");
+        wrote_any = true;
+    }
+    wrote_any
+}
+
+/// Append text that has no timed segments, one block per line.
+fn push_untimed_text(out: &mut String, text: &str) {
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        push_inert_markdown_block(out, line);
+        out.push_str("\n\n");
+    }
+}
+
+/// The section on audio the decoder left out, from the engine's
+/// `dropped_windows`; empty when nothing is missing. `push_time` writes where
+/// a gap starts.
+fn missing_audio(
+    dropped: Option<&Value>,
+    push_time: impl Fn(&mut String, f64),
+) -> FwResult<String> {
+    use crate::error::FwError;
+    use std::fmt::Write as _;
+
+    let Some(dropped) = dropped else {
+        return Ok(String::new());
+    };
+    let gaps = dropped
+        .as_array()
+        .ok_or_else(|| FwError::ContractViolation("dropped_windows must be an array".to_owned()))?;
+    if gaps.is_empty() {
+        return Ok(String::new());
+    }
+    let mut section = String::from("## Audio missing from this transcript\n\n");
+    for (index, gap) in gaps.iter().enumerate() {
+        let bounds = gap["start_sec"].as_f64().zip(gap["end_sec"].as_f64());
+        let (start, end) = bounds
+            .filter(|(s, e)| s.is_finite() && e.is_finite() && *s >= 0.0 && e > s)
+            .ok_or_else(|| {
+                FwError::ContractViolation(format!(
+                    "invalid source interval for dropped window {index}"
+                ))
+            })?;
+        section.push_str("- ");
+        push_time(&mut section, start);
+        writeln!(section, " ({start:.3}–{end:.3} s)").expect("writing to a String cannot fail");
+    }
+    section.push('\n');
+    Ok(section)
 }
 
 // ---------------------------------------------------------------------------
@@ -584,36 +658,72 @@ pub(crate) fn render_transcript_with_gaps(
     transcript: &str,
     dropped: Option<&Value>,
 ) -> FwResult<(String, Value)> {
-    use crate::error::FwError;
-    use std::fmt::Write as _;
-
-    let Some(dropped) = dropped else {
-        return Ok(render_transcript(input, transcript));
-    };
-    let gaps = dropped
-        .as_array()
-        .ok_or_else(|| FwError::ContractViolation("dropped_windows must be an array".to_owned()))?;
-    if gaps.is_empty() {
-        return Ok(render_transcript(input, transcript));
-    }
-    let mut review = String::from("## Audio missing from this transcript\n\n");
-    for (index, gap) in gaps.iter().enumerate() {
-        let bounds = gap["start_sec"].as_f64().zip(gap["end_sec"].as_f64());
-        let (start, end) = bounds
-            .filter(|(s, e)| s.is_finite() && e.is_finite() && *s >= 0.0 && e > s)
-            .ok_or_else(|| {
-                FwError::ContractViolation(format!(
-                    "invalid source interval for dropped window {index}"
-                ))
-            })?;
-        review.push_str("- ");
-        push_timestamp_link(&mut review, &input.video.id, start);
-        writeln!(review, " ({start:.3}–{end:.3} s)").expect("writing to a String cannot fail");
-    }
-    review.push('\n');
+    let review = missing_audio(dropped, |out, start| {
+        push_timestamp_link(out, &input.video.id, start);
+    })?;
     let (markdown, mut json) = render_transcript_body(input, transcript, &review);
-    json["dropped_windows"] = dropped.clone();
+    if let Some(dropped) = dropped.filter(|_| !review.is_empty()) {
+        json["dropped_windows"] = dropped.clone();
+    }
     Ok((markdown, json))
+}
+
+/// Any other recording's transcript as Markdown to read: a video's paragraphs,
+/// each opened by its speaker and time. `note` goes under the title.
+pub(crate) fn render_conversation(
+    title: &str,
+    note: Option<&str>,
+    transcript: &str,
+    segments: &[TranscriptionSegment],
+    dropped: Option<&Value>,
+) -> FwResult<String> {
+    let mut out = String::new();
+    push_title_heading(&mut out, title);
+    if let Some(note) = note {
+        out.push_str("> ");
+        out.push_str(note);
+        out.push_str("\n\n");
+    }
+    let missing = missing_audio(dropped, |out, start| {
+        out.push_str(&format_timestamp_label(start));
+    })?;
+    if !missing.is_empty() {
+        out.push_str(&missing);
+        out.push_str("---\n\n");
+    }
+
+    let body_start = out.len();
+    let wrote_any = push_paragraphs(&mut out, segments, |out, p| {
+        let start = p.segments.iter().find_map(|segment| segment.start_sec);
+        let time = start.map(|sec| format!("*({})*", format_timestamp_label(sec)));
+        let speaker = p.speaker.filter(|speaker| !speaker.trim().is_empty());
+        if let Some(speaker) = speaker {
+            out.push_str("**");
+            push_inert_markdown(out, speaker);
+            out.push_str("**");
+            if let Some(time) = &time {
+                out.push(' ');
+                out.push_str(time);
+            }
+            out.push_str(": ");
+        } else if let Some(time) = &time {
+            out.push_str(time);
+            out.push(' ');
+        }
+    });
+    if !wrote_any {
+        push_untimed_text(&mut out, transcript);
+    }
+    if out.len() == body_start {
+        out.push_str(if missing.is_empty() {
+            "_No speech detected in this recording._"
+        } else {
+            "_No transcript text was recovered._"
+        });
+    }
+    out.truncate(out.trim_end().len());
+    out.push('\n');
+    Ok(out)
 }
 
 fn render_transcript_body(
@@ -679,32 +789,20 @@ fn render_markdown_body(
 
     // Body.
     if let Some(text) = untimed_text {
-        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            push_inert_markdown_block(&mut out, line);
-            out.push_str("\n\n");
-        }
+        push_untimed_text(&mut out, text);
     } else if input.segments.is_empty() {
         out.push_str(empty_text);
         out.push('\n');
     } else {
-        let paragraphs = group_paragraphs(input.segments);
-        let mut wrote_any = false;
-        for p in &paragraphs {
-            let paragraph_start = out.len();
-            push_timestamp_link(&mut out, &v.id, p.start_sec);
+        let wrote_any = push_paragraphs(&mut out, input.segments, |out, p| {
+            push_timestamp_link(out, &v.id, p.start_sec);
             if let Some(spk) = p.speaker.filter(|s| !s.trim().is_empty()) {
                 out.push(' ');
-                push_inert_markdown(&mut out, spk);
+                push_inert_markdown(out, spk);
                 out.push(':');
             }
             out.push(' ');
-            if !push_paragraph_text(&mut out, p) {
-                out.truncate(paragraph_start);
-                continue;
-            }
-            out.push_str("\n\n");
-            wrote_any = true;
-        }
+        });
         if !wrote_any {
             out.push_str(empty_text);
             out.push_str("\n\n");
@@ -1350,7 +1448,7 @@ mod tests {
             let wrote = if HISTORICAL {
                 historical_push_paragraph_text(&mut out, black_box(paragraph))
             } else {
-                push_paragraph_text(&mut out, black_box(paragraph))
+                push_paragraph_text(&mut out, black_box(paragraph), false)
             };
             checksum ^= out.len() ^ usize::from(wrote);
             black_box(out.as_str());
@@ -1423,6 +1521,52 @@ mod tests {
             started_rfc3339: "2026-06-06T12:00:00Z".to_owned(),
             wall_ms: 4200,
             rtf: Some(0.04),
+        }
+    }
+
+    #[test]
+    fn a_call_reads_as_a_conversation() {
+        let segments = [
+            seg_spk(0.4, 2.0, " Hi, *thanks* for", "SPEAKER_00", 0.9),
+            seg_spk(2.0, 3.0, " joining.", "SPEAKER_00", 0.9),
+            seg_spk(3.1, 4.0, " 1. Sure.", "SPEAKER_01", 0.9),
+            // The same speaker, after a pause.
+            seg_spk(9.0, 10.0, " So:", "SPEAKER_01", 0.9),
+            seg(3725.0, 3726.0, " # nobody known"),
+        ];
+        let gaps = json!([{ "start_sec": 61.25, "end_sec": 67.5 }]);
+        assert_eq!(
+            render_conversation("call", None, "", &segments, Some(&gaps)).unwrap(),
+            "# call\n\n\
+             ## Audio missing from this transcript\n\n\
+             - 1:01 (61.250–67.500 s)\n\n\
+             ---\n\n\
+             **SPEAKER_00** *(0:00)*: Hi, \\*thanks\\* for joining.\n\n\
+             **SPEAKER_01** *(0:03)*: 1. Sure.\n\n\
+             **SPEAKER_01** *(0:09)*: So:\n\n\
+             *(1:02:05)* # nobody known\n"
+        );
+    }
+
+    #[test]
+    fn a_conversation_without_times_or_segments_keeps_its_words() {
+        let untimed = TranscriptionSegment {
+            start_sec: None,
+            end_sec: None,
+            text: " # one".to_owned(),
+            speaker: None,
+            confidence: None,
+        };
+        let none: &[TranscriptionSegment] = &[];
+        for (segments, transcript, body) in [
+            (std::slice::from_ref(&untimed), "ignored", "\\# one"),
+            (none, "- two\n\nthree", "\\- two\n\nthree"),
+            (none, " ", "_No speech detected in this recording._"),
+        ] {
+            assert_eq!(
+                render_conversation("x", None, transcript, segments, None).unwrap(),
+                format!("# x\n\n{body}\n")
+            );
         }
     }
 
@@ -1985,7 +2129,7 @@ mod tests {
             let mut historical = "prefix: ".to_owned();
             let historical_wrote = historical_push_paragraph_text(&mut historical, &paragraph);
             let mut direct = "prefix: ".to_owned();
-            let direct_wrote = push_paragraph_text(&mut direct, &paragraph);
+            let direct_wrote = push_paragraph_text(&mut direct, &paragraph, false);
             assert_eq!(direct_wrote, historical_wrote);
             assert_eq!(direct, historical);
         }
@@ -2044,7 +2188,7 @@ mod tests {
         let mut historical = String::new();
         let historical_wrote = historical_push_paragraph_text(&mut historical, &paragraph);
         let mut direct = String::new();
-        let direct_wrote = push_paragraph_text(&mut direct, &paragraph);
+        let direct_wrote = push_paragraph_text(&mut direct, &paragraph, false);
         assert_eq!(direct_wrote, historical_wrote);
         assert_eq!(direct, historical, "timed fixture must remain byte exact");
         let output_sha256 = format!("{:x}", Sha256::digest(direct.as_bytes()));

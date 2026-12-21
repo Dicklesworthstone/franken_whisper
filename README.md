@@ -491,6 +491,10 @@ Output (one JSON object per line, schema `1.1.0`):
 ### 3. Speaker Diarization
 
 ```bash
+# meeting.md: a conversation to read, one paragraph per speaker turn
+franken_whisper transcribe --input meeting.mp3 --output-md
+
+# everything, for programs
 franken_whisper transcribe --input meeting.mp3 --json
 ```
 
@@ -1473,6 +1477,7 @@ franken_whisper transcribe [OPTIONS]
 | Flag | Description |
 |------|-------------|
 | `--json` | Full JSON run report on stdout |
+| `--output-md` | A conversation to read (Markdown): one paragraph per speaker turn, with speaker and time |
 | `--output-txt` | Plain text (whisper.cpp side-output) |
 | `--output-vtt` | WebVTT subtitles |
 | `--output-srt` | SRT subtitles |
@@ -1942,7 +1947,7 @@ franken_whisper runs --id <RUN_ID> \
 | `--until <RFC3339>` | — | Exclusive start-time upper bound, with a timezone |
 | `--format` | `plain` | List/details output or export receipt: `plain`, `json` (pretty), `ndjson` (compact) |
 | `--id <UUID>` | — | Fetch a specific run by ID |
-| `--export <FORMATS>` | — | Comma-separated `txt,vtt,srt,csv,json,json-full,lrc,rttm`; requires `--id` and `--output-prefix` |
+| `--export <FORMATS>` | — | Comma-separated `md,txt,vtt,srt,csv,json,json-full,lrc,rttm`; requires `--id` and `--output-prefix` |
 | `--output-prefix <PATH>` | — | Artifact destination prefix; parent directories are created |
 | `--live-speaker-labels` | off | Label exported segments from a saved `robot listen --diarize` session using finalized speaker activity |
 
@@ -5584,6 +5589,18 @@ destination does not prevent other requested formats from completing. The
 full JSON inventory includes only the successfully published artifacts.
 
 `franken_whisper transcribe` can emit several text formats in parallel by combining flags. The same `RunReport` drives every formatter, so a single transcription can produce a `.txt`, a `.vtt`, an `.srt`, a `.csv`, an extended `.json`, and an `.lrc` together. Sample shapes:
+
+**`--output-md`** is the transcript to read, titled with the recording's name. A paragraph starts where the speaker changes, after a pause of more than 2.5 seconds, and after about 120 words:
+
+```markdown
+# meeting
+
+**SPEAKER_00** *(0:00)*: Hello, this is a test recording. The system is working as expected.
+
+**SPEAKER_01** *(0:05)*: All clear on my end.
+```
+
+Audio the decoder could not transcribe is listed at the top with its times. A run from the history needs no second transcription: `fw runs --id RUN_ID --export md --output-prefix meeting`.
 
 **`--output-txt`** is a plain text dump, one segment per line (whisper.cpp side-output style). Diarized segments are prefixed with their speaker label; undiarized output is the bare text:
 

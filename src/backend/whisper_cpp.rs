@@ -400,8 +400,8 @@ fn bridge_output_format(fmt: OutputFormat) -> Option<(&'static str, &'static str
         OutputFormat::Json => Some(("-oj", "json")),
         OutputFormat::JsonFull => Some(("-ojf", "json")),
         OutputFormat::Lrc => Some(("-olrc", "lrc")),
-        // RTTM requires the final diarization timeline, produced after ASR.
-        OutputFormat::Rttm => None,
+        // These need the speakers, which are known only after ASR.
+        OutputFormat::Md | OutputFormat::Rttm => None,
     }
 }
 
@@ -797,6 +797,7 @@ mod tests {
         assert_eq!(output_format_flag(OutputFormat::Json), "-oj");
         assert_eq!(output_format_flag(OutputFormat::JsonFull), "-ojf");
         assert_eq!(output_format_flag(OutputFormat::Lrc), "-olrc");
+        assert_eq!(bridge_output_format(OutputFormat::Md), None);
         assert_eq!(bridge_output_format(OutputFormat::Rttm), None);
     }
 

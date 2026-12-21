@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputFormat {
+    /// A conversation to read: one Markdown paragraph per speaker turn.
+    Md,
     Txt,
     Vtt,
     Srt,
@@ -4510,6 +4512,7 @@ mod tests {
     #[test]
     fn output_format_serialization_round_trip() {
         for fmt in [
+            OutputFormat::Md,
             OutputFormat::Txt,
             OutputFormat::Vtt,
             OutputFormat::Srt,
@@ -5825,6 +5828,7 @@ mod tests {
     #[test]
     fn output_format_all_variants_as_str() {
         let variants = [
+            (OutputFormat::Md, "md"),
             (OutputFormat::Txt, "txt"),
             (OutputFormat::Vtt, "vtt"),
             (OutputFormat::Srt, "srt"),
