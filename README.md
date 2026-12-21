@@ -448,7 +448,7 @@ checkout.
 | `ft-core` / `ft-kernel-cpu` | crates.io `0.1.0`; source path `../frankentorch` | Required tensor types and native Whisper CPU kernels |
 | `ft-kernel-metal` *(macOS)* | crates.io `0.1.0`; source path `../frankentorch` | Automatic Metal compute for eligible large operations |
 | `ftts-kernels` | crates.io `0.1`; source path `../frankentts` | Required FastEnhancer-S denoising kernels |
-| `ftui` *(feature: `tui`)* | crates.io `0.7.0`; source path `../frankentui` | Optional terminal UI framework |
+| `ftui` *(feature: `tui`)* | crates.io `0.9.0`; source path `../frankentui` | Optional terminal UI framework |
 | `fj-lax` / `fj-core` *(feature: `fj-oracle`)* | source path `../frankenjax` | Independent differential oracle for native-kernel conformance tests (seeded, 1e-4 tolerance; see [docs/conformance-contract.md](docs/conformance-contract.md)) |
 
 ---
@@ -3279,7 +3279,7 @@ franken_whisper
   +-- ft-kernel-cpu       (crates.io 0.1.0)   Native Whisper CPU kernels
   +-- [macOS] ft-kernel-metal (crates.io 0.1.0) Automatic Metal kernels
   +-- ftts-kernels        (crates.io 0.1)     FastEnhancer-S denoising kernels
-  +-- [optional] ftui     (crates.io 0.7.0, feature: tui) Terminal UI
+  +-- [optional] ftui     (crates.io 0.9.0, feature: tui) Terminal UI
   +-- [optional] fj-lax/fj-core (0.1.0, feature: fj-oracle) Test-only differential oracle
 ```
 
@@ -3297,12 +3297,21 @@ franken_whisper
 | `flate2` | 1.1 | Zlib compression (TTY audio, JSONL sync) |
 | `symphonia` | 0.5 | Native audio decoding (MP3, AAC, FLAC, OGG, WAV) |
 | `hound` | 3.5 | WAV file writing |
-| `which` | 7.0 | Backend binary `PATH` discovery |
+| `cpal` | 0.15 | Native microphone capture (CoreAudio, ALSA, WASAPI) |
+| `ringbuf` | 0.5 | Lock-free buffer between the audio callback and the live pipeline |
+| `rayon` | 1.10 | Thread pool for the native engine's kernels |
+| `half` | 2.7 | SIMD conversion of f16 model weights |
+| `wide` | 1.7 | Portable SIMD vectors in the native kernels |
+| `which` | 8.0 | Backend binary `PATH` discovery |
 | `ctrlc` | 3.4 | Ctrl+C signal handling |
 | `tracing` | 0.1 | Structured logging and diagnostics |
 | `tracing-subscriber` | 0.3 | tracing subscribers (`env-filter`, `json`) |
 | `thiserror` | 2.0 | Error type derive macros |
 | `tempfile` | 3.17 | Temporary file / directory management |
+| `stacker` | 0.1 | A large enough stack for storage statements on any thread |
+| `regex-automata` + `regex-syntax` | 0.4, 0.8 | `--suppress-regex` over decoder tokens |
+| `rustix` *(Unix)* | 1.1 | Handle-relative file access and safe file publication |
+| `process-wrap` + `winapi-util` *(Windows)* | 9.1, 0.1 | Child process trees and file identity |
 
 ### Clippy & Lint Configuration
 
@@ -4240,13 +4249,13 @@ hosts; packages both `franken_whisper` and `fw`; and syncs the exact pinned
 to the source tree.
 
 ```bash
-dsr build franken_whisper --version 0.9.2 --dry-run \
+dsr build franken_whisper --version X.Y.Z --dry-run \
   --targets darwin/arm64,darwin/amd64,linux/amd64,linux/arm64,windows/amd64
-dsr build franken_whisper --version 0.9.2 \
+dsr build franken_whisper --version X.Y.Z \
   --targets darwin/arm64,darwin/amd64,linux/amd64,linux/arm64,windows/amd64
 ```
 
-No GitHub Actions workflow participates in the v0.9.2 release. DSR is the build
+No GitHub Actions workflow participates in a release. DSR is the build
 and packaging authority; the tag and release assets are verified against its
 local receipts before publication.
 
