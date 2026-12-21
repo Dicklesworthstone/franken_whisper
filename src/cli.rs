@@ -1873,7 +1873,8 @@ pub struct TranscribeArgs {
     #[arg(long, default_value_t = 15)]
     pub mic_seconds: u32,
 
-    /// Device string for microphone capture (OS-specific).
+    /// Input device name, or ffmpeg's own form of it (default: system default
+    /// input).
     #[arg(long)]
     pub mic_device: Option<String>,
 

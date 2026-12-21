@@ -534,10 +534,16 @@ impl CpalCaptureSource {
                     }),
                 };
                 let Some(device) = device else {
-                    let requested = device_name_owned.as_deref().unwrap_or("<default>");
                     // Actionable taxonomy (bd-rt-device-probe-wh02): name the
-                    // request AND what exists.
-                    let _ = setup_tx.send(CpalSetup::NoDevice(device_not_found_error(requested)));
+                    // request AND what exists. Without a name the request is
+                    // fine and the machine has no microphone.
+                    let requested = device_name_owned.as_deref();
+                    let error = device_not_found_error(requested.unwrap_or("<default>"));
+                    let _ = setup_tx.send(if requested.is_some() {
+                        CpalSetup::NoDevice(error)
+                    } else {
+                        CpalSetup::Failed(error.to_string())
+                    });
                     return;
                 };
                 let supported = match device.default_input_config() {
