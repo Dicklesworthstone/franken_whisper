@@ -44,6 +44,10 @@ sentences are written but the first is timed from 23.5 s before the speech,
 inside the beeps. When speech follows only 24 s of beeps, the first window's
 first word is a near-tie (whisper.cpp: p = 0.11), and large-v3-turbo breaks it
 differently and loses 6 s of speech with or without context (bd-erli).
+Called from the library tests on x86, the decoder keeps the speech after 64, 90
+and 120 s of beeps with the retry off too, where the CLI on the same machine
+loses all of it; why is not known. So the model-backed test cannot fail without
+the fix there, and the rule is held by a unit test on the looping tokens.
 
 ## 2026-12-20 - **FIXED — live listening wrote phrases twice (bd-vb6o, bd-ncwi, bd-51u0).**
 
