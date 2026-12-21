@@ -595,8 +595,9 @@ pub fn run_command_with_timeout(
         ));
     }
     let prepared_capture = prepare_bounded_output_capture(&mut command)?;
-    let process_tree = configure_descendant_process_tree(&mut command);
+    let mut process_tree = configure_descendant_process_tree(&mut command);
     let mut child = spawn_managed_child(command)?;
+    process_tree.record_spawned_child(&child);
     let started_at = Instant::now();
     let (stdout_reader, stderr_reader) =
         match start_bounded_output_capture(&mut child, prepared_capture, &rendered) {
@@ -842,7 +843,7 @@ fn run_command_cancellable_with_optional_input(
         prepare_parent_liveness_lease(&mut command)?;
     }
 
-    let process_tree = configure_descendant_process_tree(&mut command);
+    let mut process_tree = configure_descendant_process_tree(&mut command);
     #[cfg(unix)]
     if observer.is_some() && !process_tree.owns_process_group {
         return Err(FwError::Unsupported(
@@ -850,6 +851,7 @@ fn run_command_cancellable_with_optional_input(
         ));
     }
     let mut child = spawn_managed_child(command)?;
+    process_tree.record_spawned_child(&child);
     #[cfg(unix)]
     let _parent_liveness_lease =
         prepared_parent_liveness_lease.map(PreparedParentLivenessLease::activate);
@@ -977,6 +979,39 @@ struct ProcessTreeOwnership {
     /// tree is not owned here.
     #[cfg(unix)]
     tree_token: Option<String>,
+    /// Root child's `/proc/<pid>/stat` `starttime` (clock ticks since boot),
+    /// captured immediately after `spawn()` while the child is guaranteed
+    /// unreaped. Every real descendant has `starttime >= root_starttime`,
+    /// allowing the token sweep to skip pre-existing processes (including
+    /// unrelated ones stuck in `D` state) without touching `mm->mmap_lock`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    root_starttime: Option<u64>,
+    /// Pipe inode numbers (`st_ino`) of this child's owned stdout/stderr pipes,
+    /// used to verify that an exempted detached session daemon (such as
+    /// autospawned `pulseaudio`) does not hold our pipes open.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    owned_pipe_inodes: Vec<u64>,
+}
+
+impl ProcessTreeOwnership {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn record_spawned_child(&mut self, child: &ManagedChild) {
+        self.root_starttime = read_proc_stat_starttime(child.id());
+        self.owned_pipe_inodes.clear();
+        if let Some(stdout) = child.stdout.as_ref()
+            && let Ok(stat) = rustix::fs::fstat(stdout)
+        {
+            self.owned_pipe_inodes.push(stat.st_ino);
+        }
+        if let Some(stderr) = child.stderr.as_ref()
+            && let Ok(stat) = rustix::fs::fstat(stderr)
+        {
+            self.owned_pipe_inodes.push(stat.st_ino);
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn record_spawned_child(&mut self, _child: &ManagedChild) {}
 }
 
 #[cfg(unix)]
@@ -1006,6 +1041,10 @@ fn configure_descendant_process_tree(command: &mut Command) -> ProcessTreeOwners
             return ProcessTreeOwnership {
                 owns_process_group: false,
                 tree_token: None,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                root_starttime: None,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                owned_pipe_inodes: Vec::new(),
             };
         }
         command.process_group(0);
@@ -1020,6 +1059,10 @@ fn configure_descendant_process_tree(command: &mut Command) -> ProcessTreeOwners
         ProcessTreeOwnership {
             owns_process_group: true,
             tree_token: Some(token),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            root_starttime: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            owned_pipe_inodes: Vec::new(),
         }
     }
     #[cfg(not(unix))]
@@ -1193,7 +1236,7 @@ fn terminate_descendant_process_tree(
         }
     }
     if let Some(token) = process_tree.tree_token.as_deref() {
-        terminate_escaped_tree_members(token, exit_deadline)?;
+        terminate_escaped_tree_members(token, process_group, process_tree, exit_deadline)?;
     }
     Ok(())
 }
@@ -1208,11 +1251,32 @@ fn terminate_descendant_process_tree(
 /// starts with the first pass, which is the first moment escapees (outside
 /// the killed group) are signalled at all.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn terminate_escaped_tree_members(token: &str, exit_deadline: Instant) -> FwResult<()> {
+fn terminate_escaped_tree_members(
+    token: &str,
+    process_group: Option<rustix::process::Pid>,
+    process_tree: &ProcessTreeOwnership,
+    exit_deadline: Instant,
+) -> FwResult<()> {
+    let owned_pgid = process_group.map(|pgid| pgid.as_raw_nonzero().get());
     let survivor_deadline = Instant::now() + PROCESS_TREE_CLEANUP_TIMEOUT;
     loop {
         let pass_started = Instant::now();
-        let pass = signal_processes_carrying_tree_token(token);
+        let pass = signal_processes_carrying_tree_token(
+            token,
+            owned_pgid,
+            process_tree.root_starttime,
+            &process_tree.owned_pipe_inodes,
+            exit_deadline,
+        );
+        if pass.unpinned_live > 0 {
+            let detail = match pass.unpinned_errno {
+                Some(errno) => format!(
+                    "cannot safely terminate escaped descendants without kernel pidfd_open support ({errno}); refusing unpinned kill to prevent PID reuse"
+                ),
+                None => "cannot safely terminate escaped descendants without kernel pidfd_open support; refusing unpinned kill to prevent PID reuse".to_owned(),
+            };
+            return Err(process_tree_cleanup_error(&detail));
+        }
         if pass.live == 0 && pass.exiting == 0 {
             return Ok(());
         }
@@ -1233,7 +1297,12 @@ fn terminate_escaped_tree_members(token: &str, exit_deadline: Instant) -> FwResu
 /// Without `/proc` there is no portable way to enumerate escapees; the
 /// process-group boundary remains the containment guarantee there.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn terminate_escaped_tree_members(_token: &str, _exit_deadline: Instant) -> FwResult<()> {
+fn terminate_escaped_tree_members(
+    _token: &str,
+    _process_group: Option<rustix::process::Pid>,
+    _process_tree: &ProcessTreeOwnership,
+    _exit_deadline: Instant,
+) -> FwResult<()> {
     Ok(())
 }
 
@@ -1245,37 +1314,359 @@ struct TreeTokenPass {
     live: usize,
     /// Carriers already dying (SIGKILL queued or exiting); not signalled again.
     exiting: usize,
+    /// Live carriers that could not be identity-pinned via `pidfd_open` (for
+    /// example on pre-5.3 kernels or under seccomp). Never killed via plain
+    /// `kill(pid)` so a recycled PID can never be signalled.
+    unpinned_live: usize,
+    /// First `pidfd_open` error observed for an unpinned live carrier.
+    unpinned_errno: Option<rustix::io::Errno>,
+}
+
+/// Well-known user-session daemons that client libraries (such as `libpulse`
+/// under the `fw listen` ffmpeg/ALSA fallback) may autospawn via `setsid`,
+/// inheriting our environment token. When detached from our process group and
+/// holding none of our owned stdout/stderr pipes, these daemons must not be
+/// SIGKILLed by subprocess cleanup.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+const DETACHED_SESSION_DAEMONS: &[&str] = &[
+    "pulseaudio",
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber",
+    "dbus-daemon",
+    "dconf-service",
+];
+
+/// Action decided after attempting to pin an escaped token-bearing process
+/// with `pidfd_open`.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapedMemberAction {
+    /// Already gone or zombie.
+    Done,
+    /// Already doomed (`SIGKILL` pending or `PF_EXITING`); wait for exit.
+    Exiting,
+    /// Identity-pinned with `pidfd` and verified live; send `SIGKILL` via pidfd.
+    SignalViaPidfd,
+    /// `pidfd_open` was unavailable or refused while the carrier remained live;
+    /// fail closed rather than issuing an unpinned `kill(pid)`.
+    FailClosedUnpinned(i32),
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn classify_pidfd_open_outcome(
+    pidfd_error: Option<i32>,
+    srch_errno: i32,
+    process_state: KilledProcessState,
+) -> EscapedMemberAction {
+    if let Some(errno) = pidfd_error {
+        if errno == srch_errno {
+            return EscapedMemberAction::Done;
+        }
+        return match process_state {
+            KilledProcessState::Gone | KilledProcessState::Zombie => EscapedMemberAction::Done,
+            KilledProcessState::Exiting => EscapedMemberAction::Exiting,
+            KilledProcessState::Live => EscapedMemberAction::FailClosedUnpinned(errno),
+        };
+    }
+    match process_state {
+        KilledProcessState::Gone | KilledProcessState::Zombie => EscapedMemberAction::Done,
+        KilledProcessState::Exiting => EscapedMemberAction::Exiting,
+        KilledProcessState::Live => EscapedMemberAction::SignalViaPidfd,
+    }
+}
+
+/// Decide whether `/proc/<pid>/environ` should be read for a candidate process
+/// during the escaped-descendant sweep.
+///
+/// Every predicate here relies solely on `/proc/<pid>` metadata and
+/// `/proc/<pid>/stat` (and task `stat`), none of which acquire `mm->mmap_lock`.
+/// Skipping pre-existing processes (`starttime < min_starttime`), other users'
+/// processes, dead processes, and any process with a thread in uninterruptible
+/// sleep (`D`) prevents an unrelated `D`-state process from stalling cleanup
+/// past the 500 ms deadline.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn should_inspect_environ_for_tree_token(
+    own_pid: u32,
+    caller_euid: u32,
+    candidate_pid: u32,
+    candidate_uid: u32,
+    stat: &ProcStatSummary<'_>,
+    min_starttime: Option<u64>,
+    any_thread_uninterruptible: impl FnOnce() -> bool,
+) -> bool {
+    if candidate_pid == own_pid {
+        return false;
+    }
+    if caller_euid != 0 && candidate_uid != caller_euid {
+        return false;
+    }
+    if matches!(stat.state, 'Z' | 'X' | 'D') {
+        return false;
+    }
+    if min_starttime.is_some_and(|min| stat.starttime < min) {
+        return false;
+    }
+    if stat.num_threads > 1 && any_thread_uninterruptible() {
+        return false;
+    }
+    true
+}
+
+/// Normalize an `/proc/<pid>/exe` target path to its executable basename,
+/// stripping Linux's `" (deleted)"` suffix when a running binary was replaced.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn normalize_exe_basename(exe_target: &str) -> Option<&str> {
+    let stripped = exe_target.strip_suffix(" (deleted)").unwrap_or(exe_target);
+    let basename = stripped.rsplit('/').next()?;
+    (!basename.is_empty()).then_some(basename)
+}
+
+/// Whether a token-bearing `setsid` descendant is a recognized user-session
+/// daemon (such as autospawned `pulseaudio`) that has detached from our
+/// process group and holds none of our owned stdout/stderr pipes.
+///
+/// Fails closed (returns `false`, so the process is still terminated) whenever
+/// pipe ownership cannot be verified (`holds_owned_pipe != Some(false)`),
+/// whenever any owned pipe is still open, or whenever `exe_basename` disagrees
+/// with `comm`.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn is_exempt_detached_session_daemon(
+    owned_pgid: Option<i32>,
+    candidate_pid: i32,
+    stat: &ProcStatSummary<'_>,
+    exe_basename: Option<&str>,
+    holds_owned_pipe: Option<bool>,
+) -> bool {
+    if holds_owned_pipe != Some(false) {
+        return false;
+    }
+    if owned_pgid.is_some_and(|pgid| stat.process_group == pgid) {
+        return false;
+    }
+    if stat.session != candidate_pid && stat.ppid != 1 {
+        return false;
+    }
+    if !DETACHED_SESSION_DAEMONS.contains(&stat.comm) {
+        return false;
+    }
+    exe_basename.is_some_and(|exe| exe == stat.comm)
+}
+
+/// Parse a `/proc/<pid>/fd/<n>` symlink target such as `"pipe:[123456]"` into
+/// its pipe inode number.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_pipe_fd_link_inode(target: &[u8]) -> Option<u64> {
+    let inner = target.strip_prefix(b"pipe:[")?.strip_suffix(b"]")?;
+    std::str::from_utf8(inner).ok()?.parse::<u64>().ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_proc_stat_starttime(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_summary(&stat).map(|summary| summary.starttime)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_bytes_from_proc_dir(
+    proc_dir: &std::os::fd::OwnedFd,
+    rel_path: &str,
+) -> std::io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let fd = openat(
+        proc_dir,
+        rel_path,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io_error)?;
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_string_from_proc_dir(
+    proc_dir: &std::os::fd::OwnedFd,
+    rel_path: &str,
+) -> std::io::Result<String> {
+    let bytes = read_bytes_from_proc_dir(proc_dir, rel_path)?;
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 proc file"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_dir_has_uninterruptible_thread(proc_dir: &std::os::fd::OwnedFd) -> bool {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+    let Ok(task_dir) = openat(
+        proc_dir,
+        "task",
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(entries) = Dir::read_from(&task_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." || !name.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let Ok(tid_dir) = openat(
+            &task_dir,
+            entry.file_name(),
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let Ok(stat) = read_string_from_proc_dir(&tid_dir, "stat") else {
+            continue;
+        };
+        if parse_proc_stat_group_member(&stat).is_some_and(|member| member.state == 'D') {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_dir_exe_basename(proc_dir: &std::os::fd::OwnedFd) -> Option<String> {
+    let link = rustix::fs::readlinkat(proc_dir, "exe", Vec::new()).ok()?;
+    let target = link.to_str().ok()?;
+    normalize_exe_basename(target).map(str::to_owned)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_dir_holds_any_pipe_inode(
+    proc_dir: &std::os::fd::OwnedFd,
+    owned_pipe_inodes: &[u64],
+) -> Option<bool> {
+    use rustix::fs::{Dir, Mode, OFlags, openat, readlinkat};
+    let fd_dir = openat(
+        proc_dir,
+        "fd",
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let entries = Dir::read_from(&fd_dir).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let Ok(link) = readlinkat(&fd_dir, entry.file_name(), Vec::new()) else {
+            continue;
+        };
+        if let Some(inode) = parse_pipe_fd_link_inode(link.as_bytes())
+            && owned_pipe_inodes.contains(&inode)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// One `/proc` pass: SIGKILL each live process whose environment carries
-/// `token` and count the carriers that are already dying. Zombies (and
-/// processes past releasing their memory) have no readable environment, so
-/// they drop out of later passes. The identity is pinned with a pidfd and the
-/// environment re-read through it before signalling, so a recycled pid can
-/// never receive the kill.
+/// `token` and count the carriers that are already dying.
+///
+/// Each `/proc/<pid>` directory is opened first to pin the kernel `struct pid`.
+/// Pre-filters (`uid`, `state`, `starttime >= root_starttime`, and absence of
+/// `D`-state threads) run strictly on `/proc/<pid>/stat` (never acquiring
+/// `mm->mmap_lock`) before reading `environ`. Detached session daemons such as
+/// autospawned `pulseaudio` that hold none of our owned pipes are spared.
+/// Before sending `SIGKILL`, the target is pinned with `pidfd_open` and
+/// re-verified through the pinned `proc_dir` handle so a recycled PID can never
+/// receive the kill; if `pidfd_open` is unavailable (`ENOSYS`/seccomp), cleanup
+/// fails closed instead of falling back to an unpinned `kill(pid)`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn signal_processes_carrying_tree_token(token: &str) -> TreeTokenPass {
+fn signal_processes_carrying_tree_token(
+    token: &str,
+    owned_pgid: Option<i32>,
+    min_starttime: Option<u64>,
+    owned_pipe_inodes: &[u64],
+    deadline: Instant,
+) -> TreeTokenPass {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+
     let own_pid = std::process::id();
+    let caller_euid = rustix::process::geteuid().as_raw();
     let mut pass = TreeTokenPass::default();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return pass;
     };
     for entry in entries.flatten() {
+        if Instant::now() >= deadline {
+            break;
+        }
         let Some(raw_pid) = entry
             .file_name()
             .to_str()
+            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|name| name.parse::<i32>().ok())
         else {
             continue;
         };
-        if u32::try_from(raw_pid).ok() == Some(own_pid) {
+        let Ok(candidate_pid) = u32::try_from(raw_pid) else {
+            continue;
+        };
+        if candidate_pid == own_pid {
             continue;
         }
-        let environ_path = entry.path().join("environ");
-        // Cheap pre-filter: other users' and exited processes fail here.
-        if !std::fs::read(&environ_path)
+        let Ok(proc_dir) = open(
+            entry.path(),
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let Ok(dir_stat) = fstat(&proc_dir) else {
+            continue;
+        };
+        if caller_euid != 0 && dir_stat.st_uid != caller_euid {
+            continue;
+        }
+        let Ok(stat_text) = read_string_from_proc_dir(&proc_dir, "stat") else {
+            continue;
+        };
+        let Some(stat) = parse_proc_stat_summary(&stat_text) else {
+            continue;
+        };
+        if !should_inspect_environ_for_tree_token(
+            own_pid,
+            caller_euid,
+            candidate_pid,
+            dir_stat.st_uid,
+            &stat,
+            min_starttime,
+            || proc_dir_has_uninterruptible_thread(&proc_dir),
+        ) {
+            continue;
+        }
+        if !read_bytes_from_proc_dir(&proc_dir, "environ")
             .is_ok_and(|bytes| environ_carries_tree_token(&bytes, token))
         {
+            continue;
+        }
+        let exe_basename = proc_dir_exe_basename(&proc_dir);
+        let holds_owned_pipe = proc_dir_holds_any_pipe_inode(&proc_dir, owned_pipe_inodes);
+        if is_exempt_detached_session_daemon(
+            owned_pgid,
+            raw_pid,
+            &stat,
+            exe_basename.as_deref(),
+            holds_owned_pipe,
+        ) {
+            tracing::debug!(
+                pid = raw_pid,
+                comm = stat.comm,
+                "sparing detached session daemon carrying inherited process-tree token without owned pipes"
+            );
             continue;
         }
         let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
@@ -1283,35 +1674,52 @@ fn signal_processes_carrying_tree_token(token: &str) -> TreeTokenPass {
         };
         match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
             Ok(pidfd) => {
-                if !std::fs::read(&environ_path)
-                    .is_ok_and(|bytes| environ_carries_tree_token(&bytes, token))
-                {
+                // Re-read through the pinned `/proc/<pid>` directory fd after
+                // `pidfd_open`: because `proc_dir` holds a kernel reference to
+                // the original `struct pid`, succeeding here proves `raw_pid`
+                // belonged continuously to that exact process across
+                // `pidfd_open`, eliminating any PID-reuse hazard.
+                let still_same_process = read_string_from_proc_dir(&proc_dir, "stat")
+                    .ok()
+                    .and_then(|text| {
+                        parse_proc_stat_summary(&text).map(|s| s.starttime == stat.starttime)
+                    })
+                    .unwrap_or(false)
+                    && read_bytes_from_proc_dir(&proc_dir, "environ")
+                        .is_ok_and(|bytes| environ_carries_tree_token(&bytes, token));
+                if !still_same_process {
                     continue;
                 }
-                match killed_process_state(raw_pid) {
-                    KilledProcessState::Gone | KilledProcessState::Zombie => {}
-                    KilledProcessState::Exiting => pass.exiting += 1,
-                    KilledProcessState::Live => {
-                        // Counted whether or not the kill is accepted: a
-                        // carrier that refuses it stays live and is reported.
+                match classify_pidfd_open_outcome(
+                    None,
+                    rustix::io::Errno::SRCH.raw_os_error(),
+                    killed_process_state_from_dir(&proc_dir),
+                ) {
+                    EscapedMemberAction::Done => {}
+                    EscapedMemberAction::Exiting => pass.exiting += 1,
+                    EscapedMemberAction::SignalViaPidfd => {
                         let _ = rustix::process::pidfd_send_signal(
                             &pidfd,
                             rustix::process::Signal::KILL,
                         );
                         pass.live += 1;
                     }
+                    EscapedMemberAction::FailClosedUnpinned(_) => unreachable!(),
                 }
             }
-            // Pre-5.3 kernels have no pidfd; fall back to a plain kill.
-            Err(rustix::io::Errno::NOSYS) => match killed_process_state(raw_pid) {
-                KilledProcessState::Gone | KilledProcessState::Zombie => {}
-                KilledProcessState::Exiting => pass.exiting += 1,
-                KilledProcessState::Live => {
-                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-                    pass.live += 1;
+            Err(error) => match classify_pidfd_open_outcome(
+                Some(error.raw_os_error()),
+                rustix::io::Errno::SRCH.raw_os_error(),
+                killed_process_state_from_dir(&proc_dir),
+            ) {
+                EscapedMemberAction::Done => {}
+                EscapedMemberAction::Exiting => pass.exiting += 1,
+                EscapedMemberAction::FailClosedUnpinned(_) => {
+                    pass.unpinned_live += 1;
+                    pass.unpinned_errno.get_or_insert(error);
                 }
+                EscapedMemberAction::SignalViaPidfd => unreachable!(),
             },
-            Err(_) => {}
         }
     }
     pass
@@ -1407,23 +1815,61 @@ enum KilledThreadState {
     Live,
 }
 
+/// Outcome of reading a `/proc/<pid>/task/<tid>/status` file, distinguishing
+/// a vanishing thread (`NotFound`/`ESRCH`) from a permission boundary
+/// (`PermissionDenied`, e.g. another user's process or restricted `/proc`).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcStatusRead {
+    Readable(String),
+    Gone,
+    PermissionDenied,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_proc_gone_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+}
+
+/// Classify one thread from its `stat` fields and explicit `status` access
+/// outcome. A permission-denied `status` belongs to an uninspectable (for
+/// example another user's) thread and is conservatively treated as `Live`,
+/// never `Exiting`.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn killed_thread_state_with_access(
+    thread: ProcStatGroupMember,
+    status: impl FnOnce() -> ProcStatusRead,
+) -> KilledThreadState {
+    if matches!(thread.state, 'Z' | 'X') {
+        KilledThreadState::Dead
+    } else if thread.flags & PROC_FLAG_EXITING != 0 {
+        KilledThreadState::Exiting
+    } else {
+        match status() {
+            ProcStatusRead::Gone => KilledThreadState::Exiting,
+            ProcStatusRead::Readable(text) if status_has_pending_sigkill(&text) => {
+                KilledThreadState::Exiting
+            }
+            ProcStatusRead::Readable(_) | ProcStatusRead::PermissionDenied => {
+                KilledThreadState::Live
+            }
+        }
+    }
+}
+
 /// Classify one thread from its `stat` fields, reading its `status` image
 /// only when the state and flags do not already decide. A `status` that can
-/// no longer be read belongs to a thread being released.
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+/// no longer be read (`None`) belongs to a thread being released.
+#[cfg(test)]
 fn killed_thread_state(
     thread: ProcStatGroupMember,
     status: impl FnOnce() -> Option<String>,
 ) -> KilledThreadState {
-    if matches!(thread.state, 'Z' | 'X') {
-        KilledThreadState::Dead
-    } else if thread.flags & PROC_FLAG_EXITING != 0
-        || status().is_none_or(|status| status_has_pending_sigkill(&status))
-    {
-        KilledThreadState::Exiting
-    } else {
-        KilledThreadState::Live
-    }
+    killed_thread_state_with_access(thread, || match status() {
+        Some(text) => ProcStatusRead::Readable(text),
+        None => ProcStatusRead::Gone,
+    })
 }
 
 /// A process is live while any thread is live (a zombie leader whose other
@@ -1446,26 +1892,194 @@ fn killed_process_state_of_threads(
     state
 }
 
-/// Classify process `pid` thread by thread from `/proc/<pid>/task`.
+/// Classify process `pid` thread by thread through an already-pinned
+/// `/proc/<pid>` directory handle. Permission errors fail closed as `Live`
+/// rather than reporting an uninspectable process as `Gone`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn killed_process_state(pid: i32) -> KilledProcessState {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return KilledProcessState::Gone;
+fn killed_process_state_from_dir(proc_dir: &std::os::fd::OwnedFd) -> KilledProcessState {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+    let task_dir = match openat(
+        proc_dir,
+        "task",
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => dir,
+        Err(error) if is_proc_gone_error(&errno_to_io_error(error)) => {
+            return KilledProcessState::Gone;
+        }
+        Err(_) => return KilledProcessState::Live,
+    };
+    let Ok(tasks) = Dir::read_from(&task_dir) else {
+        return KilledProcessState::Live;
     };
     let mut threads = Vec::new();
-    for task in tasks.flatten() {
-        // A thread that exits between listing and reading is no longer live.
-        let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
+    for task in tasks {
+        let Ok(task) = task else {
+            return KilledProcessState::Live;
+        };
+        let name = task.file_name().to_bytes();
+        if name == b"." || name == b".." || !name.iter().all(u8::is_ascii_digit) {
             continue;
+        }
+        let tid_dir = match openat(
+            &task_dir,
+            task.file_name(),
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => dir,
+            Err(error) if is_proc_gone_error(&errno_to_io_error(error)) => continue,
+            Err(_) => return KilledProcessState::Live,
+        };
+        let stat = match read_string_from_proc_dir(&tid_dir, "stat") {
+            Ok(stat) => stat,
+            Err(error) if is_proc_gone_error(&error) => continue,
+            Err(_) => return KilledProcessState::Live,
         };
         let Some(thread) = parse_proc_stat_group_member(&stat) else {
             return KilledProcessState::Live;
         };
-        threads.push(killed_thread_state(thread, || {
-            std::fs::read_to_string(task.path().join("status")).ok()
-        }));
+        threads.push(killed_thread_state_with_access(
+            thread,
+            || match read_string_from_proc_dir(&tid_dir, "status") {
+                Ok(text) => ProcStatusRead::Readable(text),
+                Err(error) if is_proc_gone_error(&error) => ProcStatusRead::Gone,
+                Err(_) => ProcStatusRead::PermissionDenied,
+            },
+        ));
     }
     killed_process_state_of_threads(threads)
+}
+
+/// Classify process `pid` thread by thread from `/proc/<pid>/task`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn killed_process_state(pid: i32) -> KilledProcessState {
+    use rustix::fs::{Mode, OFlags, open};
+    match open(
+        format!("/proc/{pid}"),
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(proc_dir) => killed_process_state_from_dir(&proc_dir),
+        Err(error) if is_proc_gone_error(&errno_to_io_error(error)) => KilledProcessState::Gone,
+        Err(_) => KilledProcessState::Live,
+    }
+}
+
+/// Parse the `Groups:` line from `/proc/self/status` into supplementary GIDs.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_proc_status_groups(status: &str) -> Vec<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Groups:"))
+        .map(|rest| {
+            rest.split_ascii_whitespace()
+                .filter_map(|token| token.parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `/proc/self/mountinfo` indicates that `/proc` hides other users'
+/// processes (such as `hidepid=1`, `hidepid=2`, `hidepid=invisible`, or
+/// `hidepid=noaccess`) from the calling credentials.
+///
+/// Under `hidepid=1`/`2`, an other-user process inside our process group is
+/// hidden or unreadable in `/proc`, while a visible same-user zombie in the
+/// same group causes `kill(-pgid, 0)` to return `0`. Failing closed whenever
+/// `/proc` hides other users prevents false zombie-only certification.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn proc_mountinfo_hides_other_users(
+    mountinfo: &str,
+    euid: u32,
+    egid: u32,
+    supplementary_gids: &[u32],
+) -> bool {
+    let mut active_proc_options: Option<Vec<&str>> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_fields: Vec<&str> = left.split_ascii_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_ascii_whitespace().collect();
+        if left_fields.get(4).copied() != Some("/proc")
+            || right_fields.first().copied() != Some("proc")
+        {
+            continue;
+        }
+        let mut opts = Vec::new();
+        if let Some(mount_opts) = left_fields.get(5) {
+            opts.extend(mount_opts.split(','));
+        }
+        if let Some(super_opts) = right_fields.get(2) {
+            opts.extend(super_opts.split(','));
+        }
+        active_proc_options = Some(opts);
+    }
+    let Some(opts) = active_proc_options else {
+        // Cannot identify the active `/proc` mount: fail closed.
+        return true;
+    };
+    let mut hidepid_active = false;
+    let mut exempt_gid: Option<u32> = None;
+    for opt in opts {
+        if let Some(value) = opt.strip_prefix("hidepid=") {
+            hidepid_active = !matches!(value, "0" | "off");
+        } else if let Some(gid) = opt.strip_prefix("gid=") {
+            exempt_gid = gid.parse::<u32>().ok();
+        }
+    }
+    if !hidepid_active || euid == 0 {
+        return false;
+    }
+    if let Some(gid) = exempt_gid
+        && (egid == gid || supplementary_gids.contains(&gid))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_hides_other_users() -> bool {
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    let egid = rustix::process::getegid().as_raw();
+    let supplementary_gids = std::fs::read_to_string("/proc/self/status")
+        .map(|status| parse_proc_status_groups(&status))
+        .unwrap_or_default();
+    proc_mountinfo_hides_other_users(&mountinfo, euid, egid, &supplementary_gids)
+}
+
+/// Aggregate the visible `/proc` members of a SIGKILLed process group into a
+/// [`KilledTreeState`]. When `/proc` cannot see other users' processes
+/// (`proc_visibility_incomplete`, e.g. `hidepid=2` or `EACCES` reading `stat`),
+/// zombie-only certification is refused so a hidden live other-user member can
+/// never be certified as terminated.
+#[cfg(any(target_os = "linux", target_os = "android", all(unix, test)))]
+fn classify_killed_group_members(
+    saw_zombie: bool,
+    exiting: bool,
+    proc_visibility_incomplete: bool,
+) -> KilledTreeState {
+    if saw_zombie && !exiting {
+        if proc_visibility_incomplete {
+            KilledTreeState::Live
+        } else {
+            KilledTreeState::Terminated
+        }
+    } else if exiting {
+        KilledTreeState::Exiting
+    } else if proc_visibility_incomplete {
+        KilledTreeState::Live
+    } else {
+        // Members finished dying between `kill(-pgid, 0)` and the `/proc` pass:
+        // re-probe rather than certifying immediately.
+        KilledTreeState::Exiting
+    }
 }
 
 /// Classify the members of a SIGKILLed process group that a `kill(-pgid, 0)`
@@ -1476,6 +2090,7 @@ fn killed_process_group_state(process_group: rustix::process::Pid) -> KilledTree
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return KilledTreeState::Live;
     };
+    let mut proc_visibility_incomplete = proc_hides_other_users();
     let mut exiting = false;
     let mut saw_zombie = false;
     for entry in entries.flatten() {
@@ -1487,10 +2102,13 @@ fn killed_process_group_state(process_group: rustix::process::Pid) -> KilledTree
         else {
             continue;
         };
-        // A process that exits between listing and reading is no longer a
-        // member; any other unreadable entry is judged by its absence.
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
+        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if is_proc_gone_error(&error) => continue,
+            Err(_) => {
+                proc_visibility_incomplete = true;
+                continue;
+            }
         };
         let Some(member) = parse_proc_stat_group_member(&stat) else {
             return KilledTreeState::Live;
@@ -1505,13 +2123,7 @@ fn killed_process_group_state(process_group: rustix::process::Pid) -> KilledTree
             KilledProcessState::Live => return KilledTreeState::Live,
         }
     }
-    if saw_zombie && !exiting {
-        KilledTreeState::Terminated
-    } else {
-        // Members exiting, or none left by the time the pass reached them
-        // although the probe before it saw the group: re-probe.
-        KilledTreeState::Exiting
-    }
+    classify_killed_group_members(saw_zombie, exiting, proc_visibility_incomplete)
 }
 
 /// Without `/proc` the members cannot be classified; the group must vanish
@@ -1522,12 +2134,16 @@ fn killed_process_group_state(_process_group: rustix::process::Pid) -> KilledTre
 }
 
 /// The group after a `kill(-pgid, 0)` probe answered EPERM although the
-/// group's SIGKILL was accepted. Linux classifies the members from `/proc`.
+/// group's SIGKILL was accepted. On Linux, `kill(-pgid, 0)` returns `0` for
+/// same-user zombie groups and returns `EPERM` only when at least one
+/// non-signalable (other-user/privileged) member remains in the group, so fail
+/// closed as `Live` rather than trusting a potentially `hidepid`-filtered
+/// `/proc` scan.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn killed_group_state_after_permission_denied(
-    process_group: rustix::process::Pid,
+    _process_group: rustix::process::Pid,
 ) -> KilledTreeState {
-    killed_process_group_state(process_group)
+    KilledTreeState::Live
 }
 
 /// macOS refuses to signal a zombie-only group with EPERM (measured:
@@ -1552,6 +2168,54 @@ struct ProcStatGroupMember {
     process_group: i32,
     /// Kernel `PF_*` task flags.
     flags: u64,
+}
+
+/// Extended `/proc/<pid>/stat` summary used for lock-free pre-filtering and
+/// detached session-daemon identification during escaped-descendant sweeps.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcStatSummary<'a> {
+    comm: &'a str,
+    state: char,
+    ppid: i32,
+    process_group: i32,
+    session: i32,
+    flags: u64,
+    num_threads: u64,
+    starttime: u64,
+}
+
+/// Parse extended fields from a `/proc/<pid>/stat` line without touching any
+/// user-space memory of the inspected process.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_proc_stat_summary(stat: &str) -> Option<ProcStatSummary<'_>> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = &stat[open + 1..close];
+    let after_comm = &stat[close + 1..];
+    let fields: Vec<&str> = after_comm.split_ascii_whitespace().collect();
+    // Field numbers from proc(5): 3 state, 4 ppid, 5 pgrp, 6 session,
+    // 9 flags, 20 num_threads, 22 starttime.
+    let state = fields.first()?.chars().next()?;
+    let ppid = fields.get(1)?.parse().ok()?;
+    let process_group = fields.get(2)?.parse().ok()?;
+    let session = fields.get(3)?.parse().ok()?;
+    let flags = fields.get(6)?.parse().ok()?;
+    let num_threads = fields.get(17)?.parse().ok()?;
+    let starttime = fields.get(19)?.parse().ok()?;
+    Some(ProcStatSummary {
+        comm,
+        state,
+        ppid,
+        process_group,
+        session,
+        flags,
+        num_threads,
+        starttime,
+    })
 }
 
 /// Parse state, process group, and flags from a `/proc/<pid>/stat` line. The
@@ -2219,7 +2883,7 @@ pub fn spawn_streaming_stdout(program: &str, args: &[String]) -> FwResult<Stream
             "bounded streaming subprocess trees are unsupported on this platform".to_owned(),
         ));
     }
-    let process_tree = configure_descendant_process_tree(&mut command);
+    let mut process_tree = configure_descendant_process_tree(&mut command);
     #[cfg(unix)]
     if !process_tree.owns_process_group {
         return Err(FwError::Unsupported(
@@ -2235,6 +2899,7 @@ pub fn spawn_streaming_stdout(program: &str, args: &[String]) -> FwResult<Stream
             FwError::Io(error)
         }
     })?;
+    process_tree.record_spawned_child(&child);
     #[cfg(not(windows))]
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     #[cfg(windows)]
@@ -3019,6 +3684,428 @@ mod tests {
             "fwtree-1-2-3"
         ));
         assert!(!environ_carries_tree_token(b"", "fwtree-1-2-3"));
+    }
+
+    #[test]
+    fn proc_stat_summary_parser_extracts_comm_session_threads_and_starttime() {
+        let stat = "4242 (pulseaudio (2) x) S 1 4242 4242 0 -1 4194368 94 203 30 11 0 2 0 1 20 0 3 0 987654 0 0";
+        let summary = super::parse_proc_stat_summary(stat).expect("parse summary");
+        assert_eq!(summary.comm, "pulseaudio (2) x");
+        assert_eq!(summary.state, 'S');
+        assert_eq!(summary.ppid, 1);
+        assert_eq!(summary.process_group, 4242);
+        assert_eq!(summary.session, 4242);
+        assert_eq!(summary.flags, 4_194_368);
+        assert_eq!(summary.num_threads, 3);
+        assert_eq!(summary.starttime, 987_654);
+        assert_eq!(super::parse_proc_stat_summary("12 (truncated"), None);
+        assert_eq!(
+            super::parse_proc_stat_summary("12 (sh) S 1 12 12 0 -1 4194368"),
+            None
+        );
+    }
+
+    #[test]
+    fn token_scan_skips_d_state_preexisting_zombies_and_other_uids_without_reading_environ() {
+        let summary = |state: char, num_threads: u64, starttime: u64| super::ProcStatSummary {
+            comm: "worker",
+            state,
+            ppid: 1,
+            process_group: 500,
+            session: 500,
+            flags: 0,
+            num_threads,
+            starttime,
+        };
+        let panic_if_checked = || -> bool { panic!("fast filter must decide before task scan") };
+
+        // Unrelated D-state process (even post-spawn, same UID) must be skipped
+        // without touching task scan or /proc/<pid>/environ (mm->mmap_lock).
+        assert!(!super::should_inspect_environ_for_tree_token(
+            100,
+            1000,
+            200,
+            1000,
+            &summary('D', 4, 2000),
+            Some(1500),
+            panic_if_checked,
+        ));
+        // Multi-threaded process whose sibling thread is in D state must also
+        // be skipped before touching environ.
+        assert!(!super::should_inspect_environ_for_tree_token(
+            100,
+            1000,
+            200,
+            1000,
+            &summary('S', 4, 2000),
+            Some(1500),
+            || true,
+        ));
+        // Pre-existing process (starttime < child starttime) is skipped before
+        // touching task scan or environ.
+        assert!(!super::should_inspect_environ_for_tree_token(
+            100,
+            1000,
+            200,
+            1000,
+            &summary('S', 4, 1499),
+            Some(1500),
+            panic_if_checked,
+        ));
+        // Different UID for non-root caller is skipped; root still inspects.
+        assert!(!super::should_inspect_environ_for_tree_token(
+            100,
+            1000,
+            200,
+            1001,
+            &summary('S', 1, 2000),
+            Some(1500),
+            panic_if_checked,
+        ));
+        assert!(super::should_inspect_environ_for_tree_token(
+            100,
+            0,
+            200,
+            1001,
+            &summary('S', 1, 2000),
+            Some(1500),
+            panic_if_checked,
+        ));
+        // Own PID and dead/zombie states are skipped.
+        assert!(!super::should_inspect_environ_for_tree_token(
+            100,
+            1000,
+            100,
+            1000,
+            &summary('R', 1, 2000),
+            Some(1500),
+            panic_if_checked,
+        ));
+        assert!(!super::should_inspect_environ_for_tree_token(
+            100,
+            1000,
+            200,
+            1000,
+            &summary('Z', 1, 2000),
+            Some(1500),
+            panic_if_checked,
+        ));
+        // Live same-UID post-spawn non-D candidate is inspected.
+        assert!(super::should_inspect_environ_for_tree_token(
+            100,
+            1000,
+            200,
+            1000,
+            &summary('S', 2, 1500),
+            Some(1500),
+            || false,
+        ));
+    }
+
+    #[test]
+    fn detached_session_daemon_exemption_spares_pulseaudio_only_when_detached_and_pipe_free() {
+        let daemon = super::ProcStatSummary {
+            comm: "pulseaudio",
+            state: 'S',
+            ppid: 1,
+            process_group: 9000,
+            session: 9000,
+            flags: 0,
+            num_threads: 3,
+            starttime: 5000,
+        };
+        assert_eq!(
+            super::normalize_exe_basename("/usr/bin/pulseaudio (deleted)"),
+            Some("pulseaudio")
+        );
+        assert_eq!(
+            super::parse_pipe_fd_link_inode(b"pipe:[1234567]"),
+            Some(1_234_567)
+        );
+        assert_eq!(super::parse_pipe_fd_link_inode(b"/dev/null"), None);
+
+        // Detached, matching comm + exe basename, holding none of our pipes -> spared.
+        assert!(super::is_exempt_detached_session_daemon(
+            Some(8000),
+            9000,
+            &daemon,
+            Some("pulseaudio"),
+            Some(false),
+        ));
+        // Holding an owned pipe -> NOT spared (would wedge output capture).
+        assert!(!super::is_exempt_detached_session_daemon(
+            Some(8000),
+            9000,
+            &daemon,
+            Some("pulseaudio"),
+            Some(true),
+        ));
+        // Unreadable /proc/<pid>/fd -> fail closed, NOT spared.
+        assert!(!super::is_exempt_detached_session_daemon(
+            Some(8000),
+            9000,
+            &daemon,
+            Some("pulseaudio"),
+            None,
+        ));
+        // Still inside owned process group -> NOT spared.
+        assert!(!super::is_exempt_detached_session_daemon(
+            Some(9000),
+            9000,
+            &daemon,
+            Some("pulseaudio"),
+            Some(false),
+        ));
+        // Spoofed comm with different executable basename -> NOT spared.
+        assert!(!super::is_exempt_detached_session_daemon(
+            Some(8000),
+            9000,
+            &daemon,
+            Some("sleep"),
+            Some(false),
+        ));
+        // Ordinary setsid escapee (`sleep`) -> NOT spared.
+        let ordinary = super::ProcStatSummary {
+            comm: "sleep",
+            ..daemon
+        };
+        assert!(!super::is_exempt_detached_session_daemon(
+            Some(8000),
+            9000,
+            &ordinary,
+            Some("sleep"),
+            Some(false),
+        ));
+    }
+
+    #[test]
+    fn pidfd_open_enosys_and_eperm_fail_closed_without_unpinned_kill() {
+        use super::{EscapedMemberAction, KilledProcessState, classify_pidfd_open_outcome};
+
+        const ESRCH: i32 = 3;
+        const EPERM: i32 = 1;
+        const ENOSYS: i32 = 38;
+
+        // Pre-5.3 kernel (ENOSYS) or seccomp (EPERM) with a live carrier must
+        // fail closed instead of issuing an unpinned plain kill(pid).
+        assert_eq!(
+            classify_pidfd_open_outcome(Some(ENOSYS), ESRCH, KilledProcessState::Live),
+            EscapedMemberAction::FailClosedUnpinned(ENOSYS)
+        );
+        assert_eq!(
+            classify_pidfd_open_outcome(Some(EPERM), ESRCH, KilledProcessState::Live),
+            EscapedMemberAction::FailClosedUnpinned(EPERM)
+        );
+        assert_eq!(
+            classify_pidfd_open_outcome(Some(ENOSYS), ESRCH, KilledProcessState::Gone),
+            EscapedMemberAction::Done
+        );
+        assert_eq!(
+            classify_pidfd_open_outcome(Some(ENOSYS), ESRCH, KilledProcessState::Zombie),
+            EscapedMemberAction::Done
+        );
+        assert_eq!(
+            classify_pidfd_open_outcome(Some(ENOSYS), ESRCH, KilledProcessState::Exiting),
+            EscapedMemberAction::Exiting
+        );
+        assert_eq!(
+            classify_pidfd_open_outcome(Some(ESRCH), ESRCH, KilledProcessState::Live),
+            EscapedMemberAction::Done
+        );
+        assert_eq!(
+            classify_pidfd_open_outcome(None, ESRCH, KilledProcessState::Live),
+            EscapedMemberAction::SignalViaPidfd
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidepid_mountinfo_and_incomplete_visibility_refuse_zombie_certification() {
+        use super::{
+            KilledThreadState, KilledTreeState, ProcStatusRead, classify_killed_group_members,
+            killed_thread_state_with_access, parse_proc_status_groups,
+            proc_mountinfo_hides_other_users,
+        };
+
+        let normal = "24 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n";
+        assert!(!proc_mountinfo_hides_other_users(
+            normal,
+            1000,
+            1000,
+            &[1000]
+        ));
+
+        let hidepid_zero = "24 1 0:21 / /proc rw,relatime - proc proc rw,hidepid=0\n";
+        assert!(!proc_mountinfo_hides_other_users(
+            hidepid_zero,
+            1000,
+            1000,
+            &[]
+        ));
+
+        let hidepid2 = "24 1 0:21 / /proc rw,relatime - proc proc rw,hidepid=2\n";
+        assert!(proc_mountinfo_hides_other_users(
+            hidepid2,
+            1000,
+            1000,
+            &[1000]
+        ));
+        assert!(!proc_mountinfo_hides_other_users(hidepid2, 0, 0, &[0]));
+
+        let hidepid_invisible_gid =
+            "24 1 0:21 / /proc rw,relatime - proc proc rw,hidepid=invisible,gid=26\n";
+        assert!(proc_mountinfo_hides_other_users(
+            hidepid_invisible_gid,
+            1000,
+            1000,
+            &[1000, 27]
+        ));
+        assert!(!proc_mountinfo_hides_other_users(
+            hidepid_invisible_gid,
+            1000,
+            1000,
+            &[1000, 26]
+        ));
+        assert!(!proc_mountinfo_hides_other_users(
+            hidepid_invisible_gid,
+            1000,
+            26,
+            &[]
+        ));
+
+        // Overmount: last /proc mount entry determines active visibility.
+        let overmounted = format!("{normal}{hidepid2}");
+        assert!(proc_mountinfo_hides_other_users(
+            &overmounted,
+            1000,
+            1000,
+            &[]
+        ));
+        // Missing /proc entry fails closed.
+        assert!(proc_mountinfo_hides_other_users("", 1000, 1000, &[]));
+
+        assert_eq!(
+            parse_proc_status_groups("Name:\tfw\nGroups:\t4 26 1000 \n"),
+            vec![4, 26, 1000]
+        );
+
+        // PermissionDenied reading status must classify as Live, never Exiting.
+        let live_thread =
+            parse_proc_stat_group_member("9 (su) S 1 9 9 0 -1 4194304").expect("parse");
+        assert_eq!(
+            killed_thread_state_with_access(live_thread, || ProcStatusRead::PermissionDenied),
+            KilledThreadState::Live
+        );
+        assert_eq!(
+            killed_thread_state_with_access(live_thread, || ProcStatusRead::Gone),
+            KilledThreadState::Exiting
+        );
+
+        // Full /proc visibility certifies zombie-only groups as Terminated.
+        assert_eq!(
+            classify_killed_group_members(true, false, false),
+            KilledTreeState::Terminated
+        );
+        // Under hidepid=2 / EACCES, zombie-only certification MUST fail closed
+        // as Live because an invisible other-user member may remain in the group.
+        assert_eq!(
+            classify_killed_group_members(true, false, true),
+            KilledTreeState::Live
+        );
+        assert_eq!(
+            classify_killed_group_members(false, false, true),
+            KilledTreeState::Live
+        );
+        assert_eq!(
+            classify_killed_group_members(false, false, false),
+            KilledTreeState::Exiting
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_pulseaudio_like_session_daemon_without_owned_pipes_is_spared_while_pipe_holder_is_killed()
+     {
+        const FIXTURE_ENV: &str = "__FW_PULSEAUDIO_DAEMON_FIXTURE";
+        if std::env::var_os(FIXTURE_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        if !command_exists("setsid") {
+            return;
+        }
+        let current_exe = std::env::current_exe().expect("test executable");
+        let directory = tempfile::tempdir().expect("temporary pulseaudio fixture dir");
+        let fake_pulseaudio = directory.path().join("pulseaudio");
+        if std::fs::hard_link(&current_exe, &fake_pulseaudio).is_err() {
+            std::fs::copy(&current_exe, &fake_pulseaudio)
+                .expect("copy test binary as pulseaudio fixture");
+        }
+
+        struct PidCleanupGuard(Option<rustix::process::Pid>);
+        impl Drop for PidCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    if let Ok(pidfd) =
+                        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+                    {
+                        let _ = rustix::process::pidfd_send_signal(
+                            &pidfd,
+                            rustix::process::Signal::KILL,
+                        );
+                    } else {
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                    }
+                }
+            }
+        }
+
+        // Case 1: Detached `pulseaudio` with stdin/stdout/stderr redirected to
+        // /dev/null (holding NONE of our owned pipes) must be spared.
+        let spared_pid_path = directory.path().join("spared-pulseaudio.pid");
+        let args_spared = vec![
+            "-c".to_owned(),
+            format!(
+                "{FIXTURE_ENV}=1 setsid \"$2\" process::tests::detached_pulseaudio_like_session_daemon_without_owned_pipes_is_spared_while_pipe_holder_is_killed --exact --nocapture --test-threads=1 </dev/null >/dev/null 2>&1 & printf '%s' \"$!\" > \"$1\"; sleep 0.3; exit 0"
+            ),
+            "fw-pulseaudio-spared-test".to_owned(),
+            spared_pid_path.to_string_lossy().into_owned(),
+            fake_pulseaudio.to_string_lossy().into_owned(),
+        ];
+        let started = std::time::Instant::now();
+        run_command_with_timeout("sh", &args_spared, None, Some(Duration::from_secs(15)))
+            .expect("root exits cleanly while sparing detached pipe-free pulseaudio");
+        assert!(started.elapsed() < super::PROCESS_TREE_EXIT_CEILING + Duration::from_secs(5));
+        let spared_raw_pid: i32 = std::fs::read_to_string(&spared_pid_path)
+            .expect("spared pid fixture")
+            .trim()
+            .parse()
+            .expect("numeric spared pid");
+        let spared_pid = rustix::process::Pid::from_raw(spared_raw_pid).expect("valid pid");
+        let mut guard = PidCleanupGuard(Some(spared_pid));
+        assert!(
+            rustix::process::test_kill_process(spared_pid).is_ok(),
+            "detached pipe-free pulseaudio fixture should have been spared by cleanup"
+        );
+        drop(guard.0.take().map(|pid| PidCleanupGuard(Some(pid))));
+
+        // Case 2 (negative control): A detached `pulseaudio` that STILL holds
+        // our child's stdout/stderr pipes MUST be SIGKILLed so capture cannot wedge.
+        let holding_pid_path = directory.path().join("holding-pulseaudio.pid");
+        let args_holding = vec![
+            "-c".to_owned(),
+            format!(
+                "{FIXTURE_ENV}=1 setsid \"$2\" process::tests::detached_pulseaudio_like_session_daemon_without_owned_pipes_is_spared_while_pipe_holder_is_killed --exact --nocapture --test-threads=1 </dev/null & printf '%s' \"$!\" > \"$1\"; sleep 0.3; exit 0"
+            ),
+            "fw-pulseaudio-holding-test".to_owned(),
+            holding_pid_path.to_string_lossy().into_owned(),
+            fake_pulseaudio.to_string_lossy().into_owned(),
+        ];
+        let started = std::time::Instant::now();
+        run_command_with_timeout("sh", &args_holding, None, Some(Duration::from_secs(15)))
+            .expect("root exits cleanly after terminating pipe-holding pulseaudio fixture");
+        assert!(started.elapsed() < super::PROCESS_TREE_EXIT_CEILING + Duration::from_secs(5));
+        assert_escapee_terminated(&holding_pid_path);
     }
 
     #[cfg(windows)]
