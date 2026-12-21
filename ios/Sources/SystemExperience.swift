@@ -1,6 +1,5 @@
 import AppIntents
 import Foundation
-import UniformTypeIdentifiers
 import WidgetKit
 
 #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
@@ -273,7 +272,8 @@ struct TranscribeAudioFileIntent: AppIntent {
     )
     static let openAppWhenRun = true
 
-    @Parameter(title: "Audio File", supportedTypeIdentifiers: [UTType.audio.identifier])
+    // Has to be a literal: the compiler reads it at build time.
+    @Parameter(title: "Audio File", supportedTypeIdentifiers: ["public.audio"])
     var audio: IntentFile
 
     static var parameterSummary: some ParameterSummary { Summary("Transcribe \(\.$audio)") }
