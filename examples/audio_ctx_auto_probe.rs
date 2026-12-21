@@ -18,7 +18,12 @@ fn main() {
     let noop = || Ok(());
     for slice_sec in [2.2_f64, 3.0, 4.42, 11.0] {
         let samples = &all[..((16000.0 * slice_sec) as usize).min(all.len())];
-        for policy in [AudioCtxPolicy::Full, AudioCtxPolicy::Auto] {
+        // The second Full run shows how much two equal runs differ.
+        for policy in [
+            AudioCtxPolicy::Full,
+            AudioCtxPolicy::Auto,
+            AudioCtxPolicy::Full,
+        ] {
             let params = DecodeParams {
                 language: Some("en".to_owned()),
                 timestamps: true,
