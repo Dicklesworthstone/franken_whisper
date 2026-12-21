@@ -4176,8 +4176,8 @@ pub enum BackendKind {
     InsanelyFast,
     #[value(alias = "whisper_diarization")]
     WhisperDiarization,
-    /// Live streaming session (`fw robot listen`, bd-rt-persist-a66y):
-    /// one run row per session, utterance-granular durability.
+    /// Live sessions of `fw robot listen`. For finding saved runs; it cannot
+    /// transcribe a recording.
     NativeListen,
 }
 

@@ -922,13 +922,12 @@ pub enum YoutubeCommand {
     /// Download YouTube audio (videos / playlists / a URL file) and
     /// transcribe each into a markdown + JSON pair.
     Run(Box<YoutubeArgs>),
-    /// Search YouTube via yt-dlp and emit deduplicated JSON hits on stdout
-    /// (bd-m7fv). Enriched per-video metadata by default; `--flat` keeps the
+    /// Search YouTube via yt-dlp and emit deduplicated JSON hits on stdout.
+    /// Enriched per-video metadata by default; `--flat` keeps the
     /// flat-playlist subset for cheap large sweeps.
     Search(YoutubeSearchArgs),
-    /// Enrich specific video URLs or ids into deduplicated JSON hits
-    /// (bd-m7fv). Playlist inputs are rejected — ingest those through
-    /// `youtube run`.
+    /// Enrich specific video URLs or ids into deduplicated JSON hits.
+    /// Playlist inputs are rejected — ingest those through `youtube run`.
     Enrich(YoutubeEnrichArgs),
 }
 
@@ -1078,12 +1077,12 @@ pub struct YoutubeArgs {
     #[arg(long)]
     pub json_summary: bool,
 
-    /// bd-lun9 batch-wave size: download in waves of this many videos so
-    /// untranscribed audio cannot pile up on disk. 0 = all at once.
+    /// Download in waves of this many videos so untranscribed audio cannot
+    /// pile up on disk. 0 = all at once.
     #[arg(long, default_value_t = 0)]
     pub batch_size: usize,
 
-    /// Filename style for emitted artifacts (bd-tchp default: slug).
+    /// Filename style for emitted artifacts.
     #[arg(long, value_enum, default_value_t = YoutubeNamingStyleArg::Slug)]
     pub naming_style: YoutubeNamingStyleArg,
 
@@ -1255,14 +1254,12 @@ pub enum CaptureBackendArg {
 pub enum ListenPolicyArg {
     /// AlignAtt (default): attention-gated incremental commits — deltas
     /// stream mid-utterance as soon as the decoder's alignment heads stop
-    /// attending near the live audio edge (bd-rt-alignatt-fry9).
+    /// attending near the live audio edge.
     Alignatt,
     /// Bootstrap baseline: partials every step, one committed delta at
     /// utterance close.
     EndpointCommit,
-    /// Fallback (bd-rt-local-agreement-l5x8): commit only what two
-    /// consecutive decodes agree on. Model-agnostic insurance baseline;
-    /// never the default.
+    /// Commit only what two consecutive decodes agree on. Works with any model.
     LocalAgreement,
     /// Commit matching whole words across two consecutive decodes using
     /// DTW word ends. Keep the trailing word mutable until more audio arrives.
@@ -1441,10 +1438,7 @@ fn parse_custom_vocabulary_text(text: &str) -> FwResult<Vec<String>> {
     Ok(phrases)
 }
 
-/// Live listen session controls (bd-rt-listen-cmd-i48i). The consolidated
-/// flag list lives on the driver bead; `--quality-model`/confirm controls
-/// landed with bd-rt-confirm-lane-3okr; `--db` lands with the persistence
-/// bead (bd-rt-persist-a66y).
+/// Live listen session controls.
 #[derive(Debug, Args)]
 pub struct ListenArgs {
     #[command(flatten)]
@@ -1495,10 +1489,8 @@ pub struct ListenArgs {
     #[arg(long, default_value_t = 300)]
     pub step_ms: u64,
 
-    /// bd-rt-adaptive-contract-yw68: enable the two adaptive controllers
-    /// (step cadence + AlignAtt holdback) under the alien-artifact
-    /// contract. Default OFF; each adapts only its one knob, Brier-gated,
-    /// with deterministic fallback to these configured values.
+    /// Adapt the step cadence and the AlignAtt holdback to the session. Each
+    /// falls back to the configured value when its predictions prove unreliable.
     #[arg(long)]
     pub adaptive: bool,
 
@@ -1577,9 +1569,9 @@ pub struct ListenArgs {
     #[arg(long, default_value_t = 600)]
     pub vad_endpoint_ms: u64,
 
-    /// Confirm-lane quality model (bd-rt-confirm-lane-3okr): `auto`
-    /// (default; large-v3-turbo when its package is installed, lane off
-    /// otherwise), `none` (disable), or an explicit model spec.
+    /// Model that corrects each closed utterance: `auto` (large-v3-turbo when
+    /// its package is installed, otherwise no correction), `none`, or an
+    /// explicit model spec.
     #[arg(long, default_value = "auto")]
     pub quality_model: String,
 
@@ -1615,8 +1607,8 @@ pub struct ListenArgs {
     #[arg(long, default_value_t = 10.0)]
     pub diarization_drain_sec: f64,
 
-    /// Persist the session to SQLite at utterance granularity
-    /// (bd-rt-persist-a66y, crash-durable). Disabled by `--no-persist`.
+    /// Do not save the session to the run history. Without this flag every
+    /// closed utterance is saved as it ends, so a crash loses little.
     #[arg(long)]
     pub no_persist: bool,
 
@@ -4508,6 +4500,19 @@ mod tests {
             panic!("expected runs command")
         };
         assert!(args.live_speaker_labels);
+    }
+
+    #[test]
+    fn every_command_is_consistent_and_its_help_is_for_users() {
+        fn check(command: &mut clap::Command) {
+            let help = command.render_long_help().to_string();
+            let ticket = help.lines().find(|line| line.contains("bd-"));
+            assert_eq!(ticket, None, "help of `{}`", command.get_name());
+            command.get_subcommands_mut().for_each(check);
+        }
+        let mut command = <Cli as clap::CommandFactory>::command();
+        command.clone().debug_assert();
+        check(&mut command);
     }
 
     #[test]

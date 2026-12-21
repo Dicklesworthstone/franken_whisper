@@ -2433,7 +2433,7 @@ fn run_backend(
         // and never executes through the bridge/native request runners.
         BackendKind::NativeListen => {
             return Err(FwError::InvalidRequest(
-                "internal error: native listen sessions are not run through the backend pipeline"
+                "`native-listen` marks live sessions of `fw robot listen` and cannot transcribe a recording; use `--backend auto`"
                     .to_owned(),
             ));
         }
