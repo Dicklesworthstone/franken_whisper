@@ -753,15 +753,18 @@ quality and downstream transcription accuracy require separate evaluations.
 
   Without timestamps 98 of tiny.en's 113 windows were decoded twice; with them,
   none. The extra words are mostly a phrase or sentence repeated over and over.
+  whisper.cpp's own defaults (beam 5, fallback) bring turbo to 2.5%, still above
+  greedy decoding without context.
 
   A 3 h 46 min two-person call, large-v3-turbo, sequential engine, one build
   (0d7a8870): with nothing carried, 40,555 words in 506 windows; with everything
   carried (`--max-context -1`), 13,874 words in 659 windows. The call opens with
   24 s that the model tags as a sound effect, and with the tag carried, every
   later window wrote the same tag every 2 s to the end: 13,836 of 13,874
-  segments. No window was decoded again and nothing warned.
-  whisper.cpp's own defaults (beam 5, fallback) bring turbo to 2.5%, still above
-  greedy decoding without context.
+  segments. No window was decoded again and nothing warned. Such a window now
+  fails the loop test and is decoded again without the context (DISC-028,
+  bd-7w9j): with everything carried the call keeps 41,366 words in 679 windows,
+  5 of them decoded twice, and the tag stops at 22 s as it does without context.
 - **Our behavior:** Nothing is carried unless the request sets `--max-context`.
   Then the context holds timestamps, as upstream's does. The user's `--prompt`
   reaches the first window, and every window with `--carry-initial-prompt`.
@@ -804,8 +807,13 @@ quality and downstream transcription accuracy require separate evaluations.
   | `--carry-initial-prompt`, now | 5.8%, 72 of 110, 9 | 2.3%, none, 9 |
 
   With the prompt carried, tiny.en also writes 2 names where nobody says one.
+  The loop test changed no text on these readers, in any of the four ways of
+  running (no prompt, `--prompt`, `--carry-initial-prompt`, `--max-context -1`)
+  with either model, and each run decoded as many windows twice as before. For a
+  call where it mattered, see DISC-027.
 - **Cost:** Most windows of a carried prompt are decoded twice with tiny.en, and a
-  prompted window that is really silent is decoded twice with any model.
+  prompted window that is really silent is decoded twice with any model. So is
+  one that loops: 5 of 679 on the call in DISC-027.
 - **Tests:** `gated_a_carried_prompt_costs_no_speech`,
   `a_few_words_over_many_seconds_are_next_to_nothing`,
   `a_tag_copied_from_carried_context_loops_and_speech_does_not`,

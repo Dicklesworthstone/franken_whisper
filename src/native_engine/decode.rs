@@ -11191,39 +11191,42 @@ mod tests {
 
     #[test]
     fn gated_a_tag_in_carried_context_cannot_replace_the_speech_after_it() {
-        // bd-7w9j: tiny.en writes "(beeping)" every 2 s over 64 s of beeps.
-        // With all earlier text carried, each later window copied the tag
-        // and the 55 s of speech after the beeps came out as tags. Those
-        // windows loop, so each is decoded again without the context.
+        // bd-7w9j: tiny.en writes "(beeping)" every 2 s over the beeps. With
+        // all earlier text carried, later windows copied the tag over the 55 s
+        // of speech that follow; those windows loop, so each is decoded again
+        // without the context. Which intro does this depends on near-ties that
+        // vary by platform, so three are tried. Without the retry the CLI lost
+        // every sentence after the 64 s intro on a Mac and after all three on
+        // x86.
         let (Some(model), Some(jfk)) = (load_tiny_en(), load_jfk_samples()) else {
             eprintln!("SKIP tag in carried context: tiny.en model or jfk.wav missing");
             return;
         };
-        let mut audio: Vec<f32> = (0..64 * SAMPLE_RATE)
-            .map(|i| {
-                let t = i as f64 / SAMPLE_RATE as f64;
-                let on = if t % 2.0 < 0.6 { 0.0375 } else { 0.0 };
-                (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32
-            })
-            .collect();
-        audio.extend(jfk.repeat(5));
         let params = DecodeParams {
             max_context: Some(-1),
             bypass_transcript_cache: true,
             ..e2e_params()
         };
-        let out = transcribe_samples(&model, &audio, &params, &noop).unwrap();
-        let speech: Vec<&str> = out
-            .segments
-            .iter()
-            .filter(|s| s.start_sec.unwrap() >= 63.0)
-            .map(|s| s.text.as_str())
-            .collect();
-        let heard = speech.concat().matches("Americans").count();
-        assert!(
-            heard >= 4,
-            "{heard} of 5 sentences after the beeps: {speech:?}"
-        );
+        for intro_sec in [64, 90, 120] {
+            // 16-bit samples, as the CLI hands them to the decoder.
+            let mut audio: Vec<f32> = (0..intro_sec * SAMPLE_RATE)
+                .map(|i| {
+                    let t = i as f64 / SAMPLE_RATE as f64;
+                    let on = if t % 2.0 < 0.6 { 0.0375 } else { 0.0 };
+                    let x = (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32;
+                    (x * 32_768.0).round() / 32_768.0
+                })
+                .collect();
+            audio.extend(jfk.repeat(5));
+            let out = transcribe_samples(&model, &audio, &params, &noop).unwrap();
+            // The beeps never come out as words, so count in the whole text.
+            let text: String = out.segments.iter().map(|s| s.text.as_str()).collect();
+            let heard = text.matches("Americans").count();
+            assert!(
+                heard >= 4,
+                "{heard} of 5 sentences after {intro_sec} s of beeps: {text}"
+            );
+        }
     }
 
     #[test]
