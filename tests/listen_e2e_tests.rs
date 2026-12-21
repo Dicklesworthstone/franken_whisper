@@ -82,6 +82,12 @@ fn require_fast_model() -> bool {
     true
 }
 
+/// Robot mode's stdout is one JSON event a line and nothing else.
+fn robot_event(line: &str) -> serde_json::Value {
+    serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("robot stdout line is not JSON ({error}): {line:?}"))
+}
+
 /// The production producer and receiver share an OS pipe. This gate uses the
 /// authenticated fast model and the shared invariant validator, so a transport
 /// implementation that drops committed text or lifecycle events fails here.
@@ -189,9 +195,7 @@ fn run_listen(extra_args: &[&str]) -> (Vec<serde_json::Value>, i32, String) {
     let mut events = Vec::new();
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-            events.push(value);
-        }
+        events.push(robot_event(&line));
         if Instant::now() > deadline {
             let _ = child.kill();
             panic!("fw robot listen exceeded 600 s (unpaced replay must not hang)");
@@ -555,7 +559,7 @@ fn run_stdin_listen(
     let events: Vec<serde_json::Value> = BufReader::new(stdout)
         .lines()
         .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
+        .map(|line| robot_event(&line))
         .collect();
     let status = child.wait().expect("wait for fw");
     feeder.join().expect("stdin feeder");
@@ -706,7 +710,7 @@ fn ctrl_c_mid_speech_commits_the_words_heard_so_far() {
         .lines()
         .map_while(Result::ok)
     {
-        let event: serde_json::Value = serde_json::from_str(&line).expect("one JSON event a line");
+        let event = robot_event(&line);
         if pending.is_none()
             && event["event"] == "transcript.partial"
             && let Some(word) = first_word(&event["text"])
@@ -824,12 +828,11 @@ fn live_lanes_together_never_run_more_compute_workers_than_the_default_width() {
     let mut events = Vec::new();
     for line in BufReader::new(child.stdout.take().expect("piped stdout")).lines() {
         let Ok(line) = line else { break };
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-            if value.get("event").and_then(|v| v.as_str()) == Some("listen.session_start") {
-                session_started.store(true, Ordering::Release);
-            }
-            events.push(value);
+        let event = robot_event(&line);
+        if event["event"] == "listen.session_start" {
+            session_started.store(true, Ordering::Release);
         }
+        events.push(event);
     }
     let status = child.wait().expect("wait for fw");
     finished.store(true, Ordering::Release);

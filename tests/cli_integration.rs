@@ -32,6 +32,17 @@ use franken_whisper::public_corpus::{
 use franken_whisper::storage::RunStore;
 use franken_whisper::sync::{self, ConflictPolicy};
 
+/// Robot mode's stdout is one JSON event a line and nothing else.
+fn robot_events(stdout: &str) -> Vec<serde_json::Value> {
+    stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("robot stdout line is not JSON ({error}): {line:?}"))
+        })
+        .collect()
+}
+
 fn private_tempdir_in(root: &std::path::Path, prefix: &str) -> tempfile::TempDir {
     let directory = tempfile::Builder::new()
         .prefix(prefix)
@@ -438,10 +449,9 @@ fn release_model_sentinels_ignore_same_named_cwd_files() {
             !output.status.success(),
             "missing release package must fail"
         );
-        let run_error = String::from_utf8(output.stdout)
-            .expect("UTF-8 robot output")
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 robot output");
+        let run_error = robot_events(&stdout)
+            .into_iter()
             .find(|event| event["event"] == "run_error")
             .expect("terminal run_error");
         assert_eq!(run_error["code"], "FW-BACKEND-UNAVAILABLE");
@@ -6052,14 +6062,7 @@ fn speculative_cli_dispatch_emits_partial_confirm_and_stats_events() {
         "speculative dispatch should succeed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
-    let events: Vec<serde_json::Value> = stdout
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            !trimmed.is_empty() && trimmed.starts_with('{')
-        })
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    let events = robot_events(&stdout);
     assert!(
         events.len() >= 5,
         "expected run_start + several stage lines + run_complete, got {} events",
@@ -7154,11 +7157,7 @@ fn speculative_native_lanes_resolve_by_lane_model_and_merge_in_absolute_time() {
         output.status.success(),
         "speculative native run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    let events: Vec<serde_json::Value> = stdout
-        .lines()
-        .filter(|line| line.trim_start().starts_with('{'))
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    let events = robot_events(&stdout);
     let backend_ok = events
         .iter()
         .find(|event| event["code"] == "backend.ok")
@@ -7249,14 +7248,7 @@ fn speculative_cli_without_flag_uses_single_backend_dispatch() {
     );
 
     let stdout = String::from_utf8(output.stdout).expect("stdout utf-8");
-    let events: Vec<serde_json::Value> = stdout
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            !trimmed.is_empty() && trimmed.starts_with('{')
-        })
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    let events = robot_events(&stdout);
 
     let backend_ok = events
         .iter()

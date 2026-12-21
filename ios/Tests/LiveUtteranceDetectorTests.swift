@@ -337,6 +337,26 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         }
     }
 
+    /// Traffic and wind swing far more than the gate, but below a voice.
+    func testRumbleOpensNothingAndLeavesThePausesOfASpeakerAudible() {
+        var (seed, drift): (UInt32, Float) = (1, 0)
+        var rumble: [Float] = (0..<20 * 16_000).map { _ in
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            drift = 0.995 * drift + Float(seed >> 8) / Float(1 << 23) - 1
+            return drift
+        }
+        let rms = sqrt(rumble.reduce(0) { $0 + $1 * $1 } / Float(rumble.count))
+        rumble = rumble.map { $0 * 0.03 / rms }
+        var detector = LiveUtteranceDetector()
+        XCTAssertTrue(detector.push(rumble).isEmpty)
+        XCTAssertFalse(detector.isInSpeech)
+
+        // Two phrases of 2 s, each with a pause of 1 s after it.
+        let phrase = speech(frames: 100) + samples(amplitude: 0, frames: 50)
+        let talk = zip(phrase + phrase, rumble).map { $0 + $1 }
+        XCTAssertEqual(detector.push(talk).count, 2)
+    }
+
     func testLengthCutLandsWhereRecentFinalTextEnds() {
         var talk = speech(frames: 28 * 50)
         talk.replaceSubrange(26 * 50 * frame..<(26 * 50 + 6) * frame, with: samples(amplitude: 0, frames: 6))
@@ -362,7 +382,7 @@ final class LiveUtteranceDetectorTests: XCTestCase {
         XCTAssertEqual(completed.map(\.count), [26 * 16_000, evenCut])
     }
 
-    /// Where `speech` is cut: its dips tie, and the last one ends at the limit.
+    /// Where `speech` is cut: its last dip, the quietest, ends at the limit.
     private let evenCut = (28 * 50 - 3) * 320
 
     func testForcedCutPreservesAShortContinuationAndSubframeFinish() {
@@ -610,13 +630,18 @@ final class LiveUtteranceDetectorTests: XCTestCase {
             "fw_live_decode_pcm: engine was NULL")
     }
 
+    /// A tone of this level, far above the rumble the detector leaves out.
     private func samples(amplitude: Float, frames: Int) -> [Float] {
-        Array(repeating: amplitude, count: frame * frames)
+        (0..<frame * frames).map { $0 % 2 == 0 ? amplitude : -amplitude }
     }
 
     /// A level the detector keeps hearing: it dips for 20 ms every half second,
-    /// where an unbroken tone is learned as background noise.
+    /// where an unbroken tone is learned as background noise. Each dip is a
+    /// little deeper than the one before, so the last is the quietest.
     private func speech(frames: Int) -> [Float] {
-        (0..<frames).flatMap { samples(amplitude: $0 % 25 == 24 ? 0.001 : 0.04, frames: 1) }
+        (0..<frames).flatMap { index in
+            let dip = 0.007 * sqrt(1 - Float(index) / Float(frames + 1))
+            return samples(amplitude: index % 25 == 24 ? dip : 0.04, frames: 1)
+        }
     }
 }

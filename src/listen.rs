@@ -284,7 +284,16 @@ impl SessionBuffer {
         let end = self.session_duration_sec();
         let search_sec = ((end - utterance_t0) / 4.0).min(3.0);
         let recent = self.window_between((end - search_sec).max(committed_end_sec), end);
-        crate::audio::quietest_moment(recent.samples).map_or(end, |middle| {
+        // 50 ms more settles the filter before the search begins.
+        let heard = self.window_between(samples_to_seconds(recent.start_sample) - 0.05, end);
+        let lead = (recent.start_sample - heard.start_sample) as usize;
+        let mut voice_band = VoiceBand::default();
+        let voice: Vec<f32> = heard
+            .samples
+            .iter()
+            .map(|&sample| voice_band.step(sample) as f32)
+            .collect();
+        crate::audio::quietest_moment(&voice[lead..]).map_or(end, |middle| {
             samples_to_seconds(recent.start_sample + middle as u64)
         })
     }
@@ -459,6 +468,7 @@ pub struct StreamingVad {
     /// Complete frames consumed within this contiguous island.
     frames: u64,
     state: VadState,
+    voice_band: VoiceBand,
     /// Running noise floor estimate, dBFS.
     noise_floor_db: f64,
     /// Voiced frame indices inside the onset window (silence state only).
@@ -501,6 +511,7 @@ impl StreamingVad {
             origin_sample: 0,
             frames: 0,
             state: VadState::Silence,
+            voice_band: VoiceBand::default(),
             noise_floor_db: -70.0,
             onset_window: std::collections::VecDeque::new(),
             unvoiced_run: 0,
@@ -521,6 +532,7 @@ impl StreamingVad {
         self.origin_sample = origin_sample;
         self.frames = 0;
         self.state = VadState::Silence;
+        self.voice_band = VoiceBand::default();
         self.noise_floor_db = -70.0;
         self.onset_window.clear();
         self.unvoiced_run = 0;
@@ -579,7 +591,7 @@ impl StreamingVad {
         let frame_index = self.frames;
         self.frames += 1;
 
-        let rms_db = frame_dbfs(frame);
+        let rms_db = self.voice_band.frame_dbfs(frame);
         // Noise floor: instant drop to quieter frames; bounded upward drift
         // whose rate depends on state (fast in silence, slow in speech).
         if rms_db < self.noise_floor_db {
@@ -650,17 +662,48 @@ impl StreamingVad {
     }
 }
 
-/// Frame RMS level in dBFS (f32 full scale = 0 dBFS).
-fn frame_dbfs(frame: &[f32]) -> f64 {
-    let mean_sq = frame
-        .iter()
-        .map(|&v| f64::from(v) * f64::from(v))
-        .sum::<f64>()
-        / frame.len() as f64;
-    if mean_sq <= 1e-12 {
-        return -120.0;
+/// Leaves the rumble of a car, the wind or a fan out of a loudness measure.
+/// Rumble swings too much to be learned as background, so it opened
+/// utterances and hid the pauses and soft words of a speaker. A second-order
+/// Butterworth high-pass at 120 Hz for 16 kHz audio; it runs on from frame to
+/// frame, and the decoder never hears it.
+#[derive(Debug, Default)]
+struct VoiceBand {
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl VoiceBand {
+    fn step(&mut self, sample: f32) -> f64 {
+        // A non-finite sample (raw f32 on stdin) would stay in here for good.
+        let x = if sample.is_finite() {
+            f64::from(sample)
+        } else {
+            0.0
+        };
+        let y = 0.967_227_282_714_777 * (x - 2.0 * self.x1 + self.x2)
+            + 1.933_380_225_879_930 * self.y1
+            - 0.935_528_904_979_178 * self.y2;
+        (self.x2, self.x1) = (self.x1, x);
+        (self.y2, self.y1) = (self.y1, y);
+        y
     }
-    10.0 * mean_sq.log10()
+
+    /// Frame RMS level in dBFS (f32 full scale = 0 dBFS).
+    fn frame_dbfs(&mut self, frame: &[f32]) -> f64 {
+        let mut energy = 0.0;
+        for &sample in frame {
+            let voice = self.step(sample);
+            energy += voice * voice;
+        }
+        let mean_sq = energy / frame.len() as f64;
+        if mean_sq <= 1e-12 {
+            return -120.0;
+        }
+        10.0 * mean_sq.log10()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5783,6 +5826,14 @@ mod tests {
 
     use super::*;
 
+    /// A tone of this level, far above the rumble the detector leaves out.
+    /// Its first sample is `level` itself.
+    fn tone(level: f32, samples: usize) -> Vec<f32> {
+        (0..samples)
+            .map(|index| if index % 2 == 0 { level } else { -level })
+            .collect()
+    }
+
     #[test]
     fn warning_summary_is_bounded_without_suppressing_warning_events() {
         let mut summary = Vec::new();
@@ -6014,16 +6065,16 @@ mod tests {
             pre_pad_ms: 200,
             ..StreamingVadConfig::default()
         });
-        assert!(vad.push(&[0.1; 480]).is_empty());
+        assert!(vad.push(&tone(0.1, 480)).is_empty());
         assert_eq!(vad.partial.len(), 160);
         assert_eq!(vad.onset_window.len(), 1);
         vad.reset_at_sample(1_003);
         assert!(vad.partial.is_empty());
         assert!(vad.onset_window.is_empty());
         assert!(!vad.in_speech());
-        assert!(vad.push(&[0.2; 320]).is_empty());
+        assert!(vad.push(&tone(0.2, 320)).is_empty());
         assert_eq!(
-            vad.push(&[0.2; 320]),
+            vad.push(&tone(0.2, 320)),
             vec![VadEdge::SpeechStarted {
                 t_sec: 1_003.0 / 16_000.0
             }]
@@ -6153,7 +6204,7 @@ mod tests {
         // endpoint the VAD has already consumed the second pair as well.
         let mut pcm = Vec::new();
         for level in [0.1, 0.0, 0.2, 0.0] {
-            pcm.extend(std::iter::repeat_n(level, 640));
+            pcm.extend(tone(level, 640));
         }
         let prepared =
             prepared_capture_fixture(16_000, vec![MockStep::Deliver(pcm), MockStep::End]);
@@ -6619,8 +6670,8 @@ mod tests {
             16_000,
             vec![
                 MockStep::Deliver(vec![0.0; 6400]),
-                MockStep::Deliver(vec![0.1; 640]),
-                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::Deliver(tone(0.1, 640)),
+                MockStep::Deliver(tone(0.1, 640)),
                 MockStep::End,
             ],
         );
@@ -6635,7 +6686,7 @@ mod tests {
             &|| false,
             prepared,
             &mut |pcm, _, _| {
-                assert!(pcm.iter().all(|&sample| sample == 0.1));
+                assert!(pcm.iter().all(|&sample| sample.abs() == 0.1));
                 calls += 1;
                 // The two steps agree and commit; the endpoint adds a word.
                 let heard = [(0.0, 0.02, "stable"), (0.02, 0.08, "tail")];
@@ -6791,10 +6842,10 @@ mod tests {
         let mut prepared = prepared_capture_fixture(
             16_000,
             vec![
-                MockStep::Deliver(vec![0.1; 640]),
+                MockStep::Deliver(tone(0.1, 640)),
                 MockStep::Deliver(vec![0.0; 640]), // agreement at 80 ms
                 MockStep::Deliver(vec![0.0; 640]), // endpoint backdated to 40 ms
-                MockStep::Deliver(vec![0.2; 640]),
+                MockStep::Deliver(tone(0.2, 640)),
                 MockStep::End,
             ],
         );
@@ -7309,13 +7360,13 @@ mod tests {
         let prepared = prepared_capture_fixture(
             16_000,
             vec![
-                MockStep::Deliver(vec![0.1; 480]),
+                MockStep::Deliver(tone(0.1, 480)),
                 MockStep::Discontinuity(CaptureDiscontinuity {
                     start_frame: 480,
                     end_frame: 1_003,
                 }),
-                MockStep::Deliver(vec![0.2; 320]),
-                MockStep::Deliver(vec![0.2; 320]),
+                MockStep::Deliver(tone(0.2, 320)),
+                MockStep::Deliver(tone(0.2, 320)),
                 MockStep::End,
             ],
         );
@@ -7331,7 +7382,7 @@ mod tests {
             prepared,
             &mut |pcm, params, check| {
                 check()?;
-                assert!(pcm.iter().all(|sample| *sample == 0.2));
+                assert!(pcm.iter().all(|sample| sample.abs() == 0.2));
                 assert!(params.initial_prompt.is_none());
                 decoded.push(pcm.len());
                 Ok(live_decode_output(
@@ -9445,9 +9496,9 @@ mod tests {
         // capture read. Test several chunk sizes: inference must see the
         // same closed intervals whether VAD emits one edge or four at once.
         let mut audio = vec![0.0; 2 * VAD_FRAME_SAMPLES];
-        audio.extend(vec![0.1; 20 * VAD_FRAME_SAMPLES]);
+        audio.extend(tone(0.1, 20 * VAD_FRAME_SAMPLES));
         audio.extend(vec![0.0; 6 * VAD_FRAME_SAMPLES]);
-        audio.extend(vec![0.2; 20 * VAD_FRAME_SAMPLES]);
+        audio.extend(tone(0.2, 20 * VAD_FRAME_SAMPLES));
         audio.extend(vec![0.0; 6 * VAD_FRAME_SAMPLES]);
 
         for chunk_size in [audio.len(), VAD_FRAME_SAMPLES, 997] {
@@ -9477,7 +9528,7 @@ mod tests {
                             let decoded = decode_listen_window(&buffer, from, t_sec, |pcm| {
                                 assert_eq!(pcm.len(), 20 * VAD_FRAME_SAMPLES);
                                 assert!(
-                                    pcm.iter().all(|&sample| sample == expected_sample),
+                                    pcm.iter().all(|&sample| sample.abs() == expected_sample),
                                     "fast decode included adjacent speech or endpoint silence"
                                 );
                                 Ok(live_decode_output(&[(0.0, 0.4, expected_text)], &[]))
@@ -9495,7 +9546,7 @@ mod tests {
                                 &decoded.output.language,
                             )
                             .expect("complete utterance is retained");
-                            assert_eq!(job.pcm, vec![expected_sample; 20 * VAD_FRAME_SAMPLES]);
+                            assert_eq!(job.pcm, tone(expected_sample, 20 * VAD_FRAME_SAMPLES));
                             assert_eq!(job.committed_text, expected_text);
                             closed.push((decoded.start_sec, decoded.end_sec, decision.commit_text));
                             buffer.set_committed_through(t_sec);
@@ -9562,10 +9613,10 @@ mod tests {
     fn length_split_lands_in_the_quietest_recent_moment_after_committed_text() {
         // 100 s into a session, 12 s of speech with three 200 ms pauses, each
         // less quiet than the one before.
-        let mut speech = vec![0.2_f32; 12 * SAMPLE_RATE];
+        let mut speech = tone(0.2, 12 * SAMPLE_RATE);
         for (from_ms, level) in [(8_500, 0.0), (9_600, 0.001), (11_000, 0.01)] {
             let from = from_ms * SAMPLE_RATE / 1_000;
-            speech[from..from + SAMPLE_RATE / 5].fill(level);
+            speech[from..from + SAMPLE_RATE / 5].copy_from_slice(&tone(level, SAMPLE_RATE / 5));
         }
         let mut buffer = SessionBuffer::new(cfg());
         buffer
@@ -11790,10 +11841,9 @@ mod tests {
     // bd-rt-vad-stream-ulp5: StreamingVad
     // -----------------------------------------------------------------------
 
-    /// Frames of loudness `db` dBFS as raw samples (constant amplitude).
+    /// Frames of loudness `db` dBFS as raw samples (a tone).
     fn frames_at_db(db: f64, frames: usize) -> Vec<f32> {
-        let amp = 10f64.powf(db / 20.0) as f32;
-        vec![amp; frames * VAD_FRAME_SAMPLES]
+        tone(10f64.powf(db / 20.0) as f32, frames * VAD_FRAME_SAMPLES)
     }
 
     fn edges_of(vad: &mut StreamingVad, audio: &[f32]) -> Vec<VadEdge> {
@@ -11921,6 +11971,64 @@ mod tests {
             "floor {} too low",
             vad.noise_floor_db()
         );
+    }
+
+    /// Traffic and wind swing far more than the gate, but below a voice.
+    #[test]
+    fn vad_rumble_opens_nothing_and_leaves_the_pauses_of_a_speaker_audible() {
+        let mut drift = 0.0_f32;
+        let mut rumble: Vec<f32> = lcg_noise(20 * SAMPLE_RATE, 1, 0.0)
+            .into_iter()
+            .map(|step| {
+                drift = 0.995 * drift + step;
+                drift
+            })
+            .collect();
+        let power = rumble.iter().map(|sample| sample * sample).sum::<f32>() / rumble.len() as f32;
+        let scale = 0.03 / power.sqrt();
+        rumble.iter_mut().for_each(|sample| *sample *= scale);
+        let mut vad = StreamingVad::new(StreamingVadConfig::default());
+        // Any new noise can pass for speech until its level is learned.
+        let (first, rest) = rumble.split_at(5 * SAMPLE_RATE);
+        let learning = vad.push(first);
+        assert!(learning.len() <= 2 && !vad.in_speech(), "{learning:?}");
+        let edges = vad.push(rest);
+        assert!(edges.is_empty(), "rumble opened an utterance: {edges:?}");
+
+        // Two phrases of 2 s, each with a pause of 1 s after it.
+        let mut talk = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..4 {
+                talk.extend(frames_at_db(-28.0, 24));
+                talk.extend(frames_at_db(-60.0, 1));
+            }
+            talk.extend(frames_at_db(-60.0, 50));
+        }
+        talk.iter_mut()
+            .zip(&rumble)
+            .for_each(|(sample, noise)| *sample += noise);
+        let edges = vad.push(&talk);
+        let ends = edges
+            .iter()
+            .filter(|edge| matches!(edge, VadEdge::Endpoint { .. }))
+            .count();
+        assert_eq!((edges.len(), ends), (4, 2), "{edges:?}");
+    }
+
+    /// Raw `f32le` on stdin can carry one; it must not deafen the session.
+    #[test]
+    fn vad_hears_speech_after_a_non_finite_sample() {
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut vad = StreamingVad::new(StreamingVadConfig::default());
+            let mut audio = frames_at_db(-60.0, 50);
+            audio[100] = bad;
+            audio.extend(frames_at_db(-20.0, 15));
+            let edges = vad.push(&audio);
+            assert!(
+                matches!(edges[..], [VadEdge::SpeechStarted { .. }]),
+                "{bad}: {edges:?}"
+            );
+        }
     }
 
     #[test]

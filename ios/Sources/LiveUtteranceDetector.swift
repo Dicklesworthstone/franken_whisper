@@ -200,6 +200,25 @@ struct LiveEndpointQueue {
     }
 }
 
+/// How loud a frame is without the rumble of a car, the wind or a fan. Rumble
+/// swings too much to be learned as background, so it opened utterances and
+/// hid the pauses and soft words of a speaker. A second-order Butterworth
+/// high-pass at 120 Hz for 16 kHz audio; it runs on from frame to frame, and
+/// only the detector hears it.
+private struct VoiceLevel {
+    private var x1: Float = 0, x2: Float = 0, y1: Float = 0, y2: Float = 0
+
+    mutating func rms(_ frame: [Float]) -> Float {
+        var energy: Float = 0
+        for x in frame {
+            let y = 0.967_227_3 * (x - 2 * x1 + x2) + 1.933_380_2 * y1 - 0.935_528_9 * y2
+            (x2, x1, y2, y1) = (x1, x, y1, y)
+            energy += y * y
+        }
+        return sqrt(energy / Float(frame.count))
+    }
+}
+
 /// A small causal endpoint detector for the iOS host-pushed audio lane.
 /// It does no recognition: it only turns continuous 16 kHz PCM into bounded
 /// utterances that the same Rust engine used by batch transcription decodes.
@@ -222,8 +241,9 @@ struct LiveUtteranceDetector {
     private var pending: [Float] = []
     private var preRoll: [Float] = []
     private var utterance: [Float] = []
-    /// One flag for each frame of `preRoll` or, in speech, of `utterance`.
-    private var voicedFrames: [Bool] = []
+    /// One entry for each frame of `preRoll` or, in speech, of `utterance`.
+    private var frames: [(rms: Float, voiced: Bool)] = []
+    private var level = VoiceLevel()
     private var consecutiveSilence = 0
     // A length cut bounds a decode request; only an acoustic endpoint ends speech.
     // Count the quiet frames across a cut until speech resumes or the pause qualifies.
@@ -283,7 +303,7 @@ struct LiveUtteranceDetector {
             pending.removeAll(keepingCapacity: true)
             if isInSpeech {
                 utterance.append(contentsOf: tail)
-            } else if silenceAfterCut != nil, frameRMS(tail) >= speechGate {
+            } else if silenceAfterCut != nil, level.rms(tail) >= speechGate {
                 // Finish may fall between the cap and the next complete VAD frame.
                 let out = preRoll + tail
                 reset()
@@ -303,10 +323,6 @@ struct LiveUtteranceDetector {
 
     private var speechGate: Float { noiseRMS * Self.gateOverNoise }
 
-    private func frameRMS(_ frame: [Float]) -> Float {
-        sqrt(frame.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame.count))
-    }
-
     /// Where to split an utterance that has reached the length limit. The limit
     /// itself usually falls inside a word, and then neither decode hears that
     /// word whole. If final text already reaches into the last 3 s, split where
@@ -317,9 +333,7 @@ struct LiveUtteranceDetector {
         if committedSamples >= searchStart {
             return min(committedSamples, utterance.count) / Self.frameSamples * Self.frameSamples
         }
-        let energies = stride(from: searchStart, to: utterance.count, by: Self.frameSamples).map { start in
-            utterance[start..<start + Self.frameSamples].reduce(Float(0)) { $0 + $1 * $1 }
-        }
+        let energies = frames.suffix(Self.cutSearchSamples / Self.frameSamples).map { $0.rms * $0.rms }
         var quietest = (first: 0, energy: Float.infinity)
         for first in 0...energies.count - Self.cutPauseFrames {
             let energy = energies[first..<first + Self.cutPauseFrames].reduce(0, +)
@@ -331,7 +345,7 @@ struct LiveUtteranceDetector {
     /// Start an utterance with the audio before now, from frame `first` on.
     private mutating func open(from first: Int = 0) {
         utterance = Array(preRoll[(first * Self.frameSamples)...])
-        voicedFrames.removeFirst(first)
+        frames.removeFirst(first)
         preRoll.removeAll(keepingCapacity: true)
         consecutiveSilence = 0
         silenceAfterCut = nil
@@ -339,11 +353,11 @@ struct LiveUtteranceDetector {
     }
 
     private mutating func consume(_ frame: [Float], committedSamples: Int) -> [Float]? {
-        let rms = frameRMS(frame)
+        let rms = level.rms(frame)
         noiseRMS = max(
             min(rms, noiseRMS * Self.noiseRisePerFrame), Self.lowestGate / Self.gateOverNoise)
         let voiced = rms >= speechGate
-        voicedFrames.append(voiced)
+        frames.append((rms, voiced))
 
         if let quietFrames = silenceAfterCut {
             preRoll.append(contentsOf: frame)
@@ -351,7 +365,7 @@ struct LiveUtteranceDetector {
                 open()
             } else if quietFrames + 1 >= Self.endpointFrames {
                 preRoll.removeAll(keepingCapacity: true)
-                voicedFrames.removeAll(keepingCapacity: true)
+                frames.removeAll(keepingCapacity: true)
                 silenceAfterCut = nil
             } else {
                 silenceAfterCut = quietFrames + 1
@@ -361,14 +375,14 @@ struct LiveUtteranceDetector {
 
         if !isInSpeech {
             preRoll.append(contentsOf: frame)
-            let excess = voicedFrames.count - Self.onsetFrames - Self.onsetPadFrames
+            let excess = frames.count - Self.onsetFrames - Self.onsetPadFrames
             if excess > 0 {
                 preRoll.removeFirst(excess * Self.frameSamples)
-                voicedFrames.removeFirst(excess)
+                frames.removeFirst(excess)
             }
-            let recent = voicedFrames.suffix(Self.onsetFrames)
-            if voiced, recent.filter({ $0 }).count >= Self.minSpeechFrames,
-               let first = recent.firstIndex(of: true)
+            let recent = frames.suffix(Self.onsetFrames)
+            if voiced, recent.filter(\.voiced).count >= Self.minSpeechFrames,
+               let first = recent.firstIndex(where: \.voiced)
             {
                 open(from: max(0, first - Self.onsetPadFrames))
             }
@@ -386,7 +400,7 @@ struct LiveUtteranceDetector {
         if endpoint {
             let out = Array(utterance.dropLast((consecutiveSilence - 8) * Self.frameSamples))
             utterance.removeAll(keepingCapacity: true)
-            voicedFrames.removeAll(keepingCapacity: true)
+            frames.removeAll(keepingCapacity: true)
             consecutiveSilence = 0
             isInSpeech = false
             return out
@@ -394,8 +408,8 @@ struct LiveUtteranceDetector {
         let cut = lengthCut(committedSamples: committedSamples)
         let out = Array(utterance[..<cut])
         preRoll = Array(utterance[cut...])
-        voicedFrames.removeFirst(cut / Self.frameSamples)
-        if voicedFrames.contains(true) {
+        frames.removeFirst(cut / Self.frameSamples)
+        if frames.contains(where: \.voiced) {
             // `consecutiveSilence` still counts from the last voiced frame.
             let quiet = consecutiveSilence
             open()
