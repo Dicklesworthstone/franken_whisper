@@ -11218,11 +11218,8 @@ mod tests {
     #[test]
     fn gated_a_tag_in_carried_context_cannot_replace_the_speech_after_it() {
         // bd-7w9j: tiny.en writes "(beeping)" every 2 s over the beeps. With
-        // all earlier text carried and no retry, the CLI copied the tag over
-        // the 55 s of speech that follow, on a Mac and on x86. This is no proof
-        // of the retry: called from this test on x86, the decoder kept the
-        // speech without it too. The rule itself is held by
-        // `a_tag_copied_from_carried_context_loops_and_speech_does_not`.
+        // all earlier text carried and no retry (FW_RETRY_FAILED_WINDOW=0), the
+        // tag is copied over all 55 s of speech that follow.
         let (Some(model), Some(jfk)) = (load_tiny_en(), load_jfk_samples()) else {
             eprintln!("SKIP tag in carried context: tiny.en model or jfk.wav missing");
             return;
@@ -11232,16 +11229,19 @@ mod tests {
             bypass_transcript_cache: true,
             ..e2e_params()
         };
-        // 16-bit samples, as the CLI hands them to the decoder.
-        let mut audio: Vec<f32> = (0..64 * SAMPLE_RATE)
-            .map(|i| {
-                let t = i as f64 / SAMPLE_RATE as f64;
-                let on = if t % 2.0 < 0.6 { 0.0375 } else { 0.0 };
-                let x = (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32;
-                (x * 32_768.0).round() / 32_768.0
-            })
+        // Scaled as the CLI's normalized WAV is, written times 32767 and read over
+        // 32768. The first window is a near-tie: at full scale it goes the other
+        // way, no tag is carried, and this test passes without the retry
+        // (bd-daxy).
+        let beeps = (0..64 * SAMPLE_RATE).map(|i| {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let on = if t % 2.0 < 0.6 { 0.0375 } else { 0.0 };
+            (on * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32
+        });
+        let audio: Vec<f32> = beeps
+            .chain(jfk.repeat(5))
+            .map(|x| (x * 32_767.0).round() / 32_768.0)
             .collect();
-        audio.extend(jfk.repeat(5));
         let out = transcribe_samples(&model, &audio, &params, &noop).unwrap();
         // The beeps never come out as words, so count in the whole text.
         let text: String = out.segments.iter().map(|s| s.text.as_str()).collect();

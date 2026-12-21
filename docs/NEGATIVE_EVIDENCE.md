@@ -42,12 +42,13 @@ way to get fillers back. Of the call's 811 words more than without context, none
 were checked. After 90 s or 120 s of beeps, on x86 with context, all five
 sentences are written but the first is timed from 23.5 s before the speech,
 inside the beeps. When speech follows only 24 s of beeps, the first window's
-first word is a near-tie (whisper.cpp: p = 0.11), and large-v3-turbo breaks it
-differently and loses 6 s of speech with or without context (bd-erli).
-Called from the library tests on x86, the decoder keeps the speech after 64, 90
-and 120 s of beeps with the retry off too, where the CLI on the same machine
-loses all of it; why is not known. So the model-backed test cannot fail without
-the fix there, and the rule is held by a unit test on the looping tokens.
+first word is a near-tie (whisper.cpp: p = 0.11): large-v3-turbo writes "The End"
+over 30 s and loses 6 s of speech with or without context. whisper.cpp writes the
+same without flash attention. Temperature fallback recovers it (bd-erli).
+Whether context spoils this clip at all hangs on the sample scale (bd-daxy). The
+CLI writes its normalized WAV times 32767 and reads it over 32768. With
+`FRANKEN_WHISPER_WAV_PASSTHROUGH=1`, which skips that step, the first window writes
+37 tokens instead of 7 and all five sentences survive without the retry.
 
 ## 2026-12-20 - **FIXED — live listening wrote phrases twice (bd-vb6o, bd-ncwi, bd-51u0).**
 
