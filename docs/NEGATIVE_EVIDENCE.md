@@ -39,10 +39,11 @@ AMD server) the new build does the same with the retry on and off.
 written three times passes it: turbo's 106 extra words with `--max-context -1`
 on the readers are still there (DISC-027), and carried context is still no safe
 way to get fillers back. Of the call's 811 words more than without context, none
-were checked. After 90 s of beeps, on x86 with context, all five sentences are
-written but the first is timed from 66.5 s, inside the beeps. Why the first
-window after 24 s of beeps differs from whisper.cpp's is another matter
-(bd-erli).
+were checked. After 90 s or 120 s of beeps, on x86 with context, all five
+sentences are written but the first is timed from 23.5 s before the speech,
+inside the beeps. When speech follows only 24 s of beeps, the first window's
+first word is a near-tie (whisper.cpp: p = 0.11), and large-v3-turbo breaks it
+differently and loses 6 s of speech with or without context (bd-erli).
 
 ## 2026-12-20 - **FIXED — live listening wrote phrases twice (bd-vb6o, bd-ncwi, bd-51u0).**
 

@@ -809,8 +809,8 @@ quality and downstream transcription accuracy require separate evaluations.
   With the prompt carried, tiny.en also writes 2 names where nobody says one.
   The loop test changed no text on these readers, in any of the four ways of
   running (no prompt, `--prompt`, `--carry-initial-prompt`, `--max-context -1`)
-  with either model: no window that carried a prompt looped. For a call where it
-  did, see DISC-027.
+  with either model, and each run decoded as many windows twice as before. For a
+  call where it mattered, see DISC-027.
 - **Cost:** Most windows of a carried prompt are decoded twice with tiny.en, and a
   prompted window that is really silent is decoded twice with any model. So is
   one that loops: 5 of 679 on the call in DISC-027.
