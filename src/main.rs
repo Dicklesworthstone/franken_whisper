@@ -1269,11 +1269,12 @@ fn run(cli: Cli) -> FwResult<()> {
                         FwError::InvalidRequest("--export requires --output-prefix".to_owned())
                     })?;
                     let paths = store
-                        .export_run_artifacts_with_live_speakers(
+                        .export_run_artifacts_with_speakers(
                             run_id,
                             &args.export,
                             prefix,
                             args.live_speaker_labels,
+                            &args.speaker_name,
                         )?
                         .ok_or_else(|| {
                             FwError::InvalidRequest(format!("no run found with id `{run_id}`"))
@@ -2239,6 +2240,7 @@ mod tests {
                 speaker_review: false,
                 reopen_speaker_review: false,
                 live_speaker_labels: false,
+                speaker_name: Vec::new(),
                 export: vec![OutputFormat::Txt, OutputFormat::Srt, OutputFormat::JsonFull],
                 output_prefix: Some(prefix.clone()),
                 limit: 20,
@@ -2265,12 +2267,29 @@ mod tests {
                 .map(|ext| prefix.with_extension(ext).display().to_string())
                 .collect::<Vec<_>>()
         );
+
+        let named = |name: &str| {
+            let mut arguments = vec!["fw", "runs", "--id", report.run_id.as_str(), "--db"];
+            arguments.push(db_path.to_str().expect("UTF-8 path"));
+            arguments.extend(["--export", "md", "--speaker-name", name, "--output-prefix"]);
+            arguments.push(prefix.to_str().expect("UTF-8 path"));
+            super::run(<super::Cli as clap::Parser>::try_parse_from(arguments).expect("arguments"))
+        };
+        assert!(named("Speaker 2=Ann").is_err());
+        assert!(!prefix.with_extension("md").exists());
+        named("Speaker 1=Ann").expect("export with a name");
+        assert_eq!(
+            std::fs::read_to_string(prefix.with_extension("md")).expect("Markdown"),
+            "# meeting\n\n**Ann** *(0:00)*: bonjour\n"
+        );
+
         let stored = RunStore::open(&db_path)
             .expect("reopen history")
             .load_export_result(&report.run_id)
             .expect("reload result")
             .expect("stored result");
         assert_eq!(stored.artifact_paths, vec!["old/meeting.txt"]);
+        assert_eq!(stored.segments, report.result.segments);
     }
 
     #[test]
@@ -2297,6 +2316,7 @@ mod tests {
                 speaker_review: false,
                 reopen_speaker_review: false,
                 live_speaker_labels: false,
+                speaker_name: Vec::new(),
                 export: vec![franken_whisper::model::OutputFormat::Txt],
                 output_prefix: Some(prefix.clone()),
                 limit: 20,

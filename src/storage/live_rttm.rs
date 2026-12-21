@@ -242,7 +242,7 @@ mod tests {
             .unwrap();
         let formats = [OutputFormat::Txt, OutputFormat::Vtt, OutputFormat::Rttm];
         store
-            .export_run_artifacts_with_live_speakers(run, &formats, &prefix, true)
+            .export_run_artifacts_with_speakers(run, &formats, &prefix, true, &[])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -260,6 +260,12 @@ mod tests {
                 .speaker
                 .is_none()
         );
+        let names = [("SPEAKER_01".to_owned(), "Ann".to_owned())];
+        store
+            .export_run_artifacts_with_speakers(run, &[OutputFormat::Txt], &prefix, true, &names)
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&txt).unwrap(), "[Ann] one voice\n");
         store
             .export_run_artifacts(run, &[OutputFormat::Txt], &prefix)
             .unwrap()
@@ -271,7 +277,7 @@ mod tests {
         assert!(store.export_run_artifacts(run, &formats, &prefix).is_err());
         assert!(
             store
-                .export_run_artifacts_with_live_speakers(run, &[OutputFormat::Txt], &prefix, true)
+                .export_run_artifacts_with_speakers(run, &[OutputFormat::Txt], &prefix, true, &[])
                 .is_err()
         );
         assert_eq!(std::fs::read_to_string(rttm).unwrap(), expected);

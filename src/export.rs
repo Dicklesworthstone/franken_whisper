@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -126,6 +126,62 @@ pub(crate) fn write_artifacts_with_inventory(
     already_published: &[String],
 ) -> FwResult<Vec<PathBuf>> {
     write_artifacts_from_snapshot(formats, result, output_prefix, already_published, None)
+}
+
+/// Replace speaker labels with the names given for them. Labels that share a
+/// name become one speaker.
+pub(crate) fn name_speakers(
+    formats: &[OutputFormat],
+    segments: &mut [TranscriptionSegment],
+    names: &[(String, String)],
+) -> FwResult<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    // These also carry the evidence behind each label.
+    if formats.iter().any(|format| {
+        matches!(
+            format,
+            OutputFormat::Json | OutputFormat::JsonFull | OutputFormat::Rttm
+        )
+    }) {
+        return Err(FwError::InvalidRequest(
+            "speaker names apply to md, txt, vtt, srt, csv and lrc; json, json-full and rttm keep the run's own labels".to_owned(),
+        ));
+    }
+    let present: BTreeSet<&str> = segments
+        .iter()
+        .filter_map(|segment| segment.speaker.as_deref())
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .collect();
+    let mut by_label = HashMap::new();
+    for (label, name) in names {
+        if !present.contains(label.as_str()) {
+            let known = if present.is_empty() {
+                "it has no speaker labels".to_owned()
+            } else {
+                format!("it has {}", Vec::from_iter(present).join(", "))
+            };
+            return Err(FwError::InvalidRequest(format!(
+                "the run has no speaker `{label}`; {known}"
+            )));
+        }
+        if by_label.insert(label.as_str(), name).is_some() {
+            return Err(FwError::InvalidRequest(format!(
+                "speaker `{label}` is named twice"
+            )));
+        }
+    }
+    for speaker in segments
+        .iter_mut()
+        .filter_map(|segment| segment.speaker.as_mut())
+    {
+        if let Some(name) = by_label.get(speaker.trim()) {
+            speaker.clone_from(name);
+        }
+    }
+    Ok(())
 }
 
 /// A live RTTM file is rendered from finalized events in the same read snapshot
@@ -848,6 +904,78 @@ mod tests {
                 "SPEAKER session%20one 1 3.004 0.001 <NA> <NA> %E7%94%B2%0A%E4%B9%99 <NA> <NA>\n",
             )
         );
+    }
+
+    #[test]
+    fn named_speakers_replace_their_labels_or_nothing_changes() {
+        let segments: Vec<_> = [Some("A"), Some(" B "), None, Some("C"), Some("A")]
+            .into_iter()
+            .map(|speaker| TranscriptionSegment {
+                text: "words".to_owned(),
+                start_sec: None,
+                end_sec: None,
+                speaker: speaker.map(str::to_owned),
+                confidence: None,
+            })
+            .collect();
+        let name = |format, segments: &[TranscriptionSegment], names: &[(&str, &str)]| {
+            let mut segments = segments.to_vec();
+            let names: Vec<_> = names
+                .iter()
+                .map(|(label, name)| ((*label).to_owned(), (*name).to_owned()))
+                .collect();
+            super::name_speakers(&[OutputFormat::Txt, format], &mut segments, &names)
+                .map(|()| segments.into_iter().map(|s| s.speaker).collect::<Vec<_>>())
+                .map_err(|error| error.to_string())
+        };
+        let some = |speaker: &str| Some(speaker.to_owned());
+
+        // Swapped labels stay apart; labels with one name become one speaker.
+        assert_eq!(
+            name(OutputFormat::Md, &segments, &[("A", "B"), ("B", "A")]).unwrap(),
+            [some("B"), some("A"), None, some("C"), some("B")]
+        );
+        assert_eq!(
+            name(OutputFormat::Srt, &segments, &[("A", "Ann"), ("C", "Ann")]).unwrap(),
+            [some("Ann"), some(" B "), None, some("Ann"), some("Ann")]
+        );
+        for (format, segments, names, reason) in [
+            (OutputFormat::Md, &segments[..], vec![("D", "x")], "A, B, C"),
+            (
+                OutputFormat::Md,
+                &segments[2..3],
+                vec![("A", "x")],
+                "no speaker labels",
+            ),
+            (
+                OutputFormat::Md,
+                &segments[..],
+                vec![("A", "x"), ("A", "y")],
+                "named twice",
+            ),
+            (
+                OutputFormat::Json,
+                &segments[..],
+                vec![("A", "x")],
+                "keep the run's own",
+            ),
+            (
+                OutputFormat::JsonFull,
+                &segments[..],
+                vec![("A", "x")],
+                "keep the run's own",
+            ),
+            (
+                OutputFormat::Rttm,
+                &segments[..],
+                vec![("A", "x")],
+                "keep the run's own",
+            ),
+        ] {
+            let error = name(format, segments, &names).unwrap_err();
+            assert!(error.contains(reason), "{format:?}: {error}");
+        }
+        assert!(name(OutputFormat::Json, &segments, &[]).is_ok());
     }
 
     #[test]

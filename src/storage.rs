@@ -866,17 +866,19 @@ impl RunStore {
         formats: &[crate::model::OutputFormat],
         output_prefix: &Path,
     ) -> FwResult<Option<Vec<PathBuf>>> {
-        self.export_run_artifacts_with_live_speakers(run_id, formats, output_prefix, false)
+        self.export_run_artifacts_with_speakers(run_id, formats, output_prefix, false, &[])
     }
 
     /// Optionally attribute timed live segments to one unambiguous speaker using
-    /// the finalized evidence in this snapshot. Only the exported copy is labeled.
-    pub fn export_run_artifacts_with_live_speakers(
+    /// the finalized evidence in this snapshot, then give speaker labels the
+    /// names in `speaker_names` (label, name). Only the exported copy changes.
+    pub fn export_run_artifacts_with_speakers(
         &self,
         run_id: &str,
         formats: &[crate::model::OutputFormat],
         output_prefix: &Path,
         live_speaker_labels: bool,
+        speaker_names: &[(String, String)],
     ) -> FwResult<Option<Vec<PathBuf>>> {
         let saved = self.with_read_snapshot(|| {
             let rows = self
@@ -919,6 +921,7 @@ impl RunStore {
             } else {
                 None
             };
+            crate::export::name_speakers(formats, &mut result.segments, speaker_names)?;
             Ok(Some((result, live_rttm)))
         })?;
         saved

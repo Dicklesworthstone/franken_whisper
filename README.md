@@ -1950,6 +1950,7 @@ franken_whisper runs --id <RUN_ID> \
 | `--export <FORMATS>` | — | Comma-separated `md,txt,vtt,srt,csv,json,json-full,lrc,rttm`; requires `--id` and `--output-prefix` |
 | `--output-prefix <PATH>` | — | Artifact destination prefix; parent directories are created |
 | `--live-speaker-labels` | off | Label exported segments from a saved `robot listen --diarize` session using finalized speaker activity |
+| `--speaker-name <LABEL=NAME>` | — | Name a speaker in the exported files; repeat for each speaker. Two labels with one name become one speaker. The saved run keeps its labels, and so do `json`, `json-full` and `rttm`, which refuse names |
 
 Filters combine with AND and cannot be combined with `--id`. Search examines
 the complete durable transcript, including text beyond the displayed preview;
@@ -5600,7 +5601,12 @@ full JSON inventory includes only the successfully published artifacts.
 **SPEAKER_01** *(0:05)*: All clear on my end.
 ```
 
-Audio the decoder could not transcribe is listed at the top with its times. A run from the history needs no second transcription: `fw runs --id RUN_ID --export md --output-prefix meeting`.
+Audio the decoder could not transcribe is listed at the top with its times. A run from the history needs no second transcription, and its speakers can get their names once you know who is who (`fw runs` lists the run IDs):
+
+```bash
+fw runs --id RUN_ID --export md --output-prefix meeting \
+  --speaker-name "SPEAKER_00=Ann" --speaker-name "SPEAKER_01=Bo Li"
+```
 
 **`--output-txt`** is a plain text dump, one segment per line (whisper.cpp side-output style). Diarized segments are prefixed with their speaker label; undiarized output is the bare text:
 

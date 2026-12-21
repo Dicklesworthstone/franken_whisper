@@ -2312,6 +2312,15 @@ impl ReviewArgs {
     }
 }
 
+fn parse_speaker_name(value: &str) -> Result<(String, String), String> {
+    let (label, name) = value.split_once('=').unwrap_or_default();
+    let (label, name) = (label.trim(), name.trim());
+    if label.is_empty() || name.is_empty() || name.contains(char::is_control) {
+        return Err("expected LABEL=NAME, for example SPEAKER_00=Ann".to_owned());
+    }
+    Ok((label.to_owned(), name.to_owned()))
+}
+
 #[derive(Debug, Args)]
 pub struct RunsArgs {
     /// Path to frankensqlite database file.
@@ -2372,6 +2381,17 @@ pub struct RunsArgs {
     /// Label exported live segments supported by one finalized speaker lane.
     #[arg(long, requires = "export")]
     pub live_speaker_labels: bool,
+
+    /// Name a speaker in the exported files, e.g. `SPEAKER_00=Ann`; repeat for
+    /// each speaker. Give two labels the same name to join them. The saved run
+    /// keeps its labels, and so do json, json-full and rttm, which refuse names.
+    #[arg(
+        long,
+        value_name = "LABEL=NAME",
+        value_parser = parse_speaker_name,
+        requires = "export"
+    )]
+    pub speaker_name: Vec<(String, String)>,
 
     /// Destination prefix for exported artifacts; parent directories are created.
     #[arg(long, requires = "export")]
@@ -4488,6 +4508,36 @@ mod tests {
             panic!("expected runs command")
         };
         assert!(args.live_speaker_labels);
+    }
+
+    #[test]
+    fn speaker_names_are_label_and_name_for_a_saved_export() {
+        let export = ["fw", "runs", "--id", "saved", "--export", "md"];
+        let parse = |names: &[&str]| {
+            let prefix = ["--output-prefix", "out"];
+            Cli::try_parse_from(export.iter().chain(&prefix).chain(names))
+        };
+        let cli = parse(&[
+            "--speaker-name",
+            "SPEAKER_00=Ann",
+            "--speaker-name",
+            " SPEAKER_01 = Bo = Li ",
+        ])
+        .unwrap();
+        let Command::Runs(args) = cli.command else {
+            panic!("expected runs command")
+        };
+        assert_eq!(
+            args.speaker_name,
+            [("SPEAKER_00", "Ann"), ("SPEAKER_01", "Bo = Li")]
+                .map(|(label, name)| (label.to_owned(), name.to_owned()))
+        );
+        for malformed in ["SPEAKER_00", "=Ann", "SPEAKER_00= ", "SPEAKER_00=A\nB"] {
+            assert!(parse(&["--speaker-name", malformed]).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["fw", "runs", "--id", "saved", "--speaker-name", "A=B"]).is_err()
+        );
     }
 
     #[test]
