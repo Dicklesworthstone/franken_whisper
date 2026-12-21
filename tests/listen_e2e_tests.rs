@@ -2,9 +2,9 @@
 //! over a public clip, its stdout held to the event contract. Most sessions
 //! run faster than real time, so no result depends on the clock.
 //!
-//! Without the model packages a test prints SKIP and passes: read the output
-//! (`--nocapture`) before taking a green run for proof. Persistence has its
-//! own file, `listen_persist_tests.rs`.
+//! Without its model packages a test prints SKIP and passes. With
+//! `FW_REQUIRE_LISTEN_E2E=1` it fails instead, so that a green run is proof.
+//! Persistence has its own file, `listen_persist_tests.rs`.
 
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
@@ -55,25 +55,23 @@ fn quality_model_ready() -> bool {
 /// trust roots used by the listen binary. Returns `false` after printing a
 /// SKIP line when either package is missing or corrupt.
 fn require_both_models() -> bool {
-    let fast_ok = fast_model_ready();
-    let quality_ok = quality_model_ready();
-    if !fast_ok || !quality_ok {
-        eprintln!(
-            "SKIP confirm_lane_e2e: missing model package(s) \
-             (tiny.en={fast_ok}, large-v3-turbo={quality_ok}); \
-             install with `fw pull tiny-en` / `fw pull whisper`"
-        );
-        return false;
-    }
-    true
+    require_fast_model() && ready_or_skip(quality_model_ready(), "fw pull whisper")
 }
 
 fn require_fast_model() -> bool {
-    if !fast_model_ready() {
-        eprintln!("SKIP confirm_lane_e2e: tiny.en package missing (`fw pull tiny-en`)");
-        return false;
+    ready_or_skip(fast_model_ready(), "fw pull tiny-en")
+}
+
+fn ready_or_skip(ready: bool, install: &str) -> bool {
+    if !ready {
+        assert_ne!(
+            std::env::var("FW_REQUIRE_LISTEN_E2E").as_deref(),
+            Ok("1"),
+            "FW_REQUIRE_LISTEN_E2E=1, but a model is missing: run `{install}`"
+        );
+        eprintln!("SKIP: a model is missing: run `{install}`");
     }
-    true
+    ready
 }
 
 /// Robot mode's stdout is one JSON event a line and nothing else.
