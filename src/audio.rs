@@ -2490,7 +2490,8 @@ pub(crate) fn microphone_defaults(
     let (format, default) = if cfg!(target_os = "linux") {
         ("alsa", "default")
     } else if cfg!(target_os = "macos") {
-        ("avfoundation", ":0")
+        // Not `:0`, which is whichever device macOS lists first.
+        ("avfoundation", ":default")
     } else if cfg!(target_os = "windows") {
         ("dshow", "audio=default")
     } else {
@@ -5218,7 +5219,7 @@ exit {status}
     fn macos_microphone_defaults_use_avfoundation() {
         let (format, source) = microphone_defaults(None, None, None).expect("macos defaults");
         assert_eq!(format, "avfoundation");
-        assert_eq!(source, ":0");
+        assert_eq!(source, ":default");
     }
 
     #[cfg(target_os = "macos")]
