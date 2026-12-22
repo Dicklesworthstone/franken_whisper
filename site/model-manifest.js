@@ -75,8 +75,8 @@ export const MODELS = {
 };
 
 // Chunked-download + verification tuning (see loader.js).
-// FastEnhancer-S speech denoiser (MIT), the default clean-up stage before
-// transcription; tiny, so it loads with the models in a blink.
+// FastEnhancer-S speech denoiser (MIT), an optional clean-up stage before
+// transcription. Off by default: it raised word errors on noisy speech (bd-awqz).
 MODELS.denoiser = {
   label: "FastEnhancer-S denoiser (audio clean-up)",
   license: "FastEnhancer - MIT",

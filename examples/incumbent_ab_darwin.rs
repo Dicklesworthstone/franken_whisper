@@ -12,8 +12,9 @@
 //!        vetoes the run (kernel_task is kernel accounting, not a
 //!        competitor, and is excluded — recorded in the report).
 //!   3. Order-alternating comparison pairs (fw, wc) / (wc, fw), whole-job
-//!      wall time, matched greedy (`-bs 1 -bo 1 -nf -mc 0`: by default fw is
-//!      greedy, never re-decodes a window and carries no text between windows).
+//!      wall time, matched greedy (`-bs 1 -bo 1 -nf -mc 0`: fw is greedy and
+//!      carries no text between windows by default, and `--no-fallback` keeps it
+//!      from decoding a window twice).
 //!   4. Dual same-invocation A/A nulls (fw-vs-fw and wc-vs-wc, same
 //!      alternating shape). Decidable ONLY when (a) both null medians lie in
 //!      [0.98, 1.02], (b) the comparison bootstrap CI95 excludes 1.0, and
@@ -274,6 +275,7 @@ fn main() {
             &clip,
             "--no-persist",
             "--no-diarize",
+            "--no-fallback",
             "--json",
         ]
         .iter()

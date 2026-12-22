@@ -6,11 +6,11 @@
 #   * interleaved best-of-N per (model,clip): min over N SUCCESSFUL runs = the
 #     least-contended sample, and alternating native/whisper.cpp equalizes
 #     shared-host load across both.
-#   * The same decode on BOTH: native is greedy, never re-decodes a window and
-#     carries no text between windows, so whisper.cpp is forced
-#     `-bs 1 -bo 1 -nf -mc 0` (its default is beam-5/best-of-5 with fallback and
-#     context, which is more work). Timestamps on both. Native speaker
-#     detection and the run database are off.
+#   * The same decode on BOTH: native is greedy and carries no text between
+#     windows, and `--no-fallback` keeps it from decoding a window twice, so
+#     whisper.cpp is forced `-bs 1 -bo 1 -nf -mc 0` (its default is
+#     beam-5/best-of-5 with fallback and context, which is more work). Timestamps
+#     on both. Native speaker detection and the run database are off.
 #   * matched thread count (THREADS) so the compute budget is identical.
 #   * FAILED runs (crash / missing model / no timing) are skipped, counted, and
 #     never folded into the min; if a tool fails every run the ratio is suppressed
@@ -40,7 +40,7 @@ min() { python3 -c "import sys;print(min(float(sys.argv[1]),float(sys.argv[2])))
 run_native() {
   local t
   RAYON_NUM_THREADS=$THREADS /usr/bin/time -p "$NATIVE" transcribe --input "$2" --model "$1" \
-    --backend whisper-cpp --no-diarize --no-persist --json \
+    --backend whisper-cpp --no-fallback --no-diarize --no-persist --json \
     >"$TMP/nat.json" 2>"$TMP/nat.t" || return 1
   t=$(grep -m1 '^real' "$TMP/nat.t" | awk '{print $2}')
   [ -n "$t" ] || return 1

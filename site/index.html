@@ -114,8 +114,8 @@
               Identify speakers with Sortformer (additional 492 MB)
             </label>
             <label class="micro">
-              <input type="checkbox" id="clean-audio" checked>
-              Clean up audio with FastEnhancer (additional 0.8 MB)
+              <input type="checkbox" id="clean-audio">
+              Clean up audio with FastEnhancer (additional 0.8 MB; usually costs words)
             </label>
             <div class="row">
               <button id="load-models" class="btn primary" disabled><span>Load selected models</span></button>
@@ -334,10 +334,10 @@
         positioned reader; the file never exists as one in-memory blob. Quantized blocks stay
         block-RESIDENT and dequantize per row inside the kernels — bit-identical math to a
         dequantize-at-load reference, at less than half the memory.</li>
-      <li><strong>Neural clean-up.</strong> FastEnhancer&#8209;S denoises the 16 kHz signal before
-        anything downstream hears it (see the denoiser section below), and leading silence is
-        trimmed so Whisper never free-runs on an empty first window. Both are length-honest:
-        timestamps stay true to the original file.</li>
+      <li><strong>Leading silence.</strong> Silence at the start is trimmed so Whisper never
+        free-runs on an empty first window. If you switch the denoiser on (see its section
+        below), it cleans the 16 kHz signal here. Timestamps stay true to the original file
+        either way.</li>
       <li><strong>Log-mel frontend.</strong> The reference mel pipeline, bit-faithful to the
         native engine: 25 ms windows, 10 ms hop, 128 mel bins for turbo.</li>
       <li><strong>Encoder + decoder.</strong> 32 encoder layers, 4 decoder layers, greedy
@@ -361,18 +361,15 @@
 <section id="denoise">
   <div class="wrap">
     <div class="section-head reveal">
-      <p class="eyebrow">The denoiser · clean audio in, clean words out</p>
-      <h2>Noise makes Whisper <em>hallucinate</em>.</h2>
+      <p class="eyebrow">The denoiser · optional, and off by default</p>
+      <h2>Cleaner to the ear is not <em>clearer to Whisper</em>.</h2>
       <p class="lede">
-        A transcription inherits the recording it came from, noise and all. Feed Whisper hiss,
-        rumble, or a silent stretch and it does something worse than missing words: it invents
-        them, sometimes in the wrong language. So every recording is cleaned automatically
-        before the model hears a sample, in the CLI and in this playground, using a pure-Rust
-        port of FastEnhancer&#8209;S, a 207&#8239;K-parameter speech-enhancement network. The same port
-        cleans voice enrollments in our sibling project
-        <a href="https://frankentts.com">franken_tts</a>; the weights are an 0.8&#8239;MB file that
-        loads alongside the models. It is on by default and one checkbox (or
-        <code>FW_DENOISE=0</code> in the CLI) turns it off.
+        The playground can run a recording through a pure-Rust port of FastEnhancer&#8209;S, a
+        207&#8239;K-parameter speech-enhancement network, before Whisper hears it. We expected
+        fewer errors on noisy audio and measured the opposite, probably because it removes
+        parts of the speech along with the noise. So it is off unless you tick the box. The
+        same port cleans voice enrollments in our sibling project
+        <a href="https://frankentts.com">franken_tts</a>, where a person listens to the result.
       </p>
     </div>
     <div class="grid grid-2 reveal">
@@ -390,16 +387,16 @@
           underwater smearing that magnitude-only methods produce.</p>
       </div>
       <div class="card">
-        <p class="label">Why it matters for transcription</p>
-        <p>Whisper was trained mostly on reasonably clean speech, and its failure mode on noise
-          is not graceful: confidence drops, words vanish, and on the worst stretches the
-          decoder free-runs and invents text. The diarizer suffers too, since speaker identity
-          lives in exactly the spectral detail that noise buries. Cleaning first attacks both
-          problems at the source. The stage is length-preserving, so every timestamp stays
-          truthful to your original file. It processes audio in one-minute chunks with carried
-          context and reports each chunk as it finishes. On the measured single-thread path it
-          costs about 0.24&times; audio duration (roughly 11 minutes for a 45-minute call), so turn
-          the playground checkbox off when clean audio or turnaround time matters more.</p>
+        <p class="label">What it does to the words</p>
+        <p>Six public LibriSpeech readers, 1,677 words, large-v3-turbo q8_0 in a native Linux
+          build of the same engine, noise added by us. Word errors without and with the
+          denoiser: clean speech 2.9% and 3.0%; hiss at 10 dB 4.9% and 6.9%; other voices at
+          10 dB 5.2% and 11.4%; low hum at 10 dB 3.4% and 3.4%.
+          At 0 dB it was worse in all three. We have not measured what it does to speaker
+          labels. The stage keeps the length, so timestamps stay true to your file. It works in
+          one-minute chunks with carried context and reports each one. On the measured
+          single-thread path it costs about 0.24&times; audio duration, roughly 11 minutes for a
+          45-minute call.</p>
       </div>
     </div>
     <div class="grid grid-3 reveal">
@@ -410,16 +407,15 @@
           model.</p>
       </div>
       <div class="card">
-        <p class="label">On by default</p>
-        <p>Zero flags to remember. The playground checkbox and the CLI's
-          <code>FW_DENOISE=0</code> both turn it off when you want the raw signal, and the run
-          metadata records which way it ran.</p>
+        <p class="label">Off by default</p>
+        <p>Tick the box above the recording to try it. The run's metadata records which way it
+          ran, so you can compare the two transcripts.</p>
       </div>
       <div class="card">
-        <p class="label">Same code, both surfaces</p>
-        <p>One Rust implementation serves the CLI and this page. In the CLI the stage engages
-          whenever the pinned artifact is present in the model cache; the browser ships the
-          artifact with the models, so it is simply always available.</p>
+        <p class="label">Not in the CLI's way</p>
+        <p><code>fw transcribe</code> never runs it. Only the evaluation command
+          <code>fw sortformer-diarize</code> does, when the file is in the model cache, and
+          <code>FW_DENOISE=0</code> stops it there.</p>
       </div>
     </div>
   </div>

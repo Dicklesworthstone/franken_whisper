@@ -2934,6 +2934,17 @@ fn writes_next_to_nothing(tokens: usize, covered_cs: i64) -> bool {
     covered_cs >= 500 && tokens as i64 * 100 < covered_cs
 }
 
+/// Whether a window that [`writes_next_to_nothing`] at low confidence may retry at
+/// the ladder's temperatures up to [`TEMP_PROMPT_RESET`] although the fallback is
+/// off by default (DISC-005). A noisy opening can end in a near-tie that closes the
+/// whole window on two words and loses the speech at its end (bd-erli). A request
+/// that switches the fallback on or off has decided; a prompt has its own retry.
+fn retries_nearly_empty_window(params: &DecodeParams) -> bool {
+    params.temperature_fallback.is_none()
+        && !temp_fallback_enabled()
+        && retry_failed_window_enabled()
+}
+
 /// Whether a prompt or carried text spoiled its window, which is then decoded once
 /// more without it ([`retry_failed_window_enabled`]): the window came out silent,
 /// closed no timestamp, loops, or wrote next to nothing over the `covered_cs` it
@@ -4115,6 +4126,8 @@ fn transcribe_with_frontend<M: mel::MelSource>(
         // decoders by sequence score and keeps the winner).
         let mut cand_idx: usize = 0;
         let mut rung_best: Option<WindowCandidate> = None;
+        // The first decode of a nearly empty window, kept while it is retried.
+        let mut nearly_empty_first: Option<WindowCandidate> = None;
         // Windows in a row that closed early with speech still to come.
         let mut stalled_closes: u32 = 0;
         // Only a retry at this same seek can take ownership of this state.
@@ -4548,9 +4561,11 @@ fn transcribe_with_frontend<M: mel::MelSource>(
             // unique id in a 33+-token tail moves the entropy negligibly.
             let tail_entropy = {
                 let take = result_len.min(decoded.len());
-                // Priced only for the temperature ladder or a window that
+                // Priced only for a temperature retry or a window that
                 // carried a prompt: the default path never counts.
-                if (fallback_on || prompt_carried) && take > ENTROPY_WINDOW {
+                if (fallback_on || prompt_carried || nearly_empty_first.is_some())
+                    && take > ENTROPY_WINDOW
+                {
                     Some(token_tail_entropy(&decoded[..take]))
                 } else {
                     None
@@ -4581,6 +4596,66 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                 retry_state = Some((st, retry_prefill));
                 continue; // re-decode this window at the raised temperature
             }
+
+            // Without the ladder, a window that wrote next to nothing at low
+            // confidence gets its low rungs (`retries_nearly_empty_window`). A retry
+            // counts if it clears the gates, however short: little speech after a
+            // long noise is little text. Else the first decode stands.
+            let first_decode = nearly_empty_first.take();
+            let retry_nearly_empty = quality_failed
+                && (first_decode.is_some()
+                    || (params.timestamps
+                        && window_temp == 0.0
+                        && !beam_attempt
+                        && !prompt_carried
+                        && writes_next_to_nothing(
+                            result_len,
+                            seek_delta_cs.min(seek_end_cs - seek_cs),
+                        )
+                        && retries_nearly_empty_window(params)));
+            let (decoded, plogs, result_len, seek_delta_cs, avg_logprob, no_speech_prob) =
+                if retry_nearly_empty {
+                    let first = first_decode.unwrap_or_else(|| WindowCandidate {
+                        score: f64::NEG_INFINITY,
+                        decoded,
+                        plogs,
+                        result_len,
+                        seek_delta_cs,
+                        avg_logprob,
+                        no_speech_prob,
+                        token_attn: std::mem::take(&mut window_token_attn),
+                    });
+                    if let Some(&next_temp) = ladder
+                        .get(temp_attempt)
+                        .filter(|&&temperature| temperature <= TEMP_PROMPT_RESET)
+                    {
+                        window_temp = next_temp;
+                        temp_attempt += 1;
+                        work.temperature_fallback_retries += 1;
+                        cand_idx = 0;
+                        nearly_empty_first = Some(first);
+                        retry_state = Some((st, retry_prefill));
+                        continue;
+                    }
+                    window_token_attn = first.token_attn;
+                    (
+                        first.decoded,
+                        first.plogs,
+                        first.result_len,
+                        first.seek_delta_cs,
+                        first.avg_logprob,
+                        first.no_speech_prob,
+                    )
+                } else {
+                    (
+                        decoded,
+                        plogs,
+                        result_len,
+                        seek_delta_cs,
+                        avg_logprob,
+                        no_speech_prob,
+                    )
+                };
             // Window accepted (or the ladder exhausted): restore the first-pass policy.
             temp_attempt = 0;
             window_temp = initial_temperature;
@@ -8077,6 +8152,13 @@ mod tests {
         };
         assert!(temp_fallback_on(&with(true)));
         assert!(!temp_fallback_on(&with(false)));
+        // Either choice also decides about the nearly empty window (bd-erli).
+        assert!(!retries_nearly_empty_window(&with(true)));
+        assert!(!retries_nearly_empty_window(&with(false)));
+        assert_eq!(
+            retries_nearly_empty_window(&DecodeParams::default()),
+            retry_failed_window_enabled()
+        );
         if std::env::var_os("FW_TEMP_BEST_OF").is_none() {
             assert_eq!(temp_best_of(&DecodeParams::default()), 5);
             let best_of = |n| DecodeParams {
@@ -9677,6 +9759,74 @@ mod tests {
             .map(|w| (w.window_offset_sec * 100.0).round() as i64)
             .collect();
         assert_eq!(seeks, [0, 512, 1024]);
+    }
+
+    /// tiny.en writes one tag over 30 s of silence. A logprob gate of 0 fails every
+    /// decode, so neither retry passes and the first decode must come out unchanged.
+    #[test]
+    fn gated_nearly_empty_window_keeps_its_first_decode_when_no_retry_passes() {
+        let Some(model) = load_tiny_en() else {
+            eprintln!("SKIP nearly empty window: tiny.en missing");
+            return;
+        };
+        let silence = vec![0.0_f32; 30 * SAMPLE_RATE];
+        let params = DecodeParams {
+            logprob_threshold_milli: Some(0),
+            no_speech_threshold_milli: Some(1000),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        let retried = transcribe_samples(&model, &silence, &params, &noop).unwrap();
+        let once = DecodeParams {
+            temperature_fallback: Some(false),
+            ..params
+        };
+        let once = transcribe_samples(&model, &silence, &once, &noop).unwrap();
+        assert_eq!(once.work.temperature_fallback_retries, 0);
+        // 0.2 and 0.4; 0.6 is above the limit.
+        assert_eq!(retried.work.temperature_fallback_retries, 2);
+        assert_eq!(retried.work.encoder_calls, once.work.encoder_calls);
+        assert!(!once.segments.is_empty(), "the window must have a tag");
+        assert_eq!(retried.segments, once.segments);
+        assert_eq!(retried.windows, once.windows);
+    }
+
+    /// bd-erli: 24 s of a soft beep, then speech. Greedy, large-v3-turbo closed the
+    /// first window on "The End" and lost the six seconds of speech in it.
+    #[test]
+    fn gated_turbo_hears_speech_after_a_long_noise() {
+        if !super::super::implicit_home_models_enabled() {
+            eprintln!("SKIP speech after a long noise: ultra stress mode is disabled");
+            return;
+        }
+        let (Some(path), Some(jfk)) = (
+            super::super::find_model_file("large-v3-turbo"),
+            load_jfk_samples(),
+        ) else {
+            eprintln!("SKIP speech after a long noise: turbo or jfk.wav missing");
+            return;
+        };
+        let mut clip: Vec<f32> = (0..24 * SAMPLE_RATE)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let on = t % 2.0 < 0.6;
+                f32::from(u8::from(on)) * 0.0375 * (std::f32::consts::TAU * 1000.0 * t).sin()
+            })
+            .collect();
+        clip.extend_from_slice(&jfk);
+        let model = GgmlModel::load(&path).expect("load turbo");
+        let loaded = LoadedModel::from_ggml(model).expect("build turbo engine");
+        let params = DecodeParams {
+            language: Some("en".to_owned()),
+            bypass_transcript_cache: true,
+            ..e2e_params()
+        };
+        let out = transcribe_samples(&loaded, &clip, &params, &noop).unwrap();
+        let text: String = out.segments.iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            text.to_lowercase().contains("fellow americans"),
+            "the speech from 24 s on must be heard: {text:?}"
+        );
     }
 
     #[test]

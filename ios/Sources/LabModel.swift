@@ -265,7 +265,9 @@ final class LabModel {
 
     // ── Options ────────────────────────────────────────────────────────────
     var diarize = true
-    var denoise = true
+    /// Off: on six public readers in seven noise conditions the denoiser never lowered the word
+    /// errors and raised them in five (bd-awqz).
+    var denoise = false
     var wordTimestamps = false
     /// Batch-mode task selection. Live keyboard dictation deliberately stays
     /// source-language transcription for predictable latency and insertion.

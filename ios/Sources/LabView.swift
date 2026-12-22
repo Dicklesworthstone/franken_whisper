@@ -1051,7 +1051,7 @@ struct LabView: View {
             }
             .disabled(!model.diarizerLoaded)
             Toggle(isOn: $model.denoise) {
-                optionLabel("Denoise first (FastEnhancer)")
+                optionLabel("Denoise first (usually costs words)")
             }
             .disabled(!model.denoiserLoaded)
             Toggle(isOn: $model.wordTimestamps) {

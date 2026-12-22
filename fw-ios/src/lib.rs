@@ -1197,6 +1197,8 @@ fn run_live_decode(
             AudioCtxPolicy::Auto
         },
         suppress_nst: true,
+        // The next preview decodes this audio again; a retry would only delay it.
+        temperature_fallback: (!opts.end_of_utterance).then_some(false),
         bypass_transcript_cache: true,
         record_token_attn: !opts.end_of_utterance,
         record_token_attn_text: word_grain && !opts.end_of_utterance,

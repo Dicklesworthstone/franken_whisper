@@ -4811,6 +4811,8 @@ fn run_prepared_listen_session(
             timestamps: true,
             // Suppress bracketed noise markers on trailing silence in live captions.
             suppress_nst: true,
+            // The next preview decodes this audio again; a retry would only delay it.
+            temperature_fallback: Some(false),
             bypass_transcript_cache: true,
             custom_vocab: config.custom_vocab.clone(),
             n_threads: fast_lane_threads,

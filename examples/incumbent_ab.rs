@@ -2524,6 +2524,7 @@ fn franken_worker_main(args: &[String]) {
         language: Some(contract.decode.language.clone()),
         translate: contract.decode.translate,
         beam_size: Some(contract.decode.beam_size),
+        temperature_fallback: Some(contract.decode.temperature_fallback),
         max_context: Some(contract.decode.max_context),
         timestamps: timestamp_mode.timestamps(),
         n_threads: threads,
@@ -2704,6 +2705,7 @@ fn main() {
         language: Some(contract.decode.language.clone()),
         translate: contract.decode.translate,
         beam_size: Some(contract.decode.beam_size),
+        temperature_fallback: Some(contract.decode.temperature_fallback),
         max_context: Some(contract.decode.max_context),
         timestamps: timestamp_mode.timestamps(),
         n_threads: matched_threads.as_ref().map_or(0, |_| threads),
@@ -2714,12 +2716,10 @@ fn main() {
         bypass_transcript_cache: true,
         ..DecodeParams::default()
     };
-    // franken's fallback ladder is env-gated and default-off. If the contract
-    // pins fallback off, an operator-set `FW_TEMP_FALLBACK` would make franken
-    // do retry work the incumbent's `-nf` forbids — unmatched in franken's
-    // favour or against it, either way not this comparison.
-    let franken_fallback_on = std::env::var_os("FW_TEMP_FALLBACK").is_some();
-    let decode_matched = franken_fallback_on == contract.decode.temperature_fallback
+    // The fallback is stated, not left to the default: unstated, franken decodes a
+    // nearly empty window again (DISC-029) and obeys `FW_TEMP_FALLBACK`, which is
+    // work the incumbent's `-nf` forbids.
+    let decode_matched = params.temperature_fallback == Some(contract.decode.temperature_fallback)
         && params.beam_size == Some(contract.decode.beam_size)
         && params.max_context == Some(contract.decode.max_context)
         && params.translate == contract.decode.translate
@@ -2848,7 +2848,7 @@ fn main() {
          contract_source_root={} runtime_source_root={} \
          contract_binary_sha256={} source_clear={source_clear} \
          source_verdicts={} build={} decode_source=version_contract_plus_timestamp_mode {} \
-         franken_temp_fallback_env={franken_fallback_on} decode_matched={decode_matched}",
+         decode_matched={decode_matched}",
         contract.project,
         contract.version,
         contract.source_root,
@@ -3860,6 +3860,7 @@ mod tests {
             language: Some(contract.decode.language.clone()),
             translate: contract.decode.translate,
             beam_size: Some(contract.decode.beam_size),
+            temperature_fallback: Some(contract.decode.temperature_fallback),
             max_context: Some(contract.decode.max_context),
             timestamps: false,
             n_threads: 32,
@@ -3870,6 +3871,10 @@ mod tests {
         };
         // Exactly the predicates `decode_matched` asserts in the parent.
         assert_eq!(worker_params.beam_size, Some(contract.decode.beam_size));
+        assert_eq!(
+            worker_params.temperature_fallback,
+            Some(contract.decode.temperature_fallback)
+        );
         assert_eq!(worker_params.max_context, Some(contract.decode.max_context));
         assert_eq!(worker_params.translate, contract.decode.translate);
         assert_eq!(

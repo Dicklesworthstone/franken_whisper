@@ -1523,7 +1523,7 @@ franken_whisper transcribe [OPTIONS]
 | `--no-timestamps` | `false` | Leave timestamps out of the result; the words stay the same. The text then gets no speaker labels either, so add `--no-diarize` to skip speaker detection |
 | `--detect-language-only` | `false` | Detect language and exit |
 | `--split-on-word` | `false` | Split segments on word boundaries |
-| `--no-fallback` | `false` | Disable temperature fallback |
+| `--no-fallback` | `false` | Never decode a window again at a higher temperature. The native engine does that on its own only for a window it leaves nearly empty, as after a long noise |
 | `--suppress-nst` | `false` | Suppress non-speech tokens |
 | `--tiny-diarize` | `false` | Enable TinyDiarize (speaker-turn token injection) |
 | `--normalize-segment-text` | `false` | Opt in to rule-based segment-text normalization (sentence-casing + terminal periods); off by default so `segments[].text` stays byte-faithful to the transcript |
@@ -2331,7 +2331,7 @@ pin returns an error instead of waiting on a lock its caller cannot release.
 1. **Ingest**: materialize input from file, stdin, or mic capture
 2. **Normalize**: convert to 16 kHz mono WAV via the built-in Rust decoder (`ffmpeg` fallback for video and exotic formats)
 3. **VAD** *(optional)*: Voice Activity Detection skips silence
-4. **Source Separate** *(optional)*: vocal isolation for cleaner transcription
+4. **Source Separate** *(optional)*: vocal isolation; only for the external and ECAPA speaker engines (see [the tradeoffs](#source-separation-tradeoffs---no-stem))
 5. **Backend**: dispatch to the selected engine (adaptive routing or explicit)
 6. **Accelerate** *(optional)*: bounded, numerically stable confidence normalization
 7. **Alignment** *(optional)*: forced alignment for word-level timestamps
@@ -6050,6 +6050,15 @@ clustering. The Rust acoustic engine does not invoke Demucs or Python.
 - Clean studio recordings (no benefit, just wasted compute).
 - Real-time pipelines where the +5–15 s/min of Demucs latency is unacceptable.
 - Memory-constrained environments (Demucs is the biggest single memory user in the pipeline).
+
+**Native DTLN separation costs words.** With `FRANKEN_WHISPER_DTLN_WEIGHTS` set to
+converted DTLN weights, the Source Separate stage isolates the voice itself when you
+choose the `external`, `ecapa` or `ecapa-fused` speaker engine, and transcription then
+hears the isolated voice too. On six public LibriSpeech readers (1,677 words, tiny.en,
+noise added by us) that raised word errors in all seven conditions: clean speech from
+6.4% to 6.7%, hiss at 10 dB from 16.0% to 23.1%, other voices at 10 dB from 20.8% to
+36.9%. Leave it unset if you want the best text. The default speaker engines always use
+the original recording.
 
 The Source Separate stage has its own budget (`FRANKEN_WHISPER_STAGE_BUDGET_SEPARATE_MS`, default 10 minutes per hour of audio); lower it to fail fast on resource-constrained hosts.
 

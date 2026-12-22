@@ -103,6 +103,10 @@ an entry says otherwise. "Before" is the build just before the change, not the
 - **Model files are checked faster on Apple Silicon.** `fw models` on about 2.1 GB
   took 1.3 to 1.6 s instead of 6.4 to 10.2 s on the same machine. The check now uses
   the processor's SHA instructions on ARM.
+- **Noise cleaning is off by default in the browser and the Apple apps.** It cost
+  words: with large-v3-turbo, errors rose from 4.9% to 6.9% on speech in hiss and from
+  5.2% to 11.4% in babble (both 10 dB below the voice), and fell in none of seven
+  conditions. The switch is still there. `fw transcribe` never used it.
 - **Long recordings:** time limits grow with recordings over an hour, unless you set
   them, and speaker detection reads the audio in pieces, up to eight hours.
 - **Panics end one input, not the whole batch.** Release programs now unwind.

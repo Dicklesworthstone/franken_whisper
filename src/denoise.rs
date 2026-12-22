@@ -1,4 +1,4 @@
-//! Neural speech denoising as a default pipeline stage (bd-z6kz).
+//! Optional neural speech denoising (bd-z6kz).
 //!
 //! The model is FastEnhancer-S (MIT, pinned upstream — see frankentts
 //! `docs/DENOISER.md` for the conversion recipe), consumed through
@@ -9,11 +9,10 @@
 //! reference's own 24 kHz product path), chunked so the 48 kHz intermediate
 //! never scales with recording length.
 //!
-//! Policy: ON whenever the artifact is present, OFF when it is absent, and
-//! explicitly togglable (`FW_DENOISE=0` kills it; the browser has a
-//! checkbox). CI and golden fixtures run without the artifact, so their
-//! transcripts stay byte-identical; machines that pulled the artifact get
-//! the stage by default. Same convention frankentts ships.
+//! Policy: `fw transcribe` never runs it. In the browser and the Apple app it
+//! is a switch, off by default since it raised word errors on noisy speech and
+//! lowered them nowhere (bd-awqz). `fw sortformer-diarize`, an evaluation
+//! command, runs it when the artifact is present unless `FW_DENOISE=0`.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
