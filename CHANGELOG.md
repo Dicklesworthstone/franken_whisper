@@ -2,7 +2,8 @@
 
 All notable changes to [franken_whisper](https://github.com/Dicklesworthstone/franken_whisper) are documented in this file.
 
-Scope window: project inception through the 0.12.1 release on 2026-11-25.
+Scope window: project inception through the 0.12.1 release on 2026-11-25, and what
+`main` has gained since.
 
 ## Version Timeline
 
@@ -18,6 +19,121 @@ Scope window: project inception through the 0.12.1 release on 2026-11-25.
 franken_whisper is an agent-first Rust ASR orchestration stack with adaptive Bayesian backend routing, real-time NDJSON streaming, speculative cancel-correct transcription, and SQLite-backed persistence. It wraps `whisper.cpp`, `insanely-fast-whisper`, and `whisper-diarization` behind a unified 10-stage composable pipeline, then adds in-process Rust native engines under a staged conformance-gated rollout.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Commit links point to the canonical GitHub repository.
+
+---
+
+## [Unreleased]
+
+Changes on `main` since `v0.12.1`. Word error rates come from public LibriSpeech
+test-clean recordings and compare builds of this project with each other, unless
+an entry says otherwise. "Before" is the build just before the change, not the
+`v0.12.1` program. The full tables are in `docs/NEGATIVE_EVIDENCE.md` and
+`docs/PERF_LEDGER.md`.
+
+### Before you upgrade
+
+- **Version 0.12.1 and older cannot read new backups.** `sync export-jsonl` now
+  writes format 2: each export is a complete `snapshot-<id>/` directory, and
+  `manifest.json` names the current one. Older programs refuse it with a version
+  error. Format 1 archives can still be imported, and the database schema version
+  is unchanged. Old snapshots are never removed for you, so they add up.
+- **Importing deletions needs your consent.** If an incremental archive lists a
+  run as deleted and your database still has it, `sync import-jsonl` stops with
+  a conflict. Pass `--conflict-policy overwrite` or `overwrite-strict` to delete it.
+- **Earlier text is no longer fed to the next 30 s window by default.** This
+  affects the sequential native engine. Use `--max-context N` to turn it on.
+  `robot listen` and `tui listen` never do it now, so `--no-context` is gone.
+- **`--no-timestamps` only hides the times.** It used to change how speech was
+  decoded, and lost some of it.
+- **Speculative mode uses 20 s windows with 2 s of overlap** instead of 3 s and
+  0.5 s. Its first text comes later, with fewer errors.
+- **The VAD options need `--vad`.** They used to be ignored without it.
+- **An unknown `--language` code is an error.** It no longer falls back to English.
+- **Building from source needs stable Rust 1.100**, not nightly. The terminal view
+  is on by default; `--no-default-features` leaves it out. The programs do not
+  compile with `panic = "abort"`.
+
+### Added
+
+- **Terminal view in the released programs.** `fw tui` browses and searches saved
+  transcripts. `fw tui listen` shows your words as you speak, with a loudness row
+  that tells you whether the right microphone is on. Releases up to 0.12.1 were
+  built without it.
+- **Transcripts to read.** `--output-md` writes one paragraph per speaker turn.
+  On a terminal, `fw transcribe` shows how far it is and then which files it wrote.
+- **Saved runs can be searched, exported and corrected.** `fw runs` filters by
+  text, input, backend and date. `fw runs --id ID --export md,srt,…` rebuilds files
+  without transcribing again, and `--speaker-name SPEAKER_00=Ada` puts names in them.
+  `fw review` applies answers about who spoke and saves the result as a new run.
+- **Batches that resume.** `--checkpoint FILE` skips recordings that are already
+  done with the same content and settings. `--speaker-hints-for` gives one
+  recording of a batch its own speaker hints.
+- **Custom vocabulary.** `--custom-vocab` helps the native decoder finish names and
+  terms it has begun to write, in files and live, without using prompt space. Its
+  effect on accuracy has not been measured on a larger set.
+- **Text while a file is still running.** `fw robot run` sends each finished window
+  as a `transcript.partial` stage event, marked provisional.
+- **Live listening:** speaker activity (`--diarize`), translation into English
+  (`--translate`), word-by-word commits (`--alignatt-grain word`,
+  `--policy local-agreement-word`), replay of compressed audio files, audio from a
+  TTY link (`--source tty-audio`) and transcripts over one (`--tty-frames`).
+- **Learned speech detection.** `--vad --vad-model FILE` runs Silero natively and
+  transcribes only the speech it finds.
+- **More from the native engine:** it loads quantized GGML models, honors
+  `--tiny-diarize`, `--suppress-regex` and `--no-gpu`, and writes speaker turns as
+  RTTM (`--output-rttm`).
+- **Checks for backups and runs.** `fw sync verify-jsonl` proves that an archive can
+  be restored, without touching a database, and names a damaged file.
+  `--replay-pack DIR` records a run's request, environment and hashes.
+- **YouTube:** `--offline` transcribes audio you kept, `--speaker-hints-for` works
+  per video, and a failed video leaves its partial transcript.
+- **Browser playground:** file batches, microphone recording with drafts, translation,
+  a small multilingual model, subtitles, corrections, and recovery after a closed tab.
+- **Apple apps:** review and undo of dictated phrases, transcript search and history,
+  subtitles, translation, a Shortcuts action, and recovery after interruptions.
+  These ship separately from the command-line release.
+
+### Changed
+
+- **Speaker detection is 2 to 3 times faster with several threads.** Ratios of old to
+  new time were 2.6 to 2.9 with 16 threads and 2.0 to 2.1 with 4, on one AMD EPYC
+  machine, with identical reports. One thread shows no clear difference. No Apple
+  machine was measured.
+- **Long recordings:** time limits grow with recordings over an hour, unless you set
+  them, and speaker detection reads the audio in pieces, up to eight hours.
+- **Panics end one input, not the whole batch.** Release programs now unwind.
+- **Dependencies:** `fsqlite` 0.6, `asupersync` 0.7, `ftui-*` 0.11.1, `sha2` 0.11.
+
+### Fixed
+
+- **Live listening wrote phrases twice.** With large-v3-turbo as the fast model, word
+  errors on about 1,700 words fell from 16.1% to 3.1%; with tiny.en, from 13.8% to
+  7.0%. Text already sent stays sent, and incomplete decodes are no longer treated
+  as certain.
+- **Speech lost in long recordings.** A lone closing timestamp made the decoder skip
+  the rest of its 30 s window. What still goes missing is now reported: `warnings`
+  names each stretch where someone spoke for 2 s or more without any text.
+- **Words cut where the parallel engine divides a file.** The cuts now move to a quiet
+  moment within 2 s. On 48 minutes of speech, errors fell from 2.6% to 2.1% with
+  large-v3-turbo and from 6.1% to 5.1% with tiny.en.
+- **Repeated text from carried context.** With large-v3-turbo on the sequential engine,
+  errors on the same 48 minutes fell from 3.4% to 2.3% with nothing carried.
+- **Finished transcripts survive later failures.** If a stage after transcription
+  fails, or a file cannot be written, the text is kept and the error says where.
+- **Exports never replace a source or leave half a file.** Formats are staged first.
+- **`fw … | head` ends quietly** with exit status 1 instead of a panic message.
+- **Clearer errors:** a missing model is named with the command that installs it, and
+  options the chosen engine ignores are listed as warnings.
+- **Microphones:** choosing one by name no longer asks ffmpeg for a camera on macOS,
+  and ffmpeg can be told to use the default one on macOS and Windows.
+
+### Known limits
+
+- `fw robot listen` and `fw tui listen` have been tested with replayed recordings.
+  Nobody has yet reported a session with a real microphone in this version, and the
+  terminal view has not been tried on Windows.
+- `--prompt` with `--carry-initial-prompt` still makes tiny.en decode many windows
+  twice.
 
 ---
 
@@ -1422,7 +1538,9 @@ SHA-256 checksums: [`checksums-sha256.txt`](https://github.com/Dicklesworthstone
 
 ---
 
-[Unreleased]: https://github.com/Dicklesworthstone/franken_whisper/compare/v0.11.0...main
+[Unreleased]: https://github.com/Dicklesworthstone/franken_whisper/compare/v0.12.1...main
+[0.12.1]: https://github.com/Dicklesworthstone/franken_whisper/releases/tag/v0.12.1
+[0.12.0]: https://github.com/Dicklesworthstone/franken_whisper/releases/tag/v0.12.0
 [0.11.0]: https://github.com/Dicklesworthstone/franken_whisper/releases/tag/v0.11.0
 [0.10.0]: https://github.com/Dicklesworthstone/franken_whisper/releases/tag/v0.10.0
 [0.9.3]: https://github.com/Dicklesworthstone/franken_whisper/releases/tag/v0.9.3
