@@ -457,7 +457,7 @@ checkout.
 | `ft-core` / `ft-kernel-cpu` | crates.io `0.1.0`; source path `../frankentorch` | Required tensor types and native Whisper CPU kernels |
 | `ft-kernel-metal` *(macOS)* | crates.io `0.1.0`; source path `../frankentorch` | Automatic Metal compute for eligible large operations |
 | `ftts-kernels` | crates.io `0.1`; source path `../frankentts` | Required FastEnhancer-S denoising kernels |
-| `ftui` *(default feature: `tui`)* | crates.io `0.11.1`; source path `../frankentui` | Terminal UI framework |
+| `ftui-core`, `ftui-layout`, `ftui-render`, `ftui-style`, `ftui-text` *(default feature: `tui`)* | crates.io `0.11.1`; source path `../frankentui` | Terminal UI framework, without the parts that need nightly Rust |
 | `fj-lax` / `fj-core` *(feature: `fj-oracle`)* | source path `../frankenjax` | Independent differential oracle for native-kernel conformance tests (seeded, 1e-4 tolerance; see [docs/conformance-contract.md](docs/conformance-contract.md)) |
 
 ---
@@ -2166,9 +2166,9 @@ franken_whisper tui listen --source file-replay --input talk.wav --realtime-pace
   capture overruns)
 - Bounded retention (10,000 utterances, oldest-first drain)
 - `q` or Ctrl+C stops the session, shows its last words and closes the view;
-  a second press does not wait for them. The transcript stays on the terminal,
-  followed by the saved run's ID or the error that ended the session. After an
-  error the exit code is not zero
+  a second press does not wait for them. The terminal then shows what it showed
+  before, followed by the session's transcript and the saved run's ID or the
+  error that ended the session. After an error the exit code is not zero
 - `--list-devices` prints the names of the microphones and exits
 
 Built on the [FrankenTUI](https://github.com/Dicklesworthstone/frankentui) framework.
@@ -2210,7 +2210,7 @@ Built on the [FrankenTUI](https://github.com/Dicklesworthstone/frankentui) frame
 
 | Feature | Description |
 |---------|-------------|
-| `tui` *(default)* | The interactive terminal UI via `ftui` |
+| `tui` *(default)* | The interactive terminal UI, built on FrankenTUI |
 | `fj-oracle` | Enable the FrankenJAX differential conformance oracle tests; not a production acceleration backend |
 
 A project that only needs the library can leave the terminal UI out with
@@ -3299,7 +3299,7 @@ franken_whisper
   +-- ft-kernel-cpu       (crates.io 0.1.0)   Native Whisper CPU kernels
   +-- [macOS] ft-kernel-metal (crates.io 0.1.0) Automatic Metal kernels
   +-- ftts-kernels        (crates.io 0.1)     FastEnhancer-S denoising kernels
-  +-- ftui                (crates.io 0.11.1, default feature: tui) Terminal UI
+  +-- ftui-core/-layout/-render/-style/-text (crates.io 0.11.1, default feature: tui) Terminal UI
   +-- [optional] fj-lax/fj-core (0.1.0, feature: fj-oracle) Test-only differential oracle
 ```
 

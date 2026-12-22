@@ -1328,7 +1328,11 @@ dependencies = [
  "fsqlite-types",
  "ft-kernel-metal",
  "ftts-kernels",
- "ftui",
+ "ftui-core",
+ "ftui-layout",
+ "ftui-render",
+ "ftui-style",
+ "ftui-text",
  "half",
  "hound",
  "libc",
@@ -1731,33 +1735,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "ftui"
-version = "0.11.1"
-dependencies = [
- "ftui-a11y",
- "ftui-core",
- "ftui-layout",
- "ftui-render",
- "ftui-runtime",
- "ftui-style",
- "ftui-text",
- "ftui-widgets",
-]
-
-[[package]]
 name = "ftui-a11y"
 version = "0.11.1"
 dependencies = [
  "ahash",
  "ftui-core",
-]
-
-[[package]]
-name = "ftui-backend"
-version = "0.11.1"
-dependencies = [
- "ftui-core",
- "ftui-render",
 ]
 
 [[package]]
@@ -1779,10 +1761,6 @@ dependencies = [
  "unicode-width",
  "web-time",
 ]
-
-[[package]]
-name = "ftui-i18n"
-version = "0.11.1"
 
 [[package]]
 name = "ftui-layout"
@@ -1811,26 +1789,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ftui-runtime"
-version = "0.11.1"
-dependencies = [
- "arc-swap",
- "ftui-a11y",
- "ftui-backend",
- "ftui-core",
- "ftui-i18n",
- "ftui-layout",
- "ftui-render",
- "ftui-style",
- "ftui-text",
- "rustix",
- "tracing",
- "unicode-segmentation",
- "unicode-width",
- "web-time",
-]
-
-[[package]]
 name = "ftui-style"
 version = "0.11.1"
 dependencies = [
@@ -1846,7 +1804,6 @@ version = "0.11.1"
 dependencies = [
  "ftui-core",
  "ftui-layout",
- "ftui-render",
  "ftui-style",
  "lru",
  "ropey",
@@ -1855,24 +1812,6 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "unicode-width",
-]
-
-[[package]]
-name = "ftui-widgets"
-version = "0.11.1"
-dependencies = [
- "ahash",
- "bitflags 2.13.2",
- "ftui-a11y",
- "ftui-core",
- "ftui-layout",
- "ftui-render",
- "ftui-runtime",
- "ftui-style",
- "ftui-text",
- "unicode-segmentation",
- "unicode-width",
- "web-time",
 ]
 
 [[package]]

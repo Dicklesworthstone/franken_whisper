@@ -1232,8 +1232,8 @@ install_offline() {
 #     - ../frankensqlite/crates/{fsqlite,fsqlite-types}   (required)
 #     - ../frankentorch/crates/{ft-kernel-cpu,ft-core,
 #                                ft-kernel-metal}          (required/target-gated)
-#     - ../frankentui/crates/ftui                         (optional feature,
-#                                                           manifest required)
+#     - ../frankentui/crates/ftui-{core,layout,render,
+#                                  style,text}            (default feature)
 #   Cargo.lock does not record commits for path dependencies. Release source
 #   builds therefore use scripts/prepare_release_siblings.sh from the selected
 #   franken_whisper revision to provision exact clean sibling commits. Existing
