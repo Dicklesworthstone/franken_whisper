@@ -39,9 +39,8 @@ include = [
 
 [features]
 nightly-simd = []
-# The programs come with their terminal view. A project that only wants the
-# library turns it off with `default-features = false`.
-default = ["tui"]
+default = []
+# The terminal view. On Unix, ftui's runtime needs a nightly compiler.
 tui = ["dep:ftui"]
 fj-oracle = ["dep:fj-lax", "dep:fj-core"]
 
