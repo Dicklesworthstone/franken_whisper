@@ -841,6 +841,7 @@ mod tests {
             "started_at",
             "finished_at",
             "input_content_hash",
+            "result_hash",
             "output_payload_hash",
             "segment_count",
             "event_count",
