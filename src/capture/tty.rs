@@ -177,7 +177,7 @@ mod tests {
     use flate2::write::ZlibEncoder;
 
     use super::*;
-    use crate::tty_audio::{SessionCloseReason, TtyAudioFrame, TtyControlFrame};
+    use crate::tty_audio::TtyAudioFrame;
 
     fn frame(seq: u64, raw: &[u8]) -> TtyAudioFrame {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -265,6 +265,8 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn tty_capture_publishes_and_closes_without_transport_eof() {
+        use crate::tty_audio::{SessionCloseReason, TtyControlFrame};
+
         let (reader, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut source = TtyAudioSource::from_pollable_reader(reader, 0.02, true).unwrap();
         peer.write_all(&line(&frame(0, &[0xff, 0x80]))).unwrap();

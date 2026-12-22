@@ -77,7 +77,12 @@ const MODEL_COMPARISON_PROCESS_TREE_RSS_MINIMUM_SAMPLE_INTERVAL_MS: u64 = 50;
 /// (bd-0q0q). The bound only guards against a probe that never ends:
 /// cancellation and the attempt deadline are checked between entries
 /// throughout the pass.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    test,
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+))]
 const MODEL_COMPARISON_PROCESS_TREE_RSS_PROBE_TIMEOUT_MS: u64 = 5_000;
 
 /// Canonical comparison lanes. The order is part of the retained contract.

@@ -3423,8 +3423,10 @@ fn verify_schema_exists(connection: &Connection) -> FwResult<()> {
 // Utility helpers
 // ---------------------------------------------------------------------------
 
+/// `fs::rename` replaces an existing file on Windows as well, so there is never
+/// a moment without one.
 fn atomic_rename(from: &Path, to: &Path) -> FwResult<()> {
-    replace_file_atomically(from, to)?;
+    fs::rename(from, to)?;
     sync_parent_dir(to)?;
     Ok(())
 }
@@ -3432,23 +3434,6 @@ fn atomic_rename(from: &Path, to: &Path) -> FwResult<()> {
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> FwResult<()> {
     persist_replacement(path, bytes)?;
     sync_parent_dir(path)
-}
-
-fn replace_file_atomically(from: &Path, to: &Path) -> FwResult<()> {
-    #[cfg(unix)]
-    {
-        fs::rename(from, to)?;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    {
-        if to.exists() {
-            fs::remove_file(to)?;
-        }
-        fs::rename(from, to)?;
-        Ok(())
-    }
 }
 
 fn sync_parent_dir(path: &Path) -> FwResult<()> {
@@ -3798,9 +3783,7 @@ pub fn compress_jsonl(input_path: &Path, output_path: &Path) -> FwResult<()> {
     writer.flush()?;
     writer.get_ref().sync_all()?;
 
-    replace_file_atomically(&tmp, output_path)?;
-    sync_parent_dir(output_path)?;
-    Ok(())
+    atomic_rename(&tmp, output_path)
 }
 
 /// Decompresses a gzip-compressed JSONL file, writing the result to `output_path`.
@@ -3814,9 +3797,7 @@ pub fn decompress_jsonl(input_path: &Path, output_path: &Path) -> FwResult<()> {
     writer.flush()?;
     writer.get_ref().sync_all()?;
 
-    replace_file_atomically(&tmp, output_path)?;
-    sync_parent_dir(output_path)?;
-    Ok(())
+    atomic_rename(&tmp, output_path)
 }
 
 /// Gzip every JSONL file an export wrote into `output_dir` (`runs`,

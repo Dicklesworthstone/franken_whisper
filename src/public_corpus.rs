@@ -14581,6 +14581,7 @@ impl VerifiedExistingJsonOutput<'_> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn pretty_json_bytes<T: Serialize>(value: &T, artifact: &str) -> FwResult<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|_| {
         public_corpus_error(
