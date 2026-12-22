@@ -991,8 +991,10 @@ mod tests {
     fn reference_samples(name: &str) -> Vec<f32> {
         let wav = include_bytes!("../tests/fixtures/native/jfk_cut8.bin");
         let speech = wav[44..]
-            .chunks_exact(2)
-            .map(|bytes| f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0)
+            .as_chunks()
+            .0
+            .iter()
+            .map(|bytes| f32::from(i16::from_le_bytes(*bytes)) / 32768.0)
             .collect::<Vec<_>>();
         match name {
             "silence_uneven" => vec![0.0; 1_025],

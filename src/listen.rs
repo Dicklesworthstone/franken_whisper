@@ -5930,7 +5930,7 @@ mod tests {
         let mut out = [0.0; 256];
         let first = source.read(&mut out, Duration::ZERO).unwrap();
         assert_eq!((first.frames, first.ended), (48, false));
-        assert!(out[..96].chunks_exact(2).all(|frame| frame == [-0.5, 0.5]));
+        assert_eq!(out[..96].as_chunks::<2>().0, [[-0.5, 0.5]; 48]);
         source.stop().unwrap();
         let stopped = source.read(&mut out, Duration::ZERO).unwrap();
         assert_eq!((stopped.frames, stopped.ended), (0, true));

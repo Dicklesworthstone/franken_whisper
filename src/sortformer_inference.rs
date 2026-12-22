@@ -1021,7 +1021,9 @@ impl SortformerOnlineState {
         for speaker in 0..SORTFORMER_SPEAKER_LANES {
             let mut active_start = self.active_speakers[speaker].then_some(start_sample);
             for (row, values) in probabilities
-                .chunks_exact(SORTFORMER_SPEAKER_LANES)
+                .as_chunks::<SORTFORMER_SPEAKER_LANES>()
+                .0
+                .iter()
                 .enumerate()
             {
                 let sample = start_sample + row as u64 * STREAM_MODEL_FRAME_SAMPLES;
@@ -5123,10 +5125,11 @@ fn relative_position_encoding(frames: usize, width: usize) -> FwResult<Mat> {
         .enumerate()
         .for_each(|(row, values)| {
             let position = (frames - 1) as f32 - row as f32;
-            for (pair, frequency) in values.chunks_exact_mut(2).zip(&frequencies) {
+            for ([sine, cosine], frequency) in values.as_chunks_mut().0.iter_mut().zip(&frequencies)
+            {
                 let angle = position * frequency;
-                pair[0] = angle.sin();
-                pair[1] = angle.cos();
+                *sine = angle.sin();
+                *cosine = angle.cos();
             }
         });
     Ok(Mat::from_vec(rows, width, output))

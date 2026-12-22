@@ -2264,7 +2264,7 @@ mod tests {
         shared.publish(|| panic!("callback accepted after device error"));
         shared.record_error("repeated device notification".into());
         let mut out = [0.0; 3];
-        for frame in samples.chunks_exact(2) {
+        for frame in samples.as_chunks::<2>().0 {
             let read = source.read(&mut out, Duration::ZERO).unwrap();
             assert_eq!(read.frames, 1);
             assert!(!read.ended);
@@ -2665,7 +2665,7 @@ mod tests {
             assert_eq!((source.sample_rate(), source.channels()), (16_000, 2));
             // Odd output capacity must not split a stereo frame.
             let mut out = [9.0; 3];
-            for (index, expected_frame) in expected.chunks_exact(2).enumerate() {
+            for (index, expected_frame) in expected.as_chunks::<2>().0.iter().enumerate() {
                 let read = source.read(&mut out, Duration::ZERO).unwrap();
                 assert_eq!(read.frames, 1, "{bits}-bit WAV");
                 assert_eq!(read.ended, index == 2);
@@ -3308,7 +3308,7 @@ mod tests {
         // three whole frames are simultaneously observable.
         source.join.take().unwrap().join().unwrap();
         let mut out = [0.0; 2];
-        for frame in samples.chunks_exact(2) {
+        for frame in samples.as_chunks::<2>().0 {
             let read = source.read(&mut out, Duration::ZERO).unwrap();
             assert_eq!(read.frames, 1);
             assert!(!read.ended);

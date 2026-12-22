@@ -6758,8 +6758,8 @@ fn punctuate_transcription_result(
         else {
             return Ok(skipped());
         };
-        for (index, pair) in indices.into_iter().zip(offsets.chunks_exact(2)) {
-            updated_segments[index].text = replacement.text[pair[0]..pair[1]].to_owned();
+        for (index, &[start, end]) in indices.into_iter().zip(offsets.as_chunks().0) {
+            updated_segments[index].text = replacement.text[start..end].to_owned();
         }
         transcript.push_str(&source[cursor..chunk.start]);
         transcript.push_str(&replacement.text);

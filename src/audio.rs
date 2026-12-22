@@ -283,7 +283,9 @@ pub(crate) fn quietest_moment(samples: &[f32]) -> Option<usize> {
     const STEP: usize = crate::native_engine::mel::SAMPLE_RATE / 100;
     const STEPS: usize = 10;
     let energy: Vec<f64> = samples
-        .chunks_exact(STEP)
+        .as_chunks::<STEP>()
+        .0
+        .iter()
         .map(|step| step.iter().map(|&sample| f64::from(sample).powi(2)).sum())
         .collect();
     energy
@@ -1975,8 +1977,8 @@ fn downmix_stereo_into(interleaved: &[f32], out: &mut [f32]) {
         );
         *output = ((left + right) * F32x8::splat(0.5)).to_array();
     }
-    for (sample, frame) in tail.iter_mut().zip(input_tail.chunks_exact(2)) {
-        *sample = (frame[0] + frame[1]) * 0.5;
+    for (sample, [left, right]) in tail.iter_mut().zip(input_tail.as_chunks().0) {
+        *sample = (left + right) * 0.5;
     }
 }
 

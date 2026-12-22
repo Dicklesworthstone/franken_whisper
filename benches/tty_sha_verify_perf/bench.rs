@@ -80,10 +80,10 @@ fn digest_matches_ascii_hex(digest: &[u8], expected: &[u8]) -> bool {
     expected.len() == digest.len() * 2
         && digest
             .iter()
-            .zip(expected.chunks_exact(2))
-            .all(|(&byte, pair)| {
-                hex_nibble(byte >> 4).eq_ignore_ascii_case(&pair[0])
-                    && hex_nibble(byte & 0x0f).eq_ignore_ascii_case(&pair[1])
+            .zip(expected.as_chunks::<2>().0)
+            .all(|(&byte, [high, low])| {
+                hex_nibble(byte >> 4).eq_ignore_ascii_case(high)
+                    && hex_nibble(byte & 0x0f).eq_ignore_ascii_case(low)
             })
 }
 

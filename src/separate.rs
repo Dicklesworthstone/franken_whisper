@@ -1086,8 +1086,8 @@ mod tests {
             .expect("separate synthetic input");
         assert_eq!(actual.len(), samples.len());
         assert_eq!(actual.len() * 4, reference.len());
-        for (i, (&observed, bytes)) in actual.iter().zip(reference.chunks_exact(4)).enumerate() {
-            let expected = f32::from_le_bytes(bytes.try_into().unwrap());
+        for (i, (&observed, bytes)) in actual.iter().zip(reference.as_chunks().0).enumerate() {
+            let expected = f32::from_le_bytes(*bytes);
             assert!(
                 (observed - expected).abs() <= 1e-4,
                 "TensorFlow sample {i}: expected {expected}, got {observed}"

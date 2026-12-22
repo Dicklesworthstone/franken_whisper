@@ -544,10 +544,10 @@ mod tests {
         assert_eq!(source.channels(), 2);
         let samples = collect(&mut source);
         assert_eq!(samples.len(), 10_000);
-        for (index, pair) in samples.chunks_exact(2).enumerate() {
+        for (index, &[left, right]) in samples.as_chunks().0.iter().enumerate() {
             let value = ((index % 129) as i32 - 64) * 300;
-            assert_eq!(pair[0], value as f32 / 32_768.0);
-            assert_eq!(pair[1], -value as f32 / 32_768.0);
+            assert_eq!(left, value as f32 / 32_768.0);
+            assert_eq!(right, -value as f32 / 32_768.0);
         }
         assert!(source.samples.as_ref().unwrap().capacity() <= MAX_PACKET_FRAMES * 2);
     }

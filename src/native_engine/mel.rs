@@ -2034,9 +2034,8 @@ impl MelSource for SpooledMel {
                 checkpoint()?;
                 let input = &mut bytes[..output.len() * 4];
                 file.read_exact(input)?;
-                for (value, encoded) in output.iter_mut().zip(input.chunks_exact(4)) {
-                    let mut raw =
-                        f32::from_le_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]);
+                for (value, encoded) in output.iter_mut().zip(input.as_chunks().0) {
+                    let mut raw = f32::from_le_bytes(*encoded);
                     if raw < self.clamp_floor {
                         raw = self.clamp_floor;
                     }
@@ -2146,11 +2145,11 @@ pub(crate) fn log_mel_spooled_with_checkpoint(
         for first in (0..raw_mel.len()).step_by(MEL_CHECKPOINT_VALUES) {
             checkpoint()?;
             let count = MEL_CHECKPOINT_VALUES.min(raw_mel.len() - first);
-            for (index, encoded) in bytes[..count * 4].chunks_exact_mut(4).enumerate() {
+            for (index, encoded) in bytes[..count * 4].as_chunks_mut().0.iter_mut().enumerate() {
                 let position = first + index;
                 let value = raw_mel[(position % n_mel) * block_frames + position / n_mel];
                 maximum = maximum.max(value);
-                encoded.copy_from_slice(&value.to_le_bytes());
+                *encoded = value.to_le_bytes();
             }
             file.write_all(&bytes[..count * 4])?;
         }
