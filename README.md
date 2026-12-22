@@ -192,6 +192,12 @@ franken_whisper robot backends
 # System health check (backends, ffmpeg, database, resources)
 franken_whisper robot health
 
+# Watch your own words appear in the terminal, live from the microphone
+franken_whisper tui listen
+
+# Browse and search the transcripts of earlier runs
+franken_whisper tui
+
 # Query run history
 franken_whisper runs --limit 10 --format json
 
@@ -404,22 +410,22 @@ cargo build --locked --release --bin fw
 # Optional std::simd implementation, using the repository's pinned nightly
 cargo "+$(cat scripts/nightly-toolchain)" build --locked --release --bin fw --features nightly-simd
 
-# with TUI support
-cargo build --release --features tui
+# Without the terminal UI, which is on by default
+cargo build --locked --release --bin fw --no-default-features
 ```
 
 The native engine always uses FrankenTorch CPU kernels. On macOS, large eligible
 matrix operations automatically use the target-gated Metal kernel when a Metal
 device is available; `FRANKEN_WHISPER_GPU=0` forces CPU execution. Audio preprocessing, the mel FFT and projection, and
 layer normalization use eight-lane `wide` vectors by default. The optional
-`nightly-simd` feature selects `std::simd` for those kernels. The `tui` feature
-enables the terminal UI and `fj-oracle` enables the FrankenJAX test oracle. The release
+`nightly-simd` feature selects `std::simd` for those kernels. The default `tui`
+feature is the terminal UI and `fj-oracle` enables the FrankenJAX test oracle. The release
 profile uses `opt-level = 3`, full LTO, one codegen unit, `panic = "unwind"`, and
 stripped symbols.
 
 ### Prerequisites
 
-- **Rust 1.95.0 or later** for the default source build. The checkout pins 1.95.0 for the CLI, Apple bindings, and serial WebAssembly builds. The optional `nightly-simd` backend and threaded WebAssembly build use the dated nightly in `scripts/nightly-toolchain`. The threaded build also needs that toolchain’s `rust-src` component.
+- **Rust 1.100.0 or later** for the default source build. The checkout pins 1.100.0 for the CLI, Apple bindings, and serial WebAssembly builds. The optional `nightly-simd` backend and threaded WebAssembly build use the dated nightly in `scripts/nightly-toolchain`. The threaded build also needs that toolchain’s `rust-src` component.
 - **ALSA on Linux.** Version 0.10.0 adds native microphone capture through CPAL. Both Linux executables require the ALSA runtime library `libasound.so.2` at startup, including for file transcription. Install your distribution's ALSA runtime package before using a prebuilt release; source builds also require the ALSA development headers and `pkg-config`. The installer validates both executable names before replacing an existing installation and reports this prerequisite if executable validation fails.
 - **ffmpeg** (optional): needed for video files, exotic codecs `symphonia` cannot decode, batch `transcribe --mic`, and as the fallback live-capture backend when cpal cannot open the device. On Linux x86_64 it is auto-provisioned on first use unless `FRANKEN_WHISPER_AUTO_PROVISION_FFMPEG=0`.
 - **Translate speech into English.** Install the multilingual checkpoint with `fw pull tiny`, then run `fw transcribe --input recording.wav --translate`. Native translation selects the authenticated tiny package by default. An explicit `--model` or `FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL` takes precedence. English-only and large-v3-turbo checkpoints support transcription and are rejected for translation.
@@ -447,11 +453,11 @@ checkout.
 | `franken-kernel` | crates.io `=0.7.0` | Budget, TraceId, time utilities |
 | `franken-evidence` | crates.io `=0.7.0` | Evidence ledger primitives |
 | `franken-decision` | crates.io `=0.7.0` | Decision contract framework |
-| `fsqlite` / `fsqlite-types` | crates.io `^0.5.1`; source path `../frankensqlite` | Pure-Rust SQLite persistence and value types |
+| `fsqlite` / `fsqlite-types` | crates.io `^0.6.0`; source path `../frankensqlite` | Pure-Rust SQLite persistence and value types |
 | `ft-core` / `ft-kernel-cpu` | crates.io `0.1.0`; source path `../frankentorch` | Required tensor types and native Whisper CPU kernels |
 | `ft-kernel-metal` *(macOS)* | crates.io `0.1.0`; source path `../frankentorch` | Automatic Metal compute for eligible large operations |
 | `ftts-kernels` | crates.io `0.1`; source path `../frankentts` | Required FastEnhancer-S denoising kernels |
-| `ftui` *(feature: `tui`)* | crates.io `0.9.0`; source path `../frankentui` | Optional terminal UI framework |
+| `ftui` *(default feature: `tui`)* | crates.io `0.11.1`; source path `../frankentui` | Terminal UI framework |
 | `fj-lax` / `fj-core` *(feature: `fj-oracle`)* | source path `../frankenjax` | Independent differential oracle for native-kernel conformance tests (seeded, 1e-4 tolerance; see [docs/conformance-contract.md](docs/conformance-contract.md)) |
 
 ---
@@ -2122,12 +2128,13 @@ Full protocol spec: [`docs/tty-audio-protocol.md`](docs/tty-audio-protocol.md). 
 
 ### `tui`
 
-Interactive terminal UI for human operators (feature-gated; build with
-`--features tui`).
+Interactive terminal UI for people at a terminal. Releases up to 0.12.1 were
+built without it.
 
 ```bash
 # browse persisted runs, transcript timelines, and stage events
 franken_whisper tui
+franken_whisper tui --db calls.sqlite3
 
 # watch a live session: accepts every `robot listen` flag
 franken_whisper tui listen --source mic --language en
@@ -2137,7 +2144,9 @@ franken_whisper tui listen --source file-replay --input talk.wav --realtime-pace
 **Run history (`tui`):**
 
 - Browsable run history with timing and backend info
-- Transcript timeline with speaker labels, timestamps, and confidence
+- Transcript timeline with speaker labels, timestamps, and confidence, wrapped
+  to the pane and in one color per speaker; `/` searches it for a word, a phrase
+  or a speaker label
 - Stage-event pane for the run's NDJSON events
 - Focus cycling between panes, paging, live reload from SQLite
 
@@ -2146,14 +2155,21 @@ franken_whisper tui listen --source file-replay --input talk.wav --realtime-pace
 - Runs the same session as `robot listen` (identical configuration, persistence,
   and confirm lane) on a worker thread and renders its event stream; the robot
   NDJSON contract is unchanged
-- Append-only committed text per utterance, with the mutable partial tail shown
-  in-place and an open-utterance marker
-- Confirm-lane verdicts: `✓` confirmed (with drift WER) or `✎` corrected text
-  shown beneath the fast-lane text — humans see revisions that agents receive
-  as separate events
-- Warnings pane, session-stats footer (TTFT, step latency, capture overruns)
-- Bounded retention (10,000 utterances, oldest-first drain); `q`/Ctrl+C
-  cancels the session and waits for its cleanup
+- Append-only committed text per utterance, wrapped to the terminal's width,
+  with the mutable partial tail shown in-place and an open-utterance marker; the
+  newest words stay in view, and Up/Down, PageUp/PageDown, Home and End move
+  through the earlier ones
+- Confirm-lane verdicts: `✓` confirmed or `✎` corrected text shown beneath the
+  fast-lane text — humans see revisions that agents receive as separate events
+- With `--diarize`, a pane with the latest speaker turns
+- Warnings pane while there are any, session-stats footer (TTFT, step latency,
+  capture overruns)
+- Bounded retention (10,000 utterances, oldest-first drain)
+- `q` or Ctrl+C stops the session, shows its last words and closes the view;
+  a second press does not wait for them. The transcript stays on the terminal,
+  followed by the saved run's ID or the error that ended the session. After an
+  error the exit code is not zero
+- `--list-devices` prints the names of the microphones and exits
 
 Built on the [FrankenTUI](https://github.com/Dicklesworthstone/frankentui) framework.
 
@@ -2194,10 +2210,11 @@ Built on the [FrankenTUI](https://github.com/Dicklesworthstone/frankentui) frame
 
 | Feature | Description |
 |---------|-------------|
-| `tui` | Enable the interactive TUI via `ftui` |
+| `tui` *(default)* | The interactive terminal UI via `ftui` |
 | `fj-oracle` | Enable the FrankenJAX differential conformance oracle tests; not a production acceleration backend |
 
-No features are enabled by default. FrankenTorch CPU kernels and the macOS-only
+A project that only needs the library can leave the terminal UI out with
+`default-features = false`. FrankenTorch CPU kernels and the macOS-only
 Metal dependency are target-selected implementation details, not optional
 features.
 
@@ -3275,14 +3292,14 @@ franken_whisper
   +-- franken-evidence    (crates.io =0.7.0)  Evidence ledger primitives
   +-- franken-decision    (crates.io =0.7.0)  Decision contract framework
   |
-  +-- fsqlite             (crates.io ^0.5.1)  Pure-Rust SQLite implementation
-  +-- fsqlite-types       (crates.io ^0.5.1)  Core SQLite value types
+  +-- fsqlite             (crates.io ^0.6.0)  Pure-Rust SQLite implementation
+  +-- fsqlite-types       (crates.io ^0.6.0)  Core SQLite value types
   |
   +-- ft-core             (crates.io 0.1.0)   Tensor types
   +-- ft-kernel-cpu       (crates.io 0.1.0)   Native Whisper CPU kernels
   +-- [macOS] ft-kernel-metal (crates.io 0.1.0) Automatic Metal kernels
   +-- ftts-kernels        (crates.io 0.1)     FastEnhancer-S denoising kernels
-  +-- [optional] ftui     (crates.io 0.9.0, feature: tui) Terminal UI
+  +-- ftui                (crates.io 0.11.1, default feature: tui) Terminal UI
   +-- [optional] fj-lax/fj-core (0.1.0, feature: fj-oracle) Test-only differential oracle
 ```
 
@@ -3588,7 +3605,7 @@ All accumulated evidence is included in the final `RunReport.evidence` field and
 
 ### TUI Internals
 
-The interactive TUI (`--features tui`) provides a three-pane interface:
+`fw tui` provides a three-pane interface:
 
 ```
 +-------------------+-------------------------------------+
@@ -3612,14 +3629,17 @@ The interactive TUI (`--features tui`) provides a three-pane interface:
 |-----|--------|
 | `Tab` / `Shift+Tab` | Cycle focus between panes |
 | `Up` / `Down` | Move selection within focused pane |
-| `PageUp` / `PageDown` | Jump by page |
+| `PageUp` / `PageDown` | Move by eight runs or rows |
+| `Home` / `End` | First or last run or row |
+| `/` | Search the transcript of the selected run; `Enter` goes to the first match, `Esc` ends the search |
+| `n` / `N` | Next or previous match |
 | `r` | Reload data from SQLite |
 | `h` or `?` | Toggle help overlay |
 | `q` or `Ctrl+C` | Quit |
 
 **Speaker Color Assignment.** Speakers are assigned distinct colors via an FNV-1a-style hash of the speaker label, mapped to an 8-color palette. The same speaker always gets the same color within a session, making multi-speaker conversations visually parseable.
 
-**Segment Retention.** To prevent unbounded memory growth during long sessions, the TUI caps displayed segments at 10,000 (`DEFAULT_MAX_SEGMENTS`). When the cap is exceeded, oldest segments are drained first, keeping the most recent transcription visible. Segments with `None` timestamps display gracefully rather than panicking; run detail load errors surface in the event-detail pane.
+**Missing data.** Segments without timestamps show `--:--:--.---` in their place; an error while loading a run appears in the top line.
 
 ### Microphone Capture
 
@@ -4172,7 +4192,6 @@ With the release profile (`opt-level = 3`, full LTO, stripped):
 | Debug | ~150 MB |
 | Release (default) | ~20 MB |
 | Release (optimized profile) | ~12 MB |
-| Release + `--features tui` | ~15 MB |
 
 ---
 
@@ -5391,11 +5410,11 @@ dependencies. DSR records the source revision and artifact hashes. This is a
 controlled build contract, not a claim of byte-for-byte reproducibility across
 hosts.
 
-### Why Rust 2024 / Why Nightly
+### Why Rust 2024 / Why Stable
 
 - **Rust 2024 edition** keeps the crate on the current language edition and
   its updated lifetime, pattern, and unsafe-operation rules.
-- **Stable Rust 1.95.0** is pinned in `rust-toolchain.toml` so local and DSR
+- **Stable Rust 1.100.0** is pinned in `rust-toolchain.toml` so local and DSR
   release builds use the same compiler.
 - **`#![deny(unsafe_code)]`** rejects unannotated unsafe code. Explicit
   native-engine exceptions carry local safety arguments; dependency safety

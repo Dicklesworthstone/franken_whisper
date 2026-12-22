@@ -48,7 +48,7 @@ cargo fmt --check
 cargo check --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo check --all-targets --features tui
+cargo check --all-targets --no-default-features
 cargo test --features fj-oracle --test conformance_oracle_tests
 ```
 

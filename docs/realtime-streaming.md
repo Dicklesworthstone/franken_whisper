@@ -669,7 +669,7 @@ The paired run uses Python 3 and FFmpeg with the `flite` filter. Supply the path
 to your local GGML model file.
 
 ```sh
-cargo +1.95.0 build --locked --release --bin fw --example wer_probe
+cargo build --locked --release --bin fw --example wer_probe
 python3 scripts/custom_vocab_ab.py /path/to/ggml-tiny.en.bin > vocab-ab.json
 ```
 

@@ -71,7 +71,7 @@ and integrates with:
 - library API (`franken_whisper` crate, `src/lib.rs`).
 - CLI robot mode (real-time NDJSON stage events + final envelope) via `src/robot.rs`.
 - CLI health report infrastructure via `robot.rs`: `HealthReport`, `build_health_report()`, `emit_health_report()` with dependency checks, resource snapshots, and overall status.
-- optional TUI mode via `frankentui` feature (`src/tui.rs`) with runs/timeline/events panes plus `LiveTranscriptionView` for real-time segment display.
+- TUI mode via the default `tui` feature (`src/tui.rs`): `fw tui` with runs/timeline/events panes, and `fw tui listen`, which draws the events of a live session.
 - TTY/PTY low-bandwidth audio relay via `src/tty_audio.rs`.
 - graceful Ctrl+C shutdown via `cli::ShutdownController` with `AtomicBool` flag and optional callback integration.
 
@@ -514,7 +514,7 @@ Goal:
 - Brier-score confidence calibration (`CalibrationState`) integrated into adaptive routing,
 - routing evidence ledger (`RoutingEvidenceLedger`) with full decision audit trail,
 - composable pipeline stages (Vad, Separate, Align, Punctuate, Diarize) with builder API,
-- `LiveTranscriptionView` TUI component for real-time segment display,
+- live transcription view in the terminal (`fw tui listen`),
 - health report infrastructure (`HealthReport`, dependency checks, resource snapshots),
 - stage latency profiling with tuning recommendations,
 - graceful Ctrl+C shutdown controller,

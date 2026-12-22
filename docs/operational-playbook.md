@@ -63,7 +63,7 @@ Exit criteria:
    - `cargo clippy --all-targets -- -D warnings`
    - `cargo test`
 5. Run feature checks relevant to this repo:
-   - `cargo check --all-targets --features tui`
+   - `cargo check --all-targets --no-default-features`
    - `cargo test --features fj-oracle --test conformance_oracle_tests`
 6. Reconcile tracker and document residual risks explicitly.
 

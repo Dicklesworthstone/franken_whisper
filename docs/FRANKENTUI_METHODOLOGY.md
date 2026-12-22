@@ -21,21 +21,22 @@ contracts, or persistence format.
 
 ## 2. Feature Gating
 
-The TUI is gated behind the `tui` Cargo feature flag:
+The TUI is behind the `tui` Cargo feature, which is on by default so that the
+released programs contain it:
 
 ```toml
 [features]
-default = []
+default = ["tui"]
 tui = ["dep:ftui"]
 ```
 
-When `tui` is not enabled, the `run_tui()` function returns an error:
+Built with `--no-default-features`, `run_tui()` returns an error:
 
 ```rust
 #[cfg(not(feature = "tui"))]
-pub fn run_tui() -> FwResult<()> {
+pub fn run_tui(_db_path: std::path::PathBuf) -> FwResult<()> {
     Err(FwError::Unsupported(
-        "tui feature is disabled; rebuild with `--features tui`".to_owned(),
+        "this program was built without its default `tui` feature".to_owned(),
     ))
 }
 ```
@@ -76,11 +77,10 @@ This means the TUI adds zero compile-time or runtime cost when the feature is of
 
 ### TUI Mode (Human-First)
 
-- Entry point: `franken_whisper tui`
+- Entry points: `fw tui` for the run history, `fw tui listen` for a live session.
 - Output: interactive terminal UI rendered by `ftui`.
-- Data source: reads from frankensqlite (`RunStore`) on startup and on periodic ticks (every 7.5 seconds, via 500ms tick with reload every 15 ticks).
-- No pipeline execution: the TUI does not run transcriptions. It is a read-only viewer of persisted run data.
-- DB path: `FRANKEN_WHISPER_DB` env var, defaulting to `.franken_whisper/storage.sqlite3`.
+- `fw tui` reads from frankensqlite (`RunStore`) on startup and on periodic ticks (every 7.5 seconds, via 500ms tick with reload every 15 ticks). It runs no transcriptions. DB path: `--db`, else the `FRANKEN_WHISPER_DB` env var, else `.franken_whisper/storage.sqlite3`.
+- `fw tui listen` runs the session of `fw robot listen` on a worker thread and draws its events (`LiveListenApp`).
 
 ### Key Separation Rules
 
@@ -88,7 +88,7 @@ This means the TUI adds zero compile-time or runtime cost when the feature is of
 2. TUI never imports or calls robot mode functions. Robot mode never imports TUI.
 3. The pipeline (`src/orchestrator.rs`) has no knowledge of TUI existence.
 4. Both modes share the same data model (`src/model.rs`) and storage layer (`src/storage.rs`).
-5. TUI reads persisted data; robot mode emits live data. They never compete for the same I/O channel.
+5. While a view is drawn, log messages wait (`logging::HeldMessages`) and appear on stderr after it closes.
 
 ---
 
@@ -112,9 +112,10 @@ WhisperTuiApp (state)
 - `selected_run: usize` -- index of the highlighted run.
 - `details: Option<StoredRunDetails>` -- full details for the selected run (segments, events, etc.).
 - `focus: FocusPane` -- which pane has keyboard focus (`Runs`, `Timeline`, `Events`).
-- `timeline_scroll: u16` / `events_scroll: u16` -- scroll offsets for detail panes.
+- `timeline_scroll: u16` / `events_scroll: u16` -- scroll offsets for detail panes, in wrapped rows.
+- `timeline_end` / `events_end: Cell<u16>` -- the last offset worth scrolling to, set while drawing.
 - `show_help: bool` -- help overlay toggle.
-- `status_line: String` -- footer status message.
+- `status_line: String` -- status message in the header.
 - `tick_count: u64` -- monotonic tick counter for periodic refresh.
 
 **Messages** (`Msg`):
@@ -126,7 +127,7 @@ WhisperTuiApp (state)
 
 ```
 +------------------------------------------------------------------+
-| Header: franken_whisper :: run status + transcript timeline       |
+| franken_whisper :: Loaded N runs ...                              |
 +--------------------+---------------------------------------------+
 |                    |                                             |
 |  Runs [FOCUS]      |  Transcript Timeline                       |
@@ -138,7 +139,7 @@ WhisperTuiApp (state)
 |                    |  001 [ingest] ingest.start | materializing  |
 |                    |  002 [ingest] ingest.ok | input materialized|
 +--------------------+---------------------------------------------+
-| Status: Loaded N runs | focus=Runs | Tab/Shift+Tab | q quit     |
+| q quit | h/? help | Tab/Shift+Tab focus=Runs | Up/Down navigate  |
 +------------------------------------------------------------------+
 ```
 
@@ -159,6 +160,8 @@ Help overlay: toggled with `h` or `?`, rendered as a centered bordered rectangle
 | Shift+Tab       | Cycle focus backward                       |
 | Up/Down         | In Runs: move selection. In Timeline/Events: scroll. |
 | PageUp/PageDown | Move/scroll by 8 units                     |
+| Home/End        | First or last run or row                   |
+| / then n/N, Esc | Search the transcript (section 4.4)        |
 | r               | Force reload from database                 |
 | h / ?           | Toggle help overlay                        |
 | q / Ctrl+C      | Quit                                       |
@@ -187,9 +190,14 @@ the last reload.
 
 ## 4.1 LiveTranscriptionView (bd-339.1)
 
+**No command uses this component.** `fw tui listen` draws live sessions with
+`LiveListenApp` instead; whether this one stays is open (bd-bxcj). The waveform,
+filter and export code next to it in `src/tui.rs` is in the same state.
+
 The `LiveTranscriptionView` is a standalone TUI component designed for real-time
 transcription display. Unlike the main TUI (which reads persisted data from the
-database), this view is fed segments as they arrive from the `StreamingEngine`.
+database), it is meant to be fed segments as they arrive from the
+`StreamingEngine`.
 
 ### Component Structure
 
@@ -256,22 +264,11 @@ appears only when diarization is active, and confidence appears when present.
 
 ---
 
-## 4.2 Planned: Speaker Color-Coding
+## 4.2 Speaker Color-Coding
 
-When diarization is active, each unique speaker label (e.g. `SPEAKER_00`,
-`SPEAKER_01`) will be assigned a distinct color from a predefined palette. This
-provides visual differentiation between speakers in both the existing Timeline
-pane and the LiveTranscriptionView.
-
-Implementation plan:
-- Maintain a `HashMap<String, PackedRgba>` mapping speaker labels to colors.
-- Assign colors from a palette on first encounter (cycling on overflow).
-- Apply per-line styling in `timeline_lines()`, `segment_lines()`, and `render()`.
-- The color palette should be legible on both dark and light terminal backgrounds.
-
-Status: **Planned** -- infrastructure is ready (segment lines include speaker labels;
-`LiveTranscriptionView` tracks `diarization_active`), but color assignment and
-per-line styled rendering are not yet implemented.
+The Timeline pane draws each segment in the color of its speaker.
+`SpeakerColorMap` derives the color from the label, so a speaker has the same one
+in every run. Segments without a speaker keep the terminal's own color.
 
 ---
 
@@ -292,20 +289,14 @@ The `audio` module already produces 16kHz mono WAV files suitable for this purpo
 
 ---
 
-## 4.4 Planned: Search and Filter
+## 4.4 Search
 
-Text search and filter capabilities across transcript segments and pipeline events.
-
-Implementation plan:
-- Add a search input mode (activated by `/` key, following vi convention).
-- Filter segments and events by substring match on text, speaker, stage, or code.
-- Highlight matching text in rendered lines.
-- Navigate between matches with `n` (next) and `N` (previous).
-- Filter mode: when active, non-matching lines are hidden rather than just highlighted.
-
-Status: **Planned** -- the existing `timeline_lines()` and `event_lines()` methods
-generate all display lines; filtering can be applied as a post-processing step before
-rendering.
+`/` starts a search in the transcript of the selected run, `Enter` goes to the
+first segment whose text or speaker label contains the words (upper and lower
+case are the same), `n` and `N` go on to the next and previous one, and `Esc` ends
+the search. The current match is drawn reversed, the others underlined
+(`TranscriptSearch`). A phrase that runs over the end of a segment is not found,
+and stage events are not searched.
 
 ---
 
@@ -429,8 +420,9 @@ TUI (tui.rs)
     +-- RunStore::load_run_details() -> Timeline pane (segments) + Events pane (events)
 ```
 
-The TUI never receives live events from the pipeline. It polls the database on a
+`fw tui` never receives live events from the pipeline. It polls the database on a
 timer (every 15 ticks at 500ms = ~7.5s reload interval) and refreshes its state.
+Only `fw tui listen` takes events directly, from the live session it runs itself.
 
 This design has several advantages:
 - The pipeline has no runtime coupling to the TUI.
@@ -444,11 +436,6 @@ mechanism (currently used only by robot mode) could be extended to also feed a T
 event channel. This would require adding a second receiver in the TUI's subscription
 model, but the pipeline-side infrastructure (`EventLog` with `event_tx`) already
 supports it.
-
-The `LiveTranscriptionView` component (section 4.1) is specifically designed to
-consume streaming segments via its `push_segment()` / `push_segments()` API. When
-the `StreamedRunEvent` channel is connected to the TUI, segments extracted from
-stage events can be fed directly into `LiveTranscriptionView` for real-time display.
 
 ---
 
@@ -486,14 +473,15 @@ TUI tests live inside `#[cfg(feature = "tui")] mod enabled` and exercise:
 3. **Edge cases**: empty database, no events, extreme scroll positions.
 4. **Fixture helpers**: `seed_runs(db_path, count, events_per_run)` creates realistic test data via `RunStore`.
 
-Tests do not render to a terminal. They create `WhisperTuiApp` instances, call
-methods directly, and assert on state. The `Model::update` method is called with
-constructed `Msg` values to simulate keyboard input.
+Tests need no terminal. They create `WhisperTuiApp` or `LiveListenApp`
+instances and assert on state, or draw them into an `ftui` `Frame` of a given
+size and read the text back (`live_tests::screen`). The `Model::update` method is
+called with constructed `Msg` values to simulate keyboard input.
 
 Run TUI tests with:
 
 ```bash
-cargo test --features tui
+cargo test --lib tui::
 ```
 
 ---
@@ -502,23 +490,19 @@ cargo test --features tui
 
 ### Recently Implemented
 
-- **LiveTranscriptionView** (bd-339.1): Real-time segment display component with
-  auto-scroll, speaker labels, timestamps, elapsed time, and backend status bar.
-  Retention limit with oldest-first drain. Scroll-up pauses auto-follow. See
-  section 4.1 for full details.
+- **Live session view** (`fw tui listen`, bd-rt-tui-live-zx0x, bd-ndl3):
+  committed text, partial tail, corrections, speaker turns and warnings of a
+  running session, wrapped to the terminal.
+- **Speaker colors in the timeline** (section 4.2).
+- **Transcript search** (section 4.4).
 
 ### Planned TUI Enhancements
 
 All enhancements preserve the robot mode contract.
 
-- **Speaker color-coding** (section 4.2): Per-speaker color assignment from a palette
-  for visual differentiation in Timeline and LiveTranscriptionView.
 - **Waveform visualization** (section 4.3): Sparkline/block-character audio amplitude
   display synchronized with the transcript timeline.
-- **Search and filter** (section 4.4): Text search across segments and events with
-  highlight, navigation, and filter modes.
-- Live pipeline progress view via `StreamedRunEvent` channel, feeding the
-  `LiveTranscriptionView` component.
+- Live pipeline progress view via `StreamedRunEvent` channel.
 - Evidence ledger explorer pane showing backend routing decisions from the
   `RoutingEvidenceLedger`.
 - Replay pack inspector for forensic analysis.
