@@ -421,9 +421,9 @@ The `report()` method returns a summary after the loop completes (or before `run
 
 ---
 
-## Adaptive Bitrate Controller
+## Adaptive Bitrate Controller (library)
 
-The `AdaptiveBitrateController` monitors link quality and adjusts compression dynamically based on observed frame loss rate:
+No command uses it: a one-way pipe cannot report losses to the sender, so `tty-audio encode` always compresses at level 1 and sends each frame once. A program with a two-way link reports deliveries to the `AdaptiveBitrateController` and asks it for the compression and the number of copies:
 
 | Loss Rate         | Link Quality | Compression Level  | Critical Frame FEC |
 |-------------------|--------------|--------------------|---------------------|
@@ -444,7 +444,7 @@ All TTY audio CLI commands produce machine-readable output suitable for agent or
 3. **Deterministic output**: given identical input and parameters, all commands produce byte-identical output. The retransmit loop is fully deterministic with no time-dependent behavior (`timeout_ms` is advisory/reporting only; no sleeps).
 4. **Structured errors**: errors are reported as JSON with explicit error codes, never mixed with human-readable decoration.
 5. **Pipe-friendly**: all data frames and control frames go to stdout. Diagnostic/error information goes to stderr. Output can be safely piped into downstream tools (`jq`, other `tty-audio` subcommands, agent orchestrators).
-6. **Mic stream events**: real-time microphone capture wraps each `TtyAudioFrame` in a `MicStreamEvent` envelope with `event: "mic_audio_chunk"` and `schema_version`, integrating with the project's standard NDJSON event protocol.
+6. **Mic stream events (library)**: `stream_mic_to_ndjson`, which no command uses, wraps each `TtyAudioFrame` in a `MicStreamEvent` envelope with `event: "mic_audio_chunk"` and `schema_version`, integrating with the project's standard NDJSON event protocol.
 
 Control frames and audio frames coexist in the same NDJSON stream. Consumers distinguish them by checking for the presence of `frame_type` (control) vs. `seq`/`codec` (audio).
 

@@ -1760,6 +1760,7 @@ impl ListenArgs {
                 }),
             persist: !self.no_persist,
             db_path: self.db.clone(),
+            input_levels: None,
         })
     }
 }
@@ -1770,9 +1771,13 @@ pub enum SyncCommand {
     Export(SyncExportArgs),
     #[command(name = "import-jsonl")]
     Import(SyncImportArgs),
-    /// Compare a database against a full JSONL snapshot without importing.
+    /// Compare a database against a JSONL snapshot without importing.
     #[command(name = "validate-jsonl")]
     Validate(SyncValidateArgs),
+    /// Check that a JSONL snapshot can be restored. Needs no database and
+    /// changes none: the snapshot is restored into a private scratch copy.
+    #[command(name = "verify-jsonl")]
+    Verify(SyncVerifyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -1808,7 +1813,15 @@ pub struct SyncValidateArgs {
     #[arg(long, env = "FRANKEN_WHISPER_DB", default_value_os_t = default_db_path())]
     pub db: PathBuf,
 
-    /// Directory containing a full JSONL snapshot.
+    /// Directory containing a JSONL snapshot. An incremental one is compared
+    /// with the runs it names.
+    #[arg(long)]
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncVerifyArgs {
+    /// Directory containing a full or incremental JSONL snapshot.
     #[arg(long)]
     pub input: PathBuf,
 }
@@ -1995,6 +2008,12 @@ pub struct TranscribeArgs {
     /// Export labeled diarization turns, including simultaneous speakers, as RTTM.
     #[arg(long, conflicts_with = "no_diarize")]
     pub output_rttm: bool,
+
+    /// Write DIR/RUN_ID/ after each completed run: the request, the program and
+    /// platform, the routing decision, and hashes of the audio and the result.
+    /// Enough to repeat the run and see whether its result changed.
+    #[arg(long, value_name = "DIR")]
+    pub replay_pack: Option<PathBuf>,
 
     // -- Phase 3: whisper.cpp inference controls --
     /// Suppress timestamps in output (whisper.cpp).
@@ -3584,6 +3603,7 @@ mod tests {
             output_json_full: false,
             output_lrc: false,
             output_rttm: false,
+            replay_pack: None,
             no_timestamps: false,
             detect_language_only: false,
             split_on_word: false,

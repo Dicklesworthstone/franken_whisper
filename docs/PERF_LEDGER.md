@@ -4,6 +4,67 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-21 — Sortformer loops and loading in parallel (bd-h5x5)
+
+**Result class: SELF-COMPARISON / MAINTENANCE.** Diarization with several
+threads is faster than in the previous build and its reports are the same. No
+NeMo, ONNX or whisper.cpp arm ran, so nothing here compares with them.
+
+Before `8a5c7602` only the matrix products used more than one thread. That
+commit also divides the attention heads, softmax, swish, the gated linear unit,
+the convolutions, the features and the loading of the 35 layers over threads.
+It computes the relative positions once per step instead of once per layer, and
+no longer makes a copy that only the parity trace reads. Every value is still
+computed with the same operations in the same order.
+
+`fw sortformer-diarize` of two release builds ran alternately on an AMD EPYC
+7282 (64 threads, `nice -n 15`, 1-minute load 10–19), five rounds for each row,
+`RAYON_NUM_THREADS` as given. The clips are public: JFK (11 s) and two mixes of
+LibriSpeech readers (61 and 84 s). Ratios are old/new, paired by round. "Old" is the build
+from before the change with Rust 1.95; "new" is `99b3286b` (the tree of
+`e3312015`) with Rust 1.100. The new compiler is therefore part of the
+comparison, but the rows for one thread show no clear effect of it.
+
+| Threads | Clip | Loading old → new | Ratio (range) | Inference old → new | Ratio (range) |
+|---:|---|---:|---:|---:|---:|
+| 16 | JFK, 11 s | 2.39 → 0.92 s | 2.60 (2.51–2.73) | 0.93 → 0.34 s | 2.78 (2.66–2.91) |
+| 16 | two readers, 61 s | 2.39 → 0.91 s | 2.61 (2.59–2.72) | 7.05 → 2.38 s | 2.85 (2.51–3.06) |
+| 16 | overlapping speech | 2.37 → 0.91 s | 2.61 (2.56–2.70) | 8.82 → 3.43 s | 2.57 (2.26–3.10) |
+| 4 | JFK, 11 s | 2.37 → 1.19 s | 2.02 (1.97–2.07) | 0.98 → 0.47 s | 2.13 (1.78–2.16) |
+| 4 | two readers, 61 s | 2.44 → 1.19 s | 2.07 (1.96–2.13) | 8.00 → 3.74 s | 2.09 (1.73–2.39) |
+| 4 | overlapping speech | 2.34 → 1.19 s | 2.01 (1.95–2.05) | 9.87 → 5.04 s | 1.96 (1.84–2.03) |
+| 1 | JFK, 11 s | 2.37 → 2.33 s | 1.02 (1.01–1.04) | 1.23 → 1.28 s | 1.06 (0.96–1.12) |
+| 1 | two readers, 61 s | 2.36 → 2.34 s | 1.02 (1.01–1.03) | 10.60 → 9.24 s | 1.16 (0.94–1.18) |
+| 1 | overlapping speech | 2.34 → 2.32 s | 1.01 (0.99–1.02) | 14.76 → 15.98 s | 0.92 (0.84–1.13) |
+
+The old build against itself (16 threads) gave paired ratios between 0.85 and
+1.21, so differences below about 20% mean nothing here. The complete reports,
+all fields but the timings, were identical between the builds in all 45 pairs
+of runs. No Apple machine was measured.
+
+## 2026-12-21 — short encoder context for short live windows (bd-rt-audio-ctx-n4dj)
+
+**Result class: SELF-COMPARISON / MAINTENANCE.** The live driver decodes with
+`AudioCtxPolicy::Auto`, which gives the encoder a context that fits the audio
+instead of 30 seconds. The default for files stays `Full` and is unchanged.
+
+`examples/audio_ctx_auto_probe.rs` (release build of `99b3286b`) ran ten times
+on the machine of the row above, load 11: tiny.en, greedy, timestamps on, four
+threads, transcript cache off. Each run decodes the first seconds of the public
+JFK clip with `Full`, `Auto` and `Full` again; the second `Full` is the noise
+floor.
+
+| Audio | Full, median | Auto, median | Full/Auto, paired (range) | Full/Full, paired (range) | Text |
+|---:|---:|---:|---:|---:|---|
+| 2.2 s | 404 ms | 95 ms | 4.16 (3.89–4.29) | 1.04 (0.99–1.07) | same |
+| 3.0 s | 410 ms | 126 ms | 3.33 (2.97–4.00) | 1.06 (1.02–1.12) | Full "And so am I fellow Americans.", Auto "And so my fellow Americans." |
+| 4.42 s | 386 ms | 92 ms | 4.21 (3.88–5.30) | 0.99 (0.95–1.29) | same |
+| 11.0 s | 421 ms | 223 ms | 1.87 (1.83–1.95) | 1.00 (0.96–1.04) | Auto decodes a second window at 10.74 s and adds "[BLANK_AUDIO]" |
+
+The texts were the same in all ten runs. Two of four slices differ between the
+policies, and on one clip that says nothing about word error rates; a short
+context can also make the text worse. No whisper.cpp arm (`-ac`) ran.
+
 ## 2026-12-19 — cost of `panic = "unwind"` in release builds (bd-release-panic-abort-contract-lpir)
 
 **Result class: SELF-COMPARISON / MAINTENANCE.** No measurable speed cost; a

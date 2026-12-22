@@ -8,7 +8,7 @@ mod enabled {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use chrono::Utc;
+    use chrono::{DateTime, Local};
     use ftui_core::event::{Event, KeyCode, KeyEvent, KeyEventKind, Modifiers};
     use ftui_core::geometry::Rect;
     use ftui_core::shutdown_signal::{
@@ -200,6 +200,15 @@ mod enabled {
         show_help: bool,
         status_line: String,
         tick_count: u64,
+    }
+
+    /// A saved time as the reader's clock showed it, or as it is when it cannot
+    /// be read.
+    fn local_minute(rfc3339: &str) -> String {
+        DateTime::parse_from_rfc3339(rfc3339).map_or_else(
+            |_| rfc3339.to_owned(),
+            |time| time.with_timezone(&Local).format("%b %d %H:%M").to_string(),
+        )
     }
 
     /// `scroll` moved by `rows`, but not past `end`.
@@ -496,7 +505,7 @@ mod enabled {
                         "Loaded {} runs from {} @ {}",
                         self.runs.len(),
                         self.db_path.display(),
-                        Utc::now().format("%H:%M:%S")
+                        Local::now().format("%H:%M:%S")
                     );
                 }
                 Err(error) => {
@@ -553,14 +562,17 @@ mod enabled {
                 .events
                 .iter()
                 .map(|event| {
-                    format!(
-                        "{:03} [{}] {} | {}",
-                        event.seq, event.stage, event.code, event.message
-                    )
+                    let mut line = format!("{:03} [{}] {}", event.seq, event.stage, event.code);
+                    if !event.message.is_empty() {
+                        line += " | ";
+                        line += &event.message;
+                    }
+                    line
                 })
                 .collect()
         }
 
+        /// One line for each run: when it was and how its text begins.
         fn runs_text(&self) -> String {
             if self.runs.is_empty() {
                 return "No runs found".to_owned();
@@ -571,13 +583,14 @@ mod enabled {
                 .enumerate()
                 .map(|(index, run)| {
                     let marker = if index == self.selected_run { ">" } else { " " };
-                    format!(
-                        "{} {} | {} | {}",
-                        marker,
-                        run.started_at_rfc3339,
-                        run.backend.as_str(),
-                        run.run_id
-                    )
+                    let started = local_minute(&run.started_at_rfc3339);
+                    let words: Vec<&str> = run.transcript_preview.split_whitespace().collect();
+                    let text = if words.is_empty() {
+                        "(no text)".to_owned()
+                    } else {
+                        words.join(" ")
+                    };
+                    format!("{marker} {started} {text}")
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -781,11 +794,14 @@ mod enabled {
                 )
                 .render(right_chunks[0], frame);
 
-            let events_title = if self.focus == FocusPane::Events {
-                "Stage Events [FOCUS]"
+            let mut events_title = if self.focus == FocusPane::Events {
+                "Stage Events [FOCUS]".to_owned()
             } else {
-                "Stage Events"
+                "Stage Events".to_owned()
             };
+            if let Some(run) = &self.details {
+                events_title += &format!(" of {}, {}", run.run_id, run.backend.as_str());
+            }
             let events: Vec<_> = self
                 .event_lines()
                 .into_iter()
@@ -798,7 +814,7 @@ mod enabled {
                 &self.events_end,
             );
             Paragraph::new(shown)
-                .block(Block::bordered().title(events_title).border_style(
+                .block(Block::bordered().title(&events_title).border_style(
                     if self.focus == FocusPane::Events {
                         Style::new().fg(PackedRgba::rgb(255, 140, 160)).bold()
                     } else {
@@ -1966,6 +1982,16 @@ mod enabled {
     const LIVE_MAX_SPEAKER_TURNS: usize = 3;
     /// Columns for the time in front of an utterance and the gap after it.
     const LIVE_LABEL_COLUMNS: usize = 9;
+    /// As many tenths of a second as a very wide terminal shows of the input.
+    const LIVE_MAX_LEVELS: usize = 400;
+    const LIVE_LEVEL_LABEL: &str = "input ";
+
+    /// How much of its row the bar for this loudness fills: nothing at -60 dB
+    /// or less, all of it at full scale. Speech is far below full scale, so a
+    /// linear bar would hardly move.
+    fn level_bar(rms: f32) -> f32 {
+        (20.0 * rms.log10() + 60.0) / 60.0
+    }
 
     /// Independent, bounded speaker activity. A turn is not a claim that
     /// every word in an overlapping transcript delta belongs to that lane.
@@ -2274,6 +2300,9 @@ mod enabled {
     struct LiveListenApp {
         state: LiveSessionState,
         events: std::sync::mpsc::Receiver<LiveSessionMessage>,
+        /// The loudness of the audio the session hears, and the latest of it.
+        levels: std::sync::mpsc::Receiver<f32>,
+        waveform: WaveformState,
         /// Tells the session to stop.
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Rows below the last one shown. The view limits it to what exists.
@@ -2288,6 +2317,9 @@ mod enabled {
             use std::sync::atomic::Ordering;
             use std::sync::mpsc::TryRecvError;
 
+            for rms in self.levels.try_iter() {
+                self.waveform.push_energy(level_bar(rms));
+            }
             loop {
                 match self.events.try_recv() {
                     Ok(LiveSessionMessage::Event(event)) => self.state.apply(&event),
@@ -2349,15 +2381,16 @@ mod enabled {
 
         fn view(&self, frame: &mut Frame) {
             let full = Rect::from_size(frame.buffer.width(), frame.buffer.height());
-            // Speakers and warnings take room only when there are any, and none
-            // from the text on a very low terminal.
-            let roomy = full.height >= 16;
+            // Speakers and warnings take room only when there are any, and like
+            // the input none from the text on a very low terminal.
+            let roomy = full.height >= 17;
             let speakers = self.state.speakers.as_ref().filter(|_| roomy);
             let warned = roomy && !self.state.warnings.is_empty();
             let shell = Flex::vertical()
                 .constraints([
                     Constraint::Fixed(1),
                     Constraint::Fill,
+                    Constraint::Fixed(u16::from(roomy)),
                     Constraint::Fixed(if speakers.is_some() { 5 } else { 0 }),
                     Constraint::Fixed(if warned { 5 } else { 0 }),
                     Constraint::Fixed(1),
@@ -2387,6 +2420,15 @@ mod enabled {
                 )
                 .render(shell[1], frame);
 
+            if roomy {
+                let columns = usize::from(shell[2].width).saturating_sub(LIVE_LEVEL_LABEL.len());
+                let earlier = self.waveform.len().saturating_sub(columns);
+                let bars: String = self.waveform.render_bars().chars().skip(earlier).collect();
+                Paragraph::new(format!("{LIVE_LEVEL_LABEL}{bars}"))
+                    .style(Style::new().fg(PackedRgba::rgb(120, 220, 160)))
+                    .render(shell[2], frame);
+            }
+
             if let Some(speakers) = speakers {
                 let title = format!(
                     "Speakers through {}",
@@ -2399,12 +2441,12 @@ mod enabled {
                             .title(title.as_str())
                             .border_style(Style::new().fg(PackedRgba::rgb(120, 200, 255))),
                     )
-                    .render(shell[2], frame);
+                    .render(shell[3], frame);
             }
 
             if warned {
                 // Newest first: the pane is too low for all of them.
-                let width = usize::from(shell[3].width.saturating_sub(2));
+                let width = usize::from(shell[4].width.saturating_sub(2));
                 let warnings: Vec<String> = self
                     .state
                     .warnings
@@ -2418,7 +2460,7 @@ mod enabled {
                             .title("Warnings")
                             .border_style(Style::new().fg(PackedRgba::rgb(255, 180, 120))),
                     )
-                    .render(shell[3], frame);
+                    .render(shell[4], frame);
             }
 
             // The keys come first: a narrow terminal cuts off the rest.
@@ -2434,7 +2476,7 @@ mod enabled {
                 self.state.stats
             ))
             .style(Style::new().fg(PackedRgba::rgb(210, 210, 210)))
-            .render(shell[4], frame);
+            .render(shell[5], frame);
         }
     }
 
@@ -2449,13 +2491,15 @@ mod enabled {
     ///
     /// Whatever ended the session, unless the user did; and anything that
     /// keeps the view from being drawn.
-    pub fn run_live_listen_tui(config: crate::listen::ListenConfig) -> FwResult<()> {
+    pub fn run_live_listen_tui(mut config: crate::listen::ListenConfig) -> FwResult<()> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         need_terminal("fw robot listen")?;
         let history = config.persist.then(|| config.db_path.clone());
         let (sender, receiver) = std::sync::mpsc::channel();
+        let (level_sender, levels) = std::sync::mpsc::channel();
+        config.input_levels = Some(level_sender);
         let stop = Arc::new(AtomicBool::new(false));
         let session_stop = Arc::clone(&stop);
         let worker = std::thread::Builder::new()
@@ -2489,6 +2533,8 @@ mod enabled {
         let mut app = LiveListenApp {
             state: LiveSessionState::default(),
             events: receiver,
+            levels,
+            waveform: WaveformState::with_max_samples(LIVE_MAX_LEVELS),
             stop: Arc::clone(&stop),
             scroll_from_bottom: Cell::new(0),
         };
@@ -2530,8 +2576,9 @@ mod enabled {
         use std::sync::mpsc;
 
         use super::{
-            Frame, GraphemePool, KeyCode, KeyEvent, LIVE_MAX_UTTERANCES, LiveListenApp,
-            LiveSessionMessage, LiveSessionState, LiveVerdict, Msg, Next, View,
+            Frame, GraphemePool, KeyCode, KeyEvent, LIVE_MAX_LEVELS, LIVE_MAX_UTTERANCES,
+            LiveListenApp, LiveSessionMessage, LiveSessionState, LiveVerdict, Msg, Next, View,
+            WaveformState,
         };
         use crate::model::TranscriptionSegment;
         use crate::robot;
@@ -2544,6 +2591,8 @@ mod enabled {
             let app = LiveListenApp {
                 state,
                 events,
+                levels: mpsc::channel().1,
+                waveform: WaveformState::with_max_samples(LIVE_MAX_LEVELS),
                 stop: Arc::new(AtomicBool::new(false)),
                 scroll_from_bottom: Cell::new(0),
             };
@@ -2687,6 +2736,39 @@ mod enabled {
                     "{width}x{height}:\n{text}"
                 );
             }
+        }
+
+        #[test]
+        fn the_input_row_shows_how_loud_the_latest_audio_was() {
+            let (mut app, _sender) = app_with(long_session(1));
+            let (levels, receiver) = mpsc::channel();
+            app.levels = receiver;
+            let input = |app: &LiveListenApp, width, height| {
+                let rows = screen(app, width, height);
+                rows.iter().find(|row| row.starts_with("input")).cloned()
+            };
+            assert_eq!(input(&app, 60, 20).as_deref(), Some("input"));
+
+            // Digital silence, -60 dB, a quiet room, speech, and full scale.
+            for rms in [0.0, 0.001, 0.003, 0.05, 1.0] {
+                levels.send(rms).expect("view");
+            }
+            assert!(matches!(app.update(Msg::Tick), Next::Stay));
+            assert_eq!(input(&app, 60, 20).as_deref(), Some("input   ▁▅█"));
+
+            // The newest at the right, as many as fit, and no more kept.
+            for _ in 0..LIVE_MAX_LEVELS {
+                levels.send(0.05).expect("view");
+            }
+            levels.send(1.0).expect("view");
+            app.update(Msg::Tick);
+            assert_eq!(
+                input(&app, 30, 20),
+                Some(format!("input {}█", "▅".repeat(23)))
+            );
+            assert_eq!(app.waveform.len(), LIVE_MAX_LEVELS);
+            // A low terminal keeps its rows for the text.
+            assert_eq!(input(&app, 60, 16), None);
         }
 
         #[test]
@@ -3699,18 +3781,18 @@ mod enabled {
         }
 
         #[test]
-        fn runs_text_contains_backend_as_str() {
-            // Each run line should contain the backend's as_str() representation.
+        fn the_events_pane_names_the_selected_run_and_its_backend() {
             let dir = tempdir().expect("tempdir");
             let db_path = dir.path().join("backend_str.sqlite3");
             seed_runs(&db_path, 2, 1);
 
-            let app = WhisperTuiApp::new(db_path);
-            let text = app.runs_text();
-            // Fixture uses BackendKind::WhisperCpp in result (stored as backend).
+            let mut app = WhisperTuiApp::new(db_path);
+            app.move_selection(1);
+            let selected = app.runs[1].run_id.clone();
+            let shown = screen(&app, 120, 30).join("\n");
             assert!(
-                text.contains("whisper_cpp"),
-                "runs_text should contain backend as_str: {text}"
+                shown.contains(&format!("Stage Events of {selected}, whisper_cpp")),
+                "{shown}"
             );
         }
 
@@ -3872,25 +3954,51 @@ mod enabled {
         }
 
         #[test]
-        fn runs_text_includes_run_id_for_each_line() {
+        fn the_runs_list_shows_when_each_run_was_and_how_its_text_begins() {
             let dir = tempdir().expect("tempdir");
-            let db_path = dir.path().join("runid.sqlite3");
+            let db_path = dir.path().join("list.sqlite3");
             seed_runs(&db_path, 3, 1);
 
-            let app = WhisperTuiApp::new(db_path);
+            let mut app = WhisperTuiApp::new(db_path);
+            app.runs[0].started_at_rfc3339 = "2026-02-22T12:34:56.123456789+00:00".to_owned();
+            app.runs[0].transcript_preview = "Good\n morning  all".to_owned();
+            app.runs[1].started_at_rfc3339 = "not a time".to_owned();
+            app.runs[2].transcript_preview = " \n".to_owned();
+
+            // The hour depends on the time zone of the machine.
             let text = app.runs_text();
             let lines: Vec<&str> = text.lines().collect();
             assert_eq!(lines.len(), 3);
+            assert!(lines[0].starts_with("> Feb 2"), "{text}");
+            assert!(lines[0].ends_with(" Good morning all"), "{text}");
+            assert_eq!(lines[0].len(), "> Feb 22 12:34 Good morning all".len());
+            assert!(
+                lines[1].starts_with("  not a time transcript-run-"),
+                "{text}"
+            );
+            assert!(lines[2].ends_with(" (no text)"), "{text}");
 
-            // Each line should contain its run_id (format: "run-000", "run-001", "run-002").
-            for (idx, run) in app.runs.iter().enumerate() {
-                assert!(
-                    lines[idx].contains(&run.run_id),
-                    "line {idx} should contain run_id '{}': {}",
-                    run.run_id,
-                    lines[idx]
-                );
-            }
+            // At 80 columns the list is narrow, but the text still begins in it.
+            assert!(screen(&app, 80, 30).join("\n").contains(" Good mor"));
+        }
+
+        #[test]
+        fn an_event_without_a_message_ends_with_its_code() {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("event.sqlite3");
+            seed_runs(&db_path, 1, 2);
+
+            let mut app = WhisperTuiApp::new(db_path);
+            app.details.as_mut().expect("details").events[1]
+                .message
+                .clear();
+            assert_eq!(
+                app.event_lines(),
+                [
+                    "001 [backend] acceleration.fallback | event-0",
+                    "002 [acceleration] backend.ok",
+                ]
+            );
         }
 
         #[test]

@@ -57,7 +57,9 @@ Procedure:
    delta after the cursor advances.
 3. If publication reports a directory-sync failure, the complete snapshot is
    visible but its crash durability is uncertain. Preserve the selected
-   directory and verify the archive once storage is healthy.
+   directory and verify the archive once storage is healthy:
+   `sync verify-jsonl --input <snapshot_dir>` restores it into a private
+   scratch copy and exits 1 with the reason if that fails.
 4. Restore a full backup into a fresh database with
    `sync import-jsonl --input <snapshot_dir> --db <fresh_db> --conflict-policy reject`.
    Import verifies channel checksums and row contracts. A retained snapshot

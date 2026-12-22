@@ -3,6 +3,7 @@
 #[cfg(panic = "abort")]
 compile_error!("fw requires panic = \"unwind\" for batch isolation and robot error recovery");
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -606,13 +607,6 @@ fn pull_models(model: PullModelArg, json_output: bool) -> FwResult<()> {
     }
 }
 
-/// `fw transcribe` batch mode (bd-batch-transcribe-rraf): one engine and one
-/// model residency serve every input. With `--json`, stdout carries exactly
-/// one compact batch record per attempted input, in input order; otherwise
-/// each transcript prints under a `==> INPUT <==` header and failures go to
-/// stderr. A failed input never stops the batch; neither does a panicking one,
-/// since [`BatchTranscriber`] returns its panic as the
-/// input's error, exactly as for `fw robot run`.
 /// Tell a CLI user that `--threads` asked for more CPUs than this process may
 /// use and the run computes on fewer (bd-threads-unclamped-pools-never-retired-7kuk).
 /// Robot runs carry the same notice in-band instead (an
@@ -657,9 +651,36 @@ fn write_human_recovery(
     Ok(())
 }
 
+/// Fail on an unusable `--replay-pack` folder before the work, not after it.
+fn create_replay_packs_dir(packs: Option<&Path>) -> FwResult<()> {
+    let Some(packs) = packs else { return Ok(()) };
+    std::fs::create_dir_all(packs).map_err(|error| {
+        FwError::InvalidRequest(format!(
+            "cannot use the --replay-pack folder `{}`: {error}",
+            packs.display()
+        ))
+    })
+}
+
+/// Write the pack of a completed run to its own folder and return that folder.
+/// The transcript is done by now, so a failure is a warning of the run, as it
+/// is for the other output files.
+fn write_replay_pack(packs: Option<&Path>, report: &mut RunReport) -> Option<PathBuf> {
+    let pack = packs?.join(&report.run_id);
+    match franken_whisper::replay_pack::write_replay_pack(report, &pack) {
+        Ok(()) => Some(pack),
+        Err(error) => {
+            let warning = format!("Failed to write replay pack {}: {error}", pack.display());
+            eprintln!("warning: {warning}");
+            report.warnings.push(warning);
+            None
+        }
+    }
+}
+
 /// Print the transcript, and say on stderr which files were written and how to
 /// find the run again.
-fn print_human_report(report: &RunReport) {
+fn print_human_report(report: &RunReport, replay_pack: Option<&Path>) {
     print!(
         "{}",
         franken_whisper::export::render_console_transcript(&report.result)
@@ -669,6 +690,9 @@ fn print_human_report(report: &RunReport) {
         for path in &report.result.artifact_paths {
             eprintln!("Wrote {path}");
         }
+    }
+    if let Some(pack) = replay_pack {
+        eprintln!("Wrote {}", pack.display());
     }
     if report.request.persist {
         eprintln!("Saved as run {}", report.run_id);
@@ -755,9 +779,18 @@ fn run_checkpointed_input(
     Ok(Ok((report, false)))
 }
 
+/// `fw transcribe` batch mode (bd-batch-transcribe-rraf): one engine and one
+/// model residency serve every input. With `--json`, stdout carries exactly
+/// one compact batch record per attempted input, in input order; otherwise
+/// each transcript prints under a `==> INPUT <==` header and failures go to
+/// stderr. A failed input never stops the batch; neither does a panicking one,
+/// since [`BatchTranscriber`] returns its panic as the
+/// input's error, exactly as for `fw robot run`.
 fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
     let json = args.json;
+    let packs = args.replay_pack.clone();
     let prepared = args.into_batch().and_then(|batch| {
+        create_replay_packs_dir(packs.as_deref())?;
         let checkpoint = batch.open_checkpoint(&checkpoint_interrupt)?;
         Ok((batch, checkpoint, BatchTranscriber::new()?))
     });
@@ -798,8 +831,12 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
             let line = ProgressLine::start(!json);
             Ok(transcriber.transcribe_with_progress(request, line.sink()))
         })? {
-            Ok((report, reused)) => {
+            Ok((mut report, reused)) => {
                 tally.succeeded += 1;
+                // A resumed result was made by an earlier run, which wrote its
+                // own pack.
+                let packs = packs.as_deref().filter(|_| !reused);
+                let pack = write_replay_pack(packs, &mut report);
                 if json {
                     let mut record = batch_result_value(&item, report)?;
                     if reused {
@@ -814,7 +851,7 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
                     if reused {
                         println!("Resumed stored run {} (no inference).", report.run_id);
                     }
-                    print_human_report(&report);
+                    print_human_report(&report, pack.as_deref());
                 }
             }
             Err(error) => {
@@ -848,7 +885,9 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
 /// run: an untagged `run_start`, then the terminal `run_error`.
 fn run_robot_batch(args: cli::TranscribeArgs) -> FwResult<()> {
     let summary = args.robot_summary();
+    let packs = args.replay_pack.clone();
     let prepared = args.into_batch().and_then(|batch| {
+        create_replay_packs_dir(packs.as_deref())?;
         let checkpoint = batch.open_checkpoint(&checkpoint_interrupt)?;
         Ok((batch, checkpoint, BatchTranscriber::new()?))
     });
@@ -886,12 +925,13 @@ fn run_robot_batch(args: cli::TranscribeArgs) -> FwResult<()> {
         match run_checkpointed_input(&mut checkpoint, batch.try_request_for(path), |request| {
             stream_robot_run(&transcriber, request)
         })? {
-            Ok((report, reused)) => {
+            Ok((mut report, reused)) => {
                 tally.succeeded += 1;
                 if reused {
                     reused_count += 1;
                     emit_robot_batch_reused(&report, &item)?;
                 } else {
+                    write_replay_pack(packs.as_deref(), &mut report);
                     emit_robot_batch_complete(&report, &item)?;
                 }
             }
@@ -1040,14 +1080,16 @@ fn run(cli: Cli) -> FwResult<()> {
                 return run_transcribe_batch(*args);
             }
             let json = args.json;
+            let packs = args.replay_pack.clone();
             let outcome = (|| {
                 let request = (*args).into_request()?;
+                create_replay_packs_dir(packs.as_deref())?;
                 warn_if_threads_clamped(&request);
                 let engine = FrankenWhisperEngine::new()?;
                 let line = ProgressLine::start(!json);
                 engine.transcribe_with_progress(request, line.sink())
             })();
-            let report = match outcome {
+            let mut report = match outcome {
                 Ok(report) => report,
                 Err(error) => {
                     if json {
@@ -1059,10 +1101,11 @@ fn run(cli: Cli) -> FwResult<()> {
                 }
             };
 
+            let pack = write_replay_pack(packs.as_deref(), &mut report);
             if json {
                 emit_pretty_run_report(report)?;
             } else {
-                print_human_report(&report);
+                print_human_report(&report, pack.as_deref());
             }
             Ok(())
         }
@@ -1070,7 +1113,11 @@ fn run(cli: Cli) -> FwResult<()> {
             RobotCommand::Run(args) if args.is_batch() => run_robot_batch(*args),
             RobotCommand::Run(args) => {
                 emit_robot_start(args.robot_summary())?;
-                let request = match (*args).into_request() {
+                let packs = args.replay_pack.clone();
+                let request = match (*args).into_request().and_then(|request| {
+                    create_replay_packs_dir(packs.as_deref())?;
+                    Ok(request)
+                }) {
                     Ok(request) => request,
                     Err(error) => {
                         emit_robot_error_from_fw(&error)?;
@@ -1096,7 +1143,10 @@ fn run(cli: Cli) -> FwResult<()> {
                 }
 
                 match worker.join() {
-                    Ok(Ok(report)) => emit_robot_complete(&report),
+                    Ok(Ok(mut report)) => {
+                        write_replay_pack(packs.as_deref(), &mut report);
+                        emit_robot_complete(&report)
+                    }
                     Ok(Err(error)) => {
                         emit_robot_error_from_fw(&error)?;
                         Err(error)
@@ -1800,6 +1850,11 @@ fn run(cli: Cli) -> FwResult<()> {
                     ))
                 }
             }
+            SyncCommand::Verify(args) => {
+                let report = franken_whisper::sync::verify_archive(&args.input)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                Ok(())
+            }
             SyncCommand::Import(args) => {
                 let result = franken_whisper::sync::import(
                     &args.db,
@@ -2191,6 +2246,29 @@ mod tests {
             evidence: vec![],
             replay: franken_whisper::model::ReplayEnvelope::default(),
         }
+    }
+
+    #[test]
+    fn a_replay_pack_that_cannot_be_written_is_a_warning_of_the_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut report = fixture_report("run-1", Path::new("db.sqlite3"));
+
+        assert_eq!(super::write_replay_pack(None, &mut report), None);
+        let pack = super::write_replay_pack(Some(dir.path()), &mut report);
+        assert_eq!(pack, Some(dir.path().join("run-1")));
+        assert!(dir.path().join("run-1/repro.lock").is_file());
+        assert!(report.warnings.is_empty());
+
+        // A file stands where the pack's folder should go.
+        report.run_id = "run-2".to_owned();
+        std::fs::write(dir.path().join("run-2"), "in the way").expect("file");
+        let pack = super::write_replay_pack(Some(dir.path()), &mut report);
+        assert_eq!(pack, None);
+        assert!(
+            report.warnings[0].contains("run-2"),
+            "{:?}",
+            report.warnings
+        );
     }
 
     #[test]

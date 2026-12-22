@@ -5,18 +5,18 @@
 //!
 //! - `env.json` — runtime environment snapshot (OS, arch, backend identity/version)
 //! - `manifest.json` — file inventory with content hashes, timestamps, and trace
-//! - `repro.lock` — frozen decision state: routing parameters, loss matrix hash,
-//!   fallback policy configuration
+//! - `repro.lock` — the request, the routing decision and the replay envelope
 //! - `tolerance_manifest.json` — canonical conformance tolerance and rollout mode
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::conformance::{NativeEngineRolloutStage, SegmentCompatibilityTolerance};
 use crate::error::FwResult;
-use crate::model::RunReport;
+use crate::model::{RunReport, TranscribeRequest, TranscriptionResult};
 
 /// Environment snapshot captured at runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,19 +36,24 @@ pub struct PackManifest {
     pub started_at: String,
     pub finished_at: String,
     pub input_content_hash: Option<String>,
+    /// SHA-256 of the result itself, for comparing runs: see [`result_hash`].
+    pub result_hash: String,
+    /// SHA-256 of the engine's raw output. It also covers how the engine ran
+    /// (model path, workers, threads, streaming), so equal results can differ
+    /// here, and it does not cover the speakers.
     pub output_payload_hash: Option<String>,
     pub segment_count: usize,
     pub event_count: usize,
     pub evidence_count: usize,
 }
 
-/// Frozen decision state for routing reproducibility.
+/// What was asked for and what was decided.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReproLock {
+    /// The whole request; the same request repeats the run.
+    pub request: TranscribeRequest,
     pub routing_evidence: Vec<Value>,
     pub replay_envelope: Value,
-    pub backend_requested: String,
-    pub diarize: bool,
 }
 
 /// Frozen conformance and rollout parameters needed to replay compatibility
@@ -80,6 +85,34 @@ pub fn build_env_snapshot(report: &RunReport) -> EnvSnapshot {
     }
 }
 
+/// SHA-256 of what a reader sees of a run: the language, each segment's times,
+/// text and speaker, and each speaker turn's times and speaker. Confidences and
+/// everything about how the run was made are left out, so the hash changes
+/// exactly when the transcript or its speakers do.
+#[must_use]
+pub fn result_hash(result: &TranscriptionResult) -> String {
+    let segments: Vec<Value> = result
+        .segments
+        .iter()
+        .map(|segment| {
+            json!([
+                segment.start_sec,
+                segment.end_sec,
+                segment.text,
+                segment.speaker
+            ])
+        })
+        .collect();
+    let turns: Vec<Value> = result
+        .diarization
+        .iter()
+        .flat_map(|report| &report.turns)
+        .map(|turn| json!([turn.start_ms, turn.end_ms, turn.speaker_ref]))
+        .collect();
+    let shown = json!([result.language, segments, turns]).to_string();
+    crate::hex_lower(&Sha256::digest(shown.as_bytes()))
+}
+
 /// Build the manifest.json from a completed report.
 pub fn build_manifest(report: &RunReport) -> PackManifest {
     PackManifest {
@@ -88,6 +121,7 @@ pub fn build_manifest(report: &RunReport) -> PackManifest {
         started_at: report.started_at_rfc3339.clone(),
         finished_at: report.finished_at_rfc3339.clone(),
         input_content_hash: report.replay.input_content_hash.clone(),
+        result_hash: result_hash(&report.result),
         output_payload_hash: report.replay.output_payload_hash.clone(),
         segment_count: report.result.segments.len(),
         event_count: report.events.len(),
@@ -98,10 +132,9 @@ pub fn build_manifest(report: &RunReport) -> PackManifest {
 /// Build the repro.lock from a completed report.
 pub fn build_repro_lock(report: &RunReport) -> ReproLock {
     ReproLock {
+        request: report.request.clone(),
         routing_evidence: report.evidence.clone(),
         replay_envelope: serde_json::to_value(&report.replay).unwrap_or(json!(null)),
-        backend_requested: report.request.backend.as_str().to_owned(),
-        diarize: report.request.diarize,
     }
 }
 
@@ -179,13 +212,15 @@ mod tests {
     use serde_json::json;
 
     use crate::model::{
-        BackendKind, BackendParams, InputSource, ReplayEnvelope, RunReport, TranscriptionResult,
+        BackendKind, BackendParams, DiarizationFallbackStatus, DiarizationReport,
+        DiarizationSpeakerEvidenceMode, DiarizationTurn, InputSource, ReplayEnvelope, RunReport,
+        SpeakerCountOutcome, SpeakerCountOutcomeStatus, SpeakerCountRequest, TranscriptionResult,
         TranscriptionSegment,
     };
 
     use super::{
         build_env_snapshot, build_manifest, build_repro_lock, build_tolerance_manifest,
-        write_replay_pack,
+        result_hash, write_replay_pack,
     };
 
     fn fixture_report() -> RunReport {
@@ -277,13 +312,76 @@ mod tests {
         assert_eq!(manifest.evidence_count, 1);
     }
 
+    /// The hash follows the transcript and its speakers, and nothing else.
+    #[test]
+    fn result_hash_changes_exactly_when_the_result_does() {
+        let mut result = fixture_report().result;
+        result.diarization = Some(DiarizationReport {
+            implementation: "test".to_owned(),
+            contract_version: "test".to_owned(),
+            feature_schema: "test".to_owned(),
+            speaker_evidence_mode: DiarizationSpeakerEvidenceMode::None,
+            normalized_input_sha256: "test".to_owned(),
+            hint_document_sha256: None,
+            turns: vec![DiarizationTurn {
+                start_ms: 0,
+                end_ms: 2_000,
+                speaker_ref: Some("SPEAKER_00".to_owned()),
+                speaker_confidence: Some(0.9),
+                change_confidence: None,
+                overlap_suspected: false,
+                hard_hint_attributed: false,
+            }],
+            profiles: Vec::new(),
+            hint_evidence: Vec::new(),
+            speaker_queries: Vec::new(),
+            speaker_count: SpeakerCountOutcome {
+                request: SpeakerCountRequest::Infer,
+                estimate: None,
+                status: SpeakerCountOutcomeStatus::Unresolved,
+                supported_speaker_count: 0,
+                active_speaker_refs: Vec::new(),
+                dominant_speaker_share: 0.0,
+                unknown_voiced_share: 1.0,
+                reasons: Vec::new(),
+                speaker_evidence: Vec::new(),
+            },
+            fallback_status: DiarizationFallbackStatus::InsufficientEvidence,
+            operational_partition: None,
+            neural_representation: None,
+            speaker_segments: Vec::new(),
+            diagnostics: Vec::new(),
+        });
+        let hash = result_hash(&result);
+
+        let mut same = result.clone();
+        same.raw_output = json!({"model_path": "/elsewhere", "threads_per_worker": 7});
+        same.segments[0].confidence = Some(0.1);
+        same.diarization.as_mut().expect("report").turns[0].speaker_confidence = None;
+        assert_eq!(result_hash(&same), hash);
+
+        let changes: [fn(&mut TranscriptionResult); 6] = [
+            |r| r.language = None,
+            |r| r.segments[1].text.push('!'),
+            |r| r.segments[1].end_sec = Some(2.02),
+            |r| r.segments[0].speaker = Some("SPEAKER_00".to_owned()),
+            |r| r.diarization.as_mut().expect("report").turns[0].end_ms += 1,
+            |r| r.diarization.as_mut().expect("report").turns[0].speaker_ref = None,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut other = result.clone();
+            change(&mut other);
+            assert_ne!(result_hash(&other), hash, "change {index}");
+        }
+    }
+
     #[test]
     fn repro_lock_captures_decision_state() {
         let report = fixture_report();
         let lock = build_repro_lock(&report);
 
-        assert_eq!(lock.backend_requested, "auto");
-        assert!(lock.diarize);
+        assert_eq!(lock.request.backend, BackendKind::Auto);
+        assert!(lock.request.diarize);
         assert_eq!(lock.routing_evidence.len(), 1);
         assert!(
             lock.replay_envelope["input_content_hash"]
@@ -403,14 +501,20 @@ mod tests {
 
     #[test]
     fn repro_lock_serde_round_trip() {
-        let report = fixture_report();
+        let mut report = fixture_report();
+        report.request.model = Some("tiny.en".to_owned());
+        report.request.backend_params.prompt = Some("Zurich".to_owned());
         let lock = build_repro_lock(&report);
 
         let json = serde_json::to_string(&lock).expect("serialize");
         let parsed: super::ReproLock = serde_json::from_str(&json).expect("deserialize");
 
-        assert_eq!(parsed.backend_requested, lock.backend_requested);
-        assert_eq!(parsed.diarize, lock.diarize);
+        // The request is complete, so it can be run again.
+        assert_eq!(
+            serde_json::to_value(&parsed.request).expect("parsed request"),
+            serde_json::to_value(&report.request).expect("request")
+        );
+        assert_eq!(parsed.request.model.as_deref(), Some("tiny.en"));
         assert_eq!(parsed.routing_evidence.len(), lock.routing_evidence.len());
         assert_eq!(parsed.replay_envelope, lock.replay_envelope);
     }
@@ -443,8 +547,8 @@ mod tests {
 
         let repro_json = std::fs::read_to_string(pack_dir.join("repro.lock")).unwrap();
         let repro: super::ReproLock = serde_json::from_str(&repro_json).expect("parse repro");
-        assert_eq!(repro.backend_requested, "auto");
-        assert!(repro.diarize);
+        assert_eq!(repro.request.backend, BackendKind::Auto);
+        assert!(repro.request.diarize);
         assert_eq!(repro.routing_evidence.len(), 1);
     }
 
@@ -455,8 +559,8 @@ mod tests {
         report.request.diarize = false;
 
         let lock = build_repro_lock(&report);
-        assert_eq!(lock.backend_requested, "insanely_fast");
-        assert!(!lock.diarize);
+        assert_eq!(lock.request.backend, BackendKind::InsanelyFast);
+        assert!(!lock.request.diarize);
     }
 
     #[test]
@@ -514,9 +618,9 @@ mod tests {
             (BackendKind::WhisperDiarization, "whisper_diarization"),
         ] {
             report.request.backend = kind;
-            let lock = build_repro_lock(&report);
+            let lock = serde_json::to_value(build_repro_lock(&report)).expect("repro.lock");
             assert_eq!(
-                lock.backend_requested, expected_str,
+                lock["request"]["backend"], expected_str,
                 "mismatch for {kind:?}"
             );
         }
@@ -538,7 +642,7 @@ mod tests {
         let mut report = fixture_report();
         report.request.diarize = false;
         let lock = build_repro_lock(&report);
-        assert!(!lock.diarize);
+        assert!(!lock.request.diarize);
     }
 
     #[test]

@@ -953,6 +953,34 @@ pub struct ListenConfig {
     /// Database file for the persistence sink (canonical default:
     /// `.franken_whisper/storage.sqlite3`, same as batch/sync tooling).
     pub db_path: std::path::PathBuf,
+    /// Receives the loudness (RMS, full scale 1.0) of every tenth of a second
+    /// of session audio, for a display next to the text. It is not part of the
+    /// event stream.
+    pub input_levels: Option<std::sync::mpsc::Sender<f32>>,
+}
+
+/// Turns blocks of session audio of any length into one loudness value for
+/// every tenth of a second.
+#[derive(Default)]
+struct InputLevelMeter {
+    energy: f64,
+    samples: usize,
+}
+
+impl InputLevelMeter {
+    const WINDOW: usize = SAMPLE_RATE / 10;
+
+    fn push(&mut self, pcm: &[f32], levels: &std::sync::mpsc::Sender<f32>) {
+        for &sample in pcm {
+            self.energy += f64::from(sample).powi(2);
+            self.samples += 1;
+            if self.samples == Self::WINDOW {
+                // A display that closed does not end the session.
+                let _ = levels.send((self.energy / Self::WINDOW as f64).sqrt() as f32);
+                *self = Self::default();
+            }
+        }
+    }
 }
 
 /// Rolling buffers are a latency/backpressure tool, not session retention.
@@ -1576,6 +1604,7 @@ impl Default for ListenConfig {
             diarization: None,
             persist: false,
             db_path: std::path::PathBuf::from(".franken_whisper/storage.sqlite3"),
+            input_levels: None,
         }
     }
 }
@@ -4618,6 +4647,7 @@ fn run_prepared_listen_session(
         let mut step_schedule = LiveStepSchedule::default();
         let mut raw = vec![0f32; 48_000];
         let mut resampled: Vec<f32> = Vec::new();
+        let mut level_meter = InputLevelMeter::default();
         let mut source_ended = false;
         let mut source_error = None;
         // Stopping a producer freezes its ring. PCM and ordered gap markers
@@ -5144,6 +5174,9 @@ fn run_prepared_listen_session(
                 fresh
             };
             if !fresh_16k.is_empty() {
+                if let Some(levels) = &config.input_levels {
+                    level_meter.push(fresh_16k, levels);
+                }
                 if let Some(lane) = &diarization_lane {
                     // Use the same absolute sample clock as the ASR buffer,
                     // before pushing this block. Feed all audio, including silence.
@@ -6159,6 +6192,52 @@ mod tests {
             fast_lane_threads: 1,
             session_started: Instant::now(),
         }
+    }
+
+    #[test]
+    fn a_session_reports_the_loudness_of_every_tenth_of_a_second() {
+        use crate::capture::MockStep;
+
+        let run = |input_levels| {
+            let prepared = prepared_capture_fixture(
+                16_000,
+                vec![
+                    MockStep::Deliver(vec![0.5; 1_000]),
+                    MockStep::Deliver(vec![-0.5; 1_000]),
+                    MockStep::Deliver(vec![0.0; 3_000]),
+                    MockStep::End,
+                ],
+            );
+            let config = ListenConfig {
+                input_levels,
+                ..capture_gap_config()
+            };
+            let mut events = Vec::new();
+            run_prepared_listen_session(
+                &config,
+                &mut |event| {
+                    events.push(event["event"].clone());
+                    Ok(())
+                },
+                &|| false,
+                prepared,
+                &mut |_, _, _| Ok(live_decode_output(&[(0.0, 0.1, "words")], &[])),
+            )
+            .expect("session");
+            events
+        };
+
+        let (sender, levels) = std::sync::mpsc::channel();
+        let events = run(Some(sender));
+        // The blocks do not fall on tenths: the second value holds 400 loud
+        // samples of 1,600. The last 200 samples are no full tenth.
+        assert_eq!(levels.try_iter().collect::<Vec<_>>(), [0.5, 0.25, 0.0]);
+
+        // The events are the same without a display, and with a closed one.
+        assert_eq!(run(None), events);
+        let (sender, levels) = std::sync::mpsc::channel();
+        drop(levels);
+        assert_eq!(run(Some(sender)), events);
     }
 
     #[test]

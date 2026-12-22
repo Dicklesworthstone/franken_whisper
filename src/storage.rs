@@ -11436,6 +11436,34 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_session_undoes_the_reports_saved_in_it() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("session_dropped.sqlite3");
+        let store = RunStore::open(&db_path).expect("store");
+        store
+            .persist_report(&minimal_report("before", &db_path))
+            .expect("persist outside any session");
+
+        let session = store
+            .begin_concurrent_session("dropped")
+            .expect("begin session");
+        for run_id in ["first", "second"] {
+            store
+                .persist_report(&minimal_report(run_id, &db_path))
+                .expect("persist inside the session");
+        }
+        drop(session);
+
+        let kept: Vec<String> = store
+            .list_recent_runs(10)
+            .expect("list")
+            .into_iter()
+            .map(|run| run.run_id)
+            .collect();
+        assert_eq!(kept, ["before"]);
+    }
+
+    #[test]
     fn concurrent_session_invalid_name_rejected() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("session_bad_name.sqlite3");

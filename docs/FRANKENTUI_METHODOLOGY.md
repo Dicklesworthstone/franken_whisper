@@ -131,11 +131,11 @@ WhisperTuiApp (state)
 +--------------------+---------------------------------------------+
 |                    |                                             |
 |  Runs [FOCUS]      |  Transcript Timeline                       |
-|  > 2026-02-22...   |  000 00:00:00 -> 00:01:02 segment text    |
-|    2026-02-21...   |  001 00:01:02 -> 00:02:15 ...             |
+|  > Feb 22 09:41 So |  000 00:00:00 -> 00:01:02 segment text    |
+|    Feb 21 17:05 We |  001 00:01:02 -> 00:02:15 ...             |
 |    ...             |                                             |
 |                    +---------------------------------------------+
-|                    |  Stage Events                               |
+|                    |  Stage Events of 94e0435c-..., whisper_cpp  |
 |                    |  001 [ingest] ingest.start | materializing  |
 |                    |  002 [ingest] ingest.ok | input materialized|
 +--------------------+---------------------------------------------+
@@ -144,9 +144,9 @@ WhisperTuiApp (state)
 ```
 
 Three panes:
-- **Runs** (left, 33%): list of recent runs with selection marker.
+- **Runs** (left, 33%): recent runs, each with its start in local time and the beginning of its text; `>` marks the selected one.
 - **Transcript Timeline** (right-top, ~62%): segments for the selected run with timestamps, speaker labels, and confidence scores.
-- **Stage Events** (right-bottom, ~38%): pipeline events for the selected run showing sequence, stage, code, and message.
+- **Stage Events** (right-bottom, ~38%): pipeline events for the selected run showing sequence, stage, code, and message. The title gives the run ID and backend.
 
 Compact mode: when terminal is smaller than 70x16 characters, the layout collapses to a single-pane summary.
 
@@ -191,8 +191,9 @@ the last reload.
 ## 4.1 LiveTranscriptionView (bd-339.1)
 
 **No command uses this component.** `fw tui listen` draws live sessions with
-`LiveListenApp` instead; whether this one stays is open (bd-bxcj). The waveform,
-filter and export code next to it in `src/tui.rs` is in the same state.
+`LiveListenApp` instead; whether this one stays is open (bd-bxcj). The filter and
+export code next to it in `src/tui.rs` is in the same state. Its `WaveformState`
+draws the input row of `fw tui listen`.
 
 The `LiveTranscriptionView` is a standalone TUI component designed for real-time
 transcription display. Unlike the main TUI (which reads persisted data from the
@@ -487,7 +488,8 @@ cargo test --lib tui::
 
 - **Live session view** (`fw tui listen`, bd-rt-tui-live-zx0x, bd-ndl3):
   committed text, partial tail, corrections, speaker turns and warnings of a
-  running session, wrapped to the terminal.
+  running session, wrapped to the terminal, and a row with the loudness of the
+  latest audio.
 - **Speaker colors in the timeline** (section 4.2).
 - **Transcript search** (section 4.4).
 

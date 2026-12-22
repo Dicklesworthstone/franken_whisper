@@ -131,7 +131,7 @@ Agent workflows make the problem worse. Modern LLM agents need **structured**, *
   for video and exotic codecs, and is auto-provisioned on Linux x86_64 if
   missing.
 - **Native engine rollout governance.** In-process Rust replacements follow a 5-stage rollout (Shadow → Validated → Fallback → Primary → Sole). The shipped default is `Sole`, so bridges run only after an explicit operator opt-out or rollout override.
-- **TTY audio transport.** Compressed audio (mu-law + zlib + base64) over PTY links with handshake, integrity hashes, deterministic retransmission, and an adaptive bitrate controller. A transcript-streaming control-frame vocabulary (protocol v2) is defined with library emitters and parsers; no CLI command yet streams a live transcription over the link (handshakes still negotiate v1).
+- **TTY audio transport.** Compressed audio (mu-law + zlib + base64) over PTY links with handshake, integrity hashes, and deterministic retransmission. Live transcripts travel the same way: `ssh HOST 'fw robot listen --tty-frames' | fw tty-audio decode-transcript`.
 - **Word-level timestamps.** First-class support via `whisper.cpp`'s word-timestamp pipeline, with the cancellation token threaded into the inner extraction loop.
 
 ### Why franken_whisper?
@@ -141,7 +141,7 @@ Agent workflows make the problem worse. Modern LLM agents need **structured**, *
 | Streaming output | partial | — | — | **sequenced NDJSON stage events** |
 | Machine-readable errors | exit code only | exceptions | exceptions | **13 exact `FW-*` error codes** |
 | Adaptive backend selection | — | — | — | **Bayesian decision contract** |
-| Run persistence | — | — | — | **SQLite + JSONL replay packs** |
+| Run persistence | — | — | — | **SQLite + JSONL export** |
 | Diarization | TinyDiarize hints | yes (HF token) | yes | **native Sortformer default + Rust acoustic fallback + explicit ECAPA** |
 | Compute acceleration | CUDA / Metal | CUDA / MPS | CUDA | **FrankenTorch CPU kernels + automatic Metal on macOS** |
 | Cancellation | `SIGKILL` | `KeyboardInterrupt` | `SIGKILL` | **cooperative `CancellationToken`** |
@@ -243,7 +243,7 @@ measurements are retained in
 
 ### Adaptive Controllers With Conservative Fallbacks
 
-Every adaptive controller in the system (the backend router, the speculative window controller, the budget tuner, the TTY adaptive bitrate controller, the correction tracker) ships with an explicit *alien-artifact engineering contract*: state space, action space, loss matrix, posterior, calibration metric, deterministic fallback, and an evidence ledger. When models drift, the system **falls back to a deterministic policy** rather than confidently making bad decisions.
+Every adaptive controller in the system (the backend router, the speculative window controller, the budget tuner, the correction tracker) ships with an explicit *alien-artifact engineering contract*: state space, action space, loss matrix, posterior, calibration metric, deterministic fallback, and an evidence ledger. When models drift, the system **falls back to a deterministic policy** rather than confidently making bad decisions.
 
 ---
 
@@ -304,7 +304,7 @@ Most tools occupy one level. `franken_whisper` is the orchestration layer: it wr
 | Run history | — | — | — | — | **SQLite WAL + JSONL export/import** |
 | Decision audit trail | — | — | — | — | **200-entry evidence ledger** |
 | Replay envelopes | — | — | — | — | **SHA-256 content + output hashes** |
-| Replay packs | — | — | — | — | **4-artifact deterministic reproducibility bundle** |
+| Replay packs | — | — | — | — | **request, environment and hashes per run (`--replay-pack`)** |
 | Structured errors | exit code | exceptions | exceptions | — | **13 exact terminal `FW-*` codes** |
 | NDJSON streaming | partial | — | — | WebSocket | **sequenced stage events** |
 | Cancellation | `SIGKILL` | `KeyboardInterrupt` | — | — | **cooperative `CancellationToken`** |
@@ -1494,6 +1494,7 @@ franken_whisper transcribe [OPTIONS]
 | `--output-json-full` | Extended JSON with metadata |
 | `--output-lrc` | LRC karaoke format |
 | `--output-rttm` | Labeled speaker turns from the finalized diarization report, including overlapping voices |
+| `--replay-pack DIR` | `DIR/RUN_ID/` with the request, the program and platform, and hashes of the audio and the result |
 
 **Storage:**
 
@@ -2076,8 +2077,11 @@ franken_whisper sync import-jsonl --input ./snapshot \
   --conflict-policy reject|skip|overwrite|overwrite-strict \
   [--db <PATH>] [--state-root <PATH>]
 
-# compare a database against a full snapshot without importing (exit 1 on mismatch)
+# compare a database against a snapshot without importing (exit 1 on mismatch)
 franken_whisper sync validate-jsonl --input ./snapshot [--db <PATH>]
+
+# check that a snapshot can be restored, without any database (exit 1 if not)
+franken_whisper sync verify-jsonl --input ./snapshot
 ```
 
 Full and incremental exports publish format-2 snapshots. The root `manifest.json` selects an immutable `snapshot-<id>/` directory containing `runs.jsonl`, `segments.jsonl`, and `events.jsonl`. All channels, checksums, and optional gzip compression finish before one atomic manifest replacement makes the new snapshot visible. A failed replacement preserves the previous complete backup. Each retained snapshot has its own standalone manifest and can be imported directly; earlier snapshots and incomplete staging directories are retained, so export history consumes additional disk space. Existing format-1 archives remain readable, and replacing one preserves its exact manifest and verified channel copies before publication. An incremental snapshot also contains the declared `deleted_runs.jsonl` channel. Only listed runs are candidates for deletion. Applying a listed deletion to an existing target run requires `--conflict-policy overwrite` or `overwrite-strict`. The default `reject` policy rolls back the import because a v1 tombstone cannot verify whether the target was changed or recreated; `skip` preserves that run and reports a conflict. An already-absent run is a no-op under every policy.
@@ -2107,6 +2111,9 @@ franken_whisper tty-audio control ack --up-to-seq 42
 franken_whisper tty-audio control backpressure --remaining-capacity 64
 franken_whisper tty-audio control retransmit-request --sequences 1,2,4
 franken_whisper tty-audio control retransmit-response --sequences 1,2,4
+
+# live transcript from another machine, restored to robot NDJSON
+ssh caption-host 'fw robot listen --tty-frames --no-persist' | fw tty-audio decode-transcript
 
 # automated retransmit loop with strategy escalation
 cat frames.ndjson | franken_whisper tty-audio control retransmit-loop --rounds 3
@@ -2161,6 +2168,8 @@ franken_whisper tui listen --source file-replay --input talk.wav --realtime-pace
   through the earlier ones
 - Confirm-lane verdicts: `✓` confirmed or `✎` corrected text shown beneath the
   fast-lane text — humans see revisions that agents receive as separate events
+- A row of bars with the loudness of the latest audio, one for each tenth of a
+  second: it moves when you speak into the right microphone
 - With `--diarize`, a pane with the latest speaker turns
 - Warnings pane while there are any, session-stats footer (TTFT, step latency,
   capture overruns)
@@ -2461,24 +2470,24 @@ Given identical input audio and the same backend version, the output hash should
 
 ### Replay Packs
 
-Self-contained **replay packs** capture everything needed to reproduce and analyze a run:
+With `--replay-pack DIR`, `fw transcribe` and `fw robot run` write one **replay pack** for each completed run, which says how to repeat the run and whether its result has changed:
 
 ```
-replay_pack/
+DIR/RUN_ID/
   env.json                # EnvSnapshot:    OS, arch, backend identity/version, fw version
   manifest.json           # PackManifest:   trace_id, run_id, timestamps, content hashes
-  repro.lock              # ReproLock:      routing evidence, replay envelope, request params
+  repro.lock              # ReproLock:      the request, routing evidence, replay envelope
   tolerance_manifest.json # ToleranceManifest: schema version, timestamp tolerance
 ```
 
 | File | Struct | Contents |
 |------|--------|----------|
 | `env.json` | `EnvSnapshot` | OS, architecture, backend identity/version, franken_whisper version (compile-time `CARGO_PKG_VERSION`) |
-| `manifest.json` | `PackManifest` | trace_id, run_id, start/finish timestamps, input/output SHA-256 hashes, segment/event/evidence counts |
-| `repro.lock` | `ReproLock` | Routing evidence chain, frozen replay envelope, original backend request, diarize flag |
+| `manifest.json` | `PackManifest` | trace_id, run_id, start/finish timestamps, SHA-256 hashes of the input, the result and the engine's raw output, segment/event/evidence counts |
+| `repro.lock` | `ReproLock` | The complete request (input path, model, language, prompt and every other setting), routing evidence chain, replay envelope |
 | `tolerance_manifest.json` | `ToleranceManifest` | Schema version (`tolerance-manifest-v2`), timestamp tolerance, text/speaker exactness flags, optional validated native rollout stage, segment/event counts |
 
-All four files are **deterministic for the same `RunReport` and runtime environment**. `env.json` deliberately records OS and architecture, so packs created on different platforms are expected to differ there; unexplained differences on the same runtime indicate pipeline or provenance drift.
+A pack holds neither the audio nor the transcript. Two runs of one recording differ in their IDs and times, so compare `input_content_hash` and `result_hash` in `manifest.json`: the same input with another result hash means that the transcript or its speakers changed, and `env.json` and `repro.lock` show what else did. `result_hash` covers the language, the segments (times, text, speaker) and the speaker turns, whichever command or machine made them. `output_payload_hash` covers the engine's raw output, which also names the model's path, the threads and other details of the run, but not the speakers. An input that `--checkpoint` resumes gets no new pack.
 
 ### Conformance Harness
 
@@ -2614,7 +2623,7 @@ RELEASE SAVEPOINT fw_persist_N
 
 If the token fires between inserts, the savepoint rolls back cleanly. If the process is killed during `RELEASE`, SQLite's journal recovery handles it on next open. Savepoints (not top-level transactions) let concurrent sessions nest persist calls without deadlocking.
 
-**Concurrent Session Support.** Multiple agents can persist in parallel through `RunStore::begin_concurrent_session("agent_alpha")`, which acquires a named savepoint (`fw_session_{name}`). Session names are validated to be `[A-Za-z0-9_]` only, so no SQL injection via session names is possible.
+**Grouping Several Writes.** `RunStore::begin_concurrent_session("nightly_batch")` opens a named savepoint (`fw_session_{name}`) on the store's connection. What the store saves until `commit()` is kept or undone as a whole. Session names are validated to be `[A-Za-z0-9_]` only, so no SQL injection via session names is possible.
 
 **WAL Mode & Storage Configuration:**
 
@@ -2908,6 +2917,7 @@ pub trait Engine: Send + Sync {
         normalized_wav: &Path,
         work_dir: &Path,
         timeout: Duration,
+        token: Option<&CancellationToken>,
     ) -> FwResult<TranscriptionResult>;
 }
 ```
@@ -3027,9 +3037,9 @@ Control frames use the same NDJSON line format but with a `"type"` field instead
 {"type":"session_close","reason":"complete","last_data_seq":100}
 ```
 
-### TTY Audio: Adaptive Bitrate & FEC
+### TTY Audio: Adaptive Bitrate & FEC (library)
 
-The `AdaptiveBitrateController` monitors link quality in real time and adjusts compression dynamically:
+A pipe such as `tty-audio encode | ssh HOST ...` has no way back, so the sender cannot learn about losses and no command adapts to them: `encode` always uses zlib level 1 and sends each frame once. A program with a two-way link can use the library's `AdaptiveBitrateController`. It counts the deliveries the program reports and chooses from this table:
 
 | Frame Loss Rate | Link Quality | Compression | Critical Frame FEC |
 |-----------------|--------------|-------------|--------------------|
@@ -3037,7 +3047,7 @@ The `AdaptiveBitrateController` monitors link quality in real time and adjusts c
 | 1% – 10% | Moderate | zlib level 6 (default) | 2× |
 | > 10% | Poor | zlib level 9 (best) | 3× |
 
-**Critical Frame FEC.** Control frames essential for protocol correctness (handshake, session_close, ack) are emitted multiple times based on current link quality. Under 10% loss, every handshake frame is transmitted 3× to ensure at least one copy arrives. With independent frame loss at rate `p`, the probability all `k` copies are lost is `p^k`.
+**Critical Frame FEC.** `emit_critical_frame_with_fec` writes a control frame that must arrive (handshake, session_close, ack) as many times as the table says. Above 10% loss that is 3×. With independent frame loss at rate `p`, the probability all `k` copies are lost is `p^k`.
 
 **Link Quality Assessment.**
 
@@ -3046,9 +3056,14 @@ frame_loss_rate = frames_lost / frames_sent
 link_quality   = 1.0 - frame_loss_rate
 ```
 
-Quality transitions trigger compression changes on subsequent frames; this gives automatic adaptation without manual tuning.
+**Live transcripts over TTY (protocol v2).** `fw robot listen --tty-frames` wraps every live event in a numbered frame with a SHA-256 hash, and `fw tty-audio decode-transcript` checks the frames and restores the ordinary robot NDJSON. A missing or damaged frame, or a session that ends early, is an error:
 
-**Transcript Streaming over TTY (Protocol v2, library-level).** Beyond raw audio, the TTY protocol defines three transcript control frame types. The library can emit and parse them (`tty_audio::emit_tty_transcript_*`), but no CLI command currently produces them from a live or speculative run, and handshakes still negotiate protocol v1:
+```bash
+# captions here, microphone and model there
+ssh caption-host 'fw robot listen --tty-frames --no-persist' | fw tty-audio decode-transcript
+```
+
+**Transcript frames (library).** The protocol also defines three frames for the older speculative windows. The library can emit and parse them (`tty_audio::emit_tty_transcript_*`); no command produces them:
 
 | Frame Type | Direction | Purpose |
 |------------|-----------|---------|
@@ -3406,7 +3421,6 @@ Every adaptive controller in `franken_whisper` follows a formal *alien-artifact 
 **Controllers using this contract:**
 
 - Backend router (Bayesian backend selection)
-- Adaptive bitrate controller (TTY audio link quality)
 - Budget tuner (pipeline stage timeout recommendations)
 - Correction tracker (speculation confirmation thresholds)
 - Speculative window controller (adaptive window sizing)
@@ -3598,8 +3612,8 @@ The `stage_start` timer is cleared on checkpoint failure so elapsed time from a 
 The `PipelineCx` carries a `Vec<serde_json::Value>` evidence accumulator that grows throughout the pipeline:
 
 1. **Routing decision**: the backend router pushes its decision evidence (posterior snapshot, loss matrix, chosen action).
-2. **Stage observations**: individual stages record evidence about unusual conditions (e.g., normalization fallback to ffmpeg, high latency).
-3. **Conformance results**: when native engines run in shadow / validated mode, comparison results are recorded as evidence.
+2. **Stage observations**: the compute context of the acceleration stage, and the time each stage took against its budget.
+3. **Trouble in the native engine**: windows whose text was dropped, and GPU commands that failed and ran again.
 
 All accumulated evidence is included in the final `RunReport.evidence` field and persisted alongside the run in SQLite. This enables post-hoc debugging without needing to reproduce exact conditions.
 
@@ -3608,20 +3622,19 @@ All accumulated evidence is included in the final `RunReport.evidence` field and
 `fw tui` provides a three-pane interface:
 
 ```
-+-------------------+-------------------------------------+
-|                   |                                     |
-|   Runs List       |   Timeline / Transcript             |
-|   (left pane)     |   (main pane)                       |
-|                   |                                     |
-|   - run-abc       |   [0.0s - 2.5s] Hello world         |
-|   - run-def       |   [2.5s - 5.1s] How are you         |
-|   > run-ghi       |   [5.1s - 7.3s] [SPK_01] Fine       |
-|                   |                                     |
-+-------------------+-------------------------------------+
-|   Event Details (bottom pane)                           |
-|   stage: backend | code: backend.ok | 4.2s              |
-+---------------------------------------------------------+
+franken_whisper :: Loaded 2 runs from ...
++ Runs [FOCUS] -------+ Transcript Timeline -----------------------+
+| > Dec 21 21:42 Turn | 000 00:00:00.000 -> 00:00:08.020           |
+|   Dec 21 17:05 And  | [SPEAKER_00] Turnips and carrots and ...   |
+|                     | 001 00:00:08.020 -> 00:00:11.140 ...       |
+|                     +--------------------------------------------+
+|                     + Stage Events of 94e0435c-..., whisper_cpp -+
+|                     | 001 [ingest] ingest.start | ...            |
++---------------------+--------------------------------------------+
+q quit | h/? help | ...
 ```
+
+The list on the left shows when each run started, in local time, and how its text begins. The title of the lower pane gives the selected run's ID for `fw runs --id`.
 
 **Keyboard Bindings:**
 
@@ -3637,7 +3650,7 @@ All accumulated evidence is included in the final `RunReport.evidence` field and
 | `h` or `?` | Toggle help overlay |
 | `q` or `Ctrl+C` | Quit |
 
-**Speaker Color Assignment.** Speakers are assigned distinct colors via an FNV-1a-style hash of the speaker label, mapped to an 8-color palette. The same speaker always gets the same color within a session, making multi-speaker conversations visually parseable.
+**Speaker Color Assignment.** A hash of the speaker label picks one of eight colors, so a label has the same color in every run. `SPEAKER_00` to `SPEAKER_07` all differ; other labels can share a color.
 
 **Missing data.** Segments without timestamps show `--:--:--.---` in their place; an error while loading a run appears in the top line.
 
@@ -3802,19 +3815,14 @@ franken_whisper robot run \
 **Offline archival workflow:**
 
 ```bash
-# Transcribe everything into a custom DB
-for f in archive/*.mp3; do
-  franken_whisper transcribe --input "$f" --db archive.sqlite3 --json > /dev/null
-done
+# Transcribe everything into a custom DB (the model loads once)
+ls archive/*.mp3 | franken_whisper transcribe --inputs-from - --db archive.sqlite3 --json > /dev/null
 
-# Export to portable JSONL
-franken_whisper sync export-jsonl --output ./archive_snapshot --db archive.sqlite3
+# Export to portable JSONL, compressed
+franken_whisper sync export-jsonl --gzip --output ./archive_snapshot --db archive.sqlite3
 
-# Optionally gzip the snapshot for storage (the import path auto-detects .gz)
-gzip ./archive_snapshot/*.jsonl
-
-# Re-import to validate; conflict-policy=skip is a no-op on the original DB
-franken_whisper sync import-jsonl --input ./archive_snapshot --conflict-policy skip --db archive.sqlite3
+# Check that the snapshot can be restored
+franken_whisper sync verify-jsonl --input ./archive_snapshot
 ```
 
 **Low-bandwidth remote transcription via TTY:**
@@ -3863,7 +3871,7 @@ This prioritizes runtime performance while retaining a stripped distribution bin
 | **Pipeline stage** | One of 10 composable processing steps (Ingest, Normalize, VAD, Separate, Backend, Accelerate, Align, Punctuate, Diarize, Persist) |
 | **Posterior** | Beta distribution `Beta(α, β)` modeling estimated success probability for a backend |
 | **Replay envelope** | SHA-256 hash summary (input, backend identity, output) for detecting drift between runs |
-| **Replay pack** | Four-artifact directory (`env.json`, `manifest.json`, `repro.lock`, `tolerance_manifest.json`) capturing everything needed to reproduce a run |
+| **Replay pack** | The folder `--replay-pack DIR` writes for a run (`env.json`, `manifest.json`, `repro.lock`, `tolerance_manifest.json`): how to repeat it, and hashes to compare |
 | **Robot mode** | The `robot` subcommand; emits structured NDJSON events for machine consumption rather than human-readable text |
 | **Savepoint** | SQLite's nested transaction mechanism; used for concurrent session isolation and cancellation-safe writes |
 | **Speculative streaming** | Dual-model pattern where a fast model emits partial transcripts immediately and a quality model confirms or corrects them |
@@ -3929,12 +3937,12 @@ rm .franken_whisper/storage.sqlite3
 `franken_whisper` is both a CLI binary and a Rust library. The public API exposes every module for embedding ASR pipelines in other applications:
 
 ```rust
-use franken_whisper::backend::{BackendRouter, Engine};
+use franken_whisper::backend::{Engine, engine_for};
 use franken_whisper::orchestrator::{PipelineConfig, PipelineBuilder, FrankenWhisperEngine};
 use franken_whisper::model::{TranscribeRequest, BackendKind, TranscriptionResult};
 use franken_whisper::storage::RunStore;
 use franken_whisper::robot::robot_schema_value;
-use franken_whisper::tty_audio::{encode_wav_to_frames, decode_frames_to_raw};
+use franken_whisper::tty_audio::{decode_frames_to_raw, encode_to_writer};
 use franken_whisper::conformance::compare_segments_with_tolerance;
 use franken_whisper::error::{FwError, FwResult};
 ```
@@ -3947,7 +3955,7 @@ use franken_whisper::error::{FwError, FwResult};
 | `TranscriptionResult` | `model` | Backend output: transcript, segments, language, acceleration metadata |
 | `TranscriptionSegment` | `model` | Individual segment: start/end times, text, speaker, confidence |
 | `RunReport` | `model` | Complete run envelope: request + result + events + evidence + replay |
-| `BackendKind` | `model` | Enum: `Auto`, `WhisperCpp`, `InsanelyFast`, `WhisperDiarization` |
+| `BackendKind` | `model` | Enum: `Auto`, `WhisperCpp`, `InsanelyFast`, `WhisperDiarization`, and `NativeListen` for saved live sessions |
 | `FrankenWhisperEngine` | `orchestrator` | Main pipeline orchestrator |
 | `PipelineConfig` | `orchestrator` | Ordered list of stages to execute |
 | `PipelineBuilder` | `orchestrator` | Fluent constructor for pipeline configs |
@@ -3956,7 +3964,7 @@ use franken_whisper::error::{FwError, FwResult};
 | `TtyAudioFrame` | `tty_audio` | Protocol frame with seq, codec, payload, integrity hashes |
 | `TtyControlFrame` | `tty_audio` | Control messages (handshake, ack, retransmit, backpressure, transcript_*) |
 | `DecodeReport` | `tty_audio` | Decode telemetry: frames decoded, gaps, duplicates, failures |
-| `ReplayEnvelope` | `replay_pack` | SHA-256 hash summary for deterministic replay |
+| `ReplayEnvelope` | `model` | SHA-256 hashes of a run's audio and output, for comparing runs |
 | `FwError` | `error` | Error enum with 12 variants, each mapping to a stable `FW-*` code |
 | `SegmentCompatibilityTolerance` | `conformance` | Drift thresholds for cross-engine comparison |
 
@@ -4416,7 +4424,7 @@ Yes. `franken_whisper` is both a library crate and a binary. The public API expo
 Each run produces a `ReplayEnvelope` containing SHA-256 hashes of the input content, backend identity, and output payload. This allows detecting drift when re-running the same input.
 
 **Q: What's the "replay pack"?**
-A four-file deterministic bundle (`env.json`, `manifest.json`, `repro.lock`, `tolerance_manifest.json`) that captures everything needed to reproduce a run on a different machine. The same report on the same runtime is byte-identical; `env.json` intentionally differs when OS or architecture differs.
+Four small files that `--replay-pack DIR` writes for each run: `env.json` (program and platform), `manifest.json` (IDs, times and hashes), `repro.lock` (the request and the routing decision) and `tolerance_manifest.json`. With the recording and the same model you can repeat the run and compare the hashes.
 
 **Q: How does cancellation work?**
 Ctrl+C sets a global shutdown flag. The `CancellationToken` propagates through
@@ -4462,7 +4470,7 @@ SQLite fits a single-machine CLI tool: zero configuration, no daemon, ACID trans
 Yes. Any video file ffmpeg can decode (MP4, MKV, AVI, MOV, WebM, …) is handled automatically. The ffmpeg fallback extracts the audio track using `-vn`.
 
 **Q: What's the "alien-artifact engineering contract"?**
-A design discipline for adaptive controllers. Every adaptive system in `franken_whisper` (the router, the bitrate controller, the budget tuner, the speculation window controller, the correction tracker, and the default-off live cadence/holdback controllers) must declare an explicit state space, action space, loss matrix, calibration metric, deterministic fallback trigger, and evidence ledger. This prevents adaptive systems from making unbounded bad decisions when their models are wrong.
+A design discipline for adaptive controllers. Every adaptive system in `franken_whisper` (the router, the budget tuner, the speculation window controller, the correction tracker, and the default-off live cadence/holdback controllers) must declare an explicit state space, action space, loss matrix, calibration metric, deterministic fallback trigger, and evidence ledger. This prevents adaptive systems from making unbounded bad decisions when their models are wrong.
 
 **Q: Will my HuggingFace token end up in log files?**
 No. Every command line is rendered through `render_command_for_log()` which redacts `--hf-token` values. The redaction applies to tracing output, error messages, and snapshot tests alike.
@@ -4609,7 +4617,7 @@ done
 ### Health Check in CI/CD
 
 ```bash
-# Verify all backends are available before running tests
+# Verify that at least one backend, ffmpeg and the database are ready
 status=$(franken_whisper robot health 2>/dev/null | jq -r '.overall_status')
 if [ "$status" != "ok" ]; then
   echo "Backend health check failed"
@@ -4621,15 +4629,14 @@ fi
 ### Export and Archive Run History
 
 ```bash
-# Full export
-franken_whisper sync export-jsonl --output ./backup
+# Full export, compressed (leave out --gzip for plain JSONL)
+franken_whisper sync export-jsonl --gzip --output ./backup
 
-# Gzip the snapshot out-of-band (the import path auto-detects .gz)
-gzip ./backup/*.jsonl
+# Check that the backup can be restored
+franken_whisper sync verify-jsonl --input ./backup
 
-# Re-import into a scratch DB to verify the snapshot round-trips
-franken_whisper sync import-jsonl --input ./backup --conflict-policy reject \
-  --db /tmp/verify.sqlite3
+# Restore it into a new database
+franken_whisper sync import-jsonl --input ./backup --db ./restored.sqlite3
 ```
 
 ### TTY Audio Over SSH
@@ -4681,7 +4688,7 @@ fn query_history(db_path: &str, limit: usize) -> Result<(), Box<dyn std::error::
     let runs = store.list_recent_runs(limit)?;
 
     for run in &runs {
-        println!("{}: {} ({})", run.run_id, run.transcript_preview, run.backend);
+        println!("{}: {} ({})", run.run_id, run.transcript_preview, run.backend.as_str());
     }
 
     Ok(())
@@ -5003,7 +5010,6 @@ ENCODER                                                 DECODER
 8. on RetransmitRequest:
    look up requested sequences in send buffer
    emit RetransmitResponse with payloads
-   if adaptive bitrate active and loss > 10%, escalate compression and FEC
 
 9. retransmit_loop escalates across rounds:
    Round 1 (Simple)   : emit 1 copy per missing frame
@@ -5191,20 +5197,18 @@ Secret values (HuggingFace tokens, in particular) never enter the log stream; `r
 
 ### Concurrent Agents Pattern
 
-Multiple agents can persist into a single SQLite database safely:
+Several agents can save runs into one SQLite database at the same time. Each opens its own store, or simply runs `fw transcribe` with the same `--db`:
 
 ```rust
-// Agent A's session
+// In every process or thread:
 let store = RunStore::open(&db_path)?;
-let session = store.begin_concurrent_session("agent_alpha")?;
-session.persist_report(&report_a)?;
-session.commit()?;  // RELEASE SAVEPOINT fw_session_agent_alpha
+store.persist_report(&report)?;
 
-// Agent B can run concurrently against the same database:
-let store_b = RunStore::open(&db_path)?;
-let session_b = store_b.begin_concurrent_session("agent_beta")?;
-session_b.persist_report(&report_b)?;
-session_b.commit()?;
+// To save several reports together or not at all:
+let batch = store.begin_concurrent_session("nightly_batch")?;
+store.persist_report(&report_a)?;
+store.persist_report(&report_b)?;
+batch.commit()?; // without commit, dropping the session undoes both
 ```
 
 **Concurrency guarantees:**
@@ -5238,17 +5242,13 @@ VACUUM;
 **Backup procedure (recommended):**
 
 ```bash
-# 1. Export the database state to portable JSONL
-franken_whisper sync export-jsonl --output backup/$(date +%F)/
+# 1. Export the database state to portable JSONL, compressed
+franken_whisper sync export-jsonl --gzip --output backup/$(date +%F)/
 
-# 2. Gzip out-of-band (import reads .jsonl.gz transparently)
-gzip backup/$(date +%F)/*.jsonl
+# 2. Check that the backup can be restored
+franken_whisper sync verify-jsonl --input backup/$(date +%F)/
 
-# 3. Verify the export integrity against the live database
-franken_whisper sync import-jsonl --input backup/$(date +%F)/ \
-  --conflict-policy skip
-
-# 4. Copy the snapshot off-host
+# 3. Copy the snapshot off-host
 rsync -a backup/$(date +%F)/ user@host:/srv/franken_whisper/backups/
 ```
 
@@ -5476,14 +5476,14 @@ The orchestrator treats backend output as untrusted JSON: it must parse correctl
 | Use case | Configuration sketch |
 |----------|----------------------|
 | **Meeting transcription with speakers** | `transcribe --input meeting.mp3 --json` (native Whisper plus native Sortformer by default; explicit count hints remain optional) |
-| **Podcast batch processing** | `for f in podcasts/*.mp3; do franken_whisper transcribe --input "$f" --backend whisper-cpp --model large-v3-turbo --json; done` |
+| **Podcast batch processing** | `ls podcasts/*.mp3 \| fw transcribe --inputs-from - --json` (the model loads once; one JSON record per file) |
 | **Live transcription dashboard** | `fw robot listen --source stdin-pcm` piped to a Server-Sent Events translator — true-live deltas, not batch stage events |
 | **Voicemail archival** | `transcribe --stdin --backend auto --json` invoked from a mail-handler hook |
-| **Live event captioning over SSH** | `tty-audio encode --input mic.wav` ➜ SSH ➜ `tty-audio decode --output a.wav && franken_whisper transcribe --input a.wav --json` |
+| **Live event captioning over SSH** | `ssh caption-host 'fw robot listen --tty-frames --no-persist' \| fw tty-audio decode-transcript` |
 | **Multi-language conference transcription** | `transcribe --input session.mp4 --language ja --translate --json` (transcribe Japanese, translate to English) |
 | **Compliance / QA scanning** | `transcribe --input call.wav --json` piped to `jq` for regex matching on `segments[].text` |
 | **Voice-note search index** | Persist all runs into a dedicated DB, `sync export-jsonl` nightly, ingest `segments.jsonl` into a full-text search index keyed by `(run_id, idx)` |
-| **Forensic transcription with audit trail** | `--json --output-srt --output-vtt` plus a snapshot of the replay pack for chain-of-custody |
+| **Forensic transcription with audit trail** | `--json --output-srt --output-vtt --replay-pack packs` for the request and the hashes of audio and result |
 | **Karaoke / lyrics alignment** | `transcribe --input song.mp3 --output-lrc --json` then post-process with the word-level timestamps via library API |
 | **Real-time accessibility captioning** | `fw robot listen` with committed `transcript.delta` text driving captions and the async quality lane's `transcript.confirm` / `transcript.correct` refining them after each utterance closes |
 | **Air-gapped sensitive recordings** | Preseed and verify both release packages, install with `--offline`, and add `--no-persist` if local transcript storage is forbidden |
@@ -5847,7 +5847,7 @@ The SQLite database grows roughly linearly with transcribed audio. Rough estimat
 
 Per 1,000 hours of transcribed audio, expect the database to grow to roughly 100–250 MB in the default configuration, 200–500 MB with diarization and speculation. WAL files add transient overhead; run `PRAGMA wal_checkpoint(TRUNCATE)` periodically (or let SQLite checkpoint naturally between sessions) to keep them bounded.
 
-JSONL snapshots are larger than the SQLite database (no compression by default, redundant text), roughly 2–3× the DB size. Pipe through `gzip` for ~5–10× compression ratio on JSONL (which is highly repetitive). The import path transparently handles `.gz` so gzipped snapshots are first-class.
+JSONL snapshots are larger than the SQLite database (no compression by default, redundant text), roughly 2–3× the DB size. `export-jsonl --gzip` compresses them, about 5–10× since JSONL is highly repetitive, and the import reads them directly.
 
 ---
 
@@ -5855,7 +5855,7 @@ JSONL snapshots are larger than the SQLite database (no compression by default, 
 
 To add a new backend (say, a Vosk or wav2vec2 bridge):
 
-1. **Add a `BackendKind` variant** in `src/model.rs` and update `BackendKind::as_str()` / `parse_backend()` / serde derives.
+1. **Add a `BackendKind` variant** in `src/model.rs` and update `BackendKind::as_str()`, `parse_stored_backend()` in `src/storage.rs`, and the clap and serde attributes.
 2. **Create `src/backend/<new>.rs`** implementing the `Engine` trait:
    ```rust
    pub trait Engine: Send + Sync {
@@ -5869,11 +5869,12 @@ To add a new backend (say, a Vosk or wav2vec2 bridge):
            normalized_wav: &Path,
            work_dir: &Path,
            timeout: Duration,
+           token: Option<&CancellationToken>,
        ) -> FwResult<TranscriptionResult>;
    }
    ```
-3. **Wire into `BackendRouter`** in `src/backend/mod.rs`:
-   - Add to the engine enumeration.
+3. **Wire into the router** in `src/backend/mod.rs`:
+   - Add to `all_engines()` and `engine_for()`.
    - Add a prior `(α, β)` to `prior_for()`.
    - Add a `quality_proxy(kind, request)` entry for both diarize and non-diarize cases.
    - Add a `latency_proxy` base cost.
@@ -6164,15 +6165,14 @@ franken_whisper robot routing-history --limit 100 \
            | {run_id, decision_id, calibration_score, e_process, mode}'
 ```
 
-### Validate all replay packs in a directory
+### See whether an update changed the results
 
 ```bash
-for d in replay_packs/*/; do
-  for f in env.json manifest.json repro.lock tolerance_manifest.json; do
-    [ -f "$d/$f" ] || echo "MISSING: $d/$f"
-  done
-done
-# Cross-check: re-running the same input should produce byte-identical packs
+fw transcribe --input canary.wav --replay-pack replay_packs   # before
+fw transcribe --input canary.wav --replay-pack replay_packs   # after
+jq -r '[.input_content_hash, .result_hash, .started_at] | @tsv' \
+  replay_packs/*/manifest.json | sort
+# The same first column with another second column: the result changed.
 ```
 
 ### Confirm a backend version drift

@@ -2514,6 +2514,99 @@ fn sync_cli_incremental_gzip_export_import_and_validate() {
     assert_eq!(remaining, ["cli-keep"]);
 }
 
+/// `sync verify-jsonl` accepts an archive that can be restored, plain or
+/// gzip, refuses a damaged one, and leaves nothing behind.
+#[test]
+fn sync_cli_verifies_an_archive_without_any_database() {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    fn files(dir: &Path, into: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).expect("read directory") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                files(&path, into);
+            } else {
+                into.insert(path.clone(), std::fs::read(&path).expect("read file"));
+            }
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let source_db = dir.path().join("source.sqlite3");
+    let store = RunStore::open(&source_db).expect("store");
+    for run_id in ["one", "two"] {
+        store
+            .persist_report(&fixture_report(run_id, &source_db))
+            .expect("persist");
+    }
+    drop(store);
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).expect("working directory");
+    let fw = |args: &[&str]| {
+        ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"))
+            .current_dir(&empty)
+            .env_remove("FRANKEN_WHISPER_DB")
+            .env_remove("FRANKEN_WHISPER_STATE_DIR")
+            .args(args)
+            .output()
+            .expect("run franken_whisper")
+    };
+
+    let state = dir.path().join("state");
+    for gzip in [false, true] {
+        let archive = dir.path().join(if gzip { "gzip" } else { "plain" });
+        let archive_arg = archive.to_str().expect("utf-8 path");
+        let mut export = vec![
+            "sync",
+            "export-jsonl",
+            "--db",
+            source_db.to_str().expect("utf-8 path"),
+            "--state-root",
+            state.to_str().expect("utf-8 path"),
+            "--output",
+            archive_arg,
+        ];
+        if gzip {
+            export.push("--gzip");
+        }
+        assert!(fw(&export).status.success());
+
+        let mut before = BTreeMap::new();
+        files(&archive, &mut before);
+        let verify = ["sync", "verify-jsonl", "--input", archive_arg];
+        let output = fw(&verify);
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("report json");
+        assert_eq!(report["is_valid"], true);
+        assert_eq!(report["archive_mode"], "full");
+        assert_eq!(report["row_counts"]["runs"], 2);
+        let mut after = BTreeMap::new();
+        files(&archive, &mut after);
+        assert!(before == after, "the archive changed");
+        assert_eq!(std::fs::read_dir(&empty).expect("list").count(), 0);
+
+        let (runs, bytes) = before
+            .iter()
+            .find(|(path, _)| {
+                path.file_name()
+                    .is_some_and(|name| name == "runs.jsonl" || name == "runs.jsonl.gz")
+            })
+            .expect("the archive's runs");
+        let mut damaged = bytes.clone();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 1;
+        std::fs::write(runs, damaged).expect("damage one byte");
+        let output = fw(&verify);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(!output.stderr.is_empty(), "the reason is missing");
+        std::fs::rename(runs, dir.path().join("moved")).expect("take the file away");
+        assert_eq!(fw(&verify).status.code(), Some(1));
+    }
+}
+
 #[test]
 fn sync_round_trip_preserves_data() {
     let dir = tempdir().expect("tempdir");
@@ -3038,6 +3131,7 @@ fn transcribe_args_rejects_no_input() {
         output_json_full: false,
         output_lrc: false,
         output_rttm: false,
+        replay_pack: None,
         no_timestamps: false,
         detect_language_only: false,
         split_on_word: false,
@@ -3139,6 +3233,7 @@ fn transcribe_args_rejects_multiple_inputs() {
         output_json_full: false,
         output_lrc: false,
         output_rttm: false,
+        replay_pack: None,
         no_timestamps: false,
         detect_language_only: false,
         split_on_word: false,
@@ -3953,6 +4048,7 @@ fn transcribe_args_maps_output_formats_to_backend_params() {
         output_json_full: false,
         output_lrc: true,
         output_rttm: false,
+        replay_pack: None,
         no_timestamps: false,
         detect_language_only: false,
         split_on_word: false,
@@ -5206,6 +5302,7 @@ fn transcribe_args_maps_mic_line_in_envelope_into_request() {
         output_json_full: false,
         output_lrc: false,
         output_rttm: false,
+        replay_pack: None,
         no_timestamps: false,
         detect_language_only: false,
         split_on_word: false,
@@ -8907,6 +9004,120 @@ fn a_call_becomes_a_page_whose_speakers_can_be_named_later() {
         !stderr.contains("Wrote ") && !stderr.contains("Saved "),
         "{stderr}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn every_completed_run_writes_the_replay_pack_asked_for() {
+    let dir = tempdir().expect("tempdir");
+    generate_voiced_wav_without_ffmpeg(&dir.path().join("one.wav"), 500);
+    generate_voiced_wav_without_ffmpeg(&dir.path().join("two.wav"), 250);
+    let stub = write_whisper_cpp_stub_binary(dir.path());
+    let fw = |command: &[&str], inputs: &[&str], packs: &str| {
+        let mut process = ProcessCommand::new(env!("CARGO_BIN_EXE_franken_whisper"));
+        process.current_dir(dir.path()).args(command).args([
+            "--no-diarize",
+            "--no-persist",
+            "--backend",
+            "whisper-cpp",
+            "--prompt",
+            "Zurich",
+            "--replay-pack",
+            packs,
+        ]);
+        for &input in inputs {
+            process.args(["--input", input]);
+        }
+        process
+            .env("FRANKEN_WHISPER_WHISPER_CPP_BIN", &stub)
+            .env("FRANKEN_WHISPER_NATIVE_EXECUTION", "0")
+            .env("FRANKEN_WHISPER_BRIDGE_NATIVE_RECOVERY", "0")
+            .env("FRANKEN_WHISPER_STATE_DIR", dir.path().join("state"))
+            .output()
+            .expect("run franken_whisper")
+    };
+    let read = |run_id: &serde_json::Value, name: &str| -> serde_json::Value {
+        let run_id = run_id.as_str().expect("run ID");
+        let path = dir.path().join("packs/new").join(run_id).join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        serde_json::from_str(&text).expect("JSON")
+    };
+    let count = || {
+        std::fs::read_dir(dir.path().join("packs/new"))
+            .expect("packs")
+            .count()
+    };
+
+    // For a person: the folder is named after the transcript.
+    let output = fw(&["transcribe"], &["one.wav"], "packs/new");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let folder = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Wrote packs/new/"))
+        .expect("the pack's folder");
+    let first = serde_json::json!(folder);
+    assert_eq!(read(&first, "manifest.json")["run_id"], first);
+    assert_eq!(
+        read(&first, "env.json")["franken_whisper_version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    let request = &read(&first, "repro.lock")["request"];
+    assert_eq!(request["input"]["path"], "one.wav");
+    assert_eq!(request["backend_params"]["prompt"], "Zurich");
+    assert_eq!(
+        read(&first, "tolerance_manifest.json")["segment_count"],
+        read(&first, "manifest.json")["segment_count"]
+    );
+
+    // A batch: one folder per input, and the same audio has the same hash.
+    let output = fw(
+        &["transcribe", "--json"],
+        &["one.wav", "two.wav"],
+        "packs/new",
+    );
+    let records = ndjson_lines(&output);
+    assert_eq!(records.len(), 2, "{records:?}");
+    let hash =
+        |run_id: &serde_json::Value| read(run_id, "manifest.json")["input_content_hash"].clone();
+    assert!(hash(&first).is_string());
+    assert_eq!(hash(&records[0]["report"]["run_id"]), hash(&first));
+    assert_ne!(hash(&records[1]["report"]["run_id"]), hash(&first));
+    assert_eq!(count(), 3);
+
+    // For an agent: one run and a batch.
+    let output = fw(&["robot", "run"], &["one.wav"], "packs/new");
+    let events = ndjson_lines(&output);
+    let last = events.last().expect("run_complete");
+    assert_eq!(last["event"], "run_complete");
+    let robot = read(&last["run_id"], "manifest.json");
+    assert_eq!(robot["run_id"], last["run_id"]);
+    // The same result, whichever command made it.
+    assert!(robot["result_hash"].is_string());
+    assert_eq!(
+        robot["result_hash"],
+        read(&first, "manifest.json")["result_hash"]
+    );
+    fw(&["robot", "run"], &["one.wav", "two.wav"], "packs/new");
+    assert_eq!(count(), 6);
+
+    // A folder that cannot be made is refused before any work.
+    let refused: [(&[&str], &[&str]); 4] = [
+        (&["transcribe", "--json"], &["one.wav"]),
+        (&["transcribe", "--json"], &["one.wav", "two.wav"]),
+        (&["robot", "run"], &["one.wav"]),
+        (&["robot", "run"], &["one.wav", "two.wav"]),
+    ];
+    for (command, inputs) in refused {
+        let output = fw(command, inputs, "one.wav/packs");
+        assert_eq!(output.status.code(), Some(1));
+        let events = ndjson_lines(&output);
+        let last = events.last().expect("run_error");
+        assert_eq!(last["code"], "FW-INVALID-REQUEST", "{events:?}");
+        assert!(last.to_string().contains("--replay-pack"), "{last}");
+        assert!(events.iter().all(|event| event["event"] != "stage"));
+    }
 }
 
 #[cfg(unix)]
