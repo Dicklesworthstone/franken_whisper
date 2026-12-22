@@ -4,25 +4,155 @@ use crate::error::{FwError, FwResult};
 #[cfg(feature = "tui")]
 mod enabled {
     use std::cell::{Cell, RefCell};
+    use std::io::Write as _;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use chrono::Utc;
-    use ftui::core::event::{Event, KeyCode, KeyEventKind, Modifiers};
-    use ftui::core::geometry::Rect;
-    use ftui::layout::{Constraint, Flex};
-    use ftui::render::frame::Frame;
-    use ftui::runtime::{Every, Subscription};
-    use ftui::text::{Line, Text, WrapMode, wrap_text};
-    use ftui::widgets::Widget;
-    use ftui::widgets::block::Block;
-    use ftui::widgets::paragraph::Paragraph;
-    use ftui::{App, Cmd, Model, PackedRgba, ScreenMode, Style};
+    use ftui_core::event::{Event, KeyCode, KeyEvent, KeyEventKind, Modifiers};
+    use ftui_core::geometry::Rect;
+    use ftui_core::shutdown_signal::{
+        clear_pending_termination_signal, pending_termination_signal,
+    };
+    use ftui_core::terminal_capabilities::TerminalCapabilities;
+    use ftui_core::terminal_session::{SessionOptions, TerminalSession};
+    use ftui_layout::{Constraint, Flex};
+    use ftui_render::buffer::Buffer;
+    use ftui_render::cell::PackedRgba;
+    use ftui_render::diff::BufferDiff;
+    use ftui_render::frame::Frame;
+    use ftui_render::grapheme_pool::GraphemePool;
+    use ftui_render::presenter::Presenter;
+    use ftui_style::Style;
+    use ftui_text::{Line, Text, WrapMode, wrap_text};
 
+    use self::widgets::{Block, Paragraph};
     use crate::error::{FwError, FwResult};
     use crate::model::{BackendKind, RunSummary, StoredRunDetails, TranscriptionSegment};
     use crate::storage::RunStore;
     use crate::youtube::render::format_timestamp_label;
+
+    /// The two widgets these views need, on top of ftui's drawing. ftui's own
+    /// are in `ftui-widgets`, which depends on `ftui-runtime`, and that crate
+    /// needs a nightly compiler on Unix.
+    mod widgets {
+        use ftui_core::geometry::Rect;
+        use ftui_render::cell::Cell;
+        use ftui_render::drawing::{BorderChars, Draw as _};
+        use ftui_render::frame::Frame;
+        use ftui_style::Style;
+        use ftui_text::Text;
+
+        /// `cell` with what `style` sets.
+        fn styled(mut cell: Cell, style: Style) -> Cell {
+            if let Some(color) = style.fg {
+                cell.fg = color;
+            }
+            if let Some(color) = style.bg {
+                cell.bg = color;
+            }
+            if let Some(attributes) = style.attrs {
+                cell.attrs = cell.attrs.merged_flags(attributes.into());
+            }
+            cell
+        }
+
+        /// A border with a title around a [`Paragraph`].
+        #[derive(Default)]
+        pub(super) struct Block {
+            title: String,
+            border: Style,
+            inside: Style,
+        }
+
+        impl Block {
+            pub(super) fn bordered() -> Self {
+                Self::default()
+            }
+
+            pub(super) fn title(mut self, title: &str) -> Self {
+                self.title = title.to_owned();
+                self
+            }
+
+            pub(super) fn border_style(mut self, style: Style) -> Self {
+                self.border = style;
+                self
+            }
+
+            pub(super) fn style(mut self, style: Style) -> Self {
+                self.inside = style;
+                self
+            }
+        }
+
+        /// Lines of text. What does not fit its area is cut off.
+        pub(super) struct Paragraph {
+            text: Text<'static>,
+            style: Style,
+            first_line: u16,
+            block: Option<Block>,
+        }
+
+        impl Paragraph {
+            pub(super) fn new(text: impl Into<Text<'static>>) -> Self {
+                Self {
+                    text: text.into(),
+                    style: Style::new(),
+                    first_line: 0,
+                    block: None,
+                }
+            }
+
+            pub(super) fn style(mut self, style: Style) -> Self {
+                self.style = style;
+                self
+            }
+
+            pub(super) fn scroll(mut self, first_line: u16) -> Self {
+                self.first_line = first_line;
+                self
+            }
+
+            pub(super) fn block(mut self, block: Block) -> Self {
+                self.block = Some(block);
+                self
+            }
+
+            /// Draw over whatever `area` shows.
+            pub(super) fn render(self, area: Rect, frame: &mut Frame) {
+                if area.is_empty() {
+                    return;
+                }
+                let mut inside = Cell::from_char(' ');
+                let mut text_area = area;
+                if let Some(block) = self.block {
+                    inside = styled(inside, block.inside);
+                    let border = styled(inside, block.border);
+                    frame.draw_box(area, BorderChars::SQUARE, border, inside);
+                    let end = area.right().saturating_sub(1);
+                    let start = area.left().saturating_add(1);
+                    frame.print_text_clipped(start, area.top(), &block.title, border, end);
+                    text_area = Rect::new(
+                        start,
+                        area.top().saturating_add(1),
+                        area.width.saturating_sub(2),
+                        area.height.saturating_sub(2),
+                    );
+                }
+                let inside = styled(inside, self.style);
+                frame.draw_rect_filled(text_area, inside);
+                let lines = self.text.lines().iter().skip(usize::from(self.first_line));
+                for (y, line) in (text_area.top()..text_area.bottom()).zip(lines) {
+                    let mut x = text_area.left();
+                    for span in line.spans() {
+                        let cell = styled(inside, span.style.unwrap_or_default());
+                        x = frame.print_text_clipped(x, y, span.as_str(), cell, text_area.right());
+                    }
+                }
+            }
+        }
+    }
 
     const RUNS_LIMIT: usize = 64;
 
@@ -106,17 +236,86 @@ mod enabled {
     }
 
     enum Msg {
-        Key(ftui::KeyEvent),
+        Key(KeyEvent),
         Tick,
-        Ignore,
     }
 
-    impl From<Event> for Msg {
-        fn from(event: Event) -> Self {
-            match event {
-                Event::Key(key) => Self::Key(key),
-                Event::Tick => Self::Tick,
-                _ => Self::Ignore,
+    /// What becomes of a view after a message.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Next {
+        Stay,
+        Close,
+    }
+
+    /// A screen that [`show`] draws and keeps up to date.
+    trait View {
+        /// The time from one [`Msg::Tick`] to the next.
+        const TICK: Duration;
+
+        fn update(&mut self, msg: Msg) -> Next;
+
+        fn view(&self, frame: &mut Frame);
+    }
+
+    /// Draw `app` on the whole terminal until it closes, then give the
+    /// terminal back as it was. Like the [`widgets`], this stands in for a
+    /// part of ftui that needs a nightly compiler.
+    fn show<V: View>(app: &mut V) -> FwResult<()> {
+        let session = TerminalSession::new(SessionOptions {
+            alternate_screen: true,
+            ..SessionOptions::default()
+        })?;
+        let mut presenter =
+            Presenter::new(std::io::stdout(), TerminalCapabilities::with_overrides());
+        let mut pool = GraphemePool::new();
+        let mut shown: Option<Buffer> = None;
+        let mut tick = Instant::now() + V::TICK;
+        loop {
+            let (width, height) = session.size()?;
+            let mut frame = Frame::new(width, height, &mut pool);
+            app.view(&mut frame);
+            let screen = frame.buffer;
+            let changes = match &shown {
+                Some(shown)
+                    if shown.width() == screen.width() && shown.height() == screen.height() =>
+                {
+                    BufferDiff::compute(shown, &screen)
+                }
+                // Nobody knows what a terminal shows after a change of size.
+                _ => {
+                    presenter.reset();
+                    presenter.clear_screen()?;
+                    BufferDiff::full(screen.width(), screen.height())
+                }
+            };
+            if !changes.is_empty() {
+                presenter.present_with_pool(&screen, &changes, Some(&pool), None)?;
+                presenter.hide_cursor()?;
+            }
+            shown = Some(screen);
+
+            // Take all keys that wait before drawing again: held-down arrow
+            // keys come faster than some terminals draw.
+            let mut next = Next::Stay;
+            let mut wait = tick.saturating_duration_since(Instant::now());
+            while next == Next::Stay && session.poll_event(wait)? {
+                wait = Duration::ZERO;
+                if let Some(Event::Key(key)) = session.read_event()? {
+                    next = app.update(Msg::Key(key));
+                }
+            }
+            if next == Next::Stay && Instant::now() >= tick {
+                tick = Instant::now() + V::TICK;
+                next = app.update(Msg::Tick);
+            }
+            if pending_termination_signal().is_some() {
+                // The session has caught it, so this program has to act on it.
+                clear_pending_termination_signal();
+                crate::cli::ShutdownController::trigger_shutdown();
+                next = Next::Close;
+            }
+            if next == Next::Close {
+                return Ok(());
             }
         }
     }
@@ -189,7 +388,7 @@ mod enabled {
         }
 
         /// A key pressed while the text to look for is being typed.
-        fn type_search(&mut self, key: &ftui::KeyEvent) {
+        fn type_search(&mut self, key: &KeyEvent) {
             let Some(typed) = &mut self.typing else {
                 return;
             };
@@ -394,28 +593,28 @@ mod enabled {
             )
         }
 
-        fn warning_legend(&self) -> &'static str {
+        fn warning_legend() -> &'static str {
             "warning_legend=[fallback: deterministic safe-mode fallback path, divergence: compatibility drift observed]"
         }
     }
 
-    impl Model for WhisperTuiApp {
-        type Message = Msg;
+    impl View for WhisperTuiApp {
+        const TICK: Duration = Duration::from_millis(500);
 
-        fn update(&mut self, msg: Msg) -> Cmd<Self::Message> {
+        fn update(&mut self, msg: Msg) -> Next {
             match msg {
                 Msg::Key(key) if key.kind == KeyEventKind::Press => {
                     if key.modifiers.contains(Modifiers::CTRL) && key.code == KeyCode::Char('c') {
-                        return Cmd::quit();
+                        return Next::Close;
                     }
 
                     if self.typing.is_some() {
                         self.type_search(&key);
-                        return Cmd::none();
+                        return Next::Stay;
                     }
 
                     match key.code {
-                        KeyCode::Char('q') => return Cmd::quit(),
+                        KeyCode::Char('q') => return Next::Close,
                         KeyCode::Char('r') => {
                             self.reload_data();
                             self.search_again();
@@ -455,10 +654,10 @@ mod enabled {
                         self.search_again();
                     }
                 }
-                Msg::Ignore | Msg::Key(_) => {}
+                Msg::Key(_) => {}
             }
 
-            Cmd::none()
+            Next::Stay
         }
 
         fn view(&self, frame: &mut Frame) {
@@ -512,7 +711,7 @@ mod enabled {
                 "Runs"
             };
             Paragraph::new(self.runs_text())
-                .scroll((self.selected_run.saturating_sub(4) as u16, 0))
+                .scroll(self.selected_run.saturating_sub(4) as u16)
                 .block(Block::bordered().title(runs_title).border_style(
                     if self.focus == FocusPane::Runs {
                         Style::new().fg(PackedRgba::rgb(255, 180, 120)).bold()
@@ -608,7 +807,7 @@ mod enabled {
                 ))
                 .render(right_chunks[1], frame);
 
-            let footer_text = format!("{} | {}", self.status_hint(), self.warning_legend());
+            let footer_text = format!("{} | {}", self.status_hint(), Self::warning_legend());
             Paragraph::new(footer_text)
                 .style(Style::new().fg(PackedRgba::rgb(210, 210, 210)))
                 .render(footer, frame);
@@ -649,12 +848,6 @@ mod enabled {
                     .render(overlay, frame);
             }
         }
-
-        fn subscriptions(&self) -> Vec<Box<dyn Subscription<Self::Message>>> {
-            vec![Box::new(Every::new(Duration::from_millis(500), || {
-                Msg::Tick
-            }))]
-        }
     }
 
     fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
@@ -691,7 +884,7 @@ mod enabled {
     /// and a status bar showing elapsed time and backend information.
     ///
     /// This component is designed to be embedded inside a larger TUI layout.
-    /// It does not own the rendering loop; the parent `Model` calls
+    /// It does not own the rendering loop; the parent [`View`] calls
     /// [`push_segment`] when new data arrives, and [`render`] each frame.
     /// Correction lifecycle state for a displayed segment in speculative mode.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -968,7 +1161,7 @@ mod enabled {
             let scroll = self.effective_scroll(inner_height);
 
             Paragraph::new(self.segment_lines().join("\n"))
-                .scroll((scroll, 0))
+                .scroll(scroll)
                 .block(Block::bordered().title(title).border_style(border_style))
                 .render(transcript_area, frame);
 
@@ -1571,14 +1764,9 @@ mod enabled {
 
             let query_lower = query.to_lowercase();
             for (idx, segment) in segments.iter().enumerate() {
-                if segment.text.to_lowercase().contains(&query_lower) {
+                let contains = |text: &String| text.to_lowercase().contains(&query_lower);
+                if contains(&segment.text) || segment.speaker.as_ref().is_some_and(contains) {
                     self.matches.push(idx);
-                    continue;
-                }
-                if let Some(speaker) = &segment.speaker {
-                    if speaker.to_lowercase().contains(&query_lower) {
-                        self.matches.push(idx);
-                    }
                 }
             }
         }
@@ -1637,6 +1825,7 @@ mod enabled {
     }
 
     /// Export filtered transcript segments to a string in the specified format.
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     pub(crate) fn export_filtered_transcript(
         segments: &[TranscriptionSegment],
         filter: &TranscriptFilter,
@@ -1763,13 +1952,7 @@ mod enabled {
         }
 
         let _held = crate::logging::HeldMessages::start();
-        App::new(WhisperTuiApp::new(db_path))
-            .screen_mode(ScreenMode::InlineAuto {
-                min_height: 20,
-                max_height: 44,
-            })
-            .run()
-            .map_err(FwError::from)
+        show(&mut WhisperTuiApp::new(db_path))
     }
 
     // -----------------------------------------------------------------------
@@ -2062,6 +2245,21 @@ mod enabled {
             newest_first.reverse();
             newest_first
         }
+
+        /// The transcript as plain text, one line for each utterance and one
+        /// for each correction. The terminal wraps it.
+        fn transcript(&self) -> String {
+            let correction = format!("\n{:LIVE_LABEL_COLUMNS$}", "");
+            self.utterances
+                .iter()
+                .map(|utterance| (utterance.t_session_sec, utterance.text()))
+                .filter(|(_, text)| !text.is_empty())
+                .map(|(time, text)| {
+                    let label = format_timestamp_label(time);
+                    format!("{label:>8} {}\n", text.replace('\n', &correction))
+                })
+                .collect()
+        }
     }
 
     enum LiveSessionMessage {
@@ -2113,10 +2311,10 @@ mod enabled {
         }
     }
 
-    impl Model for LiveListenApp {
-        type Message = Msg;
+    impl View for LiveListenApp {
+        const TICK: Duration = Duration::from_millis(100);
 
-        fn update(&mut self, msg: Msg) -> Cmd<Self::Message> {
+        fn update(&mut self, msg: Msg) -> Next {
             match msg {
                 Msg::Key(key) if key.kind == KeyEventKind::Press => {
                     if (key.modifiers.contains(Modifiers::CTRL) && key.code == KeyCode::Char('c'))
@@ -2126,7 +2324,7 @@ mod enabled {
                         // press waits for them and the second does not.
                         let stopping = self.stop.swap(true, std::sync::atomic::Ordering::SeqCst);
                         if stopping || self.state.finished.is_some() {
-                            return Cmd::quit();
+                            return Next::Close;
                         }
                     }
                     match key.code {
@@ -2141,12 +2339,12 @@ mod enabled {
                 }
                 Msg::Tick => {
                     if self.drain_events() {
-                        return Cmd::quit();
+                        return Next::Close;
                     }
                 }
-                Msg::Ignore | Msg::Key(_) => {}
+                Msg::Key(_) => {}
             }
-            Cmd::none()
+            Next::Stay
         }
 
         fn view(&self, frame: &mut Frame) {
@@ -2238,12 +2436,6 @@ mod enabled {
             .style(Style::new().fg(PackedRgba::rgb(210, 210, 210)))
             .render(shell[4], frame);
         }
-
-        fn subscriptions(&self) -> Vec<Box<dyn Subscription<Self::Message>>> {
-            vec![Box::new(Every::new(Duration::from_millis(100), || {
-                Msg::Tick
-            }))]
-        }
     }
 
     /// Run a live listen session behind the human TUI. The session runs on a
@@ -2294,7 +2486,7 @@ mod enabled {
             })
             .map_err(FwError::Io)?;
 
-        let app = LiveListenApp {
+        let mut app = LiveListenApp {
             state: LiveSessionState::default(),
             events: receiver,
             stop: Arc::clone(&stop),
@@ -2302,18 +2494,16 @@ mod enabled {
         };
         let ui_result = {
             let _held = crate::logging::HeldMessages::start();
-            App::new(app)
-                .screen_mode(ScreenMode::InlineAuto {
-                    min_height: 16,
-                    max_height: 40,
-                })
-                .run()
-                .map_err(FwError::from)
+            show(&mut app)
         };
         stop.store(true, Ordering::SeqCst);
         let (outcome, run_id) = worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        // The view is gone from the terminal; its text stays, with any last
+        // words a closed view did not wait for.
+        app.drain_events();
+        let _ = std::io::stdout().write_all(app.state.transcript().as_bytes());
         if let (Some(db_path), Some(run_id)) = (history, run_id) {
             // The history itself knows best whether the session got there.
             let run =
@@ -2339,13 +2529,9 @@ mod enabled {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
 
-        use ftui::render::frame::Frame;
-        use ftui::render::grapheme_pool::GraphemePool;
-        use ftui::{Cmd, KeyEvent, Model};
-
         use super::{
-            LIVE_MAX_UTTERANCES, LiveListenApp, LiveSessionMessage, LiveSessionState, LiveVerdict,
-            Msg,
+            Frame, GraphemePool, KeyCode, KeyEvent, LIVE_MAX_UTTERANCES, LiveListenApp,
+            LiveSessionMessage, LiveSessionState, LiveVerdict, Msg, Next, View,
         };
         use crate::model::TranscriptionSegment;
         use crate::robot;
@@ -2365,7 +2551,7 @@ mod enabled {
         }
 
         /// The rows a terminal of this size would show.
-        pub(super) fn screen(app: &impl Model, width: u16, height: u16) -> Vec<String> {
+        pub(super) fn screen(app: &impl View, width: u16, height: u16) -> Vec<String> {
             let mut pool = GraphemePool::new();
             let mut frame = Frame::new(width, height, &mut pool);
             app.view(&mut frame);
@@ -2382,7 +2568,7 @@ mod enabled {
         }
 
         /// A session with `count` closed utterances of thirty words each.
-        fn long_session(count: u64) -> LiveSessionState {
+        fn long_session(count: u32) -> LiveSessionState {
             let mut state = LiveSessionState::default();
             state.apply(&session_events()[0]);
             for id in 1..=count {
@@ -2393,7 +2579,7 @@ mod enabled {
                 let words: Vec<String> = (1..=30).map(|word| format!("u{id}w{word}")).collect();
                 state.apply(&robot::transcript_delta_value(
                     "run",
-                    id,
+                    u64::from(id),
                     "t",
                     id,
                     &words.join(" "),
@@ -2564,10 +2750,9 @@ mod enabled {
 
         #[test]
         fn the_view_waits_for_the_last_words_and_closes_after_a_failure() {
-            let press = |app: &mut LiveListenApp| {
-                app.update(Msg::Key(KeyEvent::new(ftui::KeyCode::Char('q'))))
-            };
-            let quits = |command: Cmd<Msg>| matches!(command, Cmd::Quit);
+            let press =
+                |app: &mut LiveListenApp| app.update(Msg::Key(KeyEvent::new(KeyCode::Char('q'))));
+            let quits = |next: Next| next == Next::Close;
             let end = |completed| LiveSessionMessage::Finished { completed };
 
             // The first press stops the session; its last words still show.
@@ -2653,6 +2838,11 @@ mod enabled {
                 state.transcript_rows(80, ALL),
                 ["    0:01 helo wrld", "         ✎ hello world"]
             );
+            // What stays on the terminal afterwards is not wrapped.
+            assert_eq!(
+                state.transcript(),
+                "    0:01 helo wrld\n         ✎ hello world\n"
+            );
             state.apply(
                 &serde_json::json!({"event": "run_error", "message": "capture device lost"}),
             );
@@ -2729,7 +2919,7 @@ mod enabled {
         use serde_json::json;
         use tempfile::tempdir;
 
-        use super::{FocusPane, KeyCode, KeyEventKind, Model, Modifiers, Msg};
+        use super::{FocusPane, KeyCode, KeyEvent, KeyEventKind, Modifiers, Msg, Next, View};
         use crate::model::{
             BackendKind, BackendParams, InputSource, RunEvent, RunReport, TranscribeRequest,
             TranscriptionResult, TranscriptionSegment,
@@ -2879,8 +3069,8 @@ mod enabled {
                         '\x1b' => KeyCode::Escape,
                         key => KeyCode::Char(key),
                     };
-                    let command = app.update(Msg::Key(ftui::KeyEvent::new(code)));
-                    assert!(!matches!(command, ftui::Cmd::Quit), "{key:?} quit");
+                    let next = app.update(Msg::Key(KeyEvent::new(code)));
+                    assert_eq!(next, Next::Stay, "{key:?} closed the view");
                 }
                 screen(&app, 100, 30).join("\n")
             };
@@ -3185,7 +3375,7 @@ mod enabled {
 
         #[test]
         fn centered_rect_within_bounds() {
-            use ftui::core::geometry::Rect;
+            use ftui_core::geometry::Rect;
             let area = Rect::new(0, 0, 100, 50);
             let r = super::centered_rect(area, 60, 20);
             assert_eq!(r.width, 60);
@@ -3196,7 +3386,7 @@ mod enabled {
 
         #[test]
         fn centered_rect_clamps_to_area() {
-            use ftui::core::geometry::Rect;
+            use ftui_core::geometry::Rect;
             let area = Rect::new(0, 0, 30, 10);
             let r = super::centered_rect(area, 100, 100);
             // Width clamped to area.width-2=28, then max(10)=28
@@ -3207,7 +3397,7 @@ mod enabled {
 
         #[test]
         fn centered_rect_minimum_size() {
-            use ftui::core::geometry::Rect;
+            use ftui_core::geometry::Rect;
             let area = Rect::new(0, 0, 5, 5);
             let r = super::centered_rect(area, 2, 2);
             // min width is 10 but area is 5, so clamped to max(3, 10)=10 → but wait
@@ -3249,12 +3439,7 @@ mod enabled {
 
         #[test]
         fn warning_legend_content() {
-            let dir = tempdir().expect("tempdir");
-            let db_path = dir.path().join("legend.sqlite3");
-            let _ = RunStore::open(&db_path).expect("create db");
-
-            let app = WhisperTuiApp::new(db_path);
-            let legend = app.warning_legend();
+            let legend = WhisperTuiApp::warning_legend();
             assert!(legend.contains("fallback"));
             assert!(legend.contains("divergence"));
             assert!(legend.contains("deterministic"));
@@ -3262,15 +3447,13 @@ mod enabled {
 
         #[cfg(unix)]
         #[test]
-        fn app_reports_transient_db_open_failures_and_warning_legend() {
+        fn app_reports_transient_db_open_failures() {
             let app = WhisperTuiApp::new(PathBuf::from("/proc/franken_whisper/db.sqlite3"));
             assert!(
                 app.status_line.contains("db open failed"),
                 "unexpected status: {}",
                 app.status_line
             );
-            assert!(app.warning_legend().contains("fallback"));
-            assert!(app.warning_legend().contains("divergence"));
         }
 
         #[test]
@@ -3451,7 +3634,7 @@ mod enabled {
 
         #[test]
         fn centered_rect_zero_size_area() {
-            use ftui::core::geometry::Rect;
+            use ftui_core::geometry::Rect;
             let area = Rect::new(0, 0, 0, 0);
             let r = super::centered_rect(area, 50, 50);
             // width = 50.min(0.saturating_sub(2)).max(10) = 50.min(0).max(10) = 0.max(10) = 10
@@ -3901,7 +4084,7 @@ mod enabled {
 
         #[test]
         fn centered_rect_centering_with_odd_dimensions() {
-            use ftui::core::geometry::Rect;
+            use ftui_core::geometry::Rect;
             // Area 101×51, requested overlay 40×10.
             let area = Rect::new(5, 3, 101, 51);
             let r = super::centered_rect(area, 40, 10);
@@ -4127,7 +4310,7 @@ mod enabled {
         }
 
         #[test]
-        fn update_msg_ignore_does_not_change_state() {
+        fn a_key_without_a_meaning_changes_nothing() {
             let dir = tempdir().expect("tempdir");
             let db_path = dir.path().join("ignore.sqlite3");
             seed_runs(&db_path, 3, 2);
@@ -4140,7 +4323,7 @@ mod enabled {
             let timeline_scroll_before = app.timeline_scroll;
             let events_scroll_before = app.events_scroll;
 
-            app.update(Msg::Ignore);
+            app.update(Msg::Key(KeyEvent::new(KeyCode::F(5))));
 
             assert_eq!(app.tick_count, tick_before);
             assert_eq!(app.selected_run, selected_before);
@@ -4161,7 +4344,7 @@ mod enabled {
             let focus_before = app.focus;
 
             // Key release event: 'q' released should NOT quit or change state.
-            let release_key = ftui::KeyEvent {
+            let release_key = KeyEvent {
                 code: KeyCode::Char('q'),
                 modifiers: Modifiers::empty(),
                 kind: KeyEventKind::Release,
@@ -4172,7 +4355,7 @@ mod enabled {
             assert_eq!(app.focus, focus_before);
 
             // Key repeat event: Down arrow repeat should also be noop.
-            let repeat_key = ftui::KeyEvent {
+            let repeat_key = KeyEvent {
                 code: KeyCode::Down,
                 modifiers: Modifiers::empty(),
                 kind: KeyEventKind::Repeat,
@@ -4194,7 +4377,7 @@ mod enabled {
             assert_eq!(app.timeline_scroll, 0);
 
             // PageDown in Timeline.
-            let page_down = ftui::KeyEvent {
+            let page_down = KeyEvent {
                 code: KeyCode::PageDown,
                 modifiers: Modifiers::empty(),
                 kind: KeyEventKind::Press,
@@ -4206,7 +4389,7 @@ mod enabled {
             assert_eq!(app.timeline_scroll, 16);
 
             // PageUp in Timeline.
-            let page_up = ftui::KeyEvent {
+            let page_up = KeyEvent {
                 code: KeyCode::PageUp,
                 modifiers: Modifiers::empty(),
                 kind: KeyEventKind::Press,
@@ -4238,7 +4421,7 @@ mod enabled {
             assert_eq!(app.focus, FocusPane::Runs);
 
             // Tab forward: Runs → Timeline.
-            let tab_key = ftui::KeyEvent {
+            let tab_key = KeyEvent {
                 code: KeyCode::Tab,
                 modifiers: Modifiers::empty(),
                 kind: KeyEventKind::Press,
@@ -4247,7 +4430,7 @@ mod enabled {
             assert_eq!(app.focus, FocusPane::Timeline);
 
             // BackTab: Timeline → Runs.
-            let backtab_key = ftui::KeyEvent {
+            let backtab_key = KeyEvent {
                 code: KeyCode::BackTab,
                 modifiers: Modifiers::empty(),
                 kind: KeyEventKind::Press,
