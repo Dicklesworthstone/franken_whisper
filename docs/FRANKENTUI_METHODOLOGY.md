@@ -2,7 +2,7 @@
 
 > Planning methodology for the optional TUI feature in franken_whisper,
 > covering the separation between robot mode and TUI mode, the integration
-> with the `ftui` crate, and guidelines for extending the TUI.
+> with the `ftui-*` crates, and guidelines for extending the TUI.
 
 ---
 
@@ -27,7 +27,7 @@ released programs contain it:
 ```toml
 [features]
 default = ["tui"]
-tui = ["dep:ftui"]
+tui = ["dep:ftui-core", "dep:ftui-layout", "dep:ftui-render", "dep:ftui-style", "dep:ftui-text"]
 ```
 
 Built with `--no-default-features`, `run_tui()` returns an error:
@@ -41,12 +41,12 @@ pub fn run_tui(_db_path: std::path::PathBuf) -> FwResult<()> {
 }
 ```
 
-When `tui` is enabled, the `ftui` crate (`../frankentui/crates/ftui`) provides the
-rendering framework. The dependency uses the `crossterm` backend for terminal I/O:
-
-```toml
-ftui = { path = "../frankentui/crates/ftui", default-features = false, features = ["crossterm"], optional = true }
-```
+When `tui` is enabled, five crates of `../frankentui` provide the terminal session
+(`ftui-core`, through `crossterm`), layout, drawing, styles and text wrapping. The
+`ftui` crate itself is not among them: it brings in `ftui-runtime`, which only a
+nightly compiler builds on Unix, and this project's programs are built with a
+stable one. `src/tui.rs` has its own event loop (`show`) and its own bordered
+paragraph (`widgets`) for that reason.
 
 This means the TUI adds zero compile-time or runtime cost when the feature is off.
 
@@ -78,7 +78,7 @@ This means the TUI adds zero compile-time or runtime cost when the feature is of
 ### TUI Mode (Human-First)
 
 - Entry points: `fw tui` for the run history, `fw tui listen` for a live session.
-- Output: interactive terminal UI rendered by `ftui`.
+- Output: interactive terminal UI on the terminal's alternate screen. After `fw tui listen` closes, it prints the session's transcript.
 - `fw tui` reads from frankensqlite (`RunStore`) on startup and on periodic ticks (every 7.5 seconds, via 500ms tick with reload every 15 ticks). It runs no transcriptions. DB path: `--db`, else the `FRANKEN_WHISPER_DB` env var, else `.franken_whisper/storage.sqlite3`.
 - `fw tui listen` runs the session of `fw robot listen` on a worker thread and draws its events (`LiveListenApp`).
 
@@ -96,14 +96,15 @@ This means the TUI adds zero compile-time or runtime cost when the feature is of
 
 ### Application Structure
 
-The TUI is built on the `ftui` Model-View-Update (MVU) architecture:
+The TUI follows the Model-View-Update (MVU) architecture. `show` draws a `View`
+and passes it keys and ticks until it closes:
 
 ```
 WhisperTuiApp (state)
     |
-    +-- Model::update(Msg) -> Cmd   (state transitions)
-    +-- Model::view(&self, Frame)   (rendering)
-    +-- Model::subscriptions()      (timer ticks)
+    +-- View::update(Msg) -> Next   (state transitions; stay or close)
+    +-- View::view(&self, Frame)    (rendering)
+    +-- View::TICK                  (time between two ticks)
 ```
 
 **State** (`WhisperTuiApp`):
@@ -120,8 +121,7 @@ WhisperTuiApp (state)
 
 **Messages** (`Msg`):
 - `Key(KeyEvent)` -- keyboard input.
-- `Tick` -- 500ms timer tick from subscription.
-- `Ignore` -- unhandled events (mouse, resize, etc.).
+- `Tick` -- every 500 ms (`View::TICK`).
 
 ### Screen Layout
 
@@ -343,7 +343,7 @@ a rendering helper method on `WhisperTuiApp` (following the pattern of
 
 ### Step 4: Handle Input
 
-In `Model::update`, add key handling for the new pane under the appropriate
+In `View::update`, add key handling for the new pane under the appropriate
 `FocusPane` match arm:
 
 ```rust
@@ -357,10 +357,10 @@ KeyCode::Up => match self.focus {
 
 ### Step 5: Render the Pane
 
-In `Model::view`, adjust the layout constraints to accommodate the new pane. Use
-`ftui::layout::Flex` to split the available area. Render the pane content using
-`ftui::widgets::paragraph::Paragraph` (or another ftui widget) inside a
-`Block::bordered()` with a title that reflects focus state.
+In `View::view`, adjust the layout constraints to accommodate the new pane. Use
+`ftui_layout::Flex` to split the available area. Render the pane content using
+`Paragraph` (from the `widgets` module) inside a `Block::bordered()` with a title
+that reflects focus state.
 
 Follow the existing pattern:
 
@@ -371,7 +371,7 @@ let title = if self.focus == FocusPane::NewPane {
     "New Pane"
 };
 Paragraph::new(self.new_pane_content())
-    .scroll((self.new_pane_scroll, 0))
+    .scroll(self.new_pane_scroll)
     .block(Block::bordered().title(title).border_style(
         if self.focus == FocusPane::NewPane {
             Style::new().fg(PackedRgba::rgb(/* focus color */)).bold()
@@ -390,8 +390,8 @@ Add tests in the `#[cfg(test)] mod tests` block inside `mod enabled`. Tests shou
 - Verify the focus cycle includes the new pane.
 - Verify edge cases (empty database, high-volume data, scroll boundary clamping).
 
-Tests run without a terminal -- `ftui::Model` is pure state machine logic that can
-be exercised without rendering.
+Tests run without a terminal -- a `View` is a state machine that can be exercised
+without rendering.
 
 ---
 
@@ -433,34 +433,29 @@ This design has several advantages:
 
 For future real-time TUI updates during a live pipeline run, the `StreamedRunEvent`
 mechanism (currently used only by robot mode) could be extended to also feed a TUI
-event channel. This would require adding a second receiver in the TUI's subscription
-model, but the pipeline-side infrastructure (`EventLog` with `event_tx`) already
-supports it.
+event channel, which the view would read on each tick as `LiveListenApp` does. The
+pipeline-side infrastructure (`EventLog` with `event_tx`) already supports it.
 
 ---
 
 ## 7. ftui Framework Integration Points
 
-The `ftui` crate provides:
+The `ftui-*` crates provide:
 
 | Component                  | Usage in franken_whisper                        |
 |---------------------------|-------------------------------------------------|
-| `ftui::App`               | Application runner, manages terminal lifecycle  |
-| `ftui::Model` trait       | Implemented by `WhisperTuiApp`                  |
-| `ftui::Cmd`               | Command type returned by `update()` (`none()`, `quit()`) |
-| `ftui::core::event::Event`| Terminal events (key, tick, resize)             |
-| `ftui::layout::Flex`      | Flexbox-style layout splitting                  |
-| `ftui::layout::Constraint`| Size constraints (Fixed, Fill, Percentage)      |
-| `ftui::widgets::Paragraph`| Text rendering with scroll support              |
-| `ftui::widgets::block::Block` | Bordered containers with titles             |
-| `ftui::render::frame::Frame` | Render target for `view()`                   |
-| `ftui::runtime::Every`    | Timer subscription (500ms tick)                 |
-| `ftui::ScreenMode`        | `InlineAuto { min_height: 20, max_height: 44 }` |
-| `ftui::Style`, `PackedRgba` | Styling (colors, bold)                        |
+| `ftui_core::terminal_session::TerminalSession` | Raw mode, alternate screen, key events; gives the terminal back on exit, on a panic and on a signal |
+| `ftui_core::shutdown_signal` | Tells `show` about a signal the session caught |
+| `ftui_core::event::Event` | Terminal events; only keys are used             |
+| `ftui_layout::Flex`, `Constraint` | Layout splitting and sizes (Fixed, Fill, Percentage) |
+| `ftui_render::frame::Frame` | Render target for `view()`                     |
+| `ftui_render::drawing::Draw` | Text, borders and filled areas, used by `widgets` |
+| `ftui_render::diff::BufferDiff`, `presenter::Presenter` | Write only the changed cells to the terminal |
+| `ftui_style::Style`, `PackedRgba` | Styling (colors, bold)                   |
+| `ftui_text::wrap_text`, `Text`, `Line` | Wrapping and styled lines           |
 
-The TUI uses `ScreenMode::InlineAuto` which renders inline in the terminal (not
-fullscreen alternate screen), with height clamped between 20 and 44 rows. This
-allows the TUI to coexist with other terminal output above it.
+The TUI uses the whole terminal and its alternate screen, so the terminal shows
+its earlier content again after the view closes.
 
 ---
 
@@ -475,7 +470,7 @@ TUI tests live inside `#[cfg(feature = "tui")] mod enabled` and exercise:
 
 Tests need no terminal. They create `WhisperTuiApp` or `LiveListenApp`
 instances and assert on state, or draw them into an `ftui` `Frame` of a given
-size and read the text back (`live_tests::screen`). The `Model::update` method is
+size and read the text back (`live_tests::screen`). The `View::update` method is
 called with constructed `Msg` values to simulate keyboard input.
 
 Run TUI tests with:
