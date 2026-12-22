@@ -116,7 +116,9 @@ fn pin_import_channel(
     expected_digest: &str,
 ) -> FwResult<()> {
     let source = resolve_jsonl_path(input_dir, stem);
-    let mut reader = open_jsonl_reader(&source)?;
+    let unreadable =
+        |error: FwError| FwError::Storage(format!("cannot read {}: {error}", source.display()));
+    let mut reader = open_jsonl_reader(&source).map_err(unreadable)?;
     let destination = private_dir.join(format!("{stem}.jsonl"));
     let mut writer = BufWriter::new(
         OpenOptions::new()
@@ -127,7 +129,9 @@ fn pin_import_channel(
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let length = reader.read(&mut buffer)?;
+        let length = reader
+            .read(&mut buffer)
+            .map_err(|error| unreadable(error.into()))?;
         if length == 0 {
             break;
         }

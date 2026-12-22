@@ -2597,13 +2597,18 @@ fn sync_cli_verifies_an_archive_without_any_database() {
         let mut damaged = bytes.clone();
         let middle = damaged.len() / 2;
         damaged[middle] ^= 1;
+        let refused = || {
+            let output = fw(&verify);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            // The reader learns which of the files it is.
+            let reason = String::from_utf8_lossy(&output.stderr);
+            assert!(reason.contains("runs.jsonl"), "{reason}");
+        };
         std::fs::write(runs, damaged).expect("damage one byte");
-        let output = fw(&verify);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert!(output.stdout.is_empty(), "{output:?}");
-        assert!(!output.stderr.is_empty(), "the reason is missing");
+        refused();
         std::fs::rename(runs, dir.path().join("moved")).expect("take the file away");
-        assert_eq!(fw(&verify).status.code(), Some(1));
+        refused();
     }
 }
 
