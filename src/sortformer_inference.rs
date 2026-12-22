@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::error::{FwError, FwResult};
@@ -371,10 +372,16 @@ impl SortformerFrontend {
         time_major
             .try_reserve_exact(value_count)
             .map_err(|_| frontend_error("output_allocation", "feature chunk allocation failed"))?;
-        for frame in frames {
-            frontend_checkpoint(checkpoint)?;
-            time_major.extend_from_slice(&self.compute_pcm_frame(samples, frame)?);
-        }
+        time_major.resize(value_count, 0.0);
+        time_major
+            .par_chunks_mut(SORTFORMER_MEL_BINS)
+            .with_min_len(16)
+            .zip(frames)
+            .try_for_each(|(row, frame)| {
+                frontend_checkpoint(checkpoint)?;
+                row.copy_from_slice(&self.compute_pcm_frame(samples, frame)?);
+                Ok::<_, FwError>(())
+            })?;
         Ok(time_major)
     }
 
@@ -1378,14 +1385,10 @@ impl SortformerF32Facade {
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
         let tensors = package.safetensors();
-        let mut fastconformer_blocks = Vec::new();
-        fastconformer_blocks
-            .try_reserve_exact(SORTFORMER_FASTCONFORMER_LAYERS)
-            .map_err(|_| reference_error("allocation", "FastConformer block allocation failed"))?;
-        for layer in 0..SORTFORMER_FASTCONFORMER_LAYERS {
-            reference_checkpoint(checkpoint)?;
-            fastconformer_blocks.push(FastConformerBlock::load(tensors, layer, checkpoint)?);
-        }
+        let fastconformer_blocks = (0..SORTFORMER_FASTCONFORMER_LAYERS)
+            .into_par_iter()
+            .map(|layer| FastConformerBlock::load(tensors, layer, checkpoint))
+            .collect::<FwResult<Vec<_>>>()?;
         let encoder_projection = Affine::load(
             tensors,
             "sortformer_modules.encoder_proj",
@@ -1394,14 +1397,10 @@ impl SortformerF32Facade {
             true,
             checkpoint,
         )?;
-        let mut transformer_blocks = Vec::new();
-        transformer_blocks
-            .try_reserve_exact(SORTFORMER_TRANSFORMER_LAYERS)
-            .map_err(|_| reference_error("allocation", "Transformer block allocation failed"))?;
-        for layer in 0..SORTFORMER_TRANSFORMER_LAYERS {
-            reference_checkpoint(checkpoint)?;
-            transformer_blocks.push(TransformerBlock::load(tensors, layer, checkpoint)?);
-        }
+        let transformer_blocks = (0..SORTFORMER_TRANSFORMER_LAYERS)
+            .into_par_iter()
+            .map(|layer| TransformerBlock::load(tensors, layer, checkpoint))
+            .collect::<FwResult<Vec<_>>>()?;
         let speaker_hidden = Affine::load(
             tensors,
             "sortformer_modules.first_hidden_to_hidden",
@@ -1478,9 +1477,10 @@ impl SortformerF32Facade {
             *value *= SORTFORMER_ENCODER_XSCALE;
         }
         let mut current = Mat::from_vec(total_frames, SORTFORMER_ENCODER_WIDTH, encoder_values);
+        let position = relative_position_encoding(total_frames, SORTFORMER_ENCODER_WIDTH)?;
         for block in &self.fastconformer_blocks {
             frontend_checkpoint(checkpoint)?;
-            current = block.forward(&current)?;
+            current = block.forward(&current, &position)?;
         }
         current = self.encoder_projection.forward(&current)?;
         for block in &self.transformer_blocks {
@@ -2280,7 +2280,8 @@ impl SortformerF32Facade {
         let mut residual = input;
         add_scaled_residual_in_place(&mut residual, &feed_forward, 0.5)?;
         block.norm_self_att.forward_in_place(&mut residual)?;
-        let output = block.self_attention.forward(&residual)?;
+        let position = relative_position_encoding(residual.rows, SORTFORMER_ENCODER_WIDTH)?;
+        let output = block.self_attention.forward(&residual, &position)?;
         let stage =
             format!("fixture.{fixture}.step.{step:03}.l3.fastconformer.block.00.attention_output");
         compare_public_f32_probe(
@@ -2672,7 +2673,7 @@ impl Affine {
         if input.rows == 0
             || input.cols != self.input
             || expected_values != Some(input.data.len())
-            || input.data.iter().any(|value| !value.is_finite())
+            || !all_finite(&input.data)
         {
             return Err(reference_error(
                 "affine_input",
@@ -2681,7 +2682,7 @@ impl Affine {
         }
         let output = nn::matmul_bias(input, &self.weight_t, self.bias.as_deref())
             .map_err(|_| reference_error("affine_kernel", "FrankenTorch rejected affine input"))?;
-        if output.cols != self.output || output.data.iter().any(|value| !value.is_finite()) {
+        if output.cols != self.output || !all_finite(&output.data) {
             return Err(reference_error(
                 "affine_output",
                 "affine output has invalid geometry or a non-finite value",
@@ -2754,7 +2755,7 @@ impl LayerNorm {
         if input.rows == 0
             || input.cols != self.width
             || expected_values != Some(input.data.len())
-            || input.data.iter().any(|value| !value.is_finite())
+            || !all_finite(&input.data)
         {
             return Err(reference_error(
                 "layer_norm_input",
@@ -2762,7 +2763,7 @@ impl LayerNorm {
             ));
         }
         nn::layer_norm(input, &self.weight, &self.bias, Self::EPSILON);
-        if input.data.iter().any(|value| !value.is_finite()) {
+        if !all_finite(&input.data) {
             return Err(reference_error(
                 "layer_norm_output",
                 "LayerNorm produced a non-finite value",
@@ -2845,32 +2846,40 @@ impl BatchNorm1d {
         if input.rows == 0
             || input.cols != self.width
             || input.rows.checked_mul(input.cols) != Some(input.data.len())
-            || input.data.iter().any(|value| !value.is_finite())
+            || !all_finite(&input.data)
         {
             return Err(reference_error(
                 "batch_norm_input",
                 "BatchNorm input has invalid geometry or a non-finite value",
             ));
         }
+        if self.running_var.iter().any(|&variance| variance < 0.0) {
+            return Err(reference_error(
+                "batch_norm_state",
+                "BatchNorm running variance is negative",
+            ));
+        }
+        let deviation: Vec<f32> = self
+            .running_var
+            .iter()
+            .map(|variance| (variance + Self::EPSILON).sqrt())
+            .collect();
         for row in input.data.chunks_mut(self.width) {
-            for (channel, value) in row.iter_mut().enumerate() {
-                let variance = self.running_var[channel];
-                if variance < 0.0 {
-                    return Err(reference_error(
-                        "batch_norm_state",
-                        "BatchNorm running variance is negative",
-                    ));
-                }
-                *value = (*value - self.running_mean[channel]) / (variance + Self::EPSILON).sqrt()
-                    * self.scale[channel]
-                    + self.bias[channel];
-                if !value.is_finite() {
-                    return Err(reference_error(
-                        "batch_norm_output",
-                        "BatchNorm produced a non-finite value",
-                    ));
-                }
+            for ((((value, mean), deviation), scale), bias) in row
+                .iter_mut()
+                .zip(&self.running_mean)
+                .zip(&deviation)
+                .zip(&self.scale)
+                .zip(&self.bias)
+            {
+                *value = (*value - mean) / deviation * scale + bias;
             }
+        }
+        if !all_finite(&input.data) {
+            return Err(reference_error(
+                "batch_norm_output",
+                "BatchNorm produced a non-finite value",
+            ));
         }
         Ok(())
     }
@@ -2878,15 +2887,11 @@ impl BatchNorm1d {
 
 struct ConformerConvolution {
     pointwise1: Affine,
-    depthwise_weight: Vec<f32>,
+    /// One row per tap, unlike the package's one row per channel.
+    depthwise_weight: Mat,
     depthwise_bias: Vec<f32>,
     batch_norm: BatchNorm1d,
     pointwise2: Affine,
-}
-
-struct ConformerConvolutionTrace {
-    depthwise_channel_major: Vec<f32>,
-    output: Mat,
 }
 
 impl ConformerConvolution {
@@ -2898,6 +2903,7 @@ impl ConformerConvolution {
         prefix: &str,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
+        let depthwise_name = format!("{prefix}.depthwise_conv.weight");
         Ok(Self {
             pointwise1: Affine::load_pointwise_conv1d(
                 package,
@@ -2906,11 +2912,16 @@ impl ConformerConvolution {
                 SORTFORMER_ENCODER_WIDTH * 2,
                 checkpoint,
             )?,
-            depthwise_weight: load_model_f32(
-                package,
-                &format!("{prefix}.depthwise_conv.weight"),
-                &[SORTFORMER_ENCODER_WIDTH, 1, Self::KERNEL],
-                checkpoint,
+            depthwise_weight: transpose_affine_weight(
+                &depthwise_name,
+                SORTFORMER_ENCODER_WIDTH,
+                Self::KERNEL,
+                load_model_f32(
+                    package,
+                    &depthwise_name,
+                    &[SORTFORMER_ENCODER_WIDTH, 1, Self::KERNEL],
+                    checkpoint,
+                )?,
             )?,
             depthwise_bias: load_model_f32(
                 package,
@@ -2934,62 +2945,77 @@ impl ConformerConvolution {
         })
     }
 
-    fn forward(&self, input: &Mat) -> FwResult<ConformerConvolutionTrace> {
-        let frames = input.rows;
+    /// The first half, up to the depthwise convolution over time.
+    fn depthwise(&self, input: &Mat) -> FwResult<Mat> {
         let gated = self.pointwise1.forward(input)?;
-        let glu_values = frames
-            .checked_mul(SORTFORMER_ENCODER_WIDTH)
-            .ok_or_else(|| reference_error("convolution_shape", "GLU size overflows"))?;
-        let mut glu = Vec::new();
-        glu.try_reserve_exact(glu_values)
-            .map_err(|_| reference_error("allocation", "GLU allocation failed"))?;
-        for row in gated.data.chunks(SORTFORMER_ENCODER_WIDTH * 2) {
-            for channel in 0..SORTFORMER_ENCODER_WIDTH {
-                glu.push(row[channel] * sigmoid_f32(row[SORTFORMER_ENCODER_WIDTH + channel])?);
-            }
-        }
-        let glu = Mat::from_vec(frames, SORTFORMER_ENCODER_WIDTH, glu);
-        let mut depthwise = Mat::zeros(frames, SORTFORMER_ENCODER_WIDTH);
-        for time in 0..frames {
-            for channel in 0..SORTFORMER_ENCODER_WIDTH {
-                let mut sum = self.depthwise_bias[channel];
-                for kernel in 0..Self::KERNEL {
-                    if let Some(source_time) = time
-                        .checked_add(kernel)
-                        .and_then(|value| value.checked_sub(Self::PADDING))
-                        .filter(|&value| value < frames)
-                    {
-                        sum += glu.data[source_time * SORTFORMER_ENCODER_WIDTH + channel]
-                            * self.depthwise_weight[channel * Self::KERNEL + kernel];
-                    }
-                }
-                depthwise.data[time * SORTFORMER_ENCODER_WIDTH + channel] = sum;
-            }
-        }
-        if depthwise.data.iter().any(|value| !value.is_finite()) {
+        let depthwise = convolve_over_time(
+            &gated_linear_unit(&gated),
+            &self.depthwise_weight,
+            &self.depthwise_bias,
+            Self::PADDING,
+        );
+        if !all_finite(&depthwise.data) {
             return Err(reference_error(
                 "convolution_nonfinite",
                 "depthwise convolution produced a non-finite value",
             ));
         }
-        let mut depthwise_channel_major = Vec::new();
-        depthwise_channel_major
-            .try_reserve_exact(depthwise.data.len())
-            .map_err(|_| reference_error("allocation", "depthwise trace allocation failed"))?;
-        for channel in 0..SORTFORMER_ENCODER_WIDTH {
-            for time in 0..frames {
-                depthwise_channel_major
-                    .push(depthwise.data[time * SORTFORMER_ENCODER_WIDTH + channel]);
-            }
-        }
+        Ok(depthwise)
+    }
+
+    /// The second half: normalization, activation and the closing projection.
+    fn finish(&self, mut depthwise: Mat) -> FwResult<Mat> {
         self.batch_norm.forward_in_place(&mut depthwise)?;
         swish_in_place(&mut depthwise.data)?;
-        let output = self.pointwise2.forward(&depthwise)?;
-        Ok(ConformerConvolutionTrace {
-            depthwise_channel_major,
-            output,
-        })
+        self.pointwise2.forward(&depthwise)
     }
+}
+
+/// The left half of each row, scaled by the sigmoid of the right half.
+fn gated_linear_unit(input: &Mat) -> Mat {
+    let width = input.cols / 2;
+    let mut output = Mat::zeros(input.rows, width);
+    output
+        .data
+        .par_chunks_mut(width)
+        .with_min_len(8)
+        .zip(input.data.par_chunks(input.cols))
+        .for_each(|(row, input)| {
+            let (values, gates) = input.split_at(width);
+            for ((output, &value), &gate) in row.iter_mut().zip(values).zip(gates) {
+                *output = value * sigmoid(gate);
+            }
+        });
+    output
+}
+
+/// Convolve every column of a `[frames, width]` matrix with its own kernel,
+/// keeping the length. `weight` has one row of `width` values per tap. Every
+/// output value starts at its bias and adds its taps in ascending order.
+fn convolve_over_time(input: &Mat, weight: &Mat, bias: &[f32], padding: usize) -> Mat {
+    let width = input.cols;
+    let mut output = Mat::zeros(input.rows, width);
+    output
+        .data
+        .par_chunks_mut(width)
+        .with_min_len(8)
+        .enumerate()
+        .for_each(|(time, row)| {
+            row.copy_from_slice(bias);
+            for (tap, weights) in weight.data.chunks(width).enumerate() {
+                let Some(source) = (time + tap)
+                    .checked_sub(padding)
+                    .filter(|&source| source < input.rows)
+                else {
+                    continue;
+                };
+                let values = &input.data[source * width..(source + 1) * width];
+                for ((sum, &value), &weight) in row.iter_mut().zip(values).zip(weights) {
+                    *sum += value * weight;
+                }
+            }
+        });
+    output
 }
 
 struct RelPositionAttention {
@@ -3052,137 +3078,87 @@ impl RelPositionAttention {
         ))
     }
 
-    fn forward(&self, input: &Mat) -> FwResult<Mat> {
-        let frames = input.rows;
-        if frames == 0 || input.cols != SORTFORMER_ENCODER_WIDTH {
+    /// `position` is the [`relative_position_encoding`] for the input's length.
+    fn forward(&self, input: &Mat, position: &Mat) -> FwResult<Mat> {
+        if input.rows == 0 || input.cols != SORTFORMER_ENCODER_WIDTH {
             return Err(reference_error(
                 "attention_shape",
                 "relative attention requires a non-empty [frames, 512] input",
             ));
         }
-        let (query, key, value) = self.project_qkv(input)?;
-        let position_rows = frames
-            .checked_mul(2)
-            .and_then(|value| value.checked_sub(1))
-            .ok_or_else(|| reference_error("attention_shape", "position length overflows"))?;
-        let position = relative_position_encoding(frames, SORTFORMER_ENCODER_WIDTH)?;
-        let position = self.position.forward(&Mat::from_vec(
-            position_rows,
-            SORTFORMER_ENCODER_WIDTH,
-            position,
-        ))?;
-        let score_values = Self::HEADS
-            .checked_mul(frames)
-            .and_then(|value| value.checked_mul(frames))
-            .ok_or_else(|| reference_error("attention_shape", "attention score size overflows"))?;
-        let mut scores = Vec::new();
-        scores
-            .try_reserve_exact(score_values)
-            .map_err(|_| reference_error("allocation", "attention score allocation failed"))?;
-        scores.resize(score_values, 0.0);
-        let head_values = frames
-            .checked_mul(Self::HEAD_WIDTH)
-            .ok_or_else(|| reference_error("attention_shape", "attention head size overflows"))?;
-        let position_head_values = position_rows
-            .checked_mul(Self::HEAD_WIDTH)
-            .ok_or_else(|| reference_error("attention_shape", "position head size overflows"))?;
-        let scale = (Self::HEAD_WIDTH as f32).sqrt();
-        let mut context = Mat::zeros(frames, SORTFORMER_ENCODER_WIDTH);
-
-        for head in 0..Self::HEADS {
-            let mut query_u = Vec::new();
-            query_u
-                .try_reserve_exact(head_values)
-                .map_err(|_| reference_error("allocation", "attention query allocation failed"))?;
-            let mut query_v = Vec::new();
-            query_v
-                .try_reserve_exact(head_values)
-                .map_err(|_| reference_error("allocation", "attention query allocation failed"))?;
-            let mut key_head = Vec::new();
-            key_head
-                .try_reserve_exact(head_values)
-                .map_err(|_| reference_error("allocation", "attention key allocation failed"))?;
-            let mut value_head = Vec::new();
-            value_head
-                .try_reserve_exact(head_values)
-                .map_err(|_| reference_error("allocation", "attention value allocation failed"))?;
-            let mut position_head = Vec::new();
-            position_head
-                .try_reserve_exact(position_head_values)
-                .map_err(|_| {
-                    reference_error("allocation", "attention position allocation failed")
-                })?;
-            let head_offset = head * Self::HEAD_WIDTH;
-            for frame in 0..frames {
-                let base = frame * SORTFORMER_ENCODER_WIDTH + head_offset;
-                for inner in 0..Self::HEAD_WIDTH {
-                    let bias_index = head_offset + inner;
-                    query_u.push(query.data[base + inner] + self.pos_bias_u[bias_index]);
-                    query_v.push(query.data[base + inner] + self.pos_bias_v[bias_index]);
-                    key_head.push(key.data[base + inner]);
-                    value_head.push(value.data[base + inner]);
-                }
-            }
-            for position_frame in 0..position_rows {
-                let base = position_frame * SORTFORMER_ENCODER_WIDTH + head_offset;
-                position_head.extend_from_slice(&position.data[base..base + Self::HEAD_WIDTH]);
-            }
-
-            let content = ft_kernel_cpu::matmul_rhs_transposed_contiguous_f32(
-                frames,
-                Self::HEAD_WIDTH,
-                frames,
-                &query_u,
-                &key_head,
-            )
-            .map_err(|_| reference_error("attention_kernel", "content GEMM failed"))?;
-            let relative = ft_kernel_cpu::matmul_rhs_transposed_contiguous_f32(
-                frames,
-                Self::HEAD_WIDTH,
-                position_rows,
-                &query_v,
-                &position_head,
-            )
-            .map_err(|_| reference_error("attention_kernel", "position GEMM failed"))?;
-            let head_score_offset = head * frames * frames;
-            for query_frame in 0..frames {
-                let output_row = &mut scores[head_score_offset + query_frame * frames
-                    ..head_score_offset + (query_frame + 1) * frames];
-                let content_row = &content[query_frame * frames..(query_frame + 1) * frames];
-                let relative_row =
-                    &relative[query_frame * position_rows..(query_frame + 1) * position_rows];
-                for key_frame in 0..frames {
-                    let relative_index = key_frame + frames - 1 - query_frame;
-                    output_row[key_frame] =
-                        (content_row[key_frame] + relative_row[relative_index]) / scale;
-                }
-                softmax_f32_in_place(output_row)?;
-            }
-            let probabilities = Mat::from_vec(
-                frames,
-                frames,
-                scores[head_score_offset..head_score_offset + frames * frames].to_vec(),
-            );
-            let head_context = nn::matmul(
-                &probabilities,
-                &Mat::from_vec(frames, Self::HEAD_WIDTH, value_head),
-            )
-            .map_err(|_| reference_error("attention_kernel", "value GEMM failed"))?;
-            for frame in 0..frames {
-                let source =
-                    &head_context.data[frame * Self::HEAD_WIDTH..(frame + 1) * Self::HEAD_WIDTH];
-                let destination = &mut context.data[frame * SORTFORMER_ENCODER_WIDTH + head_offset
-                    ..frame * SORTFORMER_ENCODER_WIDTH + head_offset + Self::HEAD_WIDTH];
-                destination.copy_from_slice(source);
-            }
+        if position.rows != 2 * input.rows - 1 || position.cols != SORTFORMER_ENCODER_WIDTH {
+            return Err(reference_error(
+                "attention_shape",
+                "relative positions do not fit the input length",
+            ));
         }
-        if context.data.iter().any(|value| !value.is_finite()) {
+        let (query, key, value) = self.project_qkv(input)?;
+        let position = self.position.forward(position)?;
+        let heads = (0..Self::HEADS)
+            .into_par_iter()
+            .map(|head| self.head_context(head, &query, &key, &value, &position))
+            .collect::<FwResult<Vec<_>>>()?;
+        let context = join_heads(&heads);
+        if !all_finite(&context.data) {
             return Err(reference_error(
                 "attention_output",
                 "relative attention produced a non-finite context",
             ));
         }
         self.output.forward(&context)
+    }
+
+    fn head_context(
+        &self,
+        head: usize,
+        query: &Mat,
+        key: &Mat,
+        value: &Mat,
+        position: &Mat,
+    ) -> FwResult<Mat> {
+        const WIDTH: usize = RelPositionAttention::HEAD_WIDTH;
+        let frames = query.rows;
+        let bias_u = &self.pos_bias_u[head * WIDTH..(head + 1) * WIDTH];
+        let bias_v = &self.pos_bias_v[head * WIDTH..(head + 1) * WIDTH];
+        let mut scores = ft_kernel_cpu::matmul_rhs_transposed_contiguous_f32(
+            frames,
+            WIDTH,
+            frames,
+            &head_columns(query, head, WIDTH, |inner, value| value + bias_u[inner])?,
+            &head_columns(key, head, WIDTH, |_, value| value)?,
+        )
+        .map_err(|_| reference_error("attention_kernel", "content GEMM failed"))?;
+        let relative = ft_kernel_cpu::matmul_rhs_transposed_contiguous_f32(
+            frames,
+            WIDTH,
+            position.rows,
+            &head_columns(query, head, WIDTH, |inner, value| value + bias_v[inner])?,
+            &head_columns(position, head, WIDTH, |_, value| value)?,
+        )
+        .map_err(|_| reference_error("attention_kernel", "position GEMM failed"))?;
+        let scale = (WIDTH as f32).sqrt();
+        scores
+            .par_chunks_mut(frames)
+            .with_min_len(SCORE_ROWS_PER_TASK)
+            .zip(relative.par_chunks(position.rows))
+            .enumerate()
+            .try_for_each(|(query_frame, (row, relative))| {
+                // Key frame 0 lies `query_frame` frames back.
+                let relative = &relative[frames - 1 - query_frame..];
+                for (score, &relative) in row.iter_mut().zip(relative) {
+                    *score = (*score + relative) / scale;
+                }
+                softmax_f32_in_place(row)
+            })?;
+        nn::matmul(
+            &Mat::from_vec(frames, frames, scores),
+            &Mat::from_vec(
+                frames,
+                WIDTH,
+                head_columns(value, head, WIDTH, |_, value| value)?,
+            ),
+        )
+        .map_err(|_| reference_error("attention_kernel", "value GEMM failed"))
     }
 
     #[cfg(test)]
@@ -3195,16 +3171,8 @@ impl RelPositionAttention {
             ));
         }
         let (query, key, value) = self.project_qkv(input)?;
-        let position_rows = frames
-            .checked_mul(2)
-            .and_then(|value| value.checked_sub(1))
-            .ok_or_else(|| reference_error("attention_shape", "position length overflows"))?;
         let position = relative_position_encoding(frames, SORTFORMER_ENCODER_WIDTH)?;
-        let position = self.position.forward(&Mat::from_vec(
-            position_rows,
-            SORTFORMER_ENCODER_WIDTH,
-            position,
-        ))?;
+        let position = self.position.forward(&position)?;
         let score_values = Self::HEADS
             .checked_mul(frames)
             .and_then(|value| value.checked_mul(frames))
@@ -3361,13 +3329,19 @@ impl FastConformerBlock {
         self.norm_self_att.forward_in_place(&mut normalized)?;
         let (attention_query, attention_key, attention_value) =
             self.self_attention.project_qkv(&normalized)?;
-        let attention = self.self_attention.forward(&normalized)?;
+        let position = relative_position_encoding(input.rows, SORTFORMER_ENCODER_WIDTH)?;
+        let attention = self.self_attention.forward(&normalized, &position)?;
         add_scaled_residual_in_place(&mut residual, &attention, 1.0)?;
 
         normalized = residual.clone();
         self.norm_conv.forward_in_place(&mut normalized)?;
-        let convolution = self.convolution.forward(&normalized)?;
-        add_scaled_residual_in_place(&mut residual, &convolution.output, 1.0)?;
+        let depthwise = self.convolution.depthwise(&normalized)?;
+        let convolution_depthwise_channel_major = (0..depthwise.cols)
+            .flat_map(|channel| depthwise.data.iter().skip(channel).step_by(depthwise.cols))
+            .copied()
+            .collect();
+        let convolution = self.convolution.finish(depthwise)?;
+        add_scaled_residual_in_place(&mut residual, &convolution, 1.0)?;
 
         normalized = residual.clone();
         self.norm_feed_forward2.forward_in_place(&mut normalized)?;
@@ -3381,13 +3355,13 @@ impl FastConformerBlock {
             attention_key,
             attention_value,
             attention,
-            convolution_depthwise_channel_major: convolution.depthwise_channel_major,
+            convolution_depthwise_channel_major,
             feed_forward2,
             output: residual,
         })
     }
 
-    fn forward(&self, input: &Mat) -> FwResult<Mat> {
+    fn forward(&self, input: &Mat, position: &Mat) -> FwResult<Mat> {
         let mut normalized = input.clone();
         self.norm_feed_forward1.forward_in_place(&mut normalized)?;
         let feed_forward = self.feed_forward1.forward(&normalized)?;
@@ -3396,13 +3370,15 @@ impl FastConformerBlock {
 
         normalized.clone_from(&residual);
         self.norm_self_att.forward_in_place(&mut normalized)?;
-        let attention = self.self_attention.forward(&normalized)?;
+        let attention = self.self_attention.forward(&normalized, position)?;
         add_scaled_residual_in_place(&mut residual, &attention, 1.0)?;
 
         normalized.clone_from(&residual);
         self.norm_conv.forward_in_place(&mut normalized)?;
-        let convolution = self.convolution.forward(&normalized)?;
-        add_scaled_residual_in_place(&mut residual, &convolution.output, 1.0)?;
+        let convolution = self
+            .convolution
+            .finish(self.convolution.depthwise(&normalized)?)?;
+        add_scaled_residual_in_place(&mut residual, &convolution, 1.0)?;
 
         normalized.clone_from(&residual);
         self.norm_feed_forward2.forward_in_place(&mut normalized)?;
@@ -3461,77 +3437,11 @@ impl TransformerAttention {
         let query = self.query.forward(input)?;
         let key = self.key.forward(input)?;
         let value = self.value.forward(input)?;
-        let frames = input.rows;
-        let head_values = frames
-            .checked_mul(SORTFORMER_TRANSFORMER_HEAD_WIDTH)
-            .ok_or_else(|| {
-                reference_error(
-                    "transformer_attention_shape",
-                    "attention head size overflows",
-                )
-            })?;
-        let scale = (SORTFORMER_TRANSFORMER_HEAD_WIDTH as f32).sqrt().sqrt();
-        let mut context = Mat::zeros(frames, SORTFORMER_TRANSFORMER_WIDTH);
-        for head in 0..SORTFORMER_TRANSFORMER_HEADS {
-            let mut query_head = Vec::new();
-            query_head.try_reserve_exact(head_values).map_err(|_| {
-                reference_error("allocation", "Transformer query allocation failed")
-            })?;
-            let mut key_head = Vec::new();
-            key_head
-                .try_reserve_exact(head_values)
-                .map_err(|_| reference_error("allocation", "Transformer key allocation failed"))?;
-            let mut value_head = Vec::new();
-            value_head.try_reserve_exact(head_values).map_err(|_| {
-                reference_error("allocation", "Transformer value allocation failed")
-            })?;
-            let head_offset = head * SORTFORMER_TRANSFORMER_HEAD_WIDTH;
-            for frame in 0..frames {
-                let base = frame * SORTFORMER_TRANSFORMER_WIDTH + head_offset;
-                for inner in 0..SORTFORMER_TRANSFORMER_HEAD_WIDTH {
-                    query_head.push(query.data[base + inner] / scale);
-                    key_head.push(key.data[base + inner] / scale);
-                    value_head.push(value.data[base + inner]);
-                }
-            }
-            let mut scores = ft_kernel_cpu::matmul_rhs_transposed_contiguous_f32(
-                frames,
-                SORTFORMER_TRANSFORMER_HEAD_WIDTH,
-                frames,
-                &query_head,
-                &key_head,
-            )
-            .map_err(|_| {
-                reference_error(
-                    "transformer_attention_kernel",
-                    "attention score GEMM failed",
-                )
-            })?;
-            for row in scores.chunks_mut(frames) {
-                softmax_f32_in_place(row)?;
-            }
-            let head_context = nn::matmul(
-                &Mat::from_vec(frames, frames, scores),
-                &Mat::from_vec(frames, SORTFORMER_TRANSFORMER_HEAD_WIDTH, value_head),
-            )
-            .map_err(|_| {
-                reference_error(
-                    "transformer_attention_kernel",
-                    "attention value GEMM failed",
-                )
-            })?;
-            for frame in 0..frames {
-                let source = &head_context.data[frame * SORTFORMER_TRANSFORMER_HEAD_WIDTH
-                    ..(frame + 1) * SORTFORMER_TRANSFORMER_HEAD_WIDTH];
-                let destination = &mut context.data[frame * SORTFORMER_TRANSFORMER_WIDTH
-                    + head_offset
-                    ..frame * SORTFORMER_TRANSFORMER_WIDTH
-                        + head_offset
-                        + SORTFORMER_TRANSFORMER_HEAD_WIDTH];
-                destination.copy_from_slice(source);
-            }
-        }
-        let output = self.output.forward(&context)?;
+        let heads = (0..SORTFORMER_TRANSFORMER_HEADS)
+            .into_par_iter()
+            .map(|head| Self::head_context(head, &query, &key, &value))
+            .collect::<FwResult<Vec<_>>>()?;
+        let output = self.output.forward(&join_heads(&heads))?;
         Ok(TransformerAttentionTrace {
             query,
             key,
@@ -3539,6 +3449,82 @@ impl TransformerAttention {
             output,
         })
     }
+
+    fn head_context(head: usize, query: &Mat, key: &Mat, value: &Mat) -> FwResult<Mat> {
+        const WIDTH: usize = SORTFORMER_TRANSFORMER_HEAD_WIDTH;
+        let frames = query.rows;
+        let scale = (WIDTH as f32).sqrt().sqrt();
+        let mut scores = ft_kernel_cpu::matmul_rhs_transposed_contiguous_f32(
+            frames,
+            WIDTH,
+            frames,
+            &head_columns(query, head, WIDTH, |_, value| value / scale)?,
+            &head_columns(key, head, WIDTH, |_, value| value / scale)?,
+        )
+        .map_err(|_| {
+            reference_error(
+                "transformer_attention_kernel",
+                "attention score GEMM failed",
+            )
+        })?;
+        scores
+            .par_chunks_mut(frames)
+            .with_min_len(SCORE_ROWS_PER_TASK)
+            .try_for_each(softmax_f32_in_place)?;
+        nn::matmul(
+            &Mat::from_vec(frames, frames, scores),
+            &Mat::from_vec(
+                frames,
+                WIDTH,
+                head_columns(value, head, WIDTH, |_, value| value)?,
+            ),
+        )
+        .map_err(|_| {
+            reference_error(
+                "transformer_attention_kernel",
+                "attention value GEMM failed",
+            )
+        })
+    }
+}
+
+/// Fewest rows of attention scores worth handing to another thread.
+const SCORE_ROWS_PER_TASK: usize = 32;
+
+/// One attention head's columns of a `[frames, heads * width]` matrix, each
+/// value passed through `map` together with its column within the head.
+fn head_columns(
+    source: &Mat,
+    head: usize,
+    width: usize,
+    map: impl Fn(usize, f32) -> f32,
+) -> FwResult<Vec<f32>> {
+    let mut columns = Vec::new();
+    columns
+        .try_reserve_exact(source.rows * width)
+        .map_err(|_| reference_error("allocation", "attention head allocation failed"))?;
+    for row in source.data.chunks(source.cols) {
+        let values = &row[head * width..(head + 1) * width];
+        columns.extend(
+            values
+                .iter()
+                .enumerate()
+                .map(|(column, &value)| map(column, value)),
+        );
+    }
+    Ok(columns)
+}
+
+/// The heads' `[frames, width]` results side by side.
+fn join_heads(heads: &[Mat]) -> Mat {
+    let (frames, width) = heads.first().map_or((0, 0), |head| (head.rows, head.cols));
+    let mut joined = Vec::with_capacity(frames * width * heads.len());
+    for frame in 0..frames {
+        for head in heads {
+            joined.extend_from_slice(&head.data[frame * width..(frame + 1) * width]);
+        }
+    }
+    Mat::from_vec(frames, width * heads.len(), joined)
 }
 
 struct TransformerBlock {
@@ -3772,7 +3758,7 @@ impl SortformerSubsampler {
                 "subsampler input must be a non-empty time-major [frames, 128] tensor",
             ));
         }
-        if time_major_features.iter().any(|value| !value.is_finite()) {
+        if !all_finite(time_major_features) {
             return Err(reference_error(
                 "feature_nonfinite",
                 "subsampler input contains a non-finite value",
@@ -3823,7 +3809,7 @@ impl SortformerSubsampler {
                 "subsampler input must be a non-empty time-major [frames, 128] tensor",
             ));
         }
-        if time_major_features.iter().any(|value| !value.is_finite()) {
+        if !all_finite(time_major_features) {
             return Err(reference_error(
                 "feature_nonfinite",
                 "subsampler input contains a non-finite value",
@@ -3886,7 +3872,7 @@ impl SortformerSubsampler {
         .map_err(|_| {
             reference_error("projection", "FrankenTorch projection rejected L2 geometry")
         })?;
-        if projection.data.iter().any(|value| !value.is_finite()) {
+        if !all_finite(&projection.data) {
             return Err(reference_error(
                 "output_nonfinite",
                 "L2 projection produced a non-finite value",
@@ -4050,58 +4036,69 @@ impl Conv2d {
         }
         let mut output = Tensor4::zeros(input.n, self.out_channels, output_h, output_w)?;
         let out_per_group = self.out_channels / self.groups;
+        let taps = self.in_per_group * self.kernel_h * self.kernel_w;
 
-        for batch in 0..input.n {
-            for out_channel in 0..self.out_channels {
+        // Every output value starts at its bias and adds its taps in ascending
+        // order, whichever way the planes are divided among threads.
+        output
+            .data
+            .par_chunks_mut(output_h * output_w)
+            .enumerate()
+            .try_for_each(|(output_plane, values)| {
                 reference_checkpoint(checkpoint)?;
-                let group = out_channel / out_per_group;
-                let input_channel_start = group * self.in_per_group;
-                for out_h in 0..output_h {
-                    for out_w in 0..output_w {
-                        let mut sum = self.bias[out_channel];
-                        for local_input_channel in 0..self.in_per_group {
-                            let input_channel = input_channel_start + local_input_channel;
-                            for kernel_h in 0..self.kernel_h {
-                                let padded_input_h = out_h * stride + kernel_h;
-                                let Some(input_h) = padded_input_h.checked_sub(padding) else {
-                                    continue;
-                                };
-                                if input_h >= input.h {
-                                    continue;
-                                }
-                                for kernel_w in 0..self.kernel_w {
-                                    let padded_input_w = out_w * stride + kernel_w;
-                                    let Some(input_w) = padded_input_w.checked_sub(padding) else {
-                                        continue;
-                                    };
-                                    if input_w >= input.w {
-                                        continue;
-                                    }
-                                    let input_index =
-                                        input.offset(batch, input_channel, input_h, input_w)?;
-                                    let weight_index = (((out_channel * self.in_per_group
-                                        + local_input_channel)
-                                        * self.kernel_h
-                                        + kernel_h)
-                                        * self.kernel_w)
-                                        + kernel_w;
-                                    sum += input.data[input_index] * self.weight[weight_index];
-                                }
-                            }
+                let batch = output_plane / self.out_channels;
+                let out_channel = output_plane % self.out_channels;
+                let input_plane = batch * input.c + out_channel / out_per_group * self.in_per_group;
+                let weights = &self.weight[out_channel * taps..(out_channel + 1) * taps];
+                for (out_h, row) in values.chunks_mut(output_w).enumerate() {
+                    row.fill(self.bias[out_channel]);
+                    for (tap, &weight) in weights.iter().enumerate() {
+                        let Some((first, inputs)) =
+                            self.tap_inputs(input, input_plane, tap, out_h, stride, padding)
+                        else {
+                            continue;
+                        };
+                        for (sum, &value) in row.iter_mut().skip(first).zip(inputs) {
+                            *sum += value * weight;
                         }
-                        let output_index = output.offset(batch, out_channel, out_h, out_w)?;
-                        output.data[output_index] = sum;
                     }
                 }
-            }
-        }
-        if output.data.iter().any(|value| !value.is_finite()) {
+                Ok::<_, FwError>(())
+            })?;
+        if !all_finite(&output.data) {
             return Err(reference_error(
                 "output_nonfinite",
                 "Conv2d produced a non-finite value",
             ));
         }
         Ok(output)
+    }
+
+    /// What one kernel value is multiplied with along output row `out_h`: the
+    /// first output column it reaches, and the input values from there on.
+    /// `None` when its whole input row lies in the padding. `first_plane` is the
+    /// input plane (batch and channel) at which the kernel starts.
+    fn tap_inputs<'a>(
+        &self,
+        input: &'a Tensor4,
+        first_plane: usize,
+        tap: usize,
+        out_h: usize,
+        stride: usize,
+        padding: usize,
+    ) -> Option<(usize, impl Iterator<Item = &'a f32>)> {
+        let kernel_w = tap % self.kernel_w;
+        let kernel_h = tap / self.kernel_w % self.kernel_h;
+        let plane = first_plane + tap / (self.kernel_h * self.kernel_w);
+        let input_h = (out_h * stride + kernel_h).checked_sub(padding)?;
+        if input_h >= input.h {
+            return None;
+        }
+        let first = padding.saturating_sub(kernel_w).div_ceil(stride);
+        let input_w = first * stride + kernel_w - padding;
+        let start = (plane * input.h + input_h) * input.w;
+        let row = &input.data[start..start + input.w];
+        Some((first, row[input_w.min(input.w)..].iter().step_by(stride)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4127,41 +4124,27 @@ impl Conv2d {
         lowered
             .try_reserve_exact(values)
             .map_err(|_| reference_error("allocation", "Conv2d im2col allocation failed"))?;
-        for batch in 0..input.n {
-            for out_h in 0..output_h {
+        // Whatever no tap writes below lies in the padding and stays zero.
+        lowered.resize(values, 0.0_f32);
+        lowered
+            .par_chunks_mut(output_w * columns)
+            .enumerate()
+            .try_for_each(|(output_row, patches)| {
                 reference_checkpoint(checkpoint)?;
-                for out_w in 0..output_w {
-                    for input_channel in 0..input.c {
-                        for kernel_h in 0..self.kernel_h {
-                            let padded_input_h = out_h * stride + kernel_h;
-                            for kernel_w in 0..self.kernel_w {
-                                let padded_input_w = out_w * stride + kernel_w;
-                                let value = match (
-                                    padded_input_h.checked_sub(padding),
-                                    padded_input_w.checked_sub(padding),
-                                ) {
-                                    (Some(input_h), Some(input_w))
-                                        if input_h < input.h && input_w < input.w =>
-                                    {
-                                        let index =
-                                            input.offset(batch, input_channel, input_h, input_w)?;
-                                        input.data[index]
-                                    }
-                                    _ => 0.0,
-                                };
-                                lowered.push(value);
-                            }
-                        }
+                let input_plane = output_row / output_h * input.c;
+                let out_h = output_row % output_h;
+                for tap in 0..columns {
+                    let Some((first, inputs)) =
+                        self.tap_inputs(input, input_plane, tap, out_h, stride, padding)
+                    else {
+                        continue;
+                    };
+                    for (patch, &value) in patches.chunks_mut(columns).skip(first).zip(inputs) {
+                        patch[tap] = value;
                     }
                 }
-            }
-        }
-        if lowered.len() != values {
-            return Err(reference_error(
-                "conv_geometry",
-                "Conv2d im2col produced an invalid value count",
-            ));
-        }
+                Ok::<_, FwError>(())
+            })?;
         let lowered = Mat::from_vec(rows, columns, lowered);
         let dense = nn::matmul_bias(&lowered, weight_t, Some(&self.bias)).map_err(|_| {
             reference_error("conv_kernel", "FrankenTorch rejected dense Conv2d lowering")
@@ -4172,21 +4155,30 @@ impl Conv2d {
                 "FrankenTorch returned invalid dense Conv2d geometry",
             ));
         }
+        reference_checkpoint(checkpoint)?;
         let mut output = Tensor4::zeros(input.n, self.out_channels, output_h, output_w)?;
-        for batch in 0..input.n {
-            for out_h in 0..output_h {
-                reference_checkpoint(checkpoint)?;
-                for out_w in 0..output_w {
-                    let dense_row = (batch * output_h + out_h) * output_w + out_w;
-                    for out_channel in 0..self.out_channels {
-                        let output_index = output.offset(batch, out_channel, out_h, out_w)?;
-                        output.data[output_index] =
-                            dense.data[dense_row * self.out_channels + out_channel];
+        // A few channels per task: it reads the dense rows a cache line at a
+        // time instead of one value per row.
+        const CHANNELS_PER_TASK: usize = 16;
+        let plane = output_h * output_w;
+        for (planes, dense) in output
+            .data
+            .chunks_mut(self.out_channels * plane)
+            .zip(dense.data.chunks(self.out_channels * plane))
+        {
+            planes
+                .par_chunks_mut(CHANNELS_PER_TASK * plane)
+                .enumerate()
+                .for_each(|(task, planes)| {
+                    let first = task * CHANNELS_PER_TASK;
+                    for (position, values) in dense.chunks(self.out_channels).enumerate() {
+                        for (channel, &value) in planes.chunks_mut(plane).zip(&values[first..]) {
+                            channel[position] = value;
+                        }
                     }
-                }
-            }
+                });
         }
-        if output.data.iter().any(|value| !value.is_finite()) {
+        if !all_finite(&output.data) {
             return Err(reference_error(
                 "output_nonfinite",
                 "dense Conv2d produced a non-finite value",
@@ -4228,7 +4220,7 @@ fn load_model_f32(
         .map_err(|_| reference_error("tensor_payload", "model tensor could not be decoded"))?;
     for chunk in values.chunks(4096) {
         reference_checkpoint(checkpoint)?;
-        if chunk.iter().any(|value| !value.is_finite()) {
+        if !all_finite(chunk) {
             return Err(reference_error(
                 "tensor_nonfinite",
                 "Sortformer reference tensor contains a non-finite value",
@@ -5033,20 +5025,39 @@ fn relu_in_place(values: &mut [f32]) {
     }
 }
 
+/// Values one task of a parallel elementwise loop handles.
+const VALUES_PER_TASK: usize = 16 * 1024;
+
+/// Whole blocks are tested without an early exit, which the compiler can
+/// vectorize; this runs on the input and output of every layer.
+fn all_finite(values: &[f32]) -> bool {
+    values.chunks(1024).all(|block| {
+        block
+            .iter()
+            .fold(true, |finite, value| finite & value.is_finite())
+    })
+}
+
 fn swish_in_place(values: &mut [f32]) -> FwResult<()> {
-    for value in values {
-        let sigmoid = 1.0 / (1.0 + (-*value).exp());
-        *value *= sigmoid;
-        if !value.is_finite() {
-            return Err(reference_error(
-                "activation_nonfinite",
-                "Swish produced a non-finite value",
-            ));
+    values.par_chunks_mut(VALUES_PER_TASK).for_each(|block| {
+        for value in block {
+            *value *= sigmoid(*value);
         }
+    });
+    if !all_finite(values) {
+        return Err(reference_error(
+            "activation_nonfinite",
+            "Swish produced a non-finite value",
+        ));
     }
     Ok(())
 }
 
+fn sigmoid(value: f32) -> f32 {
+    1.0 / (1.0 + (-value).exp())
+}
+
+/// The sigmoid of a finite value is always finite.
 fn sigmoid_f32(value: f32) -> FwResult<f32> {
     if !value.is_finite() {
         return Err(reference_error(
@@ -5054,14 +5065,7 @@ fn sigmoid_f32(value: f32) -> FwResult<f32> {
             "sigmoid input is non-finite",
         ));
     }
-    let output = 1.0 / (1.0 + (-value).exp());
-    if !output.is_finite() {
-        return Err(reference_error(
-            "activation_nonfinite",
-            "sigmoid produced a non-finite value",
-        ));
-    }
-    Ok(output)
+    Ok(sigmoid(value))
 }
 
 fn add_scaled_residual_in_place(destination: &mut Mat, update: &Mat, scale: f32) -> FwResult<()> {
@@ -5077,17 +5081,19 @@ fn add_scaled_residual_in_place(destination: &mut Mat, update: &Mat, scale: f32)
     }
     for (destination, &update) in destination.data.iter_mut().zip(&update.data) {
         *destination += scale * update;
-        if !destination.is_finite() {
-            return Err(reference_error(
-                "residual_nonfinite",
-                "residual update produced a non-finite value",
-            ));
-        }
+    }
+    if !all_finite(&destination.data) {
+        return Err(reference_error(
+            "residual_nonfinite",
+            "residual update produced a non-finite value",
+        ));
     }
     Ok(())
 }
 
-fn relative_position_encoding(frames: usize, width: usize) -> FwResult<Vec<f32>> {
+/// Sines and cosines of the distances `frames - 1` down to `1 - frames`, one
+/// row each. They depend on the length alone, so all layers share one matrix.
+fn relative_position_encoding(frames: usize, width: usize) -> FwResult<Mat> {
     if frames == 0 || width == 0 || !width.is_multiple_of(2) {
         return Err(reference_error(
             "position_shape",
@@ -5107,19 +5113,27 @@ fn relative_position_encoding(frames: usize, width: usize) -> FwResult<Vec<f32>>
         .map_err(|_| reference_error("allocation", "relative position allocation failed"))?;
     output.resize(values, 0.0);
     let exponent_scale = -(10_000.0_f32.ln() / width as f32);
-    for row in 0..rows {
-        let position = (frames - 1) as f32 - row as f32;
-        for even in (0..width).step_by(2) {
-            let angle = position * (even as f32 * exponent_scale).exp();
-            output[row * width + even] = angle.sin();
-            output[row * width + even + 1] = angle.cos();
-        }
-    }
-    Ok(output)
+    let frequencies: Vec<f32> = (0..width)
+        .step_by(2)
+        .map(|even| (even as f32 * exponent_scale).exp())
+        .collect();
+    output
+        .par_chunks_mut(width)
+        .with_min_len(16)
+        .enumerate()
+        .for_each(|(row, values)| {
+            let position = (frames - 1) as f32 - row as f32;
+            for (pair, frequency) in values.chunks_exact_mut(2).zip(&frequencies) {
+                let angle = position * frequency;
+                pair[0] = angle.sin();
+                pair[1] = angle.cos();
+            }
+        });
+    Ok(Mat::from_vec(rows, width, output))
 }
 
 fn softmax_f32_in_place(values: &mut [f32]) -> FwResult<()> {
-    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
+    if values.is_empty() || !all_finite(values) {
         return Err(reference_error(
             "softmax_input",
             "softmax input must be non-empty and finite",
@@ -5999,6 +6013,288 @@ mod tests {
         assert_eq!(output.data, vec![10.5, 199.0]);
     }
 
+    /// Repeatable values between -2 and 2.
+    fn noise(seed: u64, count: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 40) as f32 / (1_u32 << 22) as f32 - 2.0
+            })
+            .collect()
+    }
+
+    /// The convolution as it is defined, one output value after the other.
+    fn plain_conv2d(
+        convolution: &Conv2d,
+        input: &Tensor4,
+        stride: usize,
+        padding: usize,
+    ) -> Vec<f32> {
+        let positions =
+            |length: usize, kernel: usize| 0..(length + 2 * padding - kernel) / stride + 1;
+        let taps = convolution.in_per_group * convolution.kernel_h * convolution.kernel_w;
+        let mut output = Vec::new();
+        for batch in 0..input.n {
+            for out_channel in 0..convolution.out_channels {
+                let group = out_channel * convolution.groups / convolution.out_channels;
+                for out_h in positions(input.h, convolution.kernel_h) {
+                    for out_w in positions(input.w, convolution.kernel_w) {
+                        let mut sum = convolution.bias[out_channel];
+                        for tap in 0..taps {
+                            let w = out_w * stride + tap % convolution.kernel_w;
+                            let h =
+                                out_h * stride + tap / convolution.kernel_w % convolution.kernel_h;
+                            let channel = group * convolution.in_per_group
+                                + tap / (convolution.kernel_w * convolution.kernel_h);
+                            if (padding..padding + input.h).contains(&h)
+                                && (padding..padding + input.w).contains(&w)
+                            {
+                                let index = input
+                                    .offset(batch, channel, h - padding, w - padding)
+                                    .expect("inside the input");
+                                sum += input.data[index]
+                                    * convolution.weight[out_channel * taps + tap];
+                            }
+                        }
+                        output.push(sum);
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn conv2d_equals_its_plain_definition_exactly() {
+        for (shape, groups, stride, padding) in [
+            ([40, 1, 3, 3], 40, 2, 1),
+            ([6, 2, 3, 2], 3, 1, 2),
+            ([40, 1, 3, 3], 1, 2, 1),
+            ([33, 40, 1, 1], 1, 1, 0),
+        ] {
+            // A matrix product adds in its own order, so the dense form gets
+            // whole numbers, whose sums are exact in any order.
+            let values = |seed, count| -> Vec<f32> {
+                let values = noise(seed, count);
+                if groups == 1 {
+                    values.iter().map(|value| (value * 8.0).round()).collect()
+                } else {
+                    values
+                }
+            };
+            let channels = shape[1] * groups;
+            let input = Tensor4::from_vec(2, channels, 7, 10, values(1, 2 * channels * 70))
+                .expect("input tensor");
+            let convolution = Conv2d::new(
+                shape,
+                groups,
+                values(2, shape.iter().product()),
+                values(3, shape[0]),
+            )
+            .expect("convolution");
+            let output = convolution
+                .forward(&input, stride, padding, &|| Ok(()))
+                .expect("convolution output");
+            assert_eq!(
+                output.data,
+                plain_conv2d(&convolution, &input, stride, padding),
+                "shape {shape:?}, {groups} groups"
+            );
+        }
+    }
+
+    #[test]
+    fn convolution_over_time_equals_its_plain_definition_exactly() {
+        let (width, taps, padding) = (5, 9, 4);
+        for frames in [1, 3, 41] {
+            let input = Mat::from_vec(frames, width, noise(1, frames * width));
+            let weight = Mat::from_vec(taps, width, noise(2, taps * width));
+            let bias = noise(3, width);
+            let plain: Vec<f32> = (0..frames * width)
+                .map(|index| {
+                    let (time, channel) = (index / width, index % width);
+                    (0..taps)
+                        .filter(|tap| (padding..padding + frames).contains(&(time + tap)))
+                        .fold(bias[channel], |sum, tap| {
+                            sum + input.data[(time + tap - padding) * width + channel]
+                                * weight.data[tap * width + channel]
+                        })
+                })
+                .collect();
+            let output = convolve_over_time(&input, &weight, &bias, padding);
+            assert_eq!(output.data, plain, "{frames} frames");
+        }
+    }
+
+    #[test]
+    fn elementwise_steps_equal_their_plain_definitions_exactly() {
+        let sigmoid = |value: f32| 1.0 / (1.0 + (-value).exp());
+
+        let input = noise(1, 2 * VALUES_PER_TASK + 7);
+        let mut swish = input.clone();
+        swish_in_place(&mut swish).expect("finite Swish");
+        let plain: Vec<f32> = input.iter().map(|&value| value * sigmoid(value)).collect();
+        assert_eq!(swish, plain);
+
+        let (rows, width) = (19, 6);
+        let input = Mat::from_vec(rows, 2 * width, noise(2, rows * 2 * width));
+        let plain: Vec<f32> = (0..rows * width)
+            .map(|index| {
+                let left = index / width * 2 * width + index % width;
+                input.data[left] * sigmoid(input.data[left + width])
+            })
+            .collect();
+        assert_eq!(gated_linear_unit(&input).data, plain);
+
+        let norm = BatchNorm1d {
+            width,
+            scale: noise(3, width),
+            bias: noise(4, width),
+            running_mean: noise(5, width),
+            running_var: noise(6, width).iter().map(|value| value.abs()).collect(),
+        };
+        let mut output = Mat::from_vec(rows, width, noise(7, rows * width));
+        let plain: Vec<f32> = output
+            .data
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let channel = index % width;
+                (value - norm.running_mean[channel])
+                    / (norm.running_var[channel] + BatchNorm1d::EPSILON).sqrt()
+                    * norm.scale[channel]
+                    + norm.bias[channel]
+            })
+            .collect();
+        norm.forward_in_place(&mut output).expect("eval BatchNorm");
+        assert_eq!(output.data, plain);
+
+        let (frames, width) = (40_usize, 16_usize);
+        let step = -(10_000.0_f32.ln() / width as f32);
+        let plain: Vec<f32> = (0..(2 * frames - 1) * width)
+            .map(|index| {
+                let position = (frames - 1) as f32 - (index / width) as f32;
+                let column = index % width;
+                let angle = position * ((column / 2 * 2) as f32 * step).exp();
+                if column.is_multiple_of(2) {
+                    angle.sin()
+                } else {
+                    angle.cos()
+                }
+            })
+            .collect();
+        let encoding = relative_position_encoding(frames, width).expect("relative positions");
+        assert_eq!(encoding.data, plain);
+
+        for position in [0, 1023, 1024, 2500] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut values = vec![1.0; 2501];
+                assert!(all_finite(&values));
+                values[position] = bad;
+                assert!(!all_finite(&values), "{bad} at {position}");
+            }
+        }
+    }
+
+    #[test]
+    fn attention_agrees_with_its_scalar_form_at_any_thread_count() {
+        let affine = |seed, width: usize, use_bias: bool| Affine {
+            input: width,
+            output: width,
+            weight_t: Mat::from_vec(
+                width,
+                width,
+                noise(seed, width * width)
+                    .iter()
+                    .map(|value| value / 16.0)
+                    .collect(),
+            ),
+            bias: use_bias.then(|| noise(seed + 100, width)),
+        };
+        let with_threads = |threads: usize, run: &(dyn Fn() -> Mat + Sync)| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool")
+                .install(run)
+        };
+        let assert_close = |left: &Mat, right: &Mat| {
+            assert_eq!((left.rows, left.cols), (right.rows, right.cols));
+            let largest = left
+                .data
+                .iter()
+                .zip(&right.data)
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0, f32::max);
+            assert!(largest < 1.0e-3, "largest difference {largest}");
+        };
+        // More rows than one task takes, so the rows are really divided.
+        let frames = 2 * SCORE_ROWS_PER_TASK + 5;
+
+        let width = SORTFORMER_ENCODER_WIDTH;
+        let relative = RelPositionAttention {
+            query: affine(1, width, true),
+            key: affine(2, width, true),
+            value: affine(3, width, true),
+            output: affine(4, width, true),
+            position: affine(5, width, false),
+            pos_bias_u: noise(6, width),
+            pos_bias_v: noise(7, width),
+        };
+        let input = Mat::from_vec(frames, width, noise(8, frames * width));
+        let position = relative_position_encoding(frames, width).expect("relative positions");
+        let run = || relative.forward(&input, &position).expect("attention");
+        let single = with_threads(1, &run);
+        assert_eq!(single.data, with_threads(4, &run).data);
+        assert_close(
+            &single,
+            &relative.forward_scalar(&input).expect("scalar form"),
+        );
+        let short = relative_position_encoding(frames - 1, width).expect("relative positions");
+        assert!(relative.forward(&input, &short).is_err());
+
+        let width = SORTFORMER_TRANSFORMER_WIDTH;
+        let plain = TransformerAttention {
+            query: affine(11, width, true),
+            key: affine(12, width, true),
+            value: affine(13, width, true),
+            output: affine(14, width, true),
+        };
+        let input = Mat::from_vec(frames, width, noise(15, frames * width));
+        let run = || plain.forward_trace(&input).expect("attention").output;
+        let single = with_threads(1, &run);
+        assert_eq!(single.data, with_threads(4, &run).data);
+        let trace = plain.forward_trace(&input).expect("attention");
+        let mut context = Mat::zeros(frames, width);
+        for (index, output) in context.data.iter_mut().enumerate() {
+            let (frame, column) = (index / width, index % width);
+            let head_width = SORTFORMER_TRANSFORMER_HEAD_WIDTH;
+            let head = column / head_width * head_width;
+            let mut weights: Vec<f32> = (0..frames)
+                .map(|other| {
+                    (head..head + head_width)
+                        .map(|inner| {
+                            trace.query.data[frame * width + inner]
+                                * trace.key.data[other * width + inner]
+                        })
+                        .sum::<f32>()
+                        / (head_width as f32).sqrt()
+                })
+                .collect();
+            softmax_f32_in_place(&mut weights).expect("finite scores");
+            *output = (0..frames)
+                .map(|other| weights[other] * trace.value.data[other * width + column])
+                .sum();
+        }
+        assert_close(
+            &single,
+            &plain.output.forward(&context).expect("output projection"),
+        );
+    }
+
     #[test]
     fn conv2d_rejects_bad_groups_payloads_and_input_geometry() {
         assert!(Conv2d::new([2, 1, 1, 1], 0, vec![1.0; 2], vec![0.0; 2]).is_err());
@@ -6100,6 +6396,8 @@ mod tests {
     #[test]
     fn relative_positions_and_softmax_have_exact_geometry_and_symmetry() {
         let positions = relative_position_encoding(2, 4).expect("relative positions");
+        assert_eq!((positions.rows, positions.cols), (3, 4));
+        let positions = positions.data;
         assert_eq!(positions.len(), 12);
         assert_eq!(&positions[4..8], &[0.0, 1.0, 0.0, 1.0]);
         assert_eq!(positions[0], -positions[8]);
@@ -8388,9 +8686,14 @@ mod tests {
                                 .expect("scalar attention incumbent");
                             let scalar_elapsed = scalar_start.elapsed();
                             let kernel_start = std::time::Instant::now();
+                            let position = relative_position_encoding(
+                                attention_residual.rows,
+                                SORTFORMER_ENCODER_WIDTH,
+                            )
+                            .expect("benchmark relative positions");
                             let kernel_attention = block0
                                 .self_attention
-                                .forward(&attention_residual)
+                                .forward(&attention_residual, &position)
                                 .expect("FrankenTorch attention candidate");
                             let kernel_elapsed = kernel_start.elapsed();
                             let path_metrics = frontend_parity_metrics(

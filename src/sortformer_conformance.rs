@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -3393,9 +3394,9 @@ fn verify_package(
         ));
     }
 
-    let mut observed_elements = 0u64;
-    let mut observed_bytes = 0u64;
-    for (name, destination) in exported {
+    // Hashing half a gigabyte is most of the work, and the tensors are
+    // independent of each other.
+    let verified_sizes = exported.into_par_iter().map(|(name, destination)| {
         sortformer_checkpoint(checkpoint, SortformerArtifactDomain::Conversion)?;
         if package.dtype_name(name).map_err(|_| {
             sortformer_error(
@@ -3446,8 +3447,13 @@ fn verify_package(
                 "safetensors tensor bytes do not match the authenticated receipt",
             ));
         }
-        observed_elements = checked_add(observed_elements, destination.elements, "package_census")?;
-        observed_bytes = checked_add(observed_bytes, destination.bytes, "package_census")?;
+        Ok((destination.elements, destination.bytes))
+    });
+    let mut observed_elements = 0u64;
+    let mut observed_bytes = 0u64;
+    for (elements, bytes) in verified_sizes.collect::<FwResult<Vec<_>>>()? {
+        observed_elements = checked_add(observed_elements, elements, "package_census")?;
+        observed_bytes = checked_add(observed_bytes, bytes, "package_census")?;
     }
     if observed_elements != receipt.package.f32_elements
         || observed_bytes != receipt.package.payload_bytes
