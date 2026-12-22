@@ -936,7 +936,7 @@ where
         aggregate.push(&score)?;
     }
 
-    let result = aggregate.finish(format!("{:x}", dataset_hasher.finalize()), config_sha256)?;
+    let result = aggregate.finish(crate::hex_lower(&dataset_hasher.finalize()), config_sha256)?;
     check_cancelled(&mut is_cancelled)?;
     write_aggregate(&boundary.output_path, &result)?;
     Ok(result)
@@ -1277,7 +1277,7 @@ where
             "one confidential audio source is empty",
         ))
     } else {
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(crate::hex_lower(&hasher.finalize()))
     }
 }
 
@@ -1339,7 +1339,7 @@ fn canonical_sha256<T: Serialize>(value: &T) -> FwResult<String> {
             "confidential aggregate could not be serialized",
         )
     })?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(crate::hex_lower(&Sha256::digest(bytes)))
 }
 
 fn hash_fingerprint_field(hasher: &mut Sha256, tag: &[u8], value: &[u8]) -> FwResult<()> {

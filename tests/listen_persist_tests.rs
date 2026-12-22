@@ -87,7 +87,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    franken_whisper::hex_lower(&hasher.finalize())
 }
 
 const LISTEN_BASE_ARGS: &[&str] = &[

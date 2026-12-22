@@ -138,7 +138,7 @@ fn sha256_file(path: &Path) -> String {
     let bytes = fs::read(path).expect("read file");
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    franken_whisper::hex_lower(&hasher.finalize())
 }
 
 #[test]
@@ -471,7 +471,7 @@ fn acoustic_report(id: &str, db_path: &Path) -> RunReport {
     for sample in &samples {
         hasher.update(sample.to_le_bytes());
     }
-    let input_digest = format!("{:x}", hasher.finalize());
+    let input_digest = franken_whisper::hex_lower(&hasher.finalize());
     let boundaries = AcousticBoundaryHints::default();
     let (diarization, projection) = diarize_acoustic_pcm(
         AcousticDiarizationInput {

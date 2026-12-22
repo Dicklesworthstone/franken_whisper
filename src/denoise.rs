@@ -232,7 +232,7 @@ fn load_verified_artifact_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
         return None;
     }
     use sha2::Digest as _;
-    let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+    let digest = crate::native_engine::encoder_state::hex_lower(&sha2::Sha256::digest(&bytes));
     if digest != DENOISER_SHA256 {
         return None;
     }

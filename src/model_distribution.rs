@@ -1888,7 +1888,7 @@ mod tests {
             role: "fixture".to_owned(),
             filename: "small.bin".to_owned(),
             size: 5,
-            sha256: format!("{:x}", Sha256::digest(b"model")),
+            sha256: crate::hex_lower(&Sha256::digest(b"model")),
             url: "https://example.test/small.bin".to_owned(),
         };
         assert!(file_matches(&path, &remote));
@@ -1955,7 +1955,7 @@ mod tests {
             role: "fixture".to_owned(),
             filename: "small.bin".to_owned(),
             size: 5,
-            sha256: format!("{:x}", Sha256::digest(b"model")),
+            sha256: crate::hex_lower(&Sha256::digest(b"model")),
             url: "https://example.test/small.bin".to_owned(),
         };
         assert!(!file_matches(&link, &remote));

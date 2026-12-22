@@ -584,10 +584,10 @@ fn parent_directory(path: &Path) -> &Path {
 }
 
 fn path_key(path: &Path) -> FwResult<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(fs::canonicalize(path)?.as_os_str().as_encoded_bytes())
-    ))
+    let path = fs::canonicalize(path)?;
+    Ok(crate::hex_lower(&Sha256::digest(
+        path.as_os_str().as_encoded_bytes(),
+    )))
 }
 
 fn settings_digest(request: &TranscribeRequest, model_sha256: Option<&str>) -> FwResult<String> {
@@ -604,7 +604,7 @@ fn settings_digest(request: &TranscribeRequest, model_sha256: Option<&str>) -> F
             (key.starts_with("FRANKEN_WHISPER_") || key.starts_with("FW_")).then(|| {
                 (
                     key,
-                    format!("{:x}", Sha256::digest(value.as_encoded_bytes())),
+                    crate::hex_lower(&Sha256::digest(value.as_encoded_bytes())),
                 )
             })
         })
@@ -632,7 +632,9 @@ fn result_digest(result: &TranscriptionResult) -> FwResult<String> {
 
 fn json_digest(mut value: serde_json::Value) -> FwResult<String> {
     value.sort_all_objects();
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
+    Ok(crate::hex_lower(&Sha256::digest(serde_json::to_vec(
+        &value,
+    )?)))
 }
 
 fn hash_file(path: &Path, check: &dyn Fn() -> FwResult<()>) -> FwResult<String> {
@@ -656,7 +658,7 @@ fn hash_file(path: &Path, check: &dyn Fn() -> FwResult<()>) -> FwResult<String> 
         ));
     }
     check()?;
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::hex_lower(&hash.finalize()))
 }
 
 fn open_regular(path: &Path, create_lock: bool, no_symlink: bool) -> FwResult<File> {

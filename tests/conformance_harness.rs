@@ -817,7 +817,7 @@ fn pair_report_within_caps(
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    franken_whisper::hex_lower(&hasher.finalize())
 }
 
 fn is_speaker_label_for_fixture(label: &str) -> bool {

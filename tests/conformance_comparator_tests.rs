@@ -417,8 +417,7 @@ impl ConformanceReport {
             hasher.update(dm.candidate_segment_count.to_le_bytes());
             hasher.update(dm.max_segment_wer.to_le_bytes());
         }
-        let digest = hasher.finalize();
-        format!("{digest:x}")
+        franken_whisper::hex_lower(&hasher.finalize())
     }
 }
 

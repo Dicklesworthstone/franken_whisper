@@ -1276,11 +1276,11 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "stream_bridge_payload_elision binary_sha256={:x} rows_per_lane={} visible_bytes={} visible_sha256={:x}",
-            Sha256::digest(executable),
+            "stream_bridge_payload_elision binary_sha256={} rows_per_lane={} visible_bytes={} visible_sha256={}",
+            crate::hex_lower(&Sha256::digest(executable)),
             fast.len(),
             current_visible_bytes.len(),
-            Sha256::digest(&current_visible_bytes),
+            crate::hex_lower(&Sha256::digest(&current_visible_bytes)),
         );
 
         let current_calibration = time_current(&fast, &quality, CALIBRATION_ITERATIONS);

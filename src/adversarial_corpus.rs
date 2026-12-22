@@ -116,7 +116,7 @@ impl AdversarialAudio {
         for sample in &self.samples {
             hasher.update(sample.to_bits().to_le_bytes());
         }
-        format!("{:x}", hasher.finalize())
+        crate::hex_lower(&hasher.finalize())
     }
 }
 
@@ -1810,7 +1810,9 @@ fn milliseconds_to_frames_ceil(milliseconds: u64, sample_rate_hz: u32) -> FwResu
 }
 
 fn canonical_sha256<T: Serialize>(value: &T) -> FwResult<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+    Ok(crate::hex_lower(&Sha256::digest(serde_json::to_vec(
+        value,
+    )?)))
 }
 
 fn checkpoint_cancelled(is_cancelled: &mut impl FnMut() -> bool) -> FwResult<()> {

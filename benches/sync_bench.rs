@@ -249,7 +249,7 @@ fn bench_sha256_buffer(c: &mut Criterion) {
             }
             hasher.update(&buf[..n]);
         }
-        format!("{:x}", hasher.finalize())
+        franken_whisper::hex_lower(&hasher.finalize())
     }
 
     // Byte-exactness guard: both buffer sizes must yield the same digest.
@@ -318,7 +318,7 @@ fn bench_export_streaming_hash(c: &mut Criterion) {
             }
             hasher.update(&buf[..n]);
         }
-        format!("{:x}", hasher.finalize())
+        franken_whisper::hex_lower(&hasher.finalize())
     }
     fn write_streaming(path: &std::path::Path, lines: &[String]) -> String {
         let mut w = Hw {
@@ -329,7 +329,7 @@ fn bench_export_streaming_hash(c: &mut Criterion) {
             writeln!(w, "{l}").expect("write");
         }
         w.flush().expect("flush");
-        format!("{:x}", w.hasher.finalize())
+        franken_whisper::hex_lower(&w.hasher.finalize())
     }
 
     let pa = dir.path().join("a.jsonl");

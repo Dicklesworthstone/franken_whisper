@@ -4006,7 +4006,7 @@ fn loss_matrix_content_hash(matrix: &LossMatrix) -> String {
             hasher.update(matrix.get(state, action).to_le_bytes());
         }
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn duration_bucket(seconds: f64) -> &'static str {

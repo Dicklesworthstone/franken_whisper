@@ -1357,8 +1357,7 @@ fn crc32_of(data: &[u8]) -> u32 {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    format!("{digest:x}")
+    crate::hex_lower(&Sha256::digest(data))
 }
 
 // ---------------------------------------------------------------------------

@@ -567,7 +567,7 @@ impl NativePcmSource {
         }
         checkpoint()?;
         self.input.check_snapshot(&file)?;
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(crate::hex_lower(&hasher.finalize()))
     }
 
     fn open(
@@ -746,7 +746,7 @@ pub fn read_normalized_wav_16k_mono_with_hash_and_checkpoint(
     })?;
     let samples =
         crate::native_engine::decode::read_wav_16k_mono_with_checkpoint(&bytes, checkpoint)?;
-    Ok((samples, format!("{:x}", hasher.finalize())))
+    Ok((samples, crate::hex_lower(&hasher.finalize())))
 }
 
 fn read_normalized_wav_bytes_with_checkpoint(
@@ -5984,7 +5984,7 @@ exit {status}
 
         let (mut source, digest) =
             super::NativePcmSource::open_with_hash(&path, &|| Ok(())).unwrap();
-        assert_eq!(digest, format!("{:x}", Sha256::digest(&container)));
+        assert_eq!(digest, crate::hex_lower(&Sha256::digest(&container)));
         assert_eq!(source.n_samples(), pcm.len());
         let mut position = 0;
         let mut samples = [0.0; 137];
@@ -6020,7 +6020,7 @@ exit {status}
         write_test_wav(&path, &[-4_321; 100], 16_000);
 
         let digest = source.hash_container_with_checkpoint(&|| Ok(())).unwrap();
-        assert_eq!(digest, format!("{:x}", Sha256::digest(&container)));
+        assert_eq!(digest, crate::hex_lower(&Sha256::digest(&container)));
         let mut samples = [0.0; 100];
         source.read_samples(0, &mut samples, &|| Ok(())).unwrap();
         assert_eq!(samples, [1_234.0 / 32768.0; 100]);
@@ -6512,7 +6512,7 @@ exit {status}
                 .collect::<Vec<_>>(),
             expected
         );
-        assert_eq!(digest, format!("{:x}", Sha256::digest(&original)));
+        assert_eq!(digest, crate::hex_lower(&Sha256::digest(&original)));
     }
 
     #[test]

@@ -523,8 +523,8 @@ fn export_destination_lock(output_dir: &Path) -> FwResult<(PathBuf, DestinationL
             "export destination must be a directory below a filesystem root".to_owned(),
         )
     })?;
-    let identity = Sha256::digest(destination.as_os_str().as_encoded_bytes());
-    let path = parent.join(format!(".fw-export-{identity:x}.lock"));
+    let identity = crate::hex_lower(&Sha256::digest(destination.as_os_str().as_encoded_bytes()));
+    let path = parent.join(format!(".fw-export-{identity}.lock"));
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -3482,7 +3482,7 @@ impl<W: Write> HashingWriter<W> {
     }
 
     fn finalize_hex(self) -> String {
-        format!("{:x}", self.hasher.finalize())
+        crate::hex_lower(&self.hasher.finalize())
     }
 
     fn get_ref(&self) -> &W {
@@ -3525,7 +3525,7 @@ fn sha256_reader(mut reader: impl Read) -> FwResult<String> {
         }
         hasher.update(&buf[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 fn value_to_json(value: Option<&SqliteValue>) -> serde_json::Value {

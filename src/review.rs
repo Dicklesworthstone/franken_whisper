@@ -228,7 +228,7 @@ impl StoredSpeakerReviewSource {
         let lineage = SpeakerReviewRevisionLineage {
             schema_version: "speaker-review-revision-v1",
             source_run_id: self.run_id.clone(),
-            source_snapshot_sha256: format!("{:x}", Sha256::digest(&snapshot)),
+            source_snapshot_sha256: crate::hex_lower(&Sha256::digest(&snapshot)),
             normalized_input_sha256: source_report.normalized_input_sha256.clone(),
             source_asr_output_sha256: self.replay.output_payload_hash.clone(),
             source_hint_document_sha256: source_report.hint_document_sha256.clone(),

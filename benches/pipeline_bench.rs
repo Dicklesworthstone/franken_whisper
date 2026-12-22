@@ -41,8 +41,8 @@ fn self_identity() -> String {
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     format!(
-        "{:x} ({} bytes) {}",
-        hasher.finalize(),
+        "{} ({} bytes) {}",
+        franken_whisper::hex_lower(&hasher.finalize()),
         bytes.len(),
         path.display()
     )
@@ -176,7 +176,7 @@ fn report_harness_gate(label: &str, null_ratios: &[f64], candidate_ratios: &[f64
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
-    format!("{:x}", hasher.finalize())
+    franken_whisper::hex_lower(&hasher.finalize())
 }
 
 /// Build a synthetic `RunEvent` (mirrors `EventLog::push` output shape).

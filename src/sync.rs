@@ -333,7 +333,7 @@ mod fresh_restore_tests {
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&original_manifest).expect("manifest JSON");
         manifest["checksums"]["runs_jsonl_sha256"] =
-            json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
+            json!(crate::hex_lower(&Sha256::digest(bytes.as_bytes())));
         fs::write(&manifest_path, manifest.to_string()).expect("refresh checksum");
         let target = dir.path().join("restored.sqlite3");
         let state = dir.path().join("state");
@@ -449,10 +449,9 @@ mod fresh_restore_tests {
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest_path).expect("manifest"))
                 .expect("manifest JSON");
-        manifest["checksums"]["runs_jsonl_sha256"] = json!(format!(
-            "{:x}",
-            Sha256::digest(fs::read(snapshot_channels(archive).join("runs.jsonl")).expect("runs"))
-        ));
+        manifest["checksums"]["runs_jsonl_sha256"] = json!(crate::hex_lower(&Sha256::digest(
+            fs::read(snapshot_channels(archive).join("runs.jsonl")).expect("runs")
+        )));
         fs::write(manifest_path, manifest.to_string()).expect("checksum update");
     }
 

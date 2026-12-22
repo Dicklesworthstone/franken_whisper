@@ -135,7 +135,7 @@ fn pin_import_channel(
         hasher.update(&buffer[..length]);
     }
     writer.flush()?;
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = crate::hex_lower(&hasher.finalize());
     if actual != expected_digest {
         return Err(FwError::Storage(format!(
             "checksum mismatch for {} (logical {stem}.jsonl bytes): expected {expected_digest}, got {actual}",
@@ -526,7 +526,7 @@ mod pinned_channel_tests {
                 bytes.push(b'\n');
             }
             fs::write(root.join(format!("{stem}.jsonl")), &bytes).expect("channel");
-            format!("{:x}", Sha256::digest(&bytes))
+            crate::hex_lower(&Sha256::digest(&bytes))
         };
         let manifest = SyncManifest {
             schema_version: SCHEMA_VERSION.to_owned(),
@@ -858,7 +858,7 @@ mod pinned_channel_tests {
             serde_json::from_slice(&fs::read(&path).expect("manifest")).expect("JSON");
         manifest["deleted_runs"] = serde_json::json!({
             "format_version": DELETED_RUNS_FORMAT_VERSION, "file": "deleted_runs.jsonl",
-            "count": 1, "sha256": format!("{:x}", Sha256::digest(bytes)),
+            "count": 1, "sha256": crate::hex_lower(&Sha256::digest(bytes)),
         });
         fs::write(&path, manifest.to_string()).expect("declare tombstone");
         assert_preflight_rejection(
@@ -1043,7 +1043,7 @@ mod pinned_channel_tests {
         fs::write(source.path().join("runs.jsonl"), b"stale plain file").expect("plain shadow");
         let mut logical = first.to_vec();
         logical.extend_from_slice(second);
-        let digest = format!("{:x}", Sha256::digest(&logical));
+        let digest = crate::hex_lower(&Sha256::digest(&logical));
         pin_import_channel(source.path(), private.path(), "runs", &digest).expect("pin");
         assert_eq!(
             fs::read(private.path().join("runs.jsonl")).expect("private bytes"),
@@ -1059,7 +1059,7 @@ mod pinned_channel_tests {
         let mut compressed = gzip_member(logical);
         compressed.truncate(compressed.len() - 4);
         fs::write(source.path().join("runs.jsonl.gz"), compressed).expect("truncated gzip");
-        let digest = format!("{:x}", Sha256::digest(logical));
+        let digest = crate::hex_lower(&Sha256::digest(logical));
         assert!(pin_import_channel(source.path(), private.path(), "runs", &digest).is_err());
     }
 

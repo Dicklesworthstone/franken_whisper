@@ -668,8 +668,8 @@ impl YoutubeRunOptions {
         // build. Object insertion order must not change a persisted identity.
         request.sort_all_objects();
         format!(
-            "youtube-request-v1:{:x}",
-            sha2::Sha256::digest(request.to_string().as_bytes())
+            "youtube-request-v1:{}",
+            crate::hex_lower(&sha2::Sha256::digest(request.to_string().as_bytes()))
         )
     }
 }

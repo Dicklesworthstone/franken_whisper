@@ -227,7 +227,7 @@ fn listen_relay_digest_uses_recursive_key_order_independent_of_serde_features() 
     // This digest is specified independently of the sender implementation.
     let input = r#"{"schema_version":"1.1.0","event":"run_error","message":"error","code":"FW-INVALID-REQUEST","detail":{"z":2,"a":[{"z":true,"a":null}]}}"#;
     let canonical = r#"{"code":"FW-INVALID-REQUEST","detail":{"a":[{"a":null,"z":true}],"z":2},"event":"run_error","message":"error","schema_version":"1.1.0"}"#;
-    let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+    let digest = franken_whisper::hex_lower(&Sha256::digest(canonical.as_bytes()));
     let event: serde_json::Value = serde_json::from_str(input).expect("unsorted event");
     let wire = encode_listen_events(std::slice::from_ref(&event), SessionCloseReason::Error);
     let mut frames = wire_values(&wire);

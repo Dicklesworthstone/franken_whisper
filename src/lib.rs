@@ -55,6 +55,7 @@ pub mod youtube;
 
 pub use error::{FwError, FwResult};
 pub use model::{BackendKind, RunReport, TranscribeRequest, TranscriptionResult};
+pub use native_engine::encoder_state::hex_lower;
 pub use orchestrator::{
     BatchTranscriber, FrankenWhisperEngine, PipelineBuilder, PipelineConfig, PipelineStage,
     ProgressSink, RunCancel, RunProgress,

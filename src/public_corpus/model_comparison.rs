@@ -1114,7 +1114,7 @@ where
         super::MAX_DESCRIPTOR_BYTES,
         "descriptor",
     )?;
-    let descriptor_sha256 = format!("{:x}", Sha256::digest(&descriptor_bytes));
+    let descriptor_sha256 = crate::hex_lower(&Sha256::digest(&descriptor_bytes));
     let descriptor: super::PublicCorpusInput =
         serde_json::from_slice(&descriptor_bytes).map_err(|_| {
             model_comparison_error(
@@ -1270,7 +1270,7 @@ where
             super::MAX_EVALUATION_AUDIO_BYTES,
             "model_comparison_audio",
         )?;
-        if format!("{:x}", Sha256::digest(&audio_bytes)) != recording_evidence.audio_sha256 {
+        if crate::hex_lower(&Sha256::digest(&audio_bytes)) != recording_evidence.audio_sha256 {
             return Err(model_comparison_error(
                 "audio_changed",
                 "audio changed after bundle validation and before comparison execution",
@@ -1476,16 +1476,17 @@ where
         bundle_sha256: bundle.bundle_sha256.clone(),
         comparison_executable_sha256: worker_executable_sha256,
         observation_count: u64::try_from(bundle.references.len()).unwrap_or(u64::MAX),
-        observation_set_sha256: format!("{:x}", observation_hasher.finalize()),
-        execution_order_sha256: format!("{:x}", order_hasher.finalize()),
-        outcome_sequence_sha256: format!("{:x}", outcome_hasher.finalize()),
-        external_runtime_observation_set_sha256: format!(
-            "{:x}",
-            external_runtime_hasher.finalize()
+        observation_set_sha256: crate::hex_lower(&observation_hasher.finalize()),
+        execution_order_sha256: crate::hex_lower(&order_hasher.finalize()),
+        outcome_sequence_sha256: crate::hex_lower(&outcome_hasher.finalize()),
+        external_runtime_observation_set_sha256: crate::hex_lower(
+            &external_runtime_hasher.finalize(),
         ),
         sortformer_runtime_identity: sortformer_runtime_identity_state.flatten(),
         common_complete_recording_count,
-        common_complete_observation_set_sha256: format!("{:x}", common_complete_hasher.finalize()),
+        common_complete_observation_set_sha256: crate::hex_lower(
+            &common_complete_hasher.finalize(),
+        ),
         order_balance_complete: bundle.references.len() % MODEL_COMPARISON_WILLIAMS_SCHEDULE.len()
             == 0,
         protocol,
@@ -2814,7 +2815,7 @@ pub fn run_model_comparison_worker_from_stdio() -> FwResult<String> {
         super::MAX_EVALUATION_AUDIO_BYTES,
         "model_comparison_worker_audio",
     )?;
-    let audio_sha256_before = format!("{:x}", Sha256::digest(&audio_bytes));
+    let audio_sha256_before = crate::hex_lower(&Sha256::digest(&audio_bytes));
     if audio_sha256_before != request.expected_audio_sha256 {
         return Err(model_comparison_error(
             "worker_audio_changed",
@@ -3103,7 +3104,7 @@ where
             "a bound file changed length while hashing",
         ));
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 fn load_ecapa_availability<F>(is_cancelled: &F) -> FwResult<EcapaAvailability>
@@ -3896,13 +3897,12 @@ fn expected_execution_order_sha256(observation_count: u64) -> FwResult<String> {
             hash_token(&mut hasher, lane.as_str().as_bytes());
         }
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 fn empty_common_complete_sha256() -> String {
-    format!(
-        "{:x}",
-        domain_hasher(b"franken-whisper-model-comparison-common-complete-v1\0").finalize()
+    crate::hex_lower(
+        &domain_hasher(b"franken-whisper-model-comparison-common-complete-v1\0").finalize(),
     )
 }
 

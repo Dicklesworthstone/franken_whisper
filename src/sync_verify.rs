@@ -638,7 +638,7 @@ mod archive_verification_tests {
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).expect("manifest")).expect("JSON");
         manifest["checksums"]["runs_jsonl_sha256"] =
-            json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
+            json!(crate::hex_lower(&Sha256::digest(bytes.as_bytes())));
         fs::write(path, manifest.to_string()).expect("valid checksum");
         assert!(verify_archive(&archive).is_err());
         assert!(!archive.join("sync_conflicts.jsonl").exists());

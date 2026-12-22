@@ -4418,7 +4418,7 @@ mod tests {
         let dir = TempDir::new("batch_release_package");
         let bytes = synthetic_model_bytes();
         let path = write_file(dir.path(), "ggml-batch-package.bin", bytes);
-        let digest = format!("{:x}", Sha256::digest(bytes));
+        let digest = encoder_state::hex_lower(&Sha256::digest(bytes));
         let package = crate::model_distribution::CachedWhisperPackage::from_authenticated_test_file(
             path.clone(),
             digest,
@@ -4609,7 +4609,7 @@ mod tests {
         let original = synthetic_model_bytes();
         let path = write_file(dir.path(), "ggml-authenticated.bin", original);
         let verified_file = std::fs::File::open(&path).expect("open verified generation");
-        let digest = format!("{:x}", Sha256::digest(original));
+        let digest = encoder_state::hex_lower(&Sha256::digest(original));
         let package = crate::model_distribution::CachedWhisperPackage::from_authenticated_test_file(
             path.clone(),
             digest.clone(),
@@ -4647,7 +4647,7 @@ mod tests {
         let original = synthetic_model_bytes();
         let path = write_file(dir.path(), "ggml-in-place.bin", original);
         let verified_file = std::fs::File::open(&path).expect("open verified generation");
-        let digest = format!("{:x}", Sha256::digest(original));
+        let digest = encoder_state::hex_lower(&Sha256::digest(original));
         let package = crate::model_distribution::CachedWhisperPackage::from_authenticated_test_file(
             path.clone(),
             digest,

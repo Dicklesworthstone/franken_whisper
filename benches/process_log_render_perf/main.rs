@@ -17,14 +17,11 @@ fn self_identity() -> String {
     let Ok(bytes) = std::fs::read(&path) else {
         return "unavailable".to_owned();
     };
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    format!(
-        "{:x} ({} bytes) {}",
-        hasher.finalize(),
-        bytes.len(),
-        path.display()
-    )
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{digest} ({} bytes) {}", bytes.len(), path.display())
 }
 
 struct BenchCase {

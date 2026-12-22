@@ -1978,10 +1978,10 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "streaming_window_receipt binary_sha256={:x} state_bytes={} state_sha256={:x} exactness_windows={} run_id_bytes={} audio_hash_seed_bytes={}",
-            Sha256::digest(executable),
+            "streaming_window_receipt binary_sha256={} state_bytes={} state_sha256={} exactness_windows={} run_id_bytes={} audio_hash_seed_bytes={}",
+            crate::hex_lower(&Sha256::digest(executable)),
             historical_bytes.len(),
-            Sha256::digest(&historical_bytes),
+            crate::hex_lower(&Sha256::digest(&historical_bytes)),
             EXACTNESS_WINDOWS,
             RECEIPT_RUN_ID.len(),
             RECEIPT_AUDIO_HASH_SEED.len()
@@ -2195,10 +2195,10 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "window_mut_direct_index binary_sha256={:x} state_bytes={} state_sha256={:x} windows={} target_window_id={} advance_ms=2500",
-            Sha256::digest(executable),
+            "window_mut_direct_index binary_sha256={} state_bytes={} state_sha256={} windows={} target_window_id={} advance_ms=2500",
+            crate::hex_lower(&Sha256::digest(executable)),
             historical_bytes.len(),
-            Sha256::digest(&historical_bytes),
+            crate::hex_lower(&Sha256::digest(&historical_bytes)),
             WINDOW_COUNT,
             TARGET_WINDOW_ID
         );
@@ -2543,10 +2543,10 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "correction_drift_identity_shortcut binary_sha256={:x} result_bytes={} result_sha256={:x} fast_segments={} quality_segments={} transcript_chars={}",
-            Sha256::digest(executable),
+            "correction_drift_identity_shortcut binary_sha256={} result_bytes={} result_sha256={} fast_segments={} quality_segments={} transcript_chars={}",
+            crate::hex_lower(&Sha256::digest(executable)),
             historical_bytes.len(),
-            Sha256::digest(&historical_bytes),
+            crate::hex_lower(&Sha256::digest(&historical_bytes)),
             fast.len(),
             quality.len(),
             transcript_chars
@@ -2745,10 +2745,10 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "correction_drift_common_affix binary_sha256={:x} result_bytes={} result_sha256={:x} fast_segments={} quality_segments={} fast_chars={} quality_chars={}",
-            Sha256::digest(executable),
+            "correction_drift_common_affix binary_sha256={} result_bytes={} result_sha256={} fast_segments={} quality_segments={} fast_chars={} quality_chars={}",
+            crate::hex_lower(&Sha256::digest(executable)),
             historical_bytes.len(),
-            Sha256::digest(&historical_bytes),
+            crate::hex_lower(&Sha256::digest(&historical_bytes)),
             fast.len(),
             quality.len(),
             fast_chars,
@@ -3122,10 +3122,10 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "correction_drift_reuse binary_sha256={:x} state_bytes={} state_sha256={:x} fast_segments={} quality_segments={}",
-            Sha256::digest(executable),
+            "correction_drift_reuse binary_sha256={} state_bytes={} state_sha256={} fast_segments={} quality_segments={}",
+            crate::hex_lower(&Sha256::digest(executable)),
             historical_bytes.len(),
-            Sha256::digest(&historical_bytes),
+            crate::hex_lower(&Sha256::digest(&historical_bytes)),
             fast.len(),
             quality.len()
         );

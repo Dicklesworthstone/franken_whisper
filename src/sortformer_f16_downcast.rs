@@ -547,7 +547,7 @@ fn rust_toolchain_sha256() -> String {
 fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn sha256_bytes_with_checkpoint(
@@ -560,7 +560,7 @@ fn sha256_bytes_with_checkpoint(
         hasher.update(chunk);
     }
     downcast_checkpoint(checkpoint)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 fn canonical_json_bytes<T: Serialize>(value: &T) -> FwResult<Vec<u8>> {

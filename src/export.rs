@@ -1664,11 +1664,11 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "csv_streaming_escape binary_sha256={:x} shape=current_like segments={} output_bytes={} output_sha256={:x}",
-            Sha256::digest(executable),
+            "csv_streaming_escape binary_sha256={} shape=current_like segments={} output_bytes={} output_sha256={}",
+            crate::hex_lower(&Sha256::digest(executable)),
             result.segments.len(),
             expected.len(),
-            Sha256::digest(&expected)
+            crate::hex_lower(&Sha256::digest(&expected))
         );
 
         let mut null_first_output = Vec::with_capacity(expected.len());
@@ -1792,8 +1792,8 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "export_json_serialization binary_sha256={:x}",
-            Sha256::digest(executable)
+            "export_json_serialization binary_sha256={}",
+            crate::hex_lower(&Sha256::digest(executable))
         );
 
         fn time_owned(segments: &[TranscriptionSegment], iterations: usize) -> u128 {
@@ -1841,10 +1841,10 @@ mod tests {
             let borrowed_bytes = borrowed_json_transcript_bytes(segments);
             assert_eq!(borrowed_bytes, owned_bytes, "{name} exact bytes");
             eprintln!(
-                "export_json_serialization shape={name} segments={} output_bytes={} output_sha256={:x}",
+                "export_json_serialization shape={name} segments={} output_bytes={} output_sha256={}",
                 segments.len(),
                 owned_bytes.len(),
-                Sha256::digest(&owned_bytes)
+                crate::hex_lower(&Sha256::digest(&owned_bytes))
             );
 
             for _ in 0..3 {

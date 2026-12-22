@@ -315,9 +315,9 @@ mod snapshot_publication_tests {
                 events: 1,
             },
             checksums: FileChecksums {
-                runs_jsonl_sha256: format!("{:x}", Sha256::digest(runs.as_bytes())),
-                segments_jsonl_sha256: format!("{:x}", Sha256::digest(segments.as_bytes())),
-                events_jsonl_sha256: format!("{:x}", Sha256::digest(events.as_bytes())),
+                runs_jsonl_sha256: crate::hex_lower(&Sha256::digest(runs.as_bytes())),
+                segments_jsonl_sha256: crate::hex_lower(&Sha256::digest(segments.as_bytes())),
+                events_jsonl_sha256: crate::hex_lower(&Sha256::digest(events.as_bytes())),
             },
         }
     }

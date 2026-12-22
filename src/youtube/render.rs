@@ -1689,7 +1689,7 @@ mod tests {
         let mut direct = String::new();
         push_title_heading(&mut direct, title);
         assert_eq!(direct, historical, "timed fixture must remain byte exact");
-        let output_sha256 = format!("{:x}", Sha256::digest(direct.as_bytes()));
+        let output_sha256 = crate::hex_lower(&Sha256::digest(direct.as_bytes()));
 
         let calibration = measure_title_heading::<true>(title, 1);
         let iterations = (TARGET_ARM_SECS / calibration.as_secs_f64()).ceil() as usize;
@@ -1802,7 +1802,7 @@ mod tests {
         let mut direct = String::new();
         push_metadata_line(&mut direct, &video);
         assert_eq!(direct, historical, "timed fixture must remain byte exact");
-        let output_sha256 = format!("{:x}", Sha256::digest(direct.as_bytes()));
+        let output_sha256 = crate::hex_lower(&Sha256::digest(direct.as_bytes()));
 
         let calibration = measure_metadata_line::<true>(&video, 1);
         let iterations = (TARGET_ARM_SECS / calibration.as_secs_f64()).ceil() as usize;
@@ -1914,7 +1914,7 @@ mod tests {
         let mut direct = String::new();
         push_source_line(&mut direct, &video, &run);
         assert_eq!(direct, historical, "timed fixture must remain byte exact");
-        let output_sha256 = format!("{:x}", Sha256::digest(direct.as_bytes()));
+        let output_sha256 = crate::hex_lower(&Sha256::digest(direct.as_bytes()));
 
         let calibration = measure_source_line::<true>(&video, &run, 1);
         let iterations = (TARGET_ARM_SECS / calibration.as_secs_f64()).ceil() as usize;
@@ -2028,7 +2028,7 @@ mod tests {
         let mut direct = String::new();
         push_timestamp_link(&mut direct, id, start_sec);
         assert_eq!(direct, historical, "timed fixture must remain byte exact");
-        let output_sha256 = format!("{:x}", Sha256::digest(direct.as_bytes()));
+        let output_sha256 = crate::hex_lower(&Sha256::digest(direct.as_bytes()));
 
         let calibration = measure_timestamp_link::<true>(id, start_sec, 1);
         let iterations = (TARGET_ARM_SECS / calibration.as_secs_f64()).ceil() as usize;
@@ -2191,7 +2191,7 @@ mod tests {
         let direct_wrote = push_paragraph_text(&mut direct, &paragraph, false);
         assert_eq!(direct_wrote, historical_wrote);
         assert_eq!(direct, historical, "timed fixture must remain byte exact");
-        let output_sha256 = format!("{:x}", Sha256::digest(direct.as_bytes()));
+        let output_sha256 = crate::hex_lower(&Sha256::digest(direct.as_bytes()));
 
         let calibration = measure_paragraph_text::<true>(&paragraph, 1);
         let iterations = (TARGET_ARM_SECS / calibration.as_secs_f64()).ceil() as usize;
@@ -2494,7 +2494,7 @@ mod tests {
         let bounded = description_intro(Some(&description));
         assert_eq!(bounded, historical, "timed fixture must remain byte exact");
         let output = bounded.expect("non-empty description intro");
-        let output_sha256 = format!("{:x}", Sha256::digest(output.as_bytes()));
+        let output_sha256 = crate::hex_lower(&Sha256::digest(output.as_bytes()));
 
         let calibration = measure_description_intro::<true>(&description, 1);
         let iterations = (TARGET_ARM_SECS / calibration.as_secs_f64()).ceil() as usize;

@@ -79,7 +79,7 @@ serde_json = { version = "1.0.140", features = ["float_roundtrip"] }
 tempfile = "3.17.1"
 thiserror = "2.0.12"
 uuid = { version = "1.15.1", features = ["serde", "v4"] }
-sha2 = "0.10"
+sha2 = "0.11"
 which = "8.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

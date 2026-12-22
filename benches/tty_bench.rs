@@ -73,7 +73,7 @@ fn synthetic_frame(seq: u64, data: &[u8]) -> TtyAudioFrame {
         channels: 1,
         payload_b64: STANDARD_NO_PAD.encode(compressed),
         crc32: Some(crc.finalize()),
-        payload_sha256: Some(format!("{digest:x}")),
+        payload_sha256: Some(franken_whisper::hex_lower(&digest)),
     }
 }
 
@@ -380,8 +380,8 @@ fn bench_tty_mic_event_emit_ab(c: &mut Criterion) {
 
     let executable = std::env::current_exe().expect("benchmark executable path");
     let executable_bytes = std::fs::read(&executable).expect("read benchmark executable");
-    let binary_sha256 = format!("{:x}", Sha256::digest(&executable_bytes));
-    let output_sha256 = format!("{:x}", Sha256::digest(&candidate_output));
+    let binary_sha256 = franken_whisper::hex_lower(&Sha256::digest(&executable_bytes));
+    let output_sha256 = franken_whisper::hex_lower(&Sha256::digest(&candidate_output));
     eprintln!(
         "TTY_MIC_EVENT_BINARY sha256={binary_sha256} output_sha256={output_sha256} path={}",
         executable.display()
@@ -564,8 +564,8 @@ fn bench_tty_audio_frame_emit_ab(c: &mut Criterion) {
 
     let executable = std::env::current_exe().expect("benchmark executable path");
     let executable_bytes = std::fs::read(&executable).expect("read benchmark executable");
-    let binary_sha256 = format!("{:x}", Sha256::digest(&executable_bytes));
-    let output_sha256 = format!("{:x}", Sha256::digest(&candidate_output));
+    let binary_sha256 = franken_whisper::hex_lower(&Sha256::digest(&executable_bytes));
+    let output_sha256 = franken_whisper::hex_lower(&Sha256::digest(&candidate_output));
     eprintln!(
         "TTY_AUDIO_FRAME_BINARY sha256={binary_sha256} output_sha256={output_sha256} path={}",
         executable.display()

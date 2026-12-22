@@ -44,8 +44,7 @@ fn crc32_of(data: &[u8]) -> u32 {
 /// SHA-256 hex digest of raw bytes.
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let d = Sha256::digest(data);
-    format!("{d:x}")
+    franken_whisper::hex_lower(&Sha256::digest(data))
 }
 
 /// Build a valid `TtyAudioFrame` from arbitrary raw bytes.

@@ -214,7 +214,7 @@ impl SileroVadModel {
         if bytes.len() > MAX_MODEL_BYTES {
             return Err(invalid("model exceeds the 8 MiB admission limit"));
         }
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let sha256 = crate::hex_lower(&Sha256::digest(&bytes));
         let file = SafetensorsFile::from_owned_bytes(bytes).map_err(|error| {
             invalid(&format!(
                 "expected the official 16 kHz safetensors model; ONNX/GGML require their own backend: {error}"

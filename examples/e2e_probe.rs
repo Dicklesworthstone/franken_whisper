@@ -29,8 +29,8 @@ fn executable_identity() -> String {
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     format!(
-        "{:x} ({} bytes) {}",
-        hasher.finalize(),
+        "{} ({} bytes) {}",
+        franken_whisper::hex_lower(&hasher.finalize()),
         bytes.len(),
         path.display()
     )
@@ -172,8 +172,8 @@ fn run_tiny_en_context_ab(
     let historical_oracle = segment_oracle(&historical);
     let candidate_oracle = segment_oracle(&candidate);
     let segments_exact = historical_oracle == candidate_oracle;
-    let historical_sha = Sha256::digest(&historical_oracle);
-    let candidate_sha = Sha256::digest(&candidate_oracle);
+    let historical_sha = franken_whisper::hex_lower(&Sha256::digest(&historical_oracle));
+    let candidate_sha = franken_whisper::hex_lower(&Sha256::digest(&candidate_oracle));
     let historical_chars = historical
         .segments
         .iter()
@@ -185,7 +185,7 @@ fn run_tiny_en_context_ab(
         .map(|segment| segment.text.len())
         .sum::<usize>();
     println!(
-        "CONTEXT_AB_PARITY segments_exact={segments_exact} historical_segments={} candidate_segments={} historical_chars={historical_chars} candidate_chars={candidate_chars} historical_sha256={historical_sha:x} candidate_sha256={candidate_sha:x}",
+        "CONTEXT_AB_PARITY segments_exact={segments_exact} historical_segments={} candidate_segments={} historical_chars={historical_chars} candidate_chars={candidate_chars} historical_sha256={historical_sha} candidate_sha256={candidate_sha}",
         historical.segments.len(),
         candidate.segments.len()
     );

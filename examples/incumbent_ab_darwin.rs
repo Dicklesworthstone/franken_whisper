@@ -43,7 +43,7 @@ fn sha256_file(path: &str) -> String {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let mut h = Sha256::new();
     h.update(&bytes);
-    format!("{:x}", h.finalize())
+    franken_whisper::hex_lower(&h.finalize())
 }
 
 fn run_out(cmd: &str, args: &[&str]) -> String {

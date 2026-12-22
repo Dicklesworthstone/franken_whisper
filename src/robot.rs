@@ -5142,13 +5142,13 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "transcribe_pretty_json_ownership binary_sha256={:x}",
-            Sha256::digest(executable)
+            "transcribe_pretty_json_ownership binary_sha256={}",
+            crate::hex_lower(&Sha256::digest(executable))
         );
         eprintln!(
-            "transcribe_pretty_json_ownership shape=current_like iterations={ITERATIONS} output_bytes={} output_sha256={:x}",
+            "transcribe_pretty_json_ownership shape=current_like iterations={ITERATIONS} output_bytes={} output_sha256={}",
             historical.len(),
-            Sha256::digest(historical.as_bytes())
+            crate::hex_lower(&Sha256::digest(historical.as_bytes()))
         );
 
         for _ in 0..3 {
@@ -5327,8 +5327,8 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "robot_stage_serialization binary_sha256={:x}",
-            Sha256::digest(executable)
+            "robot_stage_serialization binary_sha256={}",
+            crate::hex_lower(&Sha256::digest(executable))
         );
 
         fn time_owned(run_id: &str, event: &RunEvent, iterations: usize) -> u128 {
@@ -5559,8 +5559,8 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "robot_complete_serialization binary_sha256={:x}",
-            Sha256::digest(executable)
+            "robot_complete_serialization binary_sha256={}",
+            crate::hex_lower(&Sha256::digest(executable))
         );
 
         fn time_owned(report: &crate::model::RunReport, iterations: usize) -> u128 {
@@ -5602,9 +5602,9 @@ mod tests {
                 serde_json::to_vec(&BorrowedComplete::new(report)).expect("borrowed complete");
             assert_eq!(borrowed_bytes, owned_bytes, "{name} byte parity");
             eprintln!(
-                "robot_complete_serialization shape={name} output_bytes={} output_sha256={:x}",
+                "robot_complete_serialization shape={name} output_bytes={} output_sha256={}",
                 owned_bytes.len(),
-                Sha256::digest(&owned_bytes)
+                crate::hex_lower(&Sha256::digest(&owned_bytes))
             );
 
             for _ in 0..3 {
@@ -7402,11 +7402,11 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "routing_decision_borrowed binary_sha256={:x} rows={} output_bytes={} output_sha256={:x}",
-            Sha256::digest(executable),
+            "routing_decision_borrowed binary_sha256={} rows={} output_bytes={} output_sha256={}",
+            crate::hex_lower(&Sha256::digest(executable)),
             rows.len(),
             output.len(),
-            Sha256::digest(output.as_bytes()),
+            crate::hex_lower(&Sha256::digest(output.as_bytes())),
         );
 
         let calibration = time_owned(&rows, CALIBRATION_ITERATIONS);

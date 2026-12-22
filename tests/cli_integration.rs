@@ -1681,14 +1681,12 @@ fn public_diarization_corpus_cli_builds_external_path_free_bundle() {
         ),
     )
     .expect("RTTM");
-    let audio_sha256 = format!(
-        "{:x}",
-        Sha256::digest(std::fs::read(&audio_path).expect("WAV bytes"))
-    );
-    let annotation_sha256 = format!(
-        "{:x}",
-        Sha256::digest(std::fs::read(&annotation_path).expect("RTTM bytes"))
-    );
+    let audio_sha256 = franken_whisper::hex_lower(&Sha256::digest(
+        std::fs::read(&audio_path).expect("WAV bytes"),
+    ));
+    let annotation_sha256 = franken_whisper::hex_lower(&Sha256::digest(
+        std::fs::read(&annotation_path).expect("RTTM bytes"),
+    ));
     std::fs::write(
         &descriptor_path,
         serde_json::to_vec_pretty(&json!({
@@ -1841,14 +1839,12 @@ fn public_diarization_corpus_cli_runs_external_path_free_sidecar_study() {
         ),
     )
     .expect("RTTM");
-    let audio_sha256 = format!(
-        "{:x}",
-        Sha256::digest(std::fs::read(&audio_path).expect("WAV bytes"))
-    );
-    let annotation_sha256 = format!(
-        "{:x}",
-        Sha256::digest(std::fs::read(&annotation_path).expect("RTTM bytes"))
-    );
+    let audio_sha256 = franken_whisper::hex_lower(&Sha256::digest(
+        std::fs::read(&audio_path).expect("WAV bytes"),
+    ));
+    let annotation_sha256 = franken_whisper::hex_lower(&Sha256::digest(
+        std::fs::read(&annotation_path).expect("RTTM bytes"),
+    ));
     std::fs::write(
         &descriptor_path,
         serde_json::to_vec_pretty(&json!({
@@ -3523,8 +3519,7 @@ fn tty_audio_control_retransmit_loop_emits_request_then_response() {
     }
 
     fn sha256_hex(data: &[u8]) -> String {
-        let digest = Sha256::digest(data);
-        format!("{digest:x}")
+        franken_whisper::hex_lower(&Sha256::digest(data))
     }
 
     let chunk0 = b"chunk-0";
@@ -3630,8 +3625,7 @@ fn tty_audio_retransmit_plan_outputs_missing_and_corrupt_ranges() {
     }
 
     fn sha256_hex(data: &[u8]) -> String {
-        let digest = Sha256::digest(data);
-        format!("{digest:x}")
+        franken_whisper::hex_lower(&Sha256::digest(data))
     }
 
     let chunk0 = b"chunk-0";

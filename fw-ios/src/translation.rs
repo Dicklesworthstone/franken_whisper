@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{FwError, FwResult};
 use crate::native_engine::decode::LoadedModel;
+use crate::native_engine::encoder_state::hex_lower;
 use crate::native_engine::ggml::GgmlModel;
 
 const TINY_BYTES: usize = 77_691_713;
@@ -43,7 +44,7 @@ fn verified_bytes(
         digest.update(&*chunk);
     }
     check()?;
-    if reader.read(&mut [0])? != 0 || format!("{:x}", digest.finalize()) != expected_hash {
+    if reader.read(&mut [0])? != 0 || hex_lower(&digest.finalize()) != expected_hash {
         return Err(FwError::InvalidRequest(
             "Translation model digest or length does not match the pinned multilingual Whisper tiny package".into(),
         ));
@@ -67,7 +68,7 @@ mod tests {
     #[test]
     fn authentication_rejects_substituted_truncated_extended_and_cancelled_input() {
         let data = b"abc";
-        let hash = format!("{:x}", Sha256::digest(data));
+        let hash = hex_lower(&Sha256::digest(data));
         let check = || Ok(());
         assert_eq!(verified_bytes(&data[..], 3, &hash, &check).unwrap(), data);
         for wrong in [&b"abd"[..], &b"ab"[..], &b"abcd"[..]] {

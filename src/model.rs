@@ -1340,7 +1340,7 @@ pub(crate) fn speaker_hint_document_sha256(request: &DiarizationRequest) -> Stri
             }
         }
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 /// Content digest binding an attribution query to its normalized input and
@@ -1363,7 +1363,7 @@ pub(crate) fn speaker_attribution_query_sha256(
         hash_diarization_field(&mut hasher, speaker_ref.as_bytes());
     }
     hasher.update([known_speaker_policy_rank(query.suggested_policy)]);
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn hash_diarization_field(hasher: &mut Sha256, bytes: &[u8]) {

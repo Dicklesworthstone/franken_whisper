@@ -1712,7 +1712,7 @@ fn score_error(code: &str, message: &str) -> FwError {
 
 fn canonical_json_sha256<T: Serialize>(value: &T) -> FwResult<String> {
     let encoded = serde_json::to_vec(value)?;
-    Ok(format!("{:x}", Sha256::digest(encoded)))
+    Ok(crate::hex_lower(&Sha256::digest(encoded)))
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -3125,7 +3125,7 @@ pub fn acoustic_feature_schema_sha256(version: AcousticFeatureSchemaVersion) -> 
         hasher.update((family.start_dimension as u64).to_le_bytes());
         hasher.update((family.end_dimension_exclusive as u64).to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 /// Vocal-source and vocal-tract evidence.
@@ -7801,7 +7801,7 @@ pub fn acoustic_speaker_pair_calibration_sha256() -> String {
     ] {
         hasher.update(value.to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 /// Stable SHA-256 of the development ECAPA cosine speaker-pair contract.
@@ -7890,7 +7890,7 @@ pub fn ecapa_speaker_pair_calibration_sha256(
     hasher.update((SPEAKER_COUNT_SPARSE_NEIGHBOR_DEGREE as u64).to_le_bytes());
     hasher.update((SPEAKER_COUNT_DENSE_EIGENSOLVER_MAX_PROTOTYPES as u64).to_le_bytes());
     hasher.update((SPEAKER_COUNT_EIGENSOLVER_MAX_ITERATIONS as u64).to_le_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 /// Stable SHA-256 of the evaluation-only residual-speaker birth policy.
@@ -7987,7 +7987,7 @@ pub(crate) fn ecapa_residual_birth_policy_sha256() -> String {
         hasher.update(fallback.id().as_bytes());
         hasher.update([0]);
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 /// Stable identity of the frozen supported-profile redecode experiment.
@@ -8126,7 +8126,7 @@ pub(crate) fn supported_profile_redecode_policy_sha256() -> String {
         hasher.update(fallback.id().as_bytes());
         hasher.update([0]);
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn speaker_pair_calibration_sha256_for_mode(
@@ -8287,7 +8287,7 @@ pub fn acoustic_change_calibration_sha256() -> String {
     hasher.update((calibration.strong_peak_suppression_frames as u64).to_le_bytes());
     hasher.update((calibration.refinement_radius_frames as u64).to_le_bytes());
     hasher.update((calibration.minimum_valid_scales as u64).to_le_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 /// Stable identity of every behavior-defining selector input for one detector.
@@ -8316,7 +8316,7 @@ pub(crate) fn acoustic_change_detector_configuration_sha256(
         hasher.update(10.0_f32.to_bits().to_le_bytes());
         hasher.update((CHANGE_FIXED_SAFE_SUPPRESSION_FRAMES as u64).to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 /// Deterministic action selected by the acoustic change controller.
@@ -13576,7 +13576,7 @@ fn ecapa_residual_common_observation_sha256(
         hasher.update(left.to_le_bytes());
         hasher.update(right.to_le_bytes());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -14043,7 +14043,7 @@ fn supported_profile_redecode_incumbent_partition_sha256(
             u8::from(assignment.hard_attribution),
         ]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -14116,7 +14116,7 @@ fn supported_profile_redecode_profile_topology_sha256(
             u8::from(speaker.supported),
         ]);
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 #[cfg(test)]
@@ -14165,7 +14165,7 @@ fn supported_profile_redecode_frozen_support_summary_sha256(
             }]);
         }
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 #[cfg(test)]
@@ -14186,7 +14186,7 @@ fn supported_profile_redecode_count_estimate_sha256(
         }
         None => hasher.update([0]),
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -14200,7 +14200,7 @@ fn supported_profile_redecode_count_evidence_sha256(
             let mut hasher = Sha256::new();
             hasher.update(b"supported-profile-redecode-count-evidence-absent-v1\0");
             hasher.update(common_observation_sha256.as_bytes());
-            format!("{:x}", hasher.finalize())
+            crate::hex_lower(&hasher.finalize())
         }
     }
 }
@@ -14251,8 +14251,8 @@ fn supported_profile_redecode_constraint_topology_sha256(
         }
     }
     (
-        format!("{:x}", hard.finalize()),
-        format!("{:x}", overlap.finalize()),
+        crate::hex_lower(&hard.finalize()),
+        crate::hex_lower(&overlap.finalize()),
     )
 }
 
@@ -14350,7 +14350,7 @@ fn supported_profile_redecode_final_forced_row_output_sha256(
             u8::from(assignment.overlap_suspected),
         ]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 /// Freeze the incumbent partition/profile set once before either redecode arm.
@@ -19394,7 +19394,7 @@ fn residual_birth_count_evidence_sha256(
     ] {
         hasher.update(value.to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn residual_birth_scratch_payload_upper_bound<C>(
@@ -21626,7 +21626,7 @@ fn speaker_count_evidence_sha256(
             hasher.update(eigenvalue.to_bits().to_le_bytes());
         }
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn hash_speaker_count_resources(hasher: &mut Sha256, resources: &SpeakerCountResourceSummary) {
@@ -21715,7 +21715,7 @@ fn unavailable_speaker_count_estimate(
     hasher.update(calibration_sha256.as_bytes());
     let resources = unavailable_speaker_count_resources(prototype_count)?;
     hash_speaker_count_resources(&mut hasher, &resources);
-    let evidence_sha256 = format!("{:x}", hasher.finalize());
+    let evidence_sha256 = crate::hex_lower(&hasher.finalize());
     let mut lanes = [
         SpeakerCountEvidenceLane::MergeRisk,
         SpeakerCountEvidenceLane::SparseNormalizedEigengap,
@@ -21997,7 +21997,7 @@ fn finalize_speaker_count_estimate(
         hasher.update(speaker.cluster_reliability.to_bits().to_le_bytes());
         hasher.update([u8::from(speaker.hard_anchored), u8::from(speaker.supported)]);
     }
-    estimate.evidence_sha256 = format!("{:x}", hasher.finalize());
+    estimate.evidence_sha256 = crate::hex_lower(&hasher.finalize());
     estimate.validate().map_err(|error| {
         FwError::ContractViolation(format!(
             "speaker-count occupancy finalization produced an invalid estimate: {error}"
@@ -24909,7 +24909,7 @@ fn supported_profile_redecode_structural_sha256(
             u8::from(tracklet.boundary_evidence.is_some()),
         ]);
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 #[allow(clippy::too_many_arguments)]

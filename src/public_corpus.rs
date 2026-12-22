@@ -1895,7 +1895,7 @@ pub fn prepare_voxconverse_descriptor_with_cancel(
             "prepared descriptor exceeds the supported size limit",
         ));
     }
-    let descriptor_file_sha256 = format!("{:x}", Sha256::digest(&descriptor_bytes));
+    let descriptor_file_sha256 = crate::hex_lower(&Sha256::digest(&descriptor_bytes));
     write_new_json(
         request.output_path,
         &output_parent,
@@ -1972,7 +1972,7 @@ fn prepare_voxconverse_split(
                 )
             })?;
         let annotation_bytes = read_bounded(annotation_path, MAX_ANNOTATION_BYTES, "annotation")?;
-        let annotation_sha256 = format!("{:x}", Sha256::digest(&annotation_bytes));
+        let annotation_sha256 = crate::hex_lower(&Sha256::digest(&annotation_bytes));
         let (annotation_channel, speaker_map, tail_clipped_turns, tail_clipped_ms, max_overrun_ms) =
             inspect_voxconverse_rttm(&annotation_bytes, &recording_id, wave.duration_ms).map_err(
                 |error| {
@@ -2601,7 +2601,7 @@ fn materialize_public_corpus_bundle_for_split_with_cancel(
     checkpoint_cancelled(&mut is_cancelled)?;
 
     let descriptor_bytes = read_bounded(&canonical_descriptor, MAX_DESCRIPTOR_BYTES, "descriptor")?;
-    let descriptor_sha256 = format!("{:x}", Sha256::digest(&descriptor_bytes));
+    let descriptor_sha256 = crate::hex_lower(&Sha256::digest(&descriptor_bytes));
     if expected_descriptor_sha256.is_some_and(|expected| expected != descriptor_sha256) {
         return Err(public_corpus_error(
             "sidecar_descriptor_changed",
@@ -2735,7 +2735,7 @@ fn materialize_public_corpus_bundle_for_split_with_cancel(
             ));
         }
         let annotation_bytes = read_bounded(&annotation_path, MAX_ANNOTATION_BYTES, "annotation")?;
-        let actual_annotation_sha256 = format!("{:x}", Sha256::digest(&annotation_bytes));
+        let actual_annotation_sha256 = crate::hex_lower(&Sha256::digest(&annotation_bytes));
         if actual_annotation_sha256 != recording.annotation_sha256 {
             return Err(public_corpus_error(
                 "annotation_checksum_mismatch",
@@ -2764,7 +2764,7 @@ fn materialize_public_corpus_bundle_for_split_with_cancel(
                 let word_path =
                     canonical_relative_file(&canonical_input, relative_path, "word_annotation")?;
                 let word_bytes = read_bounded(&word_path, MAX_ANNOTATION_BYTES, "word_annotation")?;
-                let actual_sha256 = format!("{:x}", Sha256::digest(&word_bytes));
+                let actual_sha256 = crate::hex_lower(&Sha256::digest(&word_bytes));
                 if &actual_sha256 != expected_sha256 {
                     return Err(public_corpus_error(
                         "word_annotation_checksum_mismatch",
@@ -3052,7 +3052,7 @@ pub fn run_public_corpus_ablation_with_cancel(
     let canonical_descriptor =
         canonical_input_file(&canonical_input, descriptor_path, "descriptor")?;
     let descriptor_bytes = read_bounded(&canonical_descriptor, MAX_DESCRIPTOR_BYTES, "descriptor")?;
-    if format!("{:x}", Sha256::digest(&descriptor_bytes)) != bundle.descriptor_sha256 {
+    if crate::hex_lower(&Sha256::digest(&descriptor_bytes)) != bundle.descriptor_sha256 {
         return Err(public_corpus_error(
             "descriptor_changed",
             "descriptor changed after bundle validation and before ablation execution",
@@ -3529,7 +3529,7 @@ fn run_public_corpus_sidecar_study_with_publication_hook(
     let canonical_descriptor =
         canonical_input_file(&canonical_input, descriptor_path, "descriptor")?;
     let descriptor_bytes = read_bounded(&canonical_descriptor, MAX_DESCRIPTOR_BYTES, "descriptor")?;
-    let descriptor_sha256 = format!("{:x}", Sha256::digest(&descriptor_bytes));
+    let descriptor_sha256 = crate::hex_lower(&Sha256::digest(&descriptor_bytes));
     let descriptor: PublicCorpusInput =
         serde_json::from_slice(&descriptor_bytes).map_err(|_| {
             public_corpus_error(
@@ -3999,7 +3999,7 @@ fn evaluate_public_variant(
             canonical_relative_file(canonical_input, &input_recording.audio_path, "audio")?;
         let audio_bytes = read_bounded(&audio_path, MAX_EVALUATION_AUDIO_BYTES, "ablation_audio")?;
         checkpoint_cancelled(is_cancelled)?;
-        if format!("{:x}", Sha256::digest(&audio_bytes)) != recording_evidence.audio_sha256 {
+        if crate::hex_lower(&Sha256::digest(&audio_bytes)) != recording_evidence.audio_sha256 {
             return Err(public_corpus_error(
                 "audio_changed",
                 "audio changed after bundle validation and before ablation execution",
@@ -6239,7 +6239,7 @@ fn load_public_sidecar_recording(
         canonical_relative_file(canonical_input, &input_recording.audio_path, "audio")?;
     let audio_bytes = read_bounded(&audio_path, MAX_EVALUATION_AUDIO_BYTES, "sidecar_audio")?;
     checkpoint_cancelled(is_cancelled)?;
-    if format!("{:x}", Sha256::digest(&audio_bytes)) != recording_evidence.audio_sha256 {
+    if crate::hex_lower(&Sha256::digest(&audio_bytes)) != recording_evidence.audio_sha256 {
         return Err(public_corpus_error(
             "audio_changed",
             "audio changed after bundle validation and before sidecar execution",
@@ -6856,14 +6856,8 @@ fn evaluate_public_sidecar_lane(
             retained_same_speaker_pair_count: observations.retained_same_speaker_pair_count,
             retained_different_speaker_pair_count: observations
                 .retained_different_speaker_pair_count,
-            pair_selection_sha256: (!is_baseline && operations.evaluated_recording_count > 0).then(
-                || {
-                    format!(
-                        "{:x}",
-                        observations.pair_selection_hasher.clone().finalize()
-                    )
-                },
-            ),
+            pair_selection_sha256: (!is_baseline && operations.evaluated_recording_count > 0)
+                .then(|| crate::hex_lower(&observations.pair_selection_hasher.clone().finalize())),
             pair_score_coverage: ratio(
                 conditional_pair_count,
                 observations.retained_pair_sample_count,
@@ -8370,7 +8364,7 @@ fn acoustic_pair_calibration_fit_sha256(fit: &PublicAcousticSpeakerPairCalibrati
     ] {
         hasher.update(value.to_bits().to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn fit_acoustic_speaker_pair_calibration(
@@ -9755,7 +9749,7 @@ fn hash_pcm_prefix(samples: &[f32]) -> String {
     for sample in samples {
         hasher.update(sample.to_bits().to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn sampled_process_rss_bytes() -> u64 {
@@ -13388,7 +13382,7 @@ fn hash_and_inspect_wave(
         ));
     }
     Ok((
-        format!("{:x}", hasher.finalize()),
+        crate::hex_lower(&hasher.finalize()),
         WaveMetadata {
             sample_rate_hz: spec.sample_rate,
             channel_count: spec.channels,
@@ -14798,7 +14792,9 @@ fn write_new_json<T: Serialize>(
 }
 
 fn canonical_sha256<T: Serialize>(value: &T) -> FwResult<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+    Ok(crate::hex_lower(&Sha256::digest(serde_json::to_vec(
+        value,
+    )?)))
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -17726,7 +17722,7 @@ mod tests {
 
         let descriptor_bytes = std::fs::read(&descriptor_path).expect("read public descriptor");
         assert_eq!(
-            format!("{:x}", sha2::Sha256::digest(&descriptor_bytes)),
+            crate::hex_lower(&sha2::Sha256::digest(&descriptor_bytes)),
             bundle.descriptor_sha256
         );
         let descriptor: super::PublicCorpusInput =
@@ -17793,7 +17789,7 @@ mod tests {
         )
         .expect("read bounded public WAV");
         assert_eq!(
-            format!("{:x}", sha2::Sha256::digest(&audio_bytes)),
+            crate::hex_lower(&sha2::Sha256::digest(&audio_bytes)),
             evidence.audio_sha256,
             "audio changed after bundle validation"
         );
@@ -18203,7 +18199,7 @@ mod tests {
             hasher.update(evaluated.evaluation_center_ms.to_le_bytes());
             hash_event(&mut hasher, &evaluated.evidence);
         }
-        format!("{:x}", hasher.finalize())
+        crate::hex_lower(&hasher.finalize())
     }
 
     fn public_ecapa_change_topology_sha256(
@@ -18237,7 +18233,7 @@ mod tests {
                 None => hasher.update([0]),
             }
         }
-        format!("{:x}", hasher.finalize())
+        crate::hex_lower(&hasher.finalize())
     }
 
     fn public_ecapa_change_metric_row(
@@ -18887,7 +18883,7 @@ mod tests {
         for boundary_ms in &common_calibration_grid_ms {
             calibration_grid_hasher.update(boundary_ms.to_le_bytes());
         }
-        let paired_calibration_grid_sha256 = format!("{:x}", calibration_grid_hasher.finalize());
+        let paired_calibration_grid_sha256 = crate::hex_lower(&calibration_grid_hasher.finalize());
 
         let candidate_replay_structural_output_matches = candidate.report
             == candidate_replay.report
@@ -25758,7 +25754,7 @@ mod tests {
         // through these already validated relative paths; there is no separate
         // unbound audio-path environment variable.
         let descriptor_bytes = std::fs::read(&descriptor_path).expect("read public descriptor");
-        let observed_descriptor_sha256 = format!("{:x}", sha2::Sha256::digest(&descriptor_bytes));
+        let observed_descriptor_sha256 = crate::hex_lower(&sha2::Sha256::digest(&descriptor_bytes));
         assert_eq!(observed_descriptor_sha256, bundle.descriptor_sha256);
         let descriptor: super::PublicCorpusInput =
             serde_json::from_slice(&descriptor_bytes).expect("parse validated public descriptor");
@@ -25822,7 +25818,7 @@ mod tests {
                 "ecapa_public_audio",
             )
             .expect("read bounded public WAV");
-            let observed_audio_sha256 = format!("{:x}", sha2::Sha256::digest(&audio_bytes));
+            let observed_audio_sha256 = crate::hex_lower(&sha2::Sha256::digest(&audio_bytes));
             assert_eq!(
                 observed_audio_sha256, recording_evidence.audio_sha256,
                 "audio changed after bundle validation"
@@ -26197,10 +26193,7 @@ mod tests {
     }
 
     fn sha256(path: &Path) -> String {
-        format!(
-            "{:x}",
-            sha2::Sha256::digest(std::fs::read(path).expect("fixture"))
-        )
+        crate::hex_lower(&sha2::Sha256::digest(std::fs::read(path).expect("fixture")))
     }
 
     fn descriptor(

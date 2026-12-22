@@ -664,7 +664,7 @@ fn read_wav_mono16k(path: impl AsRef<Path>) -> Vec<f32> {
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    franken_whisper::hex_lower(&Sha256::digest(bytes))
 }
 
 fn sha256_file(path: &Path) -> String {

@@ -3830,7 +3830,7 @@ impl ListenPersistSink {
         use sha2::Digest as _;
         // A failed terminal transaction must leave the exact retryable prefix
         // intact. Failure recovery still owns this sink and may flush it.
-        let pcm_sha256 = format!("{:x}", self.pcm_hasher.clone().finalize());
+        let pcm_sha256 = crate::hex_lower(&self.pcm_hasher.clone().finalize());
         let replay_json = serde_json::json!({
             "kind": "live-session",
             "pcm_sha256": pcm_sha256,
@@ -8376,7 +8376,7 @@ mod tests {
             .collect();
         assert_eq!(
             replay["pcm_sha256"],
-            format!("{:x}", sha2::Sha256::digest(bytes))
+            crate::hex_lower(&sha2::Sha256::digest(bytes))
         );
     }
 

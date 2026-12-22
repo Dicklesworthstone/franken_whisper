@@ -117,8 +117,8 @@ fn native_bench_identity() -> String {
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     format!(
-        "{:x} ({} bytes) {}",
-        hasher.finalize(),
+        "{} ({} bytes) {}",
+        franken_whisper::hex_lower(&hasher.finalize()),
         bytes.len(),
         path.display()
     )
@@ -1545,12 +1545,12 @@ fn bench_i7_bias_specialization_resurrection(_c: &mut Criterion) {
     }
     println!(
         "I7_BIAS_PARITY shape=1500x1280x1280 projections=3 bias_pattern=some/none/some \
-         output_f32={} sha256={:x}",
+         output_f32={} sha256={}",
         historical
             .iter()
             .map(|output| output.data.len())
             .sum::<usize>(),
-        parity_hasher.finalize()
+        franken_whisper::hex_lower(&parity_hasher.finalize())
     );
     println!(
         "I7_BIAS_HOST {} governors={} loadavg_before={}",
@@ -2359,9 +2359,9 @@ fn bench_sdpa_br_resurrection(_c: &mut Criterion) {
         parity_hasher.update(value.to_bits().to_le_bytes());
     }
     println!(
-        "SDPA_BR_PARITY shape={nbh}x{seq}x{d} outputs={} sha256={:x}",
+        "SDPA_BR_PARITY shape={nbh}x{seq}x{d} outputs={} sha256={}",
         baseline_output.len(),
-        parity_hasher.finalize()
+        franken_whisper::hex_lower(&parity_hasher.finalize())
     );
 
     let probe_started = Instant::now();

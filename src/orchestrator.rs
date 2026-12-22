@@ -1441,7 +1441,7 @@ fn stage_latency_profile(events: &[RunEvent], budgets: StageBudgetPolicy) -> Val
 fn sha256_bytes_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 fn sha256_json_value(value: &Value) -> FwResult<String> {
@@ -1463,7 +1463,7 @@ fn sha256_file(path: &Path) -> FwResult<String> {
         hasher.update(&buffer[..read]);
     }
 
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 fn sha256_file_with_checkpoint(
@@ -1483,7 +1483,7 @@ fn sha256_file_with_checkpoint(
         hasher.update(&buffer[..read]);
     }
     checkpoint()?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 fn load_cached_ecapa_model(
@@ -10807,11 +10807,11 @@ mod tests {
         let executable = std::fs::read(std::env::current_exe().expect("test executable path"))
             .expect("read test executable");
         eprintln!(
-            "report_event_snapshot_elision binary_sha256={:x} events={} fixture_bytes={} fixture_sha256={:x}",
-            Sha256::digest(executable),
+            "report_event_snapshot_elision binary_sha256={} events={} fixture_bytes={} fixture_sha256={}",
+            crate::hex_lower(&Sha256::digest(executable)),
             historical_log.events.len(),
             fixture_bytes.len(),
-            Sha256::digest(&fixture_bytes)
+            crate::hex_lower(&Sha256::digest(&fixture_bytes))
         );
 
         let calibration = time_historical(&mut historical_log, CALIBRATION_ITERATIONS);
@@ -18710,7 +18710,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            let expected_hash = format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
+            let expected_hash = crate::hex_lower(&Sha256::digest(std::fs::read(&path).unwrap()));
             let (report, analysis) =
                 super::vad_detect_with_analysis(&path, &config, &token).unwrap();
             assert_eq!(report.detector, "native_silero_16k");
@@ -19544,7 +19544,7 @@ mod tests {
         let historical_signature = separate_report_signature(&historical);
         let candidate_signature = separate_report_signature(&candidate);
         assert_eq!(candidate_signature, historical_signature);
-        let output_sha256 = format!("{:x}", Sha256::digest(candidate_signature.as_bytes()));
+        let output_sha256 = crate::hex_lower(&Sha256::digest(candidate_signature.as_bytes()));
         let calibration = measure_source_separation::<false>(&path, &analysis, 1);
         let iterations = (TARGET_ARM_SECS / calibration.as_secs_f64()).ceil() as usize;
         let iterations = iterations.clamp(1, 4_096);
