@@ -189,8 +189,9 @@ packages and skip without them.
 ## Commands
 
 ```bash
-# Run the live stream tests; a missing model fails instead of skipping
-FW_REQUIRE_LISTEN_E2E=1 cargo test --test listen_e2e_tests
+# Run the live stream tests; a missing model fails instead of skipping.
+# Without --release the large model runs into the tests' limit of 600 s.
+FW_REQUIRE_LISTEN_E2E=1 cargo test --release --test listen_e2e_tests
 
 # Run full conformance suite
 rch exec -- cargo test --test conformance_harness
