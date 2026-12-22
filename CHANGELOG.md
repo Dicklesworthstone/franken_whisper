@@ -97,8 +97,12 @@ an entry says otherwise. "Before" is the build just before the change, not the
 
 - **Speaker detection is 2 to 3 times faster with several threads.** Ratios of old to
   new time were 2.6 to 2.9 with 16 threads and 2.0 to 2.1 with 4, on one AMD EPYC
-  machine, with identical reports. One thread shows no clear difference. No Apple
-  machine was measured.
+  machine, with identical reports. One thread shows no clear difference. On a busy
+  Apple M5 Ultra with 16 threads, two clips of 61 and 84 s ran 2.4 and 1.7 times
+  faster; an 11 s clip showed no clear difference.
+- **Model files are checked faster on Apple Silicon.** `fw models` on about 2.1 GB
+  took 1.3 to 1.6 s instead of 6.4 to 10.2 s on the same machine. The check now uses
+  the processor's SHA instructions on ARM.
 - **Long recordings:** time limits grow with recordings over an hour, unless you set
   them, and speaker detection reads the audio in pieces, up to eight hours.
 - **Panics end one input, not the whole batch.** Release programs now unwind.
@@ -130,8 +134,9 @@ an entry says otherwise. "Before" is the build just before the change, not the
 ### Known limits
 
 - `fw robot listen` and `fw tui listen` have been tested with replayed recordings.
-  Nobody has yet reported a session with a real microphone in this version, and the
-  terminal view has not been tried on Windows.
+  Nobody has yet reported a session with a real microphone in this version. The
+  terminal view ran on Linux and macOS; for Windows it compiles, but nobody has tried
+  it there.
 - `--prompt` with `--carry-initial-prompt` still makes tiny.en decode many windows
   twice.
 

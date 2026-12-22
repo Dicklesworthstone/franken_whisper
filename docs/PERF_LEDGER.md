@@ -40,7 +40,30 @@ comparison, but the rows for one thread show no clear effect of it.
 The old build against itself (16 threads) gave paired ratios between 0.85 and
 1.21, so differences below about 20% mean nothing here. The complete reports,
 all fields but the timings, were identical between the builds in all 45 pairs
-of runs. No Apple machine was measured.
+of runs.
+
+**Apple M5 Ultra, 2026-12-22.** The same comparison on a machine that was busy
+with other work: 1-minute load 58–79 on 36 cores. "Old" is a build from
+2026-12-20, before this change and before `c6c0525d`; "new" is `47bd4d6e`. Four
+or five rounds for each row.
+
+| Threads | Clip | Loading old → new | Ratio (range) | Inference old → new | Ratio (range) |
+|---:|---|---:|---:|---:|---:|
+| 16 | JFK, 11 s | 2.82 → 0.40 s | 7.21 (6.69–8.01) | 0.52 → 0.34 s | 1.08 (0.51–2.16) |
+| 16 | two readers, 61 s | 2.89 → 0.42 s | 6.88 (6.35–7.15) | 4.32 → 2.03 s | 2.42 (1.66–2.84) |
+| 16 | overlapping speech | 3.06 → 0.41 s | 7.33 (6.89–8.02) | 6.38 → 3.86 s | 1.73 (1.17–1.91) |
+| 4 | two readers, 61 s | 3.00 → 0.56 s | 5.48 (4.74–7.26) | 3.91 → 3.04 s | 1.67 (0.89–2.06) |
+
+The old build against itself (16 threads, two readers) gave 0.86–2.65 for
+loading and 0.62–1.43 for inference. Loading is clearly faster. Part of that is
+`c6c0525d`: loading includes the SHA-256 check of the model, which used no ARM
+instructions before. Inference is faster on the two longer clips with 16
+threads; the other two inference rows show nothing under this load. The reports
+were identical in all 18 pairs.
+
+The SHA-256 check by itself, as `fw models --json` over about 2.1 GB of
+installed models, three alternating rounds: 6.39, 6.71 and 10.24 s before, 1.55,
+1.29 and 1.50 s after (4.4–4.5 s and 0.65 s of user CPU time).
 
 ## 2026-12-21 — short encoder context for short live windows (bd-rt-audio-ctx-n4dj)
 
