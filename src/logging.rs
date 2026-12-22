@@ -42,12 +42,57 @@ fn draw_line(out: &mut impl Write, width: &mut usize, text: &str) -> io::Result<
     out.flush()
 }
 
+/// Messages waiting for a view that owns the terminal; `None` without one.
+static HELD: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// Once this many bytes wait, later messages are dropped.
+const MAX_HELD_BYTES: usize = 1 << 20;
+
+/// Add `message` to those `waiting` while there is room, and say so once
+/// there is none.
+fn hold(waiting: &mut Vec<u8>, message: &[u8], limit: usize) {
+    if waiting.len() < limit {
+        waiting.extend_from_slice(message);
+        if waiting.len() >= limit {
+            waiting.extend_from_slice(b"Later messages were dropped; `2> FILE` keeps them all.\n");
+        }
+    }
+}
+
+/// Keeps log messages off the terminal while a view is drawn there; they
+/// would land in the middle of it. Dropping this value prints them.
+pub struct HeldMessages(());
+
+impl HeldMessages {
+    /// Messages redirected to a file or a pipe disturb nothing and go through.
+    #[must_use]
+    pub fn start() -> Self {
+        if io::stderr().is_terminal() {
+            *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
+        }
+        Self(())
+    }
+}
+
+impl Drop for HeldMessages {
+    fn drop(&mut self) {
+        let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let _ = io::stderr().write_all(&held.unwrap_or_default());
+    }
+}
+
 /// Stderr for log messages, which take the place of the progress line. The
 /// line comes back below them at its next update.
 struct LogWriter;
 
 impl Write for LogWriter {
     fn write(&mut self, message: &[u8]) -> io::Result<usize> {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(waiting) = held.as_mut() {
+            hold(waiting, message, MAX_HELD_BYTES);
+            return Ok(message.len());
+        }
+        drop(held);
         let mut width = LINE_WIDTH.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stderr = io::stderr().lock();
         draw_line(&mut stderr, &mut width, "")?;
@@ -268,6 +313,32 @@ mod tests {
         assert_eq!(
             String::from_utf8(screen).expect("ASCII"),
             "\rabcdef\rxy    \r  \r"
+        );
+    }
+
+    #[test]
+    fn log_messages_wait_while_a_view_owns_the_terminal() {
+        // Other tests may log at the same time, so look for this message only.
+        let held = || HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        *held() = Some(Vec::new());
+        let view = HeldMessages(());
+        LogWriter.write_all(b"held for the view\n").expect("held");
+        let waiting = held().clone().expect("still waiting");
+        assert!(String::from_utf8_lossy(&waiting).contains("held for the view\n"));
+
+        drop(view);
+        assert!(held().is_none(), "later messages go straight to stderr");
+    }
+
+    #[test]
+    fn too_many_waiting_messages_end_with_one_notice() {
+        let mut waiting = Vec::new();
+        for message in ["first\n", "second\n", "third\n", "fourth\n"] {
+            hold(&mut waiting, message.as_bytes(), 10);
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&waiting),
+            "first\nsecond\nLater messages were dropped; `2> FILE` keeps them all.\n"
         );
     }
 

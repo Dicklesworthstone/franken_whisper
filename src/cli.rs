@@ -403,9 +403,14 @@ pub enum Command {
     /// Internal process-tree cancellation probe. This is intentionally absent from help.
     #[command(name = "__comparison-cancel-probe", hide = true)]
     ComparisonCancelProbe(ComparisonCancelProbeArgs),
-    /// Launch the optional human-oriented terminal interface (run history
-    /// browser; `tui listen` shows a live transcription session).
+    /// Browse and search saved transcripts in the terminal; `tui listen` shows
+    /// a live transcription session.
+    #[command(args_conflicts_with_subcommands = true)]
     Tui {
+        /// SQLite database path.
+        #[arg(long, env = "FRANKEN_WHISPER_DB", default_value_os_t = default_db_path())]
+        db: PathBuf,
+
         #[command(subcommand)]
         command: Option<TuiCommand>,
     },
@@ -1617,7 +1622,8 @@ pub struct ListenArgs {
     #[arg(long, env = "FRANKEN_WHISPER_DB", default_value_os_t = default_db_path())]
     pub db: PathBuf,
 
-    /// List input devices as NDJSON and exit (no session).
+    /// List input devices (as NDJSON in robot mode) and exit, without a
+    /// session.
     #[arg(long)]
     pub list_devices: bool,
 }
@@ -3458,6 +3464,7 @@ mod tests {
                 }
                 | Command::Tui {
                     command: Some(TuiCommand::Listen(args)),
+                    ..
                 } => args,
                 _ => panic!("expected listen"),
             };
@@ -3465,6 +3472,28 @@ mod tests {
             assert!(config.translate);
             assert_eq!(config.language.as_deref(), Some("es"));
         }
+    }
+
+    #[test]
+    fn the_history_view_takes_a_database_and_the_live_view_its_own() {
+        let cli = Cli::try_parse_from(["fw", "tui", "--db", "calls.sqlite3"]).unwrap();
+        let Command::Tui { db, command: None } = cli.command else {
+            panic!("expected the history view");
+        };
+        assert_eq!(db, PathBuf::from("calls.sqlite3"));
+
+        let cli = Cli::try_parse_from(["fw", "tui", "listen", "--db", "live.sqlite3"]).unwrap();
+        let Command::Tui {
+            command: Some(TuiCommand::Listen(args)),
+            ..
+        } = cli.command
+        else {
+            panic!("expected the live view");
+        };
+        assert_eq!(args.db, PathBuf::from("live.sqlite3"));
+
+        // A history named before `listen` would be ignored, so it is an error.
+        assert!(Cli::try_parse_from(["fw", "tui", "--db", "a.sqlite3", "listen"]).is_err());
     }
 
     #[test]
@@ -3507,6 +3536,7 @@ mod tests {
                 }
                 | Command::Tui {
                     command: Some(TuiCommand::Listen(args)),
+                    ..
                 } => args,
                 _ => panic!("expected live listen"),
             };
@@ -6852,6 +6882,7 @@ mod tests {
                 }
                 | Command::Tui {
                     command: Some(TuiCommand::Listen(args)),
+                    ..
                 } => args,
                 _ => panic!("expected live listen"),
             };

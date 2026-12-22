@@ -1904,15 +1904,27 @@ fn run(cli: Cli) -> FwResult<()> {
                 tty_audio::emit_retransmit_loop_from_stdin(recovery.into(), rounds)
             }
         },
-        Command::Tui { command: None } => franken_whisper::tui::run_tui(),
+        Command::Tui { db, command: None } => franken_whisper::tui::run_tui(db),
         Command::Tui {
             command: Some(TuiCommand::Listen(args)),
+            ..
         } => {
             if args.tty_frames {
                 return Err(FwError::InvalidRequest(
                     "--tty-frames is a robot listen output mode; use fw robot listen --tty-frames"
                         .to_owned(),
                 ));
+            }
+            if args.list_devices {
+                let devices = franken_whisper::capture::enumerate_input_devices()?;
+                if devices.is_empty() {
+                    eprintln!("No microphone or other input device found.");
+                }
+                for device in devices {
+                    let default = if device.is_default { " (default)" } else { "" };
+                    println!("{}{default}", device.name);
+                }
+                return Ok(());
             }
             franken_whisper::tui::run_live_listen_tui(args.to_listen_config()?)
         }

@@ -3,6 +3,7 @@ use crate::error::{FwError, FwResult};
 
 #[cfg(feature = "tui")]
 mod enabled {
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -12,6 +13,7 @@ mod enabled {
     use ftui::layout::{Constraint, Flex};
     use ftui::render::frame::Frame;
     use ftui::runtime::{Every, Subscription};
+    use ftui::text::{Line, Text, WrapMode, wrap_text};
     use ftui::widgets::Widget;
     use ftui::widgets::block::Block;
     use ftui::widgets::paragraph::Paragraph;
@@ -20,6 +22,7 @@ mod enabled {
     use crate::error::{FwError, FwResult};
     use crate::model::{BackendKind, RunSummary, StoredRunDetails, TranscriptionSegment};
     use crate::storage::RunStore;
+    use crate::youtube::render::format_timestamp_label;
 
     const RUNS_LIMIT: usize = 64;
 
@@ -56,9 +59,50 @@ mod enabled {
         focus: FocusPane,
         timeline_scroll: u16,
         events_scroll: u16,
+        /// The furthest row worth scrolling to, as the last frame found it.
+        timeline_end: Cell<u16>,
+        events_end: Cell<u16>,
+        /// The first row of each segment in the last frame.
+        timeline_starts: RefCell<Vec<u16>>,
+        search: TranscriptSearch,
+        /// The text to look for, while the user types it.
+        typing: Option<String>,
         show_help: bool,
         status_line: String,
         tick_count: u64,
+    }
+
+    /// `scroll` moved by `rows`, but not past `end`.
+    fn scrolled(scroll: u16, rows: i16, end: &Cell<u16>) -> u16 {
+        let end = end.get();
+        scroll.min(end).saturating_add_signed(rows).min(end)
+    }
+
+    /// What a bordered `area` shows of `lines`, wrapped to its width, from row
+    /// `scroll` on, and the first row of each line. Records in `end` how far
+    /// scrolling makes sense.
+    fn wrapped(
+        lines: &[(String, Style)],
+        area: Rect,
+        scroll: u16,
+        end: &Cell<u16>,
+    ) -> (Text<'static>, Vec<u16>) {
+        let width = usize::from(area.width.saturating_sub(2));
+        let height = usize::from(area.height.saturating_sub(2));
+        let mut rows: Vec<Line<'static>> = Vec::new();
+        let mut starts = Vec::with_capacity(lines.len());
+        for (line, style) in lines {
+            starts.push(u16::try_from(rows.len()).unwrap_or(u16::MAX));
+            rows.extend(
+                wrap_text(line, width, WrapMode::WordChar)
+                    .into_iter()
+                    .map(|row| Line::styled(row, *style)),
+            );
+        }
+        end.set(u16::try_from(rows.len().saturating_sub(height)).unwrap_or(u16::MAX));
+        let top = usize::from(scroll.min(end.get()));
+        let shown = Text::from_lines(rows.into_iter().skip(top).take(height));
+        (shown, starts)
     }
 
     enum Msg {
@@ -87,6 +131,11 @@ mod enabled {
                 focus: FocusPane::Runs,
                 timeline_scroll: 0,
                 events_scroll: 0,
+                timeline_end: Cell::new(u16::MAX),
+                events_end: Cell::new(u16::MAX),
+                timeline_starts: RefCell::default(),
+                search: TranscriptSearch::new(),
+                typing: None,
                 show_help: false,
                 status_line: "Booting franken_whisper TUI...".to_owned(),
                 tick_count: 0,
@@ -107,6 +156,72 @@ mod enabled {
             self.timeline_scroll = 0;
             self.events_scroll = 0;
             self.refresh_selected_details();
+            self.search.cursor = 0;
+            self.search_again();
+        }
+
+        /// Look for `query` in the transcript of the selected run.
+        fn find(&mut self, query: &str) {
+            let segments = self
+                .details
+                .as_ref()
+                .map_or(&[][..], |details| details.segments.as_slice());
+            self.search.search(query, segments);
+        }
+
+        /// Repeat the search in a transcript that may have changed, and stay
+        /// at the same match.
+        fn search_again(&mut self) {
+            let query = self.search.query().to_owned();
+            let cursor = self.search.cursor;
+            self.find(&query);
+            self.search.cursor = cursor.min(self.search.match_count().saturating_sub(1));
+        }
+
+        /// Scroll to the current match, with a little of what comes before it.
+        fn show_match(&mut self) {
+            if let Some(segment) = self.search.current_match() {
+                let starts = self.timeline_starts.borrow();
+                let row = starts.get(segment).copied().unwrap_or_default();
+                self.timeline_scroll = row.saturating_sub(2);
+                self.focus = FocusPane::Timeline;
+            }
+        }
+
+        /// A key pressed while the text to look for is being typed.
+        fn type_search(&mut self, key: &ftui::KeyEvent) {
+            let Some(typed) = &mut self.typing else {
+                return;
+            };
+            match key.code {
+                KeyCode::Char(character) if !key.modifiers.contains(Modifiers::CTRL) => {
+                    typed.push(character);
+                }
+                KeyCode::Backspace => {
+                    typed.pop();
+                }
+                KeyCode::Enter => {
+                    let query = std::mem::take(typed);
+                    self.typing = None;
+                    self.find(query.trim());
+                    self.show_match();
+                }
+                KeyCode::Escape => self.typing = None,
+                _ => {}
+            }
+        }
+
+        /// Move in the pane that has the focus.
+        fn move_focused(&mut self, rows: i16) {
+            match self.focus {
+                FocusPane::Runs => self.move_selection(isize::from(rows)),
+                FocusPane::Timeline => {
+                    self.timeline_scroll = scrolled(self.timeline_scroll, rows, &self.timeline_end);
+                }
+                FocusPane::Events => {
+                    self.events_scroll = scrolled(self.events_scroll, rows, &self.events_end);
+                }
+            }
         }
 
         fn refresh_selected_details(&mut self) {
@@ -270,8 +385,11 @@ mod enabled {
         }
 
         fn status_hint(&self) -> String {
+            if let Some(typed) = &self.typing {
+                return format!("Search: {typed}_ | Enter find | Esc cancel");
+            }
             format!(
-                "focus={:?} | Tab/Shift+Tab focus | Up/Down navigate | PgUp/PgDn scroll | r reload | h/? help | q quit",
+                "q quit | h/? help | / search | Tab/Shift+Tab focus={:?} | Up/Down navigate | PgUp/PgDn scroll | r reload",
                 self.focus
             )
         }
@@ -291,9 +409,27 @@ mod enabled {
                         return Cmd::quit();
                     }
 
+                    if self.typing.is_some() {
+                        self.type_search(&key);
+                        return Cmd::none();
+                    }
+
                     match key.code {
                         KeyCode::Char('q') => return Cmd::quit(),
-                        KeyCode::Char('r') => self.reload_data(),
+                        KeyCode::Char('r') => {
+                            self.reload_data();
+                            self.search_again();
+                        }
+                        KeyCode::Char('/') => self.typing = Some(String::new()),
+                        KeyCode::Char('n') => {
+                            self.search.next_match();
+                            self.show_match();
+                        }
+                        KeyCode::Char('N') => {
+                            self.search.prev_match();
+                            self.show_match();
+                        }
+                        KeyCode::Escape => self.find(""),
                         KeyCode::Char('h') | KeyCode::Char('?') => {
                             self.show_help = !self.show_help;
                         }
@@ -303,42 +439,12 @@ mod enabled {
                         KeyCode::BackTab => {
                             self.focus = self.focus.prev();
                         }
-                        KeyCode::Up => match self.focus {
-                            FocusPane::Runs => self.move_selection(-1),
-                            FocusPane::Timeline => {
-                                self.timeline_scroll = self.timeline_scroll.saturating_sub(1);
-                            }
-                            FocusPane::Events => {
-                                self.events_scroll = self.events_scroll.saturating_sub(1);
-                            }
-                        },
-                        KeyCode::Down => match self.focus {
-                            FocusPane::Runs => self.move_selection(1),
-                            FocusPane::Timeline => {
-                                self.timeline_scroll = self.timeline_scroll.saturating_add(1);
-                            }
-                            FocusPane::Events => {
-                                self.events_scroll = self.events_scroll.saturating_add(1);
-                            }
-                        },
-                        KeyCode::PageUp => match self.focus {
-                            FocusPane::Runs => self.move_selection(-8),
-                            FocusPane::Timeline => {
-                                self.timeline_scroll = self.timeline_scroll.saturating_sub(8);
-                            }
-                            FocusPane::Events => {
-                                self.events_scroll = self.events_scroll.saturating_sub(8);
-                            }
-                        },
-                        KeyCode::PageDown => match self.focus {
-                            FocusPane::Runs => self.move_selection(8),
-                            FocusPane::Timeline => {
-                                self.timeline_scroll = self.timeline_scroll.saturating_add(8);
-                            }
-                            FocusPane::Events => {
-                                self.events_scroll = self.events_scroll.saturating_add(8);
-                            }
-                        },
+                        KeyCode::Up => self.move_focused(-1),
+                        KeyCode::Down => self.move_focused(1),
+                        KeyCode::PageUp => self.move_focused(-8),
+                        KeyCode::PageDown => self.move_focused(8),
+                        KeyCode::Home => self.move_focused(i16::MIN),
+                        KeyCode::End => self.move_focused(i16::MAX),
                         _ => {}
                     }
                 }
@@ -346,6 +452,7 @@ mod enabled {
                     self.tick_count = self.tick_count.saturating_add(1);
                     if self.tick_count.is_multiple_of(15) {
                         self.reload_data();
+                        self.search_again();
                     }
                 }
                 Msg::Ignore | Msg::Key(_) => {}
@@ -381,12 +488,8 @@ mod enabled {
             let body = shell[1];
             let footer = shell[2];
 
-            let header_text = format!(
-                "franken_whisper :: run status + transcript timeline :: db={} :: runs={}",
-                self.db_path.display(),
-                self.runs.len()
-            );
-            Paragraph::new(header_text)
+            // The status names the database, the number of runs and any error.
+            Paragraph::new(format!("franken_whisper :: {}", self.status_line))
                 .style(Style::new().fg(PackedRgba::rgb(160, 230, 255)).bold())
                 .render(header, frame);
 
@@ -419,20 +522,64 @@ mod enabled {
                 ))
                 .render(left, frame);
 
-            let timeline_title = if self.focus == FocusPane::Timeline {
-                "Transcript Timeline [FOCUS]"
+            let mut timeline_title = if self.focus == FocusPane::Timeline {
+                "Transcript Timeline [FOCUS]".to_owned()
             } else {
-                "Transcript Timeline"
+                "Transcript Timeline".to_owned()
             };
-            Paragraph::new(self.timeline_lines().join("\n"))
-                .scroll((self.timeline_scroll, 0))
-                .block(Block::bordered().title(timeline_title).border_style(
-                    if self.focus == FocusPane::Timeline {
-                        Style::new().fg(PackedRgba::rgb(120, 220, 160)).bold()
+            let query = self.search.query();
+            if !query.is_empty() {
+                timeline_title += &match self.search.match_count() {
+                    0 => format!(" \"{query}\" not found"),
+                    count => format!(
+                        " \"{query}\" {} of {count}, n/N next/previous",
+                        self.search.cursor + 1
+                    ),
+                };
+            }
+            let mut colors = SpeakerColorMap::new();
+            let speakers = self
+                .details
+                .iter()
+                .flat_map(|details| &details.segments)
+                .map(|segment| segment.speaker.as_deref());
+            let timeline: Vec<_> = self
+                .timeline_lines()
+                .into_iter()
+                .zip(speakers.chain(std::iter::repeat(None)))
+                .enumerate()
+                .map(|(index, (line, speaker))| {
+                    let style = speaker.map_or_else(Style::new, |speaker| {
+                        let (red, green, blue) = colors.color_for(speaker);
+                        Style::new().fg(PackedRgba::rgb(red, green, blue))
+                    });
+                    let style = if self.search.current_match() == Some(index) {
+                        style.reverse()
+                    } else if self.search.all_matches().binary_search(&index).is_ok() {
+                        style.underline()
                     } else {
-                        Style::new().fg(PackedRgba::rgb(120, 120, 120))
-                    },
-                ))
+                        style
+                    };
+                    (line, style)
+                })
+                .collect();
+            let (shown, starts) = wrapped(
+                &timeline,
+                right_chunks[0],
+                self.timeline_scroll,
+                &self.timeline_end,
+            );
+            self.timeline_starts.replace(starts);
+            Paragraph::new(shown)
+                .block(
+                    Block::bordered()
+                        .title(timeline_title.as_str())
+                        .border_style(if self.focus == FocusPane::Timeline {
+                            Style::new().fg(PackedRgba::rgb(120, 220, 160)).bold()
+                        } else {
+                            Style::new().fg(PackedRgba::rgb(120, 120, 120))
+                        }),
+                )
                 .render(right_chunks[0], frame);
 
             let events_title = if self.focus == FocusPane::Events {
@@ -440,8 +587,18 @@ mod enabled {
             } else {
                 "Stage Events"
             };
-            Paragraph::new(self.event_lines().join("\n"))
-                .scroll((self.events_scroll, 0))
+            let events: Vec<_> = self
+                .event_lines()
+                .into_iter()
+                .map(|line| (line, Style::new()))
+                .collect();
+            let (shown, _) = wrapped(
+                &events,
+                right_chunks[1],
+                self.events_scroll,
+                &self.events_end,
+            );
+            Paragraph::new(shown)
                 .block(Block::bordered().title(events_title).border_style(
                     if self.focus == FocusPane::Events {
                         Style::new().fg(PackedRgba::rgb(255, 140, 160)).bold()
@@ -451,24 +608,22 @@ mod enabled {
                 ))
                 .render(right_chunks[1], frame);
 
-            let footer_text = format!(
-                "{} | {} | {}",
-                self.status_line,
-                self.status_hint(),
-                self.warning_legend()
-            );
+            let footer_text = format!("{} | {}", self.status_hint(), self.warning_legend());
             Paragraph::new(footer_text)
                 .style(Style::new().fg(PackedRgba::rgb(210, 210, 210)))
                 .render(footer, frame);
 
             if self.show_help {
-                let overlay = centered_rect(full, 72, 14);
+                let overlay = centered_rect(full, 72, 22);
                 let help_text = [
                     "franken_whisper TUI controls",
                     "",
                     "Tab / Shift+Tab : switch pane focus",
                     "Up/Down         : runs select or pane scroll",
                     "PageUp/PageDown : faster movement",
+                    "Home/End        : first or last run or row",
+                    "/               : search the transcript, Esc ends it",
+                    "n / N           : next or previous match",
                     "r               : reload from frankensqlite",
                     "h or ?          : toggle help",
                     "q or Ctrl+C     : quit",
@@ -585,6 +740,7 @@ mod enabled {
         speculation_window_count: u32,
     }
 
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     impl LiveTranscriptionView {
         /// Default maximum retained segment count.
         const DEFAULT_MAX_SEGMENTS: usize = 10_000;
@@ -894,6 +1050,7 @@ mod enabled {
         amplitudes: Vec<f32>,
     }
 
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     impl WaveformDisplay {
         /// Create a new waveform display from amplitude samples.
         /// Values are clamped to `[0.0, 1.0]`.
@@ -939,6 +1096,7 @@ mod enabled {
         peak_energy: f32,
     }
 
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     impl WaveformState {
         /// Default maximum sample count.
         const DEFAULT_MAX_SAMPLES: usize = 80;
@@ -1024,6 +1182,7 @@ mod enabled {
     /// Format a transcript line with ANSI color codes for the speaker label.
     /// Returns a string like `\x1b[38;2;R;G;Bm[SPEAKER_00]\x1b[0m 00:00:01 hello`.
     /// If the segment has no speaker, the line is returned without color codes.
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     pub(crate) fn render_speaker_colored_line(
         segment: &TranscriptionSegment,
         color_map: &mut SpeakerColorMap,
@@ -1073,6 +1232,7 @@ mod enabled {
         pub(crate) current_match_index: usize,
     }
 
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     impl SearchState {
         /// Create a new empty search state.
         pub(crate) fn new() -> Self {
@@ -1110,6 +1270,7 @@ mod enabled {
         }
     }
 
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     impl LiveTranscriptionView {
         /// Search all segments for text matching the given query (case-insensitive).
         /// Updates the provided `SearchState` with matching segment indices.
@@ -1181,6 +1342,7 @@ mod enabled {
 
     // ── Speculative correction rendering (bd-qlt.9) ───────────────────
 
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     impl LiveTranscriptionView {
         /// Enable or disable speculative streaming mode.
         pub(crate) fn set_speculative(&mut self, active: bool) {
@@ -1281,6 +1443,7 @@ mod enabled {
     // ── Advanced filtering, search, and export (bd-339.3) ─────────────
 
     /// Export format for filtered transcript output.
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum ExportFormat {
         /// Plain text, one line per segment.
@@ -1306,6 +1469,7 @@ mod enabled {
         pub(crate) min_confidence: Option<f64>,
     }
 
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     impl TranscriptFilter {
         /// Create a new empty filter (matches everything).
         pub(crate) fn new() -> Self {
@@ -1555,6 +1719,7 @@ mod enabled {
 
     /// Write filtered transcript to a file in the specified format.
     /// Returns the number of segments written.
+    #[allow(dead_code, reason = "keep or remove: bd-bxcj")]
     pub(crate) fn export_filtered_transcript_to_file(
         segments: &[TranscriptionSegment],
         filter: &TranscriptFilter,
@@ -1572,12 +1737,32 @@ mod enabled {
         Ok(count)
     }
 
-    pub fn run_tui() -> FwResult<()> {
-        // Same precedence as every CLI `--db` default.
-        let db_path = std::env::var_os("FRANKEN_WHISPER_DB")
-            .filter(|value| !value.is_empty())
-            .map_or_else(crate::cli::default_db_path, PathBuf::from);
+    /// A view needs a terminal; `instead` is the command for everything else.
+    fn need_terminal(instead: &str) -> FwResult<()> {
+        if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            return Ok(());
+        }
+        Err(FwError::InvalidRequest(format!(
+            "this view draws on a terminal; `{instead}` writes to a pipe or a file"
+        )))
+    }
 
+    /// Browse and search the runs saved in `db_path`.
+    ///
+    /// # Errors
+    ///
+    /// Without a terminal or a history, and when the view cannot be drawn.
+    pub fn run_tui(db_path: PathBuf) -> FwResult<()> {
+        need_terminal("fw runs")?;
+        // Opening a missing history would create it.
+        if !db_path.exists() {
+            return Err(FwError::InvalidRequest(format!(
+                "no runs saved in {} yet; `fw transcribe --input FILE` saves one",
+                db_path.display()
+            )));
+        }
+
+        let _held = crate::logging::HeldMessages::start();
         App::new(WhisperTuiApp::new(db_path))
             .screen_mode(ScreenMode::InlineAuto {
                 min_height: 20,
@@ -1594,7 +1779,10 @@ mod enabled {
     /// Oldest utterances drain once a live session exceeds this many, so an
     /// unbounded microphone session holds bounded memory.
     const LIVE_MAX_UTTERANCES: usize = 10_000;
-    const LIVE_MAX_SPEAKER_TURNS: usize = 32;
+    /// As many speaker turns as their pane shows.
+    const LIVE_MAX_SPEAKER_TURNS: usize = 3;
+    /// Columns for the time in front of an utterance and the gap after it.
+    const LIVE_LABEL_COLUMNS: usize = 9;
 
     /// Independent, bounded speaker activity. A turn is not a claim that
     /// every word in an overlapping transcript delta belongs to that lane.
@@ -1607,7 +1795,7 @@ mod enabled {
     /// Quality-lane verdict on a closed utterance.
     #[derive(Debug, Clone, PartialEq)]
     enum LiveVerdict {
-        Confirmed { wer: f64 },
+        Confirmed,
         Corrected { text: String },
     }
 
@@ -1620,8 +1808,31 @@ mod enabled {
         committed: String,
         partial: String,
         closed: bool,
-        end_reason: Option<String>,
         verdict: Option<LiveVerdict>,
+    }
+
+    impl LiveUtterance {
+        /// Committed text, the in-flight partial in angle quotes, and the
+        /// verdict (✓ confirmed, ✎ corrected — humans should see revisions,
+        /// unlike the append-only agent contract). Empty for a breath or a
+        /// cough that ended without words.
+        fn text(&self) -> String {
+            let mut text = self.committed.trim().to_owned();
+            if !self.partial.trim().is_empty() {
+                text.push_str(&format!(" «{}»", self.partial.trim()));
+            }
+            if !self.closed {
+                text.push_str(" ▌");
+            }
+            match &self.verdict {
+                Some(LiveVerdict::Confirmed) => text.push_str(" ✓"),
+                Some(LiveVerdict::Corrected { text: corrected }) => {
+                    text.push_str(&format!("\n✎ {corrected}"));
+                }
+                None => {}
+            }
+            text.trim().to_owned()
+        }
     }
 
     /// Everything the live view renders, derived only from listen NDJSON
@@ -1635,7 +1846,6 @@ mod enabled {
         warnings: Vec<String>,
         stats: String,
         finished: Option<String>,
-        events_seen: u64,
     }
 
     impl LiveSessionState {
@@ -1648,7 +1858,6 @@ mod enabled {
         }
 
         fn apply(&mut self, event: &serde_json::Value) {
-            self.events_seen = self.events_seen.saturating_add(1);
             let text_of = |key: &str| {
                 event
                     .get(key)
@@ -1693,7 +1902,6 @@ mod enabled {
                         committed: String::new(),
                         partial: String::new(),
                         closed: false,
-                        end_reason: None,
                         verdict: None,
                     });
                     while self.utterances.len() > LIVE_MAX_UTTERANCES {
@@ -1714,20 +1922,14 @@ mod enabled {
                     }
                 }
                 Some("utterance_end") => {
-                    let reason = text_of("reason");
                     if let Some(utterance) = self.utterance_mut(event) {
                         utterance.closed = true;
                         utterance.partial.clear();
-                        utterance.end_reason = Some(reason);
                     }
                 }
                 Some("transcript.confirm") => {
-                    let wer = event
-                        .pointer("/drift/wer_approx")
-                        .and_then(serde_json::Value::as_f64)
-                        .unwrap_or(0.0);
                     if let Some(utterance) = self.utterance_mut(event) {
-                        utterance.verdict = Some(LiveVerdict::Confirmed { wer });
+                        utterance.verdict = Some(LiveVerdict::Confirmed);
                     }
                 }
                 Some("transcript.correct") => {
@@ -1779,9 +1981,11 @@ mod enabled {
                             {
                                 continue;
                             }
-                            speakers
-                                .recent_turns
-                                .push_back(format!("  {start:>7.2}–{end:.2}s  {speaker}"));
+                            speakers.recent_turns.push_back(format!(
+                                "{:>8} {speaker}, {:.1} s",
+                                format_timestamp_label(start),
+                                end - start
+                            ));
                             while speakers.recent_turns.len() > LIVE_MAX_SPEAKER_TURNS {
                                 speakers.recent_turns.pop_front();
                             }
@@ -1795,15 +1999,21 @@ mod enabled {
                             .and_then(serde_json::Value::as_f64)
                             .map_or_else(|| "-".to_owned(), |value| format!("{value:.1}"))
                     };
+                    let count = |key: &str| {
+                        event
+                            .get(key)
+                            .and_then(serde_json::Value::as_u64)
+                            .map_or_else(|| "-".to_owned(), |value| value.to_string())
+                    };
                     self.stats = format!(
                         "audio {}s · wall {}s · utterances {} · deltas {} · ttft {}ms · step {}ms · overruns {}",
                         number("audio_sec"),
                         number("wall_sec"),
-                        number("utterances"),
-                        number("deltas"),
+                        count("utterances"),
+                        count("deltas"),
                         number("ttft_ms"),
                         number("mean_step_latency_ms"),
-                        number("capture_overruns"),
+                        count("capture_overruns"),
                     );
                 }
                 Some("run_error") => {
@@ -1817,75 +2027,89 @@ mod enabled {
             }
         }
 
-        /// Transcript lines, newest last: committed text, the in-flight
-        /// partial in angle quotes, and verdict markers (✓ confirmed,
-        /// ✎ corrected — humans should see revisions, unlike the append-only
-        /// agent contract).
-        fn transcript_lines(&self) -> Vec<String> {
-            let mut lines = Vec::with_capacity(self.utterances.len());
+        /// The newest rows of the transcript, `wanted` at most, wrapped to
+        /// `width` columns, newest last. Older utterances cost nothing.
+        fn transcript_rows(&self, width: usize, wanted: usize) -> Vec<String> {
             if self.utterances.is_empty() {
-                lines.push("(waiting for speech...)".to_owned());
+                let waiting = if self.header.is_empty() {
+                    "(loading the speech model...)"
+                } else {
+                    "(waiting for speech...)"
+                };
+                return vec![waiting.to_owned()];
             }
-            for utterance in &self.utterances {
-                let mut line = format!(
-                    "#{:<3} {:>7.2}s  {}",
-                    utterance.id,
-                    utterance.t_session_sec,
-                    utterance.committed.trim()
-                );
-                if !utterance.partial.is_empty() {
-                    line.push_str(&format!(" «{}»", utterance.partial.trim()));
+            let text_width = width.saturating_sub(LIVE_LABEL_COLUMNS).max(1);
+            let mut newest_first = Vec::new();
+            for utterance in self.utterances.iter().rev() {
+                if newest_first.len() >= wanted {
+                    break;
                 }
-                if !utterance.closed {
-                    line.push_str(" ▌");
+                let text = utterance.text();
+                if text.is_empty() {
+                    continue;
                 }
-                match &utterance.verdict {
-                    Some(LiveVerdict::Confirmed { wer }) => {
-                        line.push_str(&format!("  ✓ (wer {wer:.2})"));
-                    }
-                    Some(LiveVerdict::Corrected { text }) => {
-                        line.push_str(&format!("\n             ✎ {text}"));
-                    }
-                    None => {}
+                let rows = wrap_text(&text, text_width, WrapMode::WordChar);
+                for (index, row) in rows.iter().enumerate().rev() {
+                    let label = if index == 0 {
+                        format_timestamp_label(utterance.t_session_sec)
+                    } else {
+                        String::new()
+                    };
+                    newest_first.push(format!("{label:>8} {row}"));
                 }
-                lines.push(line);
             }
-            if let Some(speakers) = &self.speakers {
-                lines.push(format!(
-                    "Speaker activity through {:.2}s (anonymous lanes; overlapping turns may coexist):",
-                    speakers.covered_through_sec,
-                ));
-                lines.extend(speakers.recent_turns.iter().cloned());
-            }
-            lines
+            newest_first.truncate(wanted);
+            newest_first.reverse();
+            newest_first
         }
     }
 
     enum LiveSessionMessage {
         Event(serde_json::Value),
-        Finished(Result<bool, String>),
+        /// The session is over; `completed` when nobody stopped it and
+        /// nothing failed.
+        Finished {
+            completed: bool,
+        },
     }
 
     struct LiveListenApp {
         state: LiveSessionState,
         events: std::sync::mpsc::Receiver<LiveSessionMessage>,
-        scroll_from_bottom: u16,
+        /// Tells the session to stop.
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Rows below the last one shown. The view limits it to what exists.
+        scroll_from_bottom: Cell<usize>,
     }
 
     impl LiveListenApp {
-        fn drain_events(&mut self) {
-            while let Ok(message) = self.events.try_recv() {
-                match message {
-                    LiveSessionMessage::Event(event) => self.state.apply(&event),
-                    LiveSessionMessage::Finished(outcome) => {
-                        self.state.finished.get_or_insert(match outcome {
-                            Ok(true) => "session cancelled".to_owned(),
-                            Ok(false) => "session complete".to_owned(),
-                            Err(error) => format!("error: {error}"),
-                        });
+        /// Take in what the session sent. True once the view should close:
+        /// the session was stopped or failed. One that reached its own end
+        /// stays on screen for reading.
+        fn drain_events(&mut self) -> bool {
+            use std::sync::atomic::Ordering;
+            use std::sync::mpsc::TryRecvError;
+
+            loop {
+                match self.events.try_recv() {
+                    Ok(LiveSessionMessage::Event(event)) => self.state.apply(&event),
+                    Ok(LiveSessionMessage::Finished { completed }) => {
+                        self.state
+                            .finished
+                            .get_or_insert_with(|| "session over".to_owned());
+                        return !completed || self.stop.load(Ordering::SeqCst);
                     }
+                    Err(TryRecvError::Empty) => return false,
+                    // Without a word about its end the session has crashed.
+                    Err(TryRecvError::Disconnected) => return self.state.finished.is_none(),
                 }
             }
+        }
+
+        fn scroll(&self, rows: isize) {
+            let from_bottom = self.scroll_from_bottom.get();
+            self.scroll_from_bottom
+                .set(from_bottom.saturating_add_signed(rows));
         }
     }
 
@@ -1898,20 +2122,28 @@ mod enabled {
                     if (key.modifiers.contains(Modifiers::CTRL) && key.code == KeyCode::Char('c'))
                         || key.code == KeyCode::Char('q')
                     {
-                        return Cmd::quit();
+                        // The last words arrive after the stop, so the first
+                        // press waits for them and the second does not.
+                        let stopping = self.stop.swap(true, std::sync::atomic::Ordering::SeqCst);
+                        if stopping || self.state.finished.is_some() {
+                            return Cmd::quit();
+                        }
                     }
                     match key.code {
-                        KeyCode::Up => {
-                            self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(1);
-                        }
-                        KeyCode::Down => {
-                            self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(1);
-                        }
-                        KeyCode::End => self.scroll_from_bottom = 0,
+                        KeyCode::Up => self.scroll(1),
+                        KeyCode::Down => self.scroll(-1),
+                        KeyCode::PageUp => self.scroll(8),
+                        KeyCode::PageDown => self.scroll(-8),
+                        KeyCode::Home => self.scroll(isize::MAX),
+                        KeyCode::End => self.scroll_from_bottom.set(0),
                         _ => {}
                     }
                 }
-                Msg::Tick => self.drain_events(),
+                Msg::Tick => {
+                    if self.drain_events() {
+                        return Cmd::quit();
+                    }
+                }
                 Msg::Ignore | Msg::Key(_) => {}
             }
             Cmd::none()
@@ -1919,11 +2151,17 @@ mod enabled {
 
         fn view(&self, frame: &mut Frame) {
             let full = Rect::from_size(frame.buffer.width(), frame.buffer.height());
+            // Speakers and warnings take room only when there are any, and none
+            // from the text on a very low terminal.
+            let roomy = full.height >= 16;
+            let speakers = self.state.speakers.as_ref().filter(|_| roomy);
+            let warned = roomy && !self.state.warnings.is_empty();
             let shell = Flex::vertical()
                 .constraints([
                     Constraint::Fixed(1),
                     Constraint::Fill,
-                    Constraint::Fixed(4),
+                    Constraint::Fixed(if speakers.is_some() { 5 } else { 0 }),
+                    Constraint::Fixed(if warned { 5 } else { 0 }),
                     Constraint::Fixed(1),
                 ])
                 .split(full);
@@ -1935,15 +2173,15 @@ mod enabled {
             .style(Style::new().fg(PackedRgba::rgb(160, 230, 255)).bold())
             .render(shell[0], frame);
 
-            let lines = self.state.transcript_lines();
-            let rendered = lines.join("\n");
-            let total_rows = u16::try_from(rendered.lines().count()).unwrap_or(u16::MAX);
-            let visible = shell[1].height.saturating_sub(2);
-            let top = total_rows
-                .saturating_sub(visible)
-                .saturating_sub(self.scroll_from_bottom);
-            Paragraph::new(rendered)
-                .scroll((top, 0))
+            let width = usize::from(shell[1].width.saturating_sub(2));
+            let visible = usize::from(shell[1].height.saturating_sub(2));
+            let wanted = visible.saturating_add(self.scroll_from_bottom.get());
+            let mut rows = self.state.transcript_rows(width, wanted);
+            // Fewer rows than wanted: the top is reached.
+            self.scroll_from_bottom
+                .set(rows.len().saturating_sub(visible));
+            rows.truncate(visible);
+            Paragraph::new(rows.join("\n"))
                 .block(
                     Block::bordered()
                         .title("Live transcript")
@@ -1951,31 +2189,54 @@ mod enabled {
                 )
                 .render(shell[1], frame);
 
-            let warnings = if self.state.warnings.is_empty() {
-                "no warnings".to_owned()
-            } else {
-                self.state.warnings.join("\n")
-            };
-            Paragraph::new(warnings)
-                .block(
-                    Block::bordered()
-                        .title("Warnings")
-                        .border_style(Style::new().fg(PackedRgba::rgb(255, 180, 120))),
-                )
-                .render(shell[2], frame);
+            if let Some(speakers) = speakers {
+                let title = format!(
+                    "Speakers through {}",
+                    format_timestamp_label(speakers.covered_through_sec)
+                );
+                let turns: Vec<&str> = speakers.recent_turns.iter().map(String::as_str).collect();
+                Paragraph::new(turns.join("\n"))
+                    .block(
+                        Block::bordered()
+                            .title(title.as_str())
+                            .border_style(Style::new().fg(PackedRgba::rgb(120, 200, 255))),
+                    )
+                    .render(shell[2], frame);
+            }
 
-            let status = self.state.finished.as_deref().unwrap_or("listening");
+            if warned {
+                // Newest first: the pane is too low for all of them.
+                let width = usize::from(shell[3].width.saturating_sub(2));
+                let warnings: Vec<String> = self
+                    .state
+                    .warnings
+                    .iter()
+                    .rev()
+                    .flat_map(|warning| wrap_text(warning, width, WrapMode::WordChar))
+                    .collect();
+                Paragraph::new(warnings.join("\n"))
+                    .block(
+                        Block::bordered()
+                            .title("Warnings")
+                            .border_style(Style::new().fg(PackedRgba::rgb(255, 180, 120))),
+                    )
+                    .render(shell[3], frame);
+            }
+
+            // The keys come first: a narrow terminal cuts off the rest.
+            let stopping = self.stop.load(std::sync::atomic::Ordering::SeqCst);
+            let status = match self.state.finished.as_deref() {
+                Some(finished) => finished,
+                None if stopping => "stopping",
+                None if self.state.header.is_empty() => "loading",
+                None => "listening",
+            };
             Paragraph::new(format!(
-                "{status} | {} | events {} | Up/Down scroll · End follow · q quit",
-                if self.state.stats.is_empty() {
-                    "stats pending"
-                } else {
-                    self.state.stats.as_str()
-                },
-                self.state.events_seen
+                "q quit · Up/Down scroll · End newest | {status} | {}",
+                self.state.stats
             ))
             .style(Style::new().fg(PackedRgba::rgb(210, 210, 210)))
-            .render(shell[3], frame);
+            .render(shell[4], frame);
         }
 
         fn subscriptions(&self) -> Vec<Box<dyn Subscription<Self::Message>>> {
@@ -1989,56 +2250,162 @@ mod enabled {
     /// worker thread with exactly the configuration `robot listen` would use;
     /// its event values flow over a channel into the view. Quitting the TUI
     /// cancels the session and waits for it to finish its own cleanup
-    /// (persistence flush, capture teardown).
+    /// (persistence flush, capture teardown). Afterwards stderr says under
+    /// which run the session was saved.
+    ///
+    /// # Errors
+    ///
+    /// Whatever ended the session, unless the user did; and anything that
+    /// keeps the view from being drawn.
     pub fn run_live_listen_tui(config: crate::listen::ListenConfig) -> FwResult<()> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        need_terminal("fw robot listen")?;
+        let history = config.persist.then(|| config.db_path.clone());
         let (sender, receiver) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let session_stop = Arc::clone(&stop);
         let worker = std::thread::Builder::new()
             .name("tui-listen-session".to_owned())
             .spawn(move || {
-                let event_sender = sender.clone();
+                let mut run_id = None;
                 let mut emit = |value: serde_json::Value| {
+                    if run_id.is_none() {
+                        run_id = value
+                            .get("run_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                    }
                     // A closed view simply stops observing; the session keeps
                     // its own contract until the stop flag ends it.
-                    let _ = event_sender.send(LiveSessionMessage::Event(value));
+                    let _ = sender.send(LiveSessionMessage::Event(value));
                     Ok(())
                 };
                 let is_cancelled = || {
                     session_stop.load(Ordering::SeqCst)
                         || crate::cli::ShutdownController::is_shutting_down()
                 };
-                let outcome = crate::listen::run_listen_session(&config, &mut emit, &is_cancelled)
-                    .map_err(|error| error.to_string());
-                let _ = sender.send(LiveSessionMessage::Finished(outcome));
+                let outcome = crate::listen::run_listen_session(&config, &mut emit, &is_cancelled);
+                let _ = sender.send(LiveSessionMessage::Finished {
+                    completed: matches!(outcome, Ok(false)),
+                });
+                (outcome, run_id)
             })
             .map_err(FwError::Io)?;
 
         let app = LiveListenApp {
             state: LiveSessionState::default(),
             events: receiver,
-            scroll_from_bottom: 0,
+            stop: Arc::clone(&stop),
+            scroll_from_bottom: Cell::new(0),
         };
-        let ui_result = App::new(app)
-            .screen_mode(ScreenMode::InlineAuto {
-                min_height: 16,
-                max_height: 40,
-            })
-            .run()
-            .map_err(FwError::from);
+        let ui_result = {
+            let _held = crate::logging::HeldMessages::start();
+            App::new(app)
+                .screen_mode(ScreenMode::InlineAuto {
+                    min_height: 16,
+                    max_height: 40,
+                })
+                .run()
+                .map_err(FwError::from)
+        };
         stop.store(true, Ordering::SeqCst);
-        let _ = worker.join();
-        ui_result
+        let (outcome, run_id) = worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        if let (Some(db_path), Some(run_id)) = (history, run_id) {
+            // The history itself knows best whether the session got there.
+            let run =
+                RunStore::open(&db_path).and_then(|history| history.load_run_details(&run_id));
+            if matches!(run, Ok(Some(_))) {
+                eprintln!("Saved as run {run_id}");
+            } else {
+                eprintln!("This session is not in the run history.");
+            }
+        }
+        ui_result?;
+        match outcome {
+            // Stopped by the user before the session had begun.
+            Ok(_) | Err(FwError::Cancelled(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     #[cfg(test)]
     mod live_tests {
-        use super::{LIVE_MAX_UTTERANCES, LiveSessionState, LiveVerdict};
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use ftui::render::frame::Frame;
+        use ftui::render::grapheme_pool::GraphemePool;
+        use ftui::{Cmd, KeyEvent, Model};
+
+        use super::{
+            LIVE_MAX_UTTERANCES, LiveListenApp, LiveSessionMessage, LiveSessionState, LiveVerdict,
+            Msg,
+        };
         use crate::model::TranscriptionSegment;
         use crate::robot;
+
+        /// Room for every row the short test sessions produce.
+        const ALL: usize = 1_000;
+
+        fn app_with(state: LiveSessionState) -> (LiveListenApp, mpsc::Sender<LiveSessionMessage>) {
+            let (sender, events) = mpsc::channel();
+            let app = LiveListenApp {
+                state,
+                events,
+                stop: Arc::new(AtomicBool::new(false)),
+                scroll_from_bottom: Cell::new(0),
+            };
+            (app, sender)
+        }
+
+        /// The rows a terminal of this size would show.
+        pub(super) fn screen(app: &impl Model, width: u16, height: u16) -> Vec<String> {
+            let mut pool = GraphemePool::new();
+            let mut frame = Frame::new(width, height, &mut pool);
+            app.view(&mut frame);
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .filter_map(|x| frame.buffer.get(x, y))
+                        .map(|cell| cell.content.as_char().unwrap_or(' '))
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect()
+        }
+
+        /// A session with `count` closed utterances of thirty words each.
+        fn long_session(count: u64) -> LiveSessionState {
+            let mut state = LiveSessionState::default();
+            state.apply(&session_events()[0]);
+            for id in 1..=count {
+                state.apply(
+                    &serde_json::json!({"event": "speech_started", "utterance_id": id,
+                    "t_session_sec": id * 20}),
+                );
+                let words: Vec<String> = (1..=30).map(|word| format!("u{id}w{word}")).collect();
+                state.apply(&robot::transcript_delta_value(
+                    "run",
+                    id,
+                    "t",
+                    id,
+                    &words.join(" "),
+                    0.0,
+                    1.0,
+                    30,
+                    None,
+                ));
+                state.apply(&serde_json::json!({"event": "utterance_end", "utterance_id": id}));
+            }
+            state
+        }
 
         fn session_events() -> Vec<serde_json::Value> {
             let mut partial = robot::transcript_partial_value(
@@ -2081,21 +2448,160 @@ mod enabled {
                 state.apply(event);
             }
             assert_eq!(
-                state.transcript_lines(),
-                ["#1      0.42s  And so «ask not wh» ▌"]
+                state.transcript_rows(80, ALL),
+                ["    0:00 And so «ask not wh» ▌"]
             );
             for event in &events[4..] {
                 state.apply(event);
             }
             assert_eq!(
-                state.transcript_lines(),
-                ["#1      0.42s  And so ask not  ✓ (wer 0.05)"]
+                state.transcript_rows(80, ALL),
+                ["    0:00 And so ask not ✓"]
             );
             assert!(state.header.contains("fast=tiny.en"), "{}", state.header);
             assert!(state.header.contains("quality=none"), "{}", state.header);
             assert_eq!(state.warnings, ["capture_overrun: 1 frame"]);
             assert!(state.stats.contains("ttft 310.0ms"), "{}", state.stats);
-            assert_eq!(state.events_seen, events.len() as u64);
+            assert!(state.stats.contains("utterances 1 "), "{}", state.stats);
+        }
+
+        #[test]
+        fn long_text_wraps_and_the_newest_words_stay_visible() {
+            let speaker_update = serde_json::json!({
+                "event": "diarization.update", "t1_sec": 150.0,
+                "turns": [{"t0_sec": 61.0, "t1_sec": 63.5, "speaker": "SPEAKER_01"}]
+            });
+            for (width, height, speakers) in [
+                (80, 24, false),
+                (80, 24, true),
+                (40, 24, true),
+                (200, 40, false),
+                (30, 10, true),
+            ] {
+                let mut state = long_session(12);
+                if speakers {
+                    state.apply(&speaker_update);
+                }
+                let (app, _sender) = app_with(state);
+                let rows = screen(&app, width, height);
+                let text = rows.join("\n");
+                assert!(text.contains("u12w30"), "{width}x{height}:\n{text}");
+                // The whole utterance, where there is room for it.
+                assert!(
+                    text.contains("u12w1 ") || height < 16,
+                    "{width}x{height}:\n{text}"
+                );
+                assert!(
+                    rows[usize::from(height) - 1].starts_with("q quit"),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("1:01 SPEAKER_01, 2.5 s"),
+                    speakers && height >= 16,
+                    "{width}x{height}:\n{text}"
+                );
+            }
+        }
+
+        #[test]
+        fn scrolling_stops_at_the_first_words_and_returns_to_the_newest() {
+            let (app, _sender) = app_with(long_session(12));
+            let newest = screen(&app, 60, 20);
+            assert!(!newest.join("\n").contains("u1w1 "));
+
+            app.scroll(isize::MAX);
+            let oldest = screen(&app, 60, 20);
+            assert!(oldest[2].contains("0:20 u1w1 u1w2"), "{oldest:?}");
+            // One row down from the top is one row further, not a jump.
+            app.scroll(-1);
+            let next = screen(&app, 60, 20);
+            assert_eq!(oldest[3..17], next[2..16]);
+
+            app.scroll(isize::MIN);
+            assert_eq!(screen(&app, 60, 20), newest);
+        }
+
+        #[test]
+        fn an_utterance_without_words_takes_no_row() {
+            let mut state = long_session(1);
+            state.apply(
+                &serde_json::json!({"event": "speech_started", "utterance_id": 2,
+                "t_session_sec": 40.0}),
+            );
+            assert_eq!(state.transcript_rows(400, ALL)[1], "    0:40 ▌");
+            state.apply(&serde_json::json!({"event": "utterance_end", "utterance_id": 2}));
+            assert_eq!(state.transcript_rows(400, ALL).len(), 1);
+        }
+
+        #[test]
+        fn the_newest_warning_is_shown_first_and_in_full() {
+            let mut state = long_session(2);
+            let (quiet, _sender) = app_with(long_session(2));
+            assert!(!screen(&quiet, 80, 24).join("\n").contains("Warnings"));
+            for reason in ["first", "second"] {
+                state.apply(
+                    &serde_json::json!({"event": "listen.warning", "reason": reason,
+                    "detail": "the quality model fell behind and the oldest utterance in its \
+                               queue was dropped without a check"}),
+                );
+            }
+            let (app, _sender) = app_with(state);
+            let rows = screen(&app, 80, 24);
+            let start = rows
+                .iter()
+                .position(|row| row.contains("Warnings"))
+                .expect("a warning pane");
+            assert!(
+                rows[start + 1].contains("second: the quality model"),
+                "{rows:?}"
+            );
+            assert!(rows[start + 2].contains("without a check"), "{rows:?}");
+            assert!(
+                rows[start + 3].contains("first: the quality model"),
+                "{rows:?}"
+            );
+        }
+
+        #[test]
+        fn the_view_waits_for_the_last_words_and_closes_after_a_failure() {
+            let press = |app: &mut LiveListenApp| {
+                app.update(Msg::Key(KeyEvent::new(ftui::KeyCode::Char('q'))))
+            };
+            let quits = |command: Cmd<Msg>| matches!(command, Cmd::Quit);
+            let end = |completed| LiveSessionMessage::Finished { completed };
+
+            // The first press stops the session; its last words still show.
+            let (mut app, sender) = app_with(LiveSessionState::default());
+            assert!(!quits(press(&mut app)));
+            assert!(app.stop.load(Ordering::SeqCst));
+            for event in session_events() {
+                sender.send(LiveSessionMessage::Event(event)).unwrap();
+            }
+            assert!(!quits(app.update(Msg::Tick)));
+            sender.send(end(false)).unwrap();
+            assert!(quits(app.update(Msg::Tick)));
+            assert!(screen(&app, 80, 24).join("\n").contains("ask not"));
+
+            // A second press does not wait.
+            let (mut app, _sender) = app_with(LiveSessionState::default());
+            assert!(!quits(press(&mut app)));
+            assert!(quits(press(&mut app)));
+
+            // A failure closes the view, and so does a crash without a word.
+            let (mut app, sender) = app_with(LiveSessionState::default());
+            sender.send(end(false)).unwrap();
+            assert!(quits(app.update(Msg::Tick)));
+            let (mut app, sender) = app_with(LiveSessionState::default());
+            drop(sender);
+            assert!(quits(app.update(Msg::Tick)));
+
+            // A session that ran to its end stays for reading.
+            let (mut app, sender) = app_with(LiveSessionState::default());
+            sender.send(end(true)).unwrap();
+            drop(sender);
+            assert!(!quits(app.update(Msg::Tick)));
+            assert!(!quits(app.update(Msg::Tick)));
+            assert!(quits(press(&mut app)));
         }
 
         #[test]
@@ -2144,8 +2650,8 @@ mod enabled {
                 })
             );
             assert_eq!(
-                state.transcript_lines(),
-                ["#7      1.00s  helo wrld\n             ✎ hello world"]
+                state.transcript_rows(80, ALL),
+                ["    0:01 helo wrld", "         ✎ hello world"]
             );
             state.apply(
                 &serde_json::json!({"event": "run_error", "message": "capture device lost"}),
@@ -2182,10 +2688,11 @@ mod enabled {
                 ]
             }));
             assert_eq!(state.utterances[0], original);
-            let lines = state.transcript_lines();
-            assert!(lines[1].contains("through 27.20s"));
-            assert!(lines[2].contains("0.40–1.20s  SPEAKER_00"));
-            assert!(lines[3].contains("0.80–1.40s  SPEAKER_01"));
+            assert_eq!(
+                state.speakers.as_ref().unwrap().recent_turns,
+                ["    0:00 SPEAKER_00, 0.8 s", "    0:00 SPEAKER_01, 0.6 s"]
+            );
+            assert_eq!(state.speakers.as_ref().unwrap().covered_through_sec, 27.2);
             state.apply(&serde_json::json!({
                 "event": "diarization.update", "revision": 2,
                 "t0_sec": 27.2, "t1_sec": 54.4, "turns": []
@@ -2208,14 +2715,8 @@ mod enabled {
             }
             let speakers = state.speakers.as_ref().unwrap();
             assert_eq!(speakers.recent_turns.len(), super::LIVE_MAX_SPEAKER_TURNS);
-            assert!(
-                speakers
-                    .recent_turns
-                    .front()
-                    .unwrap()
-                    .contains("9.00–10.00s")
-            );
-            assert_eq!(speakers.covered_through_sec, 41.0);
+            assert_eq!(speakers.recent_turns[0], "    0:09 SPEAKER_02, 1.0 s");
+            assert_eq!(speakers.covered_through_sec, 12.0);
             assert!(state.utterances.is_empty());
         }
     }
@@ -2235,6 +2736,7 @@ mod enabled {
         };
         use crate::storage::RunStore;
 
+        use super::live_tests::screen;
         use super::{WhisperTuiApp, format_ts};
 
         fn fixture_report(id: &str, db_path: &std::path::Path, event_count: usize) -> RunReport {
@@ -2320,6 +2822,84 @@ mod enabled {
                     .persist_report(&fixture_report(&id, db_path, events_per_run))
                     .expect("persist");
             }
+        }
+
+        #[test]
+        fn the_history_view_wraps_long_text_and_stops_at_its_end() {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("wrap.sqlite3");
+            seed_runs(&db_path, 1, 40);
+            let mut app = WhisperTuiApp::new(db_path);
+            let words = |from: usize| {
+                let words: Vec<String> = (from..from + 60).map(|word| format!("w{word}")).collect();
+                words.join(" ")
+            };
+            let details = app.details.as_mut().expect("details");
+            details.segments[0].text = words(100);
+            details.segments[39].text = words(200);
+
+            let top = screen(&app, 80, 30).join("\n");
+            assert!(top.contains("w100 ") && top.contains("w159"), "{top}");
+            assert!(!top.contains("w200"), "{top}");
+
+            app.focus = FocusPane::Timeline;
+            app.move_focused(i16::MAX);
+            let end = screen(&app, 80, 30).join("\n");
+            assert!(end.contains("w259"), "{end}");
+            // Further down there is nothing, so one row up shows at once.
+            app.move_focused(8);
+            app.move_focused(-1);
+            assert!(!screen(&app, 80, 30).join("\n").contains("w259"));
+
+            let first = &screen(&app, 80, 30)[0];
+            assert!(first.contains("Loaded 1 runs"), "{first}");
+            let last = &screen(&app, 80, 30)[29];
+            assert!(last.contains("q quit") && last.contains("help"), "{last}");
+        }
+
+        #[test]
+        fn a_search_goes_from_match_to_match() {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("search.sqlite3");
+            seed_runs(&db_path, 1, 40);
+            let mut app = WhisperTuiApp::new(db_path);
+            let details = app.details.as_mut().expect("details");
+            for segment in &mut details.segments {
+                segment.text = "filler ".repeat(30);
+            }
+            details.segments[10].text = "the Quiet harbour".to_owned();
+            details.segments[30].text = "a quiet street".to_owned();
+
+            // What the screen shows after these keys; '\n' is Enter.
+            let mut after = |keys: &str| {
+                for key in keys.chars() {
+                    let code = match key {
+                        '\n' => KeyCode::Enter,
+                        '\x08' => KeyCode::Backspace,
+                        '\x1b' => KeyCode::Escape,
+                        key => KeyCode::Char(key),
+                    };
+                    let command = app.update(Msg::Key(ftui::KeyEvent::new(code)));
+                    assert!(!matches!(command, ftui::Cmd::Quit), "{key:?} quit");
+                }
+                screen(&app, 100, 30).join("\n")
+            };
+
+            assert!(!after("").contains("harbour"));
+            let typing = after("/quietq\x08");
+            assert!(typing.contains("Search: quiet_"), "{typing}");
+            let first = after("\n");
+            assert!(first.contains("harbour"), "{first}");
+            assert!(first.contains("\"quiet\" 1 of 2"), "{first}");
+            let second = after("n");
+            assert!(second.contains("street"), "{second}");
+            assert!(second.contains("2 of 2"), "{second}");
+            assert!(after("n").contains("harbour"), "after the last the first");
+            assert!(after("N").contains("street"), "and back");
+            // Giving up a new search keeps the old one.
+            assert!(after("/harb\x1b").contains("2 of 2"));
+            assert!(after("/nowhere\n").contains("\"nowhere\" not found"));
+            assert!(!after("\x1b").contains("nowhere"));
         }
 
         #[test]
@@ -5976,9 +6556,9 @@ mod enabled {
 pub use enabled::{run_live_listen_tui, run_tui};
 
 #[cfg(not(feature = "tui"))]
-pub fn run_tui() -> FwResult<()> {
+pub fn run_tui(_db_path: std::path::PathBuf) -> FwResult<()> {
     Err(FwError::Unsupported(
-        "tui feature is disabled; rebuild with `--features tui`".to_owned(),
+        "this program was built without its default `tui` feature".to_owned(),
     ))
 }
 
@@ -5986,6 +6566,6 @@ pub fn run_tui() -> FwResult<()> {
 #[cfg(not(feature = "tui"))]
 pub fn run_live_listen_tui(_config: crate::listen::ListenConfig) -> FwResult<()> {
     Err(FwError::Unsupported(
-        "tui feature is disabled; rebuild with `--features tui`".to_owned(),
+        "this program was built without its default `tui` feature".to_owned(),
     ))
 }
