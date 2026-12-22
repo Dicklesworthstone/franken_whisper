@@ -833,8 +833,8 @@ fn run_transcribe_batch(args: cli::TranscribeArgs) -> FwResult<()> {
         })? {
             Ok((mut report, reused)) => {
                 tally.succeeded += 1;
-                // A resumed result was made by an earlier run, which wrote its
-                // own pack.
+                // A resumed result was made by an earlier run, perhaps on another
+                // version or machine, and a pack would name this one.
                 let packs = packs.as_deref().filter(|_| !reused);
                 let pack = write_replay_pack(packs, &mut report);
                 if json {

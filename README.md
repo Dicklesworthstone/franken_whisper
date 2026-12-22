@@ -2466,7 +2466,7 @@ Every completed run produces a `ReplayEnvelope` containing SHA-256 hashes:
 +-------------------------------------------------+
 ```
 
-Given identical input audio and the same backend version, the output hash should be identical. If it changes between runs, something drifted; the conformance harness can pinpoint whether the drift came from the backend, the native engine rollout, or audio normalization.
+The output hash covers the engine's raw output, which also names the model's path, the threads and whether segments were streamed. So compare it between runs of the same command on the same machine. If it changes there while the input hash and the backend version stay the same, something drifted; the conformance harness can pinpoint whether the drift came from the backend, the native engine rollout, or audio normalization. To compare transcripts across commands or machines, use the `result_hash` of a replay pack.
 
 ### Replay Packs
 
