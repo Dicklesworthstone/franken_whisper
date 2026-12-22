@@ -3,7 +3,7 @@
 
 From the repository root, with Python 3 and FFmpeg built with the flite filter:
 
-    cargo +1.95.0 build --locked --release --bin fw --example wer_probe
+    cargo build --locked --release --bin fw --example wer_probe
     python3 scripts/custom_vocab_ab.py /path/to/ggml-tiny.en.bin > vocab-ab.json
 
 Use --fw and --wer-probe for a non-default target directory. The JSON contains

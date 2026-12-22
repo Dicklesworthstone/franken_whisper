@@ -13,6 +13,11 @@ PROFILE="${FW_IOS_PROFILE:-release}"
 APPLE_RUST_TOOLCHAIN="${APPLE_RUST_TOOLCHAIN:-$(cd fw-ios && rustup show active-toolchain | awk 'NR==1 { print $1 }')}"
 APPLE_CARGO="${APPLE_CARGO:-$(rustup which --toolchain "$APPLE_RUST_TOOLCHAIN" cargo)}"
 
+# fw-ios/Cargo.lock fits the released sibling crates. The checkouts next to this
+# one may have moved on, so the build adjusts a copy and leaves that file alone.
+LOCK_DIR=$(mktemp -d /tmp/fw-ios-lock.XXXXXX)
+cp fw-ios/Cargo.lock "$LOCK_DIR/"
+
 for target in \
   aarch64-apple-ios \
   aarch64-apple-ios-sim \
@@ -24,7 +29,8 @@ do
   (
     cd fw-ios
     RUSTUP_TOOLCHAIN="$APPLE_RUST_TOOLCHAIN" RCH_CARGO_WRAPPER_BYPASS=1 \
-      nice -n 19 "$APPLE_CARGO" build --"$PROFILE" --locked -j 4 --target "$target"
+      nice -n 19 "$APPLE_CARGO" build --"$PROFILE" -j 4 --target "$target" \
+      --config "resolver.lockfile-path=\"$LOCK_DIR/Cargo.lock\""
   )
 done
 

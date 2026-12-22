@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-kernels"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "libc",
  "libm",

@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "asupersync",
  "bitflags 2.13.2",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-ast"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsqlite-types",
  "smallvec",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-btree"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "foldhash",
  "fsqlite-error",
@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "asupersync",
  "blake3",
@@ -1464,7 +1464,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "itoa",
  "lazy_static",
- "lru 0.19.2",
+ "lru",
  "serde",
  "serde_json",
  "smallvec",
@@ -1476,14 +1476,14 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-error"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "fsqlite-ext-fts5"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-ext-icu"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-ext-json"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-ext-misc"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-ext-rtree"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-func"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "fsqlite-error",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-mvcc"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "asupersync",
  "blake3",
@@ -1574,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-observability"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsqlite-types",
  "parking_lot 0.13.0",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-pager"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "asupersync",
@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-parser"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fsqlite-ast",
  "fsqlite-error",
@@ -1621,14 +1621,14 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-planner"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "fsqlite-ast",
  "fsqlite-error",
  "fsqlite-parser",
  "fsqlite-types",
- "lru 0.19.2",
+ "lru",
  "serde",
  "serde_json",
  "tracing",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-types"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "asupersync",
  "bitflags 2.13.2",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-vdbe"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "asupersync",
  "crossbeam-deque",
@@ -1677,10 +1677,11 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-vfs"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "advisory-lock",
  "asupersync",
+ "foldhash",
  "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-types",
@@ -1694,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-wal"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "asupersync",
  "blake3",
@@ -1723,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "ftts-kernels"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "libc",
  "libm",
@@ -1731,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "ftui"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ftui-a11y",
  "ftui-core",
@@ -1745,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-a11y"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "ftui-core",
@@ -1753,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-backend"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ftui-core",
  "ftui-render",
@@ -1761,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-core"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1781,11 +1782,11 @@ dependencies = [
 
 [[package]]
 name = "ftui-i18n"
-version = "0.9.0"
+version = "0.11.1"
 
 [[package]]
 name = "ftui-layout"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ftui-core",
  "rustc-hash",
@@ -1796,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-render"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "bitflags 2.13.2",
@@ -1811,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-runtime"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "arc-swap",
  "ftui-a11y",
@@ -1831,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-style"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1841,13 +1842,13 @@ dependencies = [
 
 [[package]]
 name = "ftui-text"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ftui-core",
  "ftui-layout",
  "ftui-render",
  "ftui-style",
- "lru 0.18.5",
+ "lru",
  "ropey",
  "rustc-hash",
  "smallvec",
@@ -1858,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-widgets"
-version = "0.9.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "bitflags 2.13.2",
@@ -2276,15 +2277,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "lru"
-version = "0.18.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
-dependencies = [
- "hashbrown 0.17.2",
-]
 
 [[package]]
 name = "lru"

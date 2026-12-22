@@ -2,11 +2,10 @@
 name = "franken_whisper"
 version = "0.12.1"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license-file = "LICENSE"
 description = "Native Rust Whisper ASR and speaker diarization with agent-first NDJSON and durable local workflows"
 repository = "https://github.com/Dicklesworthstone/franken_whisper"
-homepage = "https://github.com/Dicklesworthstone/franken_whisper"
 documentation = "https://docs.rs/franken_whisper"
 readme = "README.md"
 keywords = ["whisper", "speech-to-text", "diarization", "asr", "audio"]
@@ -40,7 +39,9 @@ include = [
 
 [features]
 nightly-simd = []
-default = []
+# The programs come with their terminal view. A project that only wants the
+# library turns it off with `default-features = false`.
+default = ["tui"]
 tui = ["dep:ftui"]
 fj-oracle = ["dep:fj-lax", "dep:fj-core"]
 
@@ -106,8 +107,8 @@ asupersync = { version = "=0.7.0", default-features = false, features = ["tls-we
 franken-kernel = { version = "=0.7.0", default-features = false }
 franken-evidence = { version = "=0.7.0", default-features = false }
 franken-decision = { version = "=0.7.0", default-features = false }
-fsqlite = { version = "0.5.1", path = "../frankensqlite/crates/fsqlite" }
-fsqlite-types = { version = "0.5.1", path = "../frankensqlite/crates/fsqlite-types" }
+fsqlite = { version = "0.6.0", path = "../frankensqlite/crates/fsqlite" }
+fsqlite-types = { version = "0.6.0", path = "../frankensqlite/crates/fsqlite-types" }
 # Gives each storage statement's poll a guaranteed native stack whatever
 # thread runs it (`storage::block_on`, bd-c376). Already in the tree via
 # fsqlite-core, which uses it for the same purpose; rust-lang maintained, and
@@ -128,7 +129,7 @@ ftts-kernels = { version = "0.1", path = "../frankentts/crates/ftts-kernels", de
 # by the f16-compute GEMV kernels (nn::gemv_f16). Pinned to ft-core's version.
 half = { version = "2.7", features = ["std"] }
 
-ftui = { version = "0.9.0", path = "../frankentui/crates/ftui", default-features = false, features = ["crossterm"], optional = true }
+ftui = { version = "0.11.1", path = "../frankentui/crates/ftui", default-features = false, features = ["crossterm"], optional = true }
 
 # frankenjax differential oracle (feature `fj-oracle`, bd-ohra): the fj
 # interpreter family serves as the independent evaluation oracle for

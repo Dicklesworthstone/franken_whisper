@@ -5,15 +5,15 @@
 set -euo pipefail
 
 # Sibling pins matching Cargo.toml / Cargo.lock:
-# - frankensqlite 2fd94f0f (0.5.1, stable Rust and asupersync 0.7)
+# - frankensqlite v0.6.0 (release tag)
 # - frankentorch f1acdad7 (stable CPU kernels, including the aarch64 dot-product fix)
-# - frankentui 5df1d6d7 (ftui-core 0.9.0 with FrameArena/bumpalo edge)
-# - frankentts v0.1.11 (release tag)
+# - frankentui v0.11.1 (release tag)
+# - frankentts v0.1.13 (release tag)
 # - frankenjax 1816ae56 (publication_revision: frankenjax-core/frankenjax-lax 0.1.0)
-FRANKENSQLITE_REVISION="2fd94f0f7a7525f4676f46830df2226406b5f74c"
+FRANKENSQLITE_REVISION="61085eb83ba37a196638b89e5598b793271b8889"
 FRANKENTORCH_REVISION="f1acdad7fb6593e947143a9c2b794babfb2c616c"
-FRANKENTUI_REVISION="5df1d6d794cc4e8ece4c74420f7b0ba2cd81fb40"
-FRANKENTTS_REVISION="47b2dd1ca79101653fd58b29e0f1b3d137a14454"
+FRANKENTUI_REVISION="2714404717f5b1f58fb65443cd3b47e60a557de9"
+FRANKENTTS_REVISION="ae3f55e62c1bff955d642fd6f7179524ca45bae7"
 FRANKENJAX_REVISION="1816ae56b4ff251c8644e9250176a30585650196"
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

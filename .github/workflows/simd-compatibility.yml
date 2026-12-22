@@ -86,7 +86,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      RUSTUP_TOOLCHAIN: 1.95.0
+      RUSTUP_TOOLCHAIN: 1.100.0
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -98,7 +98,7 @@ jobs:
       - name: Install stable Rust and prepare pinned dependencies
         shell: bash
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
           bash scripts/prepare_release_siblings.sh
       - name: Exercise streaming pipes, EOF, failure, and descendant cleanup
         run: cargo test --locked --lib -- streaming_ ffmpeg_command_source_ command_capture_
@@ -108,7 +108,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      RUSTUP_TOOLCHAIN: 1.95.0
+      RUSTUP_TOOLCHAIN: 1.100.0
       CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_DEV_OPT_LEVEL: '2'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -119,7 +119,7 @@ jobs:
           persist-credentials: false
       - name: Install stable Rust and prepare pinned dependencies
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
           bash scripts/prepare_release_siblings.sh
       - name: Fetch and verify the tiny.en test model
         run: |
