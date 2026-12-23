@@ -464,9 +464,12 @@
       <p class="eyebrow">Speed · every number measured</p>
       <h2>Honest <em>numbers</em>.</h2>
       <p class="lede">
-        On native CPU, franken_whisper's engine measures <strong>2.99× faster than
-        whisper.cpp</strong> at matched greedy decode settings, side-by-side in one interleaved
-        harness; the methodology and evidence hashes live in the repo's performance ledger.
+        In July 2026, franken_whisper's engine finished a 124.5 s recording with large-v3-turbo
+        <strong>2.99× faster than whisper.cpp 1.8.3</strong>, on a native CPU at matched greedy
+        decode settings, side-by-side in one interleaved harness. It used an int8 encoder that is
+        now an option: today's default is slower and makes fewer word errors. whisper.cpp has
+        become faster since, too. The methodology and evidence hashes live in the repo's
+        performance ledger.
         Apple-silicon builds use the fused Metal encoder, while isolated desktop Chrome can
         arm a shared-memory worker team for the browser pipeline. WebKit and non-isolated
         contexts retain the serial lane. Exact performance depends on the model, recording,
@@ -476,9 +479,9 @@
     </div>
     <div class="grid grid-3 reveal">
       <div class="card">
-        <p class="label">2.99× vs whisper.cpp</p>
-        <p>Native CPU, matched greedy settings, interleaved A/B pairs, transcript-equality gate,
-          evidence bundle hashed in the ledger.</p>
+        <p class="label">2.99× vs whisper.cpp 1.8.3</p>
+        <p>Native CPU, int8 encoder, matched greedy settings, interleaved A/B pairs, word errors
+          reported next to the ratio, evidence bundle hashed in the ledger.</p>
       </div>
       <div class="card">
         <p class="label">Every claim gated</p>
