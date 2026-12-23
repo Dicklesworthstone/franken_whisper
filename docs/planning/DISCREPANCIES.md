@@ -976,11 +976,13 @@ quality and downstream transcription accuracy require separate evaluations.
   glibc's `expf` for such processors. Elsewhere `exp_f32` stays `f32::exp`, bit for
   bit, and with glibc `exp_and_sum_f32` gives the bits of one call after the other.
 - **Reason:** MinGW's `expf` takes tens of nanoseconds a call. On a 4-core laptop the
-  encoder of tiny.en took 1.26 s for a 30 s window with it and 0.43 s without it
-  (bd-fmue, `docs/PERF_LEDGER.md` 2026-12-23).
+  encoder of tiny.en took 1.26 to 1.47 s for a 30 s window with it. Replacing it in the
+  attention alone (`FT_SDPA_POLY_EXP=1`) brought that to 0.65 to 0.73 s (bd-fmue,
+  `docs/PERF_LEDGER.md` 2026-12-23).
 - **Measurement:** Windows 11 laptop (i7-8650U), greedy, `--language en`, no speaker
-  labels. Old program 461e719e against e43cc120 (`exp_f32` only) and a89e0ce3 (also
-  `exp_and_sum_f32`). JFK with tiny.en (9 runs) and large-v3-turbo: unchanged. Two
+  labels. Old program 461e719e against e43cc120 (`exp_f32`) and a89e0ce3 (also
+  `exp_and_sum_f32`); both carry other engine changes as well (the ledger entry lists
+  them). JFK with tiny.en (9 runs) and large-v3-turbo: unchanged. Two
   readers (61 s) with tiny.en keeps its 120 words, but its end is split differently:
   "Heaven." / "A good place to be raised to..." / "Hedge." (54.8 to 59.8 s) becomes
   "Heaven, a good place to be raised to..." / "Hedge." (54.8 to 60.67 s). With both
