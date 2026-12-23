@@ -9933,38 +9933,13 @@ mod tests {
         assert_eq!(seeks, [0, 512, 1024]);
     }
 
-    /// tiny.en writes one tag over 30 s of silence. A logprob gate of 0 fails every
-    /// decode, so neither retry passes and the first decode must come out unchanged.
-    #[test]
-    fn gated_nearly_empty_window_keeps_its_first_decode_when_no_retry_passes() {
-        let Some(model) = load_tiny_en() else {
-            eprintln!("SKIP nearly empty window: tiny.en missing");
-            return;
-        };
-        let silence = vec![0.0_f32; 30 * SAMPLE_RATE];
-        let params = DecodeParams {
-            logprob_threshold_milli: Some(0),
-            no_speech_threshold_milli: Some(1000),
-            bypass_transcript_cache: true,
-            ..e2e_params()
-        };
-        let retried = transcribe_samples(&model, &silence, &params, &noop).unwrap();
-        let once = DecodeParams {
-            temperature_fallback: Some(false),
-            ..params
-        };
-        let once = transcribe_samples(&model, &silence, &once, &noop).unwrap();
-        assert_eq!(once.work.temperature_fallback_retries, 0);
-        // 0.2 and 0.4; 0.6 is above the limit.
-        assert_eq!(retried.work.temperature_fallback_retries, 2);
-        assert_eq!(retried.work.encoder_calls, once.work.encoder_calls);
-        assert!(!once.segments.is_empty(), "the window must have a tag");
-        assert_eq!(retried.segments, once.segments);
-        assert_eq!(retried.windows, once.windows);
-    }
-
     /// bd-erli: 24 s of a soft beep, then speech. Greedy, large-v3-turbo closed the
     /// first window on "The End" and lost the six seconds of speech in it.
+    ///
+    /// The same window also shows that the first decode stands when no retry passes.
+    /// tiny.en cannot: over silence it writes 9 tokens and closes them near 10 s, on
+    /// the rule's edge, and over beeps or white noise it writes a tag every 2 s or
+    /// closes within 3 s.
     #[test]
     fn gated_turbo_hears_speech_after_a_long_noise() {
         if !super::super::implicit_home_models_enabled() {
@@ -9999,6 +9974,26 @@ mod tests {
             text.to_lowercase().contains("fellow americans"),
             "the speech from 24 s on must be heard: {text:?}"
         );
+
+        // A logprob gate of 0 fails every decode, so neither retry passes, and the
+        // window must come out as with the fallback off.
+        let failing = DecodeParams {
+            logprob_threshold_milli: Some(0),
+            no_speech_threshold_milli: Some(1000),
+            ..params
+        };
+        let retried = transcribe_samples(&loaded, &clip, &failing, &noop).unwrap();
+        let once = DecodeParams {
+            temperature_fallback: Some(false),
+            ..failing
+        };
+        let once = transcribe_samples(&loaded, &clip, &once, &noop).unwrap();
+        assert_eq!(once.work.temperature_fallback_retries, 0);
+        // 0.2 and 0.4; 0.6 is above the limit.
+        assert_eq!(retried.work.temperature_fallback_retries, 2);
+        assert_eq!(retried.work.encoder_calls, once.work.encoder_calls);
+        assert_eq!(retried.segments, once.segments);
+        assert_eq!(retried.windows, once.windows);
     }
 
     #[test]
