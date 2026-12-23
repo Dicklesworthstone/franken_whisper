@@ -4,6 +4,39 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-22 — Apple Silicon: the Metal encoder on MPS, from the file's f16 (bd-453z, bd-wprw)
+
+**Result class: AGAINST THE INCUMBENT, UNCERTIFIED.** Mac mini with an Apple M4 Pro
+(14 cores), macOS 26.2. Other users' builds ran at the same time (load average 18 to 25
+over one minute, 10 over fifteen), so
+`examples/incumbent_ab_darwin.rs`, which needs a quiet host, was not used. "Old" is a
+release build of `47bd4d6e` with FrankenTorch `f1acdad7`, "new" of `721f4287` with
+`6de15198`; whisper.cpp is Homebrew's `whisper-cli` 1.8.6 on Metal. Three rounds in
+turn: large-v3-turbo, the 61 s of two LibriSpeech readers, `fw transcribe --backend
+whisper-cpp --model large-v3-turbo --language en --no-fallback --no-diarize --no-persist`
+(greedy, no text
+carried between windows, which is the default) against `whisper-cli -l en -bs 1 -bo 1
+-nf -mc 0`, measured with `/usr/bin/time -l`.
+
+| | Old | New | whisper.cpp |
+|---|---:|---:|---:|
+| Wall time | 5.70/6.12/5.52 s | 2.68/2.77/2.63 s | 2.78/2.60/2.60 s |
+| Peak memory footprint | 6.00/6.01/6.01 GB | 2.59/2.58/2.58 GB | 1.98/1.98/1.98 GB |
+| Encoder, each 30 s window | 1.10 to 1.47 s | 0.49 to 0.53 s | |
+
+**Memory.** The old build expanded the encoder's f16 weights to f32 (2.5 GB for
+large-v3-turbo) and uploaded an f16 copy for Metal as well (1.3 GB). The new one writes
+the f16 straight into Metal buffers that the CPU shares, and builds the f32 copy only if
+a GPU command fails (bd-wprw). With `FT_METAL_MPS=0` the new build writes the old one's
+transcript of this clip.
+
+**Time.** Apple's `MPSMatrixMultiplication` runs the encoder's products (DISC-033).
+
+**Transcripts.** The old build's text is whisper.cpp's. The new build differs in the
+last word, "hedge" for "Hedge." (DISC-033). Its lines begin within 0.18 s of
+whisper.cpp 1.8.6's (DISC-032); the old build began each line where the one before
+ended. Decoder time per token was not measured: a run at load 133 was stopped.
+
 ## 2026-12-22 — The same changes on a Windows laptop (bd-ly17, bd-jg6n, bd-fmue)
 
 **Result class: SELF-COMPARISON / MAINTENANCE.** Two release builds took turns on a

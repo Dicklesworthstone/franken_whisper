@@ -877,7 +877,10 @@ quality and downstream transcription accuracy require separate evaluations.
   `blocked_product_agrees_with_the_plain_sum_at_every_edge`,
   `blocked_product_has_the_same_bits_at_any_thread_count`,
   `blocked_product_is_for_large_products_with_enough_rows_and_columns`,
-  `blocked_attention_agrees_with_the_plain_sum_at_any_thread_count`.
+  `blocked_attention_agrees_with_the_plain_sum_at_any_thread_count`. Here
+  `f16_weights_stay_f16_where_the_product_widens_them`; the run reports name such
+  layers `f16_weights`, which `gated_encoder_execution_reflects_every_int8_gate_tiny_en`
+  and the two dispatch tests of the native backends expect on these processors.
 - **Review date:** 2026-12-22
 
 ## DISC-031: The decoder's block product adds in one order on every platform
@@ -892,6 +895,15 @@ quality and downstream transcription accuracy require separate evaluations.
   for the one before. On an Apple M4 Pro the product took about four times as long
   in the old order as in the new one, and it is the decoder's largest matrix that
   runs on one thread (bd-iyj6).
+- **Measurement:** Apple M4 Pro, release builds before and after, six LibriSpeech
+  test-clean readers of 2 minutes (1,677 words), greedy. tiny.en: 3 of 6 transcripts
+  change; 80 words wrong or missing instead of 79, 17 extra both times. The CPU encoder
+  gives the same result, so the decoder is the cause. large-v3-turbo with
+  `FT_METAL_MPS=0`, so that only the decoder differs: 4 of 6 transcripts change, 37 + 6
+  instead of 38 + 6. Most of these changes are commas and capitals. In two readers 72
+  more words stand in stretches of 25 or more words without a punctuation mark (729
+  instead of 657); with MPS (DISC-033) it is 675. Whisper writes such stretches on its
+  own: whisper.cpp 1.8.6 writes 613 such words without carried context and 719 with it.
 - **Tests:** `block_scaled_product_adds_in_one_order_everywhere`,
   `quantized_cohort_gemvs_match_scalar_rows_bit_exact`.
 - **Review date:** 2026-12-22
@@ -919,4 +931,29 @@ quality and downstream transcription accuracy require separate evaluations.
   end the difference.
 - **Tests:** `segments_keep_the_pause_between_two_times`,
   `a_word_after_a_pause_begins_with_its_segment`.
+- **Review date:** 2026-12-22
+
+## DISC-033: The Metal encoder multiplies with Apple's MPS
+
+- **Reference:** Until now FrankenTorch's own Metal kernels ran the matrix products of
+  the encoder on Apple Silicon. They round the activations of each linear and the keys
+  and values of attention to f16; the sums are f32.
+- **Our behavior:** From macOS 13 on Apple's `MPSMatrixMultiplication` runs these
+  products on f32 activations, with the projection weights resident as f16, and
+  nothing is rounded to f16 on the way. `FT_METAL_MPS=0` brings the own kernels back.
+  Models narrower than the Metal encoder's width gate, such as tiny.en, run on the CPU
+  and do not change.
+- **Reason:** A 30 s window of large-v3-turbo takes 0.49 to 0.53 s instead of 1.10 to
+  1.47 s on an Apple M4 Pro (bd-453z, `docs/PERF_LEDGER.md` 2026-12-22).
+- **Measurement:** Mac mini with an M4 Pro, the same release build with and without
+  `FT_METAL_MPS=0`, large-v3-turbo, greedy, six LibriSpeech test-clean readers of 2
+  minutes (1,677 words). 4 of 6 transcripts change; 37 words wrong or missing and 6
+  extra either way. The changes are commas and capitals, and one word is spelled
+  differently ("spilligot", "spilligote"). Words in stretches of 25 or more words
+  without a punctuation mark: 675 with MPS, 729 without. On the 61 s of two readers the
+  last word becomes "hedge" instead of "Hedge."; the CPU encoder also writes "hedge."
+  there.
+- **Tests:** FrankenTorch `mps_w16_kernel_is_exact_and_repeatable_or_unavailable`,
+  `mha_mps_matches_cpu_and_repeats_or_unavailable`; here
+  `metal_encoder_precision_follows_the_kernels_rounding`.
 - **Review date:** 2026-12-22

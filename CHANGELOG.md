@@ -109,6 +109,12 @@ an entry says otherwise. "Before" is the build just before the change, not the
   EPYC, large-v3-turbo took 22% less time per window with 4 threads and 12% less with
   32; tiny.en 30% and 6%. The last digits of its results change, and with them
   possibly a word; error rates on 1,677 words stayed the same with both models.
+- **Apple Silicon: large-v3-turbo needs less than half the memory and half the time.**
+  The Metal encoder keeps the model's f16 weights as its only copy, instead of an f32
+  copy beside its own, and Apple's matrix products run it. On an M4 Pro, 61 s of speech
+  took 2.6 to 2.8 s instead of 5.5 to 6.1 s, at a peak of 2.6 GB instead of 6.0 GB;
+  whisper.cpp 1.8.6 took 2.6 to 2.8 s at 2.0 GB (other work ran on the machine). Some
+  commas, capitals and words change; 44 of 1,677 words were wrong before, 43 after.
 - **Model files are checked faster on Apple Silicon.** `fw models` on about 2.1 GB
   took 1.3 to 1.6 s instead of 6.4 to 10.2 s on the same machine. The check now uses
   the processor's SHA instructions on ARM.
