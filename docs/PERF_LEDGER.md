@@ -4,6 +4,34 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-22 — The model check beside the load and the first window (bd-zghv, bd-d2k7)
+
+**Result class: SELF-COMPARISON / MAINTENANCE.** Two release builds took turns on the
+Windows 11 laptop of the entry after next (Intel i7-8650U, no SHA instructions; it
+throttles). "Old" is `461e719e`: it reads large-v3-turbo's 1.6 GB file through SHA-256,
+then loads it, then starts the first window. "New" is `e43cc120`: the check runs on a
+thread of its own beside the load and the first window, and the first token waits for
+it. Three rounds, JFK's 11 s, default threads, greedy with the default gates, no
+speaker labels.
+
+| | Old | New |
+|---|---|---|
+| From launch to the first encoder window | about 87/57/48 s | about 22/18/8 s |
+| Whole run | 140.6/113.0/108.7 s | 90.9/87.4/79.5 s |
+| The encoder window | 49.6/51.5/54.7 s | 52.0/48.1/53.2 s |
+| `fw models` (all four packages) | 59.6/59.6/60.4 s | 63.3/64.0/53.0 s |
+
+The transcript was the same in all six runs. The window took as long in both builds,
+so the other changes between them (the entry after next) do not explain the
+difference. In the new build the check took 72–85 s beside the window, and the run
+waits for the check alone instead of the check and the window. The time to the first
+window is the wall time less the spans from the window's start on. `fw models` still
+hashes every package on one thread: steps 1 and 2 of bd-d2k7 are not done.
+
+On an Apple M4 Pro, which has SHA-2 instructions, one run of `721f4287` checked the
+file in 0.85 s beside a load of 0.18 s and a first window of 0.53 s, and its first
+token waited 0.13 s for the check.
+
 ## 2026-12-22 — Apple Silicon: the Metal encoder on MPS, from the file's f16 (bd-453z, bd-wprw)
 
 **Result class: AGAINST THE INCUMBENT, UNCERTIFIED.** Mac mini with an Apple M4 Pro
