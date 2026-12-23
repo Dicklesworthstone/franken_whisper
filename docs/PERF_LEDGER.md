@@ -4,6 +4,148 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-23 — Model files checked in 32 MiB pieces on all threads, SHA-256 from ring (bd-d2k7)
+
+**Result class: SELF-COMPARISON / MAINTENANCE, UNCERTIFIED.** One release build of
+snapshot `a89e0ce3`, three ways: pieces (the default, hashing with `ring`), the whole
+file with `ring` (`FW_MODEL_HASH_PIECES=0`) and the whole file with `sha2` (also
+`FW_MODEL_HASH_RING=0`); and an older build where named. Neither host was quiet: the
+EPYC worker (2 × EPYC 7282, SHA instructions) carried other users' work at load 17 to
+30. The laptop (i7-8650U, 4 cores, no SHA instructions, Windows) throttles, and Windows
+Defender's real-time scanning used about two-thirds of a core during a run, so
+timings there swing by a factor of two from run to run.
+
+`fw models`, which checks every installed release package (seconds, medians; every run
+of every arm reported the same packages installed):
+
+| Host, rounds | Packages | Pieces | Whole file, ring | Whole file, sha2 | Older build |
+|---|---|---|---|---|---|
+| EPYC, 7 | large-v3-turbo, tiny.en | 0.07 | 1.36 | 1.36 | 1.31 (`ffa1147b`) |
+| laptop, 3 | all four | 8.5 (6.9–19.8) | 29.6 (19.4–80.0) | 33.7 (26.6–78.6) | 49.4 (43.9–52.1), `e43cc120` |
+
+The older laptop build checks one package after another; on this 4-core machine that
+was faster than the new build's whole-file arms in round 1 and slower after.
+
+A whole run (JFK, large-v3-turbo, greedy, no speaker labels, default threads, perf
+spans on), on the laptop. First three rounds, in fixed order (pieces, ring, sha2): the
+whole-file check took 34.3, 34.5 and 38.4 s with `ring` against 38.0, 39.2 and 40.4 s
+with `sha2`, `ring` faster in all three by 0.7 to 6.1 s. Then six pairs in ABBA order
+after a warm-up run, pieces against the whole file with `ring`:
+
+| Pair | Pieces: whole command / check | Whole file: whole command / check |
+|---|---|---|
+| 1 | 56.5 / 20.4 s | 70.7 / 66.0 s |
+| 2 | 35.1 / 14.7 s | 46.9 / 43.2 s |
+| 3 | 34.2 / 14.8 s | 32.8 / 29.7 s |
+| 4 | 42.6 / 14.0 s | 32.6 / 30.1 s |
+| 5 | 74.1 / 34.1 s | 64.0 / 57.3 s |
+| 6 | 70.9 / 35.1 s | 85.5 / 75.6 s |
+
+In pieces the check took 1.7 to 3.2 times less time in every pair, and the whole
+command was faster in 3 pairs of 6 (median 5.1 s faster, from 14.6 s faster to 10.1 s
+slower): no difference beyond the noise. In pairs 1 and 6 the whole-file check ended
+10.6 and 13.2 s after the encoder and the run waited for it; pieces saved about 14 s
+there. In pairs 3, 4 and 5 the piece threads took time from the encoder, whose last
+window ended 1.2 to 9.0 s later than with the whole-file check, and pieces cost 1.5 to
+10 s. On the EPYC worker the check in a run fell from 1393 to 97 ms at 16 threads and
+from 1284 to 342 ms at 4 (entry below); at one thread the whole file is hashed as
+before. All 22 laptop runs gave the same transcript and segments.
+
+Kept: the piece check (a faster `fw models` everywhere, no whole-run difference beyond
+noise on 4 cores) and `ring` (faster than `sha2` without SHA instructions, equal with
+them). `FW_MODEL_HASH_PIECES=0` restores the whole-file check and
+`FW_MODEL_HASH_RING=0` restores `sha2`. Not tried: fewer piece threads while the
+encoder runs on a machine with few cores.
+
+## 2026-12-23 — The encoder keeps its large buffers between steps (bd-fbmt)
+
+**Result class: SELF-COMPARISON / MAINTENANCE, UNCERTIFIED.** One binary both ways on
+the EPYC worker (2 × EPYC 7282, 64 hardware threads; load average 18 to 22, other
+users' work): a Linux release build of snapshot `a89e0ce3` with its default (buffers
+kept) and with `FW_REUSE_BUFFERS=0`, in turn. JFK's 11 s, greedy, no speaker labels,
+`--threads N`, three rounds, medians, perf spans on.
+
+| Model, threads | Encoder, kept / not | Whole run | Peak memory |
+|---|---|---|---|
+| tiny.en, 1 | 570 / 583 ms | 0.95 / 0.96 s | 173 / 167 MiB |
+| tiny.en, 4 | 177 / 186 ms | 0.39 / 0.40 s | 177 / 177 MiB |
+| tiny.en, 16 | 83 / 92 ms | 0.28 / 0.28 s | 183 / 183 MiB |
+| tiny.en, 32 | 71 / 80 ms | 0.28 / 0.29 s | 186 / 186 MiB |
+| large-v3-turbo, 1 | 19.09 / 19.35 s | 23.60 / 23.79 s | 1947 / 1927 MiB |
+| large-v3-turbo, 4 | 5.98 / 6.36 s | 7.42 / 7.83 s | 1989 / 1971 MiB |
+| large-v3-turbo, 16 | 2.27 / 2.62 s | 3.33 / 3.69 s | 2122 / 2121 MiB |
+| large-v3-turbo, 32 | 2.17 / 2.16 s | 3.36 / 3.39 s | 2318 / 2316 MiB |
+
+Transcripts and line times were the same both ways in every cell; the test
+`old_values_in_reused_buffers_do_not_reach_the_output` passed in the lib tests of
+snapshot 41. Kept buffers save 1 to 14% of the encoder's time (most at 16 threads;
+nothing for large-v3-turbo at 32) and cost up to 20 MiB of peak memory at 1 and 4
+threads. The whole run gains at most 0.41 s. In runs without spans (same host, same
+hour, three each) kept buffers took 6 to 28% fewer minor page faults. Buffers stay
+kept by default; `FW_REUSE_BUFFERS=0` turns it off.
+
+## 2026-12-23 — Old against new on x86: load, encoder, decoder and memory (bd-l2dc, bd-uuqu, bd-iyj6)
+
+**Result class: SELF-COMPARISON / MAINTENANCE, UNCERTIFIED.** Two Linux release builds
+in turn on the EPYC worker (load average 17 to 30, other users' work). Old `ffa1147b`.
+New snapshot `a89e0ce3`: everything in `bac9edf3` and `8d40f56b` (the f16 encoder
+weights of bd-l2dc, the decoder kernels of bd-iyj6, the hash of a custom model beside
+its load of bd-uuqu, the kept buffers above, bd-m516, bd-0pn7) and the uncommitted
+model-check work (bd-d2k7). The two builds may also differ in the FrankenTorch they
+were built with. So this compares the whole set, not one change. Greedy, no speaker
+labels, three rounds (two for JFK), medians, perf spans on. Times in ms unless marked.
+
+| Clip, model, threads | Whole run, s | Peak, MiB | ms per token | Encoder | Weights loaded |
+|---|---|---|---|---|---|
+| two readers (61 s), tiny.en, 1 | 3.31 → 2.82 | 191 → 177 | 3.67 → 3.29 | 2092 → 1695 | 144 → 137 |
+| two readers, tiny.en, 4 | 1.41 → 1.21 | 209 → 195 | 2.42 → 2.08 | 619 → 523 | 87 → 90 |
+| two readers, tiny.en, 16 | 1.04 → 0.82 | 220 → 206 | 2.29 → 1.73 | 294 → 250 | 87 → 84 |
+| JFK (11 s), large-v3-turbo, 1 | 24.71 → 23.51 | 3146 → 1947 | 17.05 → 14.87 | 19130 → 19036 | 2737 → 1812 |
+| two readers, large-v3-turbo, 4 | 21.63 → 20.16 | 3238 → 2037 | 8.41 → 6.80 | 18062 → 17431 | 849 → 585 |
+| two readers, large-v3-turbo, 16 | 11.56 → 10.37 | 3341 → 2122 | 8.09 → 7.12 | 8514 → 7772 | 454 → 407 |
+
+Transcripts were the same in every cell. Line times were the same too, except
+large-v3-turbo on the two readers, where lines after a pause now begin where the model
+says (bd-0pn7, DISC-032). Sampled every 20 ms, a large-v3-turbo run at 16 threads
+peaked at 3330 MiB in the old build and at 2143 and 2115 MiB in the new one, both
+during the load.
+
+- tiny.en's file is not a release package here, so its hash names the run: the old
+  build hashes it after the transcription (61 to 64 ms, `version_tag`); the new one
+  hashes it beside the load when a second thread is free (`model_hash`, 61 to 65 ms;
+  `version_tag` 0) and afterwards at one thread (62 ms).
+- large-v3-turbo's package check: 1284 → 342 ms at 4 threads, 1393 → 97 ms at 16, and
+  1326 → 1353 ms at 1 thread, where the new build hashes the whole file as before.
+
+## 2026-12-23 — The speaker model's convolutions and small loops on all threads (bd-m516)
+
+**Result class: SELF-COMPARISON / MAINTENANCE, UNCERTIFIED.** Old and new release
+builds took turns; no NeMo or other incumbent ran, so nothing here compares with one.
+Both hosts carried other users' work, so the numbers are not certified. Command:
+`fw sortformer-diarize --input two_readers.wav` (public, 61 s), threads set with
+`RAYON_NUM_THREADS`. Medians of three rounds on x86, two rounds on Apple.
+
+x86: the EPYC worker (2 × EPYC 7282, 64 hardware threads; load average 21 to 28).
+Old `ffa1147b`, new snapshot `a89e0ce3`; the only Sortformer change between them is
+this one (`bac9edf3`).
+
+| Threads | Inference, old → new | Whole command | Peak resident memory |
+|---|---|---|---|
+| 1 | 8.82 → 6.47 s | 11.41 → 9.32 s | 1163 → 1115 MB |
+| 4 | 3.30 → 2.52 s | 4.58 → 3.83 s | 1181 → 1124 MB |
+| 16 | 2.38 → 1.71 s | 3.48 → 2.83 s | 1249 → 1190 MB |
+
+All 18 reports were the same but for their timings, old and new, at 1, 4 and 16
+threads. The package check took as long in both builds (1.05 to 1.09 s at 1 thread,
+0.67 to 0.73 s at 4 and 16). The model load took 0.2 s longer in the new build at
+1 thread (2.42 → 2.64 s) and as long at 4 and 16 (within 0.08 s).
+
+Apple: Mac mini M4 Pro, macOS 26.2 (load average 23 to 31). Old `47bd4d6e`, new
+`721f4287`; other changes lie between these two as well. Inference: 1 thread 4.48/4.46
+→ 4.08/4.11 s, 10 threads 1.07/1.09 → 0.95/1.00 s. Whole command: 1 thread 6.02/5.55 →
+5.12/5.12 s, 10 threads 1.66/1.67 → 1.31/1.35 s. Peak footprint 1.67–1.72 → 1.38–1.43 GB.
+All 8 reports were the same but for their timings.
+
 ## 2026-12-22 — The model check beside the load and the first window (bd-zghv, bd-d2k7)
 
 **Result class: SELF-COMPARISON / MAINTENANCE.** Two release builds took turns on the
@@ -25,8 +167,10 @@ The transcript was the same in all six runs. The window took as long in both bui
 so the other changes between them (the entry after next) do not explain the
 difference. In the new build the check took 72–85 s beside the window, and the run
 waits for the check alone instead of the check and the window. The time to the first
-window is the wall time less the spans from the window's start on. `fw models` still
-hashes every package on one thread: steps 1 and 2 of bd-d2k7 are not done.
+window is the wall time less the spans from the window's start on. In both builds
+`fw models` hashes the four packages one after another on one thread. Neither build
+has step 1 of bd-d2k7 (the Sortformer file hashed beside its tensors), which came in
+`bac9edf3`, or step 2.
 
 On an Apple M4 Pro, which has SHA-2 instructions, one run of `721f4287` checked the
 file in 0.85 s beside a load of 0.18 s and a first window of 0.53 s, and its first
