@@ -6,12 +6,12 @@ set -euo pipefail
 
 # Sibling pins matching Cargo.toml / Cargo.lock:
 # - frankensqlite v0.6.0 (release tag)
-# - frankentorch f1acdad7 (stable CPU kernels, including the aarch64 dot-product fix)
+# - frankentorch 6de15198 (Metal encoder on MPS, built from f16; x86 matrix kernel; fast exp on MinGW; vector softmax)
 # - frankentui v0.11.1 (release tag)
 # - frankentts v0.1.13 (release tag)
 # - frankenjax 1816ae56 (publication_revision: frankenjax-core/frankenjax-lax 0.1.0)
 FRANKENSQLITE_REVISION="61085eb83ba37a196638b89e5598b793271b8889"
-FRANKENTORCH_REVISION="f1acdad7fb6593e947143a9c2b794babfb2c616c"
+FRANKENTORCH_REVISION="6de15198efd7fc2ca433e003eab23c48f8106be1"
 FRANKENTUI_REVISION="2714404717f5b1f58fb65443cd3b47e60a557de9"
 FRANKENTTS_REVISION="ae3f55e62c1bff955d642fd6f7179524ca45bae7"
 FRANKENJAX_REVISION="1816ae56b4ff251c8644e9250176a30585650196"
