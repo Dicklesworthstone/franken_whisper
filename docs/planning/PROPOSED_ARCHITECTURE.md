@@ -483,6 +483,9 @@ The diarization stage emits `diarize.rollout` before `diarize.start`. Its
 payload records requested/resolved implementation, the fail-closed rollout
 stage, configuration validity, and whether runtime-verified external speaker
 evidence exists. Hint paths and acoustic vectors are never emitted.
+`diarize.start` carries `speaker_model_ahead`: `"loading"` or `"listening"` if
+the speaker model began that work during the backend stage, else `null`. The
+report is the same either way.
 
 The `robot backends` and `robot health` subcommands emit standalone NDJSON diagnostic events (`backends.discovery` and `health.report`). The `robot routing-history` subcommand emits line-oriented `routing_decision` entries derived from persisted routing events for post-hoc analysis. That event is part of the documented robot schema surface, but it is emitted by `robot routing-history` rather than the live `robot run` stream.
 

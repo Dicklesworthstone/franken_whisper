@@ -4,6 +4,107 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-22 — The same changes on a Windows laptop (bd-ly17, bd-jg6n, bd-fmue)
+
+**Result class: SELF-COMPARISON / MAINTENANCE.** Two release builds took turns on a
+Windows 11 laptop with an Intel i7-8650U (4 cores, 8 threads, AVX2, no SHA
+instructions). It throttles, and single runs scatter by up to a factor of two. "Old"
+is `461e719e`, "new" is `e43cc120`. Between them lie the entry below, the AVX2 kernel
+of the entry after it, and an `expf` of our own: MinGW's is an x87 routine and takes
+tens of nanoseconds a call (bd-fmue). The clip is the 61 s of two LibriSpeech readers;
+the encoder rows are one 30 s window of JFK's 11 s.
+
+| What | Threads | Old | New |
+|---|---:|---:|---:|
+| `fw transcribe --model tiny.en` with speaker labels | default | 96.8/100.7/90.3 s | 64.9/53.6/53.2 s |
+| `fw sortformer-diarize` | 8 | 78.4/86.4 s | 44.6/39.4 s |
+| `fw sortformer-diarize` | 4 | 97.3/78.7 s | 53.8/49.3 s |
+| `fw sortformer-diarize` | 1 | 159.2/172.6 s | 64.8/89.8 s |
+
+Transcripts were the same in every pair. The new speaker reports with 1, 4 and 8
+threads differ in their five timing fields only.
+
+**No clear gain from the kernel here.** The new build with `FW_MATMUL_BLOCKED=0` (old
+kernel) against itself, encoder time in ms:
+
+| Model | Threads | Old kernel | New kernel |
+|---|---:|---:|---:|
+| tiny.en | 8 | 826/1,261/1,172 | 1,050/1,076/1,202 |
+| tiny.en | 1 | 3,879/3,500/3,297 | 7,264/3,608/3,375 |
+| large-v3-turbo | 8 | 47,598/58,118 | 51,240/49,564 |
+| large-v3-turbo | 4 | 69,995/74,806 | 62,134/60,677 |
+| large-v3-turbo | 1 | 77,560/67,951 | 93,209/71,202 |
+
+Only large-v3-turbo with 4 threads is faster in both rounds. A likely reason, not
+tested: the kernel's gain is to pack the right matrix once instead of for every tile,
+and four cores that share one L3 cache lose less by packing than the EPYC's sixteen on
+several. Transcripts were the same.
+
+**`expf`.** The tiny.en encoder took 817/754/671 ms with the new function and
+536/664/561 ms with the vector exponential of `FT_SDPA_POLY_EXP=1`, which changes the
+last bits. With MinGW's function it had taken 1,255/1,474/1,275 ms against
+728/649/667 ms in an earlier session. The goal of bd-fmue, within 15% of the vector
+version, is not reached yet.
+
+## 2026-12-22 — The speaker model loads while the recording is transcribed (bd-ly17)
+
+**Result class: SELF-COMPARISON / MAINTENANCE.** A default run waited for the
+speaker model to be read, checked and built after the last word was transcribed.
+That work now runs beside the transcription, on up to two threads more than
+`--threads`. If the encoder runs on a GPU, the model also listens during that time,
+with half of the threads; this case is not measured yet.
+
+Default runs with speaker labels (`fw transcribe --json --no-persist`) of two
+release builds, taking turns, on a dual AMD EPYC 7282 with 64 threads at a 1-minute
+load of 1.4–8.4. The clip is public: 61 s of two LibriSpeech readers. "Old" is
+`5ff6b8be`, "new" is `ffa1147b`. Between them lie also the changes of the next
+entry, which is where the shorter transcription with large-v3-turbo comes from.
+
+| Model | `--threads` | Whole run old → new | Speaker stage old → new | Peak memory old → new |
+|---|---:|---:|---:|---:|
+| tiny.en | 16 | 4.71/4.70/4.61 → 3.36/3.33/3.28 s | 3.96/3.92/3.85 → 2.57/2.55/2.47 s | 1.09 → 1.30 GB |
+| tiny.en | 4 | 6.24/6.83/6.84 → 5.07/5.24/4.74 s | 4.68/5.12/5.19 → 3.48/3.64/3.16 s | 1.03 → 1.21 GB |
+| large-v3-turbo | 16 | 17.92/17.03 → 14.25/14.25 s | 3.84/3.80 → 2.12/2.08 s | 3.58 → 4.32 GB |
+
+The price is memory: both models are in it at once. Transcript, segments and
+speaker labels were the same in all 8 pairs.
+
+## 2026-12-22 — An AVX2 kernel that packs once, and buffers that are used again (bd-jg6n, bd-fbmt)
+
+**Result class: SELF-COMPARISON / MAINTENANCE.** Two changes to the encoder on x86.
+Large products and the attention take FrankenTorch's own kernel, which packs the
+right matrix once for all threads; `matrixmultiply` packed it again for every tile.
+And the buffers of one layer serve the next, so the system does not hand out fresh
+pages for each. The results differ from the old route in the last bits (DISC-030),
+but do not depend on the number of threads.
+
+One build (`ffa1147b`) in three modes that took turns, on a dual AMD EPYC 7282 with
+64 threads at a 1-minute load of 1.4–9: as it is, with `FW_MATMUL_BLOCKED=0` (the old
+kernel) and with `FW_REUSE_BUFFERS=0`. Encoder time for the one 30 s window of JFK's
+11 s, median and range of 6 rounds for tiny.en and 3 for large-v3-turbo, in ms:
+
+| Model | Threads | Now | Old kernel | No reuse |
+|---|---:|---:|---:|---:|
+| tiny.en | 1 | 703 (702–709) | 906 (901–921) | 723 (717–728) |
+| tiny.en | 4 | 217 (203–221) | 309 (308–310) | 225 (223–230) |
+| tiny.en | 16 | 89 (85–92) | 106 (96–107) | 96 (95–109) |
+| tiny.en | 32 | 82 (78–84) | 87 (84–92) | 87 (83–91) |
+| large-v3-turbo | 1 | 19,267 (19,071–19,323) | 25,711 (25,596–25,886) | 19,245 (19,071–19,422) |
+| large-v3-turbo | 4 | 6,038 (5,989–6,069) | 7,742 (7,652–7,820) | 6,208 (5,980–6,418) |
+| large-v3-turbo | 16 | 2,347 (2,266–2,394) | 3,632 (2,864–4,077) | 2,477 (2,429–2,484) |
+| large-v3-turbo | 32 | 2,202 (2,126–2,228) | 2,513 (2,412–2,954) | 2,289 (2,163–2,304) |
+
+All transcripts were the same. The kernel helps at every number of threads, least at
+32. Using buffers again helps tiny.en a little; for large-v3-turbo the ranges touch or
+overlap except at 16 threads. It costs about 25 MiB with tiny.en at 16 threads
+(232–236 against 208–210 MiB at the peak, 61 s of speech) and nothing measurable with
+large-v3-turbo (3.5 GB).
+
+Sortformer has few products large enough for the kernel. On 61 s of two readers with
+one thread, five rounds took 10.3/12.5/12.6/10.3/12.5 s with it and
+11.7/11.6/12.2/13.9/11.7 s with the old one: no difference that this noise would show.
+The reports were equal in every field but the timings.
+
 ## 2026-12-21 — Sortformer loops and loading in parallel (bd-h5x5)
 
 **Result class: SELF-COMPARISON / MAINTENANCE.** Diarization with several

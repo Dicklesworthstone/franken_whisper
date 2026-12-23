@@ -4,6 +4,89 @@ This ledger records blocked, neutral, rejected, or non-comparable performance
 evidence. It exists to prevent stale optimism from being reused as proof.
 
 ---
+## 2026-12-22 - **FIXED — after a pause a line began where the line before had ended (bd-0pn7, DISC-032).**
+
+Between two lines Whisper writes two times, `text <|7.50|><|8.32|> text`: the end of one
+line and the start of the next. The engine used the first for both, as whisper.cpp did
+up to 1.8.3. whisper.cpp 1.8.6 and OpenAI's program use the second for the next line, and
+so does the engine now.
+
+**Measurement.** large-v3-turbo, greedy, on two readers (61 s) and six LibriSpeech
+test-clean readings (48 min): 434 lines, 219 of them after two different times.
+
+- *Where the pause is.* At 139 of the 219 there is a stretch of at least 0.12 s that is
+  20 dB below the loud parts, within 0.5 s of the two times. The speech after it began
+  0.79 s (median) after the old start and 0.06 s after the new one. The new start was
+  nearer in 136 of the 139; it came more than 0.2 s too late in 6. With 25, 30 and 35 dB
+  the medians are 0.79, 0.76 and 0.71 s against 0.05, 0.03 and -0.01 s.
+- *Whether a word is lost.* 60 of the boundaries with at least 0.2 s between the two
+  times, evenly spread, with or without an audible pause. The audio from the new start to
+  the end of the line, transcribed by itself, began with the line's first word in 59; in
+  the last, "stuff it into" became "stuffered into". The piece between the two starts, by
+  itself, held none of the first two words of the next line in any of the 60.
+
+**A measure that misleads.** A first attempt took the first loud moment after the old
+start as the beginning of the line, and favoured the old start by 0.00 against 0.52 s.
+What it found was the last word of the line before: the model often ends a line a little
+before its last word has faded.
+
+**Limits.** English read aloud, one model. The two times come from the model; the engine
+does not check them against the sound.
+
+## 2026-12-22 - **FIXED — a long noise before the first word could cost the speech after it (bd-erli, DISC-029).**
+
+After 24 s of beeps large-v3-turbo wrote "The End" over a whole 30 s window, and the
+first 6 s of speech were lost. Its first word is a near-tie (p = 0.11 for each of the
+two best). Such a window, nearly empty and of low confidence, is now decoded again at
+temperatures up to 0.5, and the first result that passes the quality gates replaces it.
+
+**Measurement.** One program (snapshot ffa1147b) with the rule on (the default) and off
+(`--no-fallback`), greedy, English, sequential engine, 12 threads, AMD EPYC 7282, for
+tiny.en and large-v3-turbo on 14 public clips: 24 s of beeps, 64 s of beeps and 24 s of
+pink noise, each before five times the JFK clip; the 24 s of beeps and of noise alone;
+three clips of white noise and rumble without speech; six LibriSpeech test-clean readers.
+
+| | rule off | rule on |
+|---|---|---|
+| large-v3-turbo, 24 s of beeps, then speech | 103 words, "The End" for the first nine | all 110 words, 2 retries |
+| the other 27 pairs | | same text, same segments, no retry |
+
+The six readings are 14,672 words in both columns together for the two models. No clip
+without speech gained a word.
+
+**Limits.** One noise level per kind of noise. In this run only the beeps before
+turbo hit the tie; which clip does depends on the last bits of the encoder, so on
+another processor it can be another one.
+
+## 2026-12-22 - **NO CHANGE — one thread per physical core as the default on small machines.**
+
+On hosts with at most 32 logical CPUs the engine uses all of them. The entry of
+2026-07-02 suspected that hyper-threaded laptops would do better with one thread
+per core, and closed the idea for lack of such a machine. Here is one, with a Mac
+beside it.
+
+**Measurement.** large-v3-turbo, greedy, no speaker labels, three rounds with the
+thread counts in turn, milliseconds per round. The laptop has an Intel i7-8650U
+(4 cores, 8 threads, 15 W, Windows 11) and ran the JFK clip, one 30 s window. The
+Mac has an Apple M4 Pro (10 fast and 4 slow cores), encodes on the GPU, and ran 61 s
+of two readers.
+
+| Machine | `--threads` | encoder | decoder |
+|---|---:|---:|---:|
+| laptop | 8 (default) | 29,237 / 33,618 / 23,792 | 1,100 / 1,407 / 914 |
+| laptop | 6 | 28,405 / 24,984 / 28,972 | 923 / 731 / 907 |
+| laptop | 4 | 43,605 / 35,563 / 28,531 | 1,070 / 1,676 / 1,125 |
+| Mac | 14 (default) | 3,562 / 3,669 / 3,695 | 689 / 1,098 / 979 |
+| Mac | 10 | 3,574 / 3,697 / 3,637 | 716 / 799 / 757 |
+| Mac | 8 | 3,600 / 3,644 / 3,668 | 726 / 726 / 776 |
+| Mac | 4 | 3,674 / 3,657 / 3,589 | 684 / 762 / 721 |
+
+One thread per core is slower on the laptop or, in the last round, no better. On the
+Mac nothing separates the counts from the noise. The default stays.
+
+**Limits.** One laptop, whose own runs with the same setting differ by up to 40%, so
+an effect of 10% would not show. The integer decoder is a small part of the time there.
+
 ## 2026-12-20 - **FIXED — carried context could turn a whole recording into one tag (bd-7w9j, DISC-027, DISC-028).**
 
 With `--max-context -1` each window sees the text decoded before it. A call of

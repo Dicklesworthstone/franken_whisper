@@ -533,7 +533,7 @@ request that passes none of them decodes byte-identically to the default
 | `--beam-size N` | beam search on temperature-0 windows (clamped to 1..8) |
 | `--temperature T` | first-pass temperature for each window (default 0). A positive value samples deterministically and keeps the best of N candidates (default 5), including with `--no-fallback`. |
 | `--best-of N`, `--temperature-increment X`, `--entropy-threshold X`, `--logprob-threshold X` | enable the quality-gated temperature-fallback ladder for this run, with these values. A retry samples at `T + k * X` up to 1.0. An increment of 0 disables retries. |
-| `--no-fallback` | disables the quality-gated ladder while preserving the requested first-pass temperature and candidate count |
+| `--no-fallback` | disables the quality-gated ladder, and the retry of a nearly empty window below, while preserving the requested first-pass temperature and candidate count |
 | `--no-speech-threshold X` | moves the silent-window gate only |
 | `--audio-ctx N` (N > 0) | fixed encoder context (`AudioCtxPolicy::fixed`); 0 = full window |
 | `--max-segment-length N` | whisper.cpp `-ml N` when no explicit word-timestamp params are given: 1 = one word per segment, N > 1 = segments of at most N characters regrouped at word boundaries (like `-ml N -sow`). Native engines share attention-DTW projection, with explicitly tagged interpolation when no DTW observations are available. Streaming keeps unfinished groups across window and worker boundaries. |
@@ -545,7 +545,11 @@ request that passes none of them decodes byte-identically to the default
 
 `FW_TEMP_FALLBACK` / `FW_TEMP_BEST_OF` / `FW_BEAM_SIZE` remain the process-wide
 operator hatches (`FW_TEMP_FALLBACK` only applies when the request makes no
-explicit choice). Native `--suppress-regex` uses Rust regex syntax and matches
+explicit choice). With neither, one kind of window is still decoded again
+(DISC-029): a greedy one with timestamps and no prompt that writes less than a
+token a second over 5 s or more and fails the ladder's quality gate. It gets the
+ladder's temperatures up to 0.5, and keeps its first text if no retry passes the
+gate. `FW_RETRY_FAILED_WINDOW=0` turns this off as well. Native `--suppress-regex` uses Rust regex syntax and matches
 the complete byte sequence of each text token, including leading spaces.
 For example, `' ?[0-9]+'` suppresses a token consisting of digits with an
 optional leading space. It operates on individual model tokens, so several
@@ -662,9 +666,12 @@ jfk-derived state, 200 steps, M4 Pro under variable agent load):
 The f16-resident decoder compute path (vectorized NEON-fp16 slice dequant →
 8-lane dot) crushed every weight-bound Linear vs the f32 path — mlp 8×,
 logits 3.3× — and shaved **−11.5 % off the large e2e wall** (Round 2 pass 3).
-The encoder stays f32: it is compute-bound GEMM (M=1500) where halving
-resident weight bytes buys no compute time (f16 panels measured pure
-overhead), so the f16 frontier is decoder-only.
+The encoder is compute-bound GEMM (M=1500), where halving the resident weight
+bytes buys no compute time. It keeps the file's f16 weights for the memory where
+that costs none either: on x86 with AVX2, FMA and F16C, whose kernel rearranges
+the weights for every product anyway and widens them on the way (bd-l2dc). The
+values are those of an f32 copy. `FW_MATMUL_BLOCKED=0` selects the older kernel
+and with it the f32 copy.
 
 #### `FRANKEN_WHISPER_NATIVE_F16_COMPUTE` — opt-**out** kill switch
 
@@ -677,15 +684,11 @@ on tiny.en and large-v3-turbo with the switch ON **and** OFF. Use the opt-out
 only on hosts without a hardware fp16 convert intrinsic, where the slice
 dequant would not pay for itself.
 
-> Profile note: the `release` profile ships `opt-level = "z"`, which costs
-> ~26% on large-v3-turbo vs `release-perf`. A `dist`/`release` profile
-> alignment is a tracked follow-up (bd-2th6), not yet applied.
-
 ### 8.2 Profiling spans
 
 Set `FRANKEN_WHISPER_PERF_SPANS=1` to emit per-stage timing spans
-(`model_parse`, `model_weights`, `encoder_window`, `decode_loop`,
-`version_tag`, …) on stderr as NDJSON, for the profile-driven optimization
+(`model_parse`, `model_weights`, `model_check` or `model_hash` beside them,
+`encoder_window`, `decode_loop`, …) on stderr as NDJSON, for the profile-driven optimization
 loop. Off by default (zero overhead — a single `OnceLock`-cached env read).
 
 ### 8.3 Tail-truncation opt-in
@@ -769,9 +772,10 @@ selects the CPU encoder's weights, and the older owner gates
 (`FRANKEN_WHISPER_ENC_INT8`, `FW_ENC_INT8_ATTN_IN`, and `FW_ENC_INT8_FC1`
 when the decision is f32) override it. The macOS Metal encoder, used for
 models of width ≥ 1024 when available, never runs the int8 kernels, whatever
-`action` says: its matmuls take the checkpoint's f16 weights and f16-rounded
-activations with f32 accumulation (whisper.cpp's Metal GEMM precision), its
-attention rounds keys and values to f16, and layer norm and GELU run in f32.
+`action` says: from macOS 13 on, its matmuls take the checkpoint's f16 weights
+and f32 activations (Apple's `MPSMatrixMultiplication`), and attention, layer
+norm and GELU run in f32. On older systems, or with `FT_METAL_MPS=0`, its own
+kernels round the activations, and attention's keys and values, to f16.
 `encoder_execution` records what actually ran.
 `fw capabilities --json` reports the same per-model defaults, the process
 override and the Metal encoder's arithmetic under
@@ -796,17 +800,18 @@ attention softmax of large-v3-turbo uses the polynomial `exp`,
 `FW_SDPA_POLY_EXP`); `"i7"` (7-bit integer weights, u8-quantized activations,
 i32 accumulation); `"i8"` (8-bit integer weights, i8-quantized activations,
 i32 accumulation; the quality-safe `attn_out`); `"f16"` (f16 weights and
-f16-rounded activations, f32 accumulation; the Metal encoder's simdgroup
-GEMM); `"f16_weights"` (f16 weights, f32 activations, f32 accumulation; the
-wasm32/iOS f16-resident arm, and the Metal encoder under
-`FT_METAL_SG_GEMM=0`); `"q8_0_weights"` (q8_0 block weights dequantized to
-f32; wasm32/iOS); `"f16_kv"` (attention only: f32 queries, f16-rounded keys
-and values, f32 softmax and accumulation; the Metal FlashAttention kernel,
-`"f32"` under `FT_METAL_FLASH_V1=1`); `"mixed"` (the layers of one family
-differ). The Metal values mirror the kernel switches ft-kernel-metal reads at
-dispatch. The feasibility harnesses `FW_ENC_WEIGHT_ROUNDTRIP` and
-`FW_ENC_ACT_ROUNDTRIP` (f32 GEMMs over int8-rounded values) are not
-distinguished from `"f32"`.
+f16-rounded activations, f32 accumulation; the Metal encoder's own simdgroup
+GEMM: before macOS 13, or `FT_METAL_MPS=0`); `"f16_weights"` (f16 weights, f32
+activations, f32 accumulation; the Metal encoder from macOS 13 on, and the CPU
+encoder on x86 with AVX2, FMA and F16C, on wasm32 and on iOS, for the matrices a
+model file stores as f16; what the policy calls the f32 encoder);
+`"q8_0_weights"` (q8_0 block weights dequantized to f32; wasm32/iOS); `"f16_kv"` (attention only: f32 queries, f16-rounded keys
+and values, f32 softmax and accumulation; the Metal encoder's own attention
+kernel: before macOS 13, or `FT_METAL_MPS=0`); `"mixed"` (the layers of one
+family differ). For the Metal values, ft-kernel-metal reports what the kernels
+it selects round (`encoder_rounding`). The feasibility harnesses
+`FW_ENC_WEIGHT_ROUNDTRIP` and `FW_ENC_ACT_ROUNDTRIP` (f32 GEMMs over
+int8-rounded values) are not distinguished from `"f32"`.
 
 ### 9.3 `windows[]` element
 

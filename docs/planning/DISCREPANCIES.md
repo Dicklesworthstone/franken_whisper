@@ -49,7 +49,7 @@
 - **Our impl:** `src/native_engine/decode.rs` ships the same ladder **gated, default-OFF** (`FW_TEMP_FALLBACK=1`; `FW_TEMP_BEST_OF` overrides the candidate count). Triggers: window closes no timestamp, avg logprob < −1.0, or a low-entropy repetitive tail (whisper.cpp `entropy_thold` 2.4). Sampling is deterministic per (window, rung, candidate) via a seeded SplitMix64 stream, so gate-ON output is **replayable run-to-run** — but by construction it diverges from the pure-greedy transcript whenever a window fails the quality gate.
 - **Impact (measured, tiny.en, `example_audio_track_01` 124.5 s, timestamps mode):** default greedy drops two full 30 s windows (643 chars); gate-ON recovers both (1273 chars with best_of = 5), md5-identical across runs. Divergence is confined to quality-failed windows; clean clips (`jfk.wav`) are byte-identical with the gate on or off.
 - **Kill switch:** default. The gate is opt-in; unset ⇒ the ladder never fires and decode is byte-identical to the pre-ladder engine. `FW_TEMP_BEST_OF=1` additionally reproduces the single-candidate ladder byte-for-byte for A/B archaeology.
-- **Resolution:** **ACCEPTED (default OFF; enabling is a quality-over-reproducibility trade the operator makes explicitly).** The default-ON decision is deliberately reserved (see NEGATIVE_EVIDENCE 2026-07-14: "owner faithfulness call") because it changes golden transcripts on repetitive/tiled audio — toward whisper.cpp, per the measured tiled-jfk comparison. Revisit alongside native beam search (DISC-003's revisit point).
+- **Resolution:** **ACCEPTED (default OFF; enabling is a quality-over-reproducibility trade the operator makes explicitly).** The default-ON decision is deliberately reserved (see NEGATIVE_EVIDENCE 2026-07-14: "owner faithfulness call") because it changes golden transcripts on repetitive/tiled audio — toward whisper.cpp, per the measured tiled-jfk comparison. Revisit alongside native beam search (DISC-003's revisit point). Since 2026-12-22 a nearly empty window of low confidence uses the rungs up to 0.5 by default (DISC-029); every other window still never enters the ladder.
 - **Tests affected:** `src/native_engine/decode.rs` sampler/entropy/score unit tests (`sample_token_*`, `token_tail_entropy_matches_whisper_cpp_reference`, `sequence_score_matches_whisper_cpp_defaults`); gated e2e goldens unaffected (gate off in CI).
 - **Review date:** 2026-07-22
 
@@ -243,8 +243,8 @@
   scalar kernels on non-AVX2 builds); `=0` forces f32. The macOS Metal
   encoder, used for models of width ≥ 1024 when available, never runs the
   int8 kernels under either setting: its matmuls take the checkpoint's f16
-  weights and f16-rounded activations with f32 accumulation (whisper.cpp's
-  Metal GEMM precision), and its attention rounds keys and values to f16.
+  weights and f32 activations with f32 accumulation, and its attention is f32
+  (macOS 13 on; its older kernels round activations, keys and values to f16).
   Every native backend's run reports the decision and the measured delta in
   `raw_output.encoder_int8_policy`, and what its encoder forwards actually
   ran (route, per-GEMM-family arithmetic, and the gate that chose it, which
@@ -819,3 +819,104 @@ quality and downstream transcription accuracy require separate evaluations.
   `a_tag_copied_from_carried_context_loops_and_speech_does_not`,
   `gated_a_tag_in_carried_context_cannot_replace_the_speech_after_it`.
 - **Review date:** 2026-12-20
+
+## DISC-029: A nearly empty window of low confidence is decoded again at a low temperature
+
+- **Reference:** whisper.cpp decodes any window that fails its quality gates again
+  at temperatures from 0.2 to 1.0. With `-nf` it keeps the first decode, whatever
+  it says.
+- **Problem:** A long noise before the first word can end in a near-tie. After 24 s
+  of beeps large-v3-turbo wrote "The End" over 0 to 29.98 s at an average log
+  probability of -1.57, and the first 6 s of speech were lost. The two best first
+  tokens stood at 0.11 each, and whisper.cpp 1.8.6 with `-nf` writes the same line
+  or the speech depending on its attention kernel. After 24 s of pink noise all four
+  of its variants lose the speech. The engines agree; the model is unsure.
+- **Our behavior:** With the ladder off (DISC-005), one kind of window still gets its
+  rungs up to 0.5: a greedy one with timestamps and no prompt that writes less than a
+  token a second over 5 s or more and fails the quality gates. The first retry that
+  passes the gates replaces it. If none does, the first decode stands. A window with
+  a prompt has its own retry (DISC-028). The sampler is seeded, so a run repeats.
+  `--no-fallback`, `FW_RETRY_FAILED_WINDOW=0` and any setting that turns the whole
+  ladder on switch this rule off.
+- **Measurement:** With the whole ladder on, large-v3-turbo kept all five sentences
+  after the beeps with one retry and after the pink noise with two; with it off, four
+  of five in both. The rule alone, on x86, with both models and 14 clips (noises, noise
+  before speech, 48 minutes of LibriSpeech): turbo kept all five sentences after the
+  beeps instead of four, and the other 27 transcripts did not change.
+- **Cost:** At most the ladder's low rungs for each such window. The encoder does not
+  run again.
+- **Tests:** `gated_nearly_empty_window_keeps_its_first_decode_when_no_retry_passes`,
+  `gated_turbo_hears_speech_after_a_long_noise`,
+  `a_few_words_over_many_seconds_are_next_to_nothing`.
+- **Review date:** 2026-12-22
+
+## DISC-030: Large matrix products on x86 add in the order of FrankenTorch's own kernel
+
+- **Reference:** Until now every large `f32` product on x86 went to the
+  `matrixmultiply` crate, and `FW_MATMUL_BLOCKED=0` still sends it there.
+- **Our behavior:** On processors with AVX2, FMA and F16C, a product of at least 24
+  rows, 64 columns and 2^24 multiplications takes
+  `ft_kernel_cpu::matmul_f32_fastest`. It sums blocks of 256 products from fixed
+  starting places, so the last bits differ from `matrixmultiply`'s but do not depend
+  on the number of threads. This reaches the encoder's layers and, for long
+  enough stretches of audio, Sortformer's. The encoder's attention takes the same
+  kernel through `ft_kernel_cpu::sdpa_forward_f32_fastest`, from 24 queries and 2^20
+  multiplications a head. The decoder's scores for one token have a single column and
+  keep their route, and so do ARM, WebAssembly and products that Metal takes.
+  The encoder's layers keep the file's `f16` weights (bd-l2dc), which the same kernel
+  widens (`matmul_f32_by_half_columns`): the bits of the `f32` copy, but products of
+  every size take it. So short live windows of the small models differ in the last
+  bits as well.
+- **Reason:** `matrixmultiply` packs the right matrix again for every tile, and the
+  encoder spends nearly all its time in these products and its attention (bd-jg6n).
+- **Measurement:** On an EPYC 7282, tiny.en and large-v3-turbo made the same words on
+  both routes from six LibriSpeech readings (1,677 words), 6.4% and 3.0% of them wrong,
+  and Sortformer's reports on 61 s of two readers were equal in every field at 1, 4
+  and 16 threads. For the times see `docs/PERF_LEDGER.md`, 2026-12-22.
+- **Tests:** in FrankenTorch,
+  `blocked_product_agrees_with_the_plain_sum_at_every_edge`,
+  `blocked_product_has_the_same_bits_at_any_thread_count`,
+  `blocked_product_is_for_large_products_with_enough_rows_and_columns`,
+  `blocked_attention_agrees_with_the_plain_sum_at_any_thread_count`.
+- **Review date:** 2026-12-22
+
+## DISC-031: The decoder's block product adds in one order on every platform
+
+- **Reference:** Until now `nn::gemv_i8w_f32a_blocked`, the decoder's second MLP
+  product, had two orders of addition. On x86 with AVX2 the 32 products of a block
+  were added in eight lanes; everywhere else one after the other.
+- **Our behavior:** Every platform adds as the AVX2 version does. The results on x86
+  keep their bits. On ARM and WebAssembly the last bits of this product change, and
+  with them possibly a word.
+- **Reason:** A processor cannot add eight products at once if each sum has to wait
+  for the one before. On an Apple M4 Pro the product took about four times as long
+  in the old order as in the new one, and it is the decoder's largest matrix that
+  runs on one thread (bd-iyj6).
+- **Tests:** `block_scaled_product_adds_in_one_order_everywhere`,
+  `quantized_cohort_gemvs_match_scalar_rows_bit_exact`.
+- **Review date:** 2026-12-22
+
+## DISC-032: A line after a pause begins at the time the model opens it with
+
+- **Reference:** whisper.cpp 1.8.3, the pinned version. After a line it skips the
+  second of two times in a row and lets the next line begin at the first
+  (`t0 = t1`). whisper.cpp 1.8.6 and OpenAI's `transcribe.py` use the second.
+- **Our behavior:** As 1.8.6 (`build_segments`). Three cases differ from it. If the
+  opening time is not before the line's end, or the times run backwards, the line begins
+  where the one before ended. If the word aligner hears the whole first word before the
+  opening time, the line begins with that word, but not before the end of the line
+  before. And with word times, the first word of a line begins no earlier than its line.
+- **Reason:** The pause belongs to neither line. With the old rule subtitles appeared
+  during the silence, words without times of their own were spread over it, and a pause in
+  which someone speaks without text could not be reported. The second and third case keep
+  every line longer than nothing and its words inside it; live commits need that.
+- **Measurement:** `docs/NEGATIVE_EVIDENCE.md`, 2026-12-22. The text of the lines does
+  not change.
+- **Consequence:** `examples/incumbent_ab.rs` compares word starts with the pinned 1.8.3
+  and refuses a row if more than 5% differ by over 750 ms. The first words of lines after
+  a pause now count there: 2.8% of the words of the readings above begin over 0.2 s later
+  than before, in one of them 7.9%. The limit stays; 1.8.6 as the pinned version would
+  end the difference.
+- **Tests:** `segments_keep_the_pause_between_two_times`,
+  `a_word_after_a_pause_begins_with_its_segment`.
+- **Review date:** 2026-12-22
