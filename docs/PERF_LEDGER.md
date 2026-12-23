@@ -85,7 +85,7 @@ version, is not reached yet.
 speaker model to be read, checked and built after the last word was transcribed.
 That work now runs beside the transcription, on up to two threads more than
 `--threads`. If the encoder runs on a GPU, the model also listens during that time,
-with half of the threads; this case is not measured yet.
+with half of the threads.
 
 Default runs with speaker labels (`fw transcribe --json --no-persist`) of two
 release builds, taking turns, on a dual AMD EPYC 7282 with 64 threads at a 1-minute
@@ -101,6 +101,23 @@ entry, which is where the shorter transcription with large-v3-turbo comes from.
 
 The price is memory: both models are in it at once. Transcript, segments and
 speaker labels were the same in all 8 pairs.
+
+On Apple Silicon the model listens while the GPU encodes. Mac mini, M4 Pro, macOS
+26.2, shared with other users' builds (1-minute load 28–52, so uncertified); the
+same clip with large-v3-turbo and `--threads 10`, three rounds in turn. "Old" is
+`47bd4d6e`, "new" `721f4287`; between them also lie the encoder changes of the
+2026-12-22 Apple entry above, which shorten the transcription and cut its memory.
+
+| | Old | New |
+|---|---:|---:|
+| Whole run | 19.89/15.91/15.44 s | 8.52/8.02/9.11 s |
+| Transcription stage | 10.89/9.05/9.58 s | 6.16/5.67/6.08 s |
+| Speaker stage after it | 8.88/6.82/5.81 s | 2.26/2.32/3.00 s |
+| Peak memory footprint | 7.06/7.07/7.06 GB | 3.82/3.78/3.81 GB |
+
+The speaker model's turns, speakers and profiles were the same in every run, and so
+was the speaker of every line. The speaker segments begin later where their lines do
+(DISC-032).
 
 ## 2026-12-22 — An AVX2 kernel that packs once, and buffers that are used again (bd-jg6n, bd-fbmt)
 

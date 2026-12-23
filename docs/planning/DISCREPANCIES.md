@@ -842,7 +842,10 @@ quality and downstream transcription accuracy require separate evaluations.
   after the beeps with one retry and after the pink noise with two; with it off, four
   of five in both. The rule alone, on x86, with both models and 14 clips (noises, noise
   before speech, 48 minutes of LibriSpeech): turbo kept all five sentences after the
-  beeps instead of four, and the other 27 transcripts did not change.
+  beeps instead of four, and the other 27 transcripts did not change. On an Apple M4 Pro
+  with the Metal encoder, turbo kept all five sentences after the beeps and after the pink
+  noise with the rule, and four of five with `--no-fallback`, where the window again
+  reads "The End".
 - **Cost:** At most the ladder's low rungs for each such window. The encoder does not
   run again.
 - **Tests:** `gated_nearly_empty_window_keeps_its_first_decode_when_no_retry_passes`,
@@ -928,7 +931,9 @@ quality and downstream transcription accuracy require separate evaluations.
   and refuses a row if more than 5% differ by over 750 ms. The first words of lines after
   a pause now count there: 2.8% of the words of the readings above begin over 0.2 s later
   than before, in one of them 7.9%. The limit stays; 1.8.6 as the pinned version would
-  end the difference.
+  end the difference. Speaker segments begin with their lines, and the speaker-count
+  shares made from them change with them; the speaker model's turns do not. On the two
+  readers every line kept its speaker.
 - **Tests:** `segments_keep_the_pause_between_two_times`,
   `a_word_after_a_pause_begins_with_its_segment`.
 - **Review date:** 2026-12-22
