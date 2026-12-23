@@ -9,11 +9,11 @@
 
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{FwError, FwResult};
+use crate::sortformer_conformance::{
+    VerifiedSortformerPackage, load_verified_sortformer_package_with_checkpoint,
+};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const BUILTIN_MANIFEST_JSON: &str = include_str!("../models/sortformer-manifest-v1.json");
@@ -144,7 +147,7 @@ pub struct CachedSortformerPackage {
 /// its bytes, so a `ctime` change is accepted only when the link count fell
 /// and size and `mtime` are unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WeightsFingerprint {
+struct WeightsFingerprint {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
@@ -174,18 +177,15 @@ impl WeightsFingerprint {
 
     /// Whether `current` still describes the bytes this fingerprint hashed.
     fn still_matches(&self, current: &Self) -> bool {
-        if current.len != self.len || current.modified != self.modified {
-            return false;
-        }
         #[cfg(unix)]
         if current.changed != self.changed && current.links >= self.links {
             return false;
         }
-        true
+        current.len == self.len && current.modified == self.modified
     }
 
     /// Fail closed when `file` no longer matches the authenticated identity.
-    pub(crate) fn verify(&self, file: &File, path: &Path) -> FwResult<()> {
+    fn verify(&self, file: &File, path: &Path) -> FwResult<()> {
         if self.still_matches(&Self::of(file)?) {
             Ok(())
         } else {
@@ -205,6 +205,9 @@ pub struct CachedWhisperPackage {
     pub weights_sha256: String,
     weights_file: Arc<File>,
     weights_fingerprint: WeightsFingerprint,
+    /// Whether the descriptor's bytes have matched `weights_sha256`; the
+    /// clones share it.
+    authenticated: Arc<AtomicBool>,
 }
 
 impl PartialEq for CachedWhisperPackage {
@@ -218,7 +221,59 @@ impl PartialEq for CachedWhisperPackage {
 impl Eq for CachedWhisperPackage {}
 
 impl CachedWhisperPackage {
-    /// Clone the already-authenticated descriptor used to hash this package.
+    /// Open the package in `directory` if its file has the manifest's size. Its
+    /// bytes are still unchecked: [`Self::authenticate`] decides whether they
+    /// may be used.
+    fn open(directory: &Path, manifest: WhisperManifest) -> FwResult<Self> {
+        let remote = manifest
+            .files
+            .first()
+            .ok_or_else(|| whisper_manifest_error("weights role is missing"))?;
+        let weights_path = directory.join(&remote.filename);
+        let Some((weights_file, weights_fingerprint)) = open_cache_file(&weights_path, remote)?
+        else {
+            return Err(FwError::MissingArtifact(weights_path));
+        };
+        Ok(Self {
+            weights_path,
+            weights_sha256: remote.sha256.clone(),
+            artifact_version: manifest.artifact_version,
+            weights_file: Arc::new(weights_file),
+            weights_fingerprint,
+            authenticated: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Whether this package or a clone of it has passed [`Self::authenticate`].
+    pub(crate) fn is_authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::Acquire)
+    }
+
+    /// Check the SHA-256 of the descriptor's bytes, once for the package and
+    /// all its clones. A loader may read the same descriptor meanwhile, but
+    /// nothing made from those bytes may leave it before this returns `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`FwError::MissingArtifact`] when the bytes are not the package's or
+    /// changed while they were read, [`FwError::Cancelled`] when `is_cancelled`.
+    pub(crate) fn authenticate(&self, is_cancelled: &(dyn Fn() -> bool + Sync)) -> FwResult<()> {
+        if self.is_authenticated() {
+            return Ok(());
+        }
+        if !holds_sha256(
+            &self.weights_file,
+            &self.weights_fingerprint,
+            &self.weights_sha256,
+            &is_cancelled,
+        )? {
+            return Err(FwError::MissingArtifact(self.weights_path.clone()));
+        }
+        self.authenticated.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Clone the descriptor whose bytes [`Self::authenticate`] checks.
     ///
     /// Loading through this handle binds inference to the exact verified file
     /// generation even if another process replaces the cache pathname after
@@ -227,16 +282,17 @@ impl CachedWhisperPackage {
         self.weights_file.try_clone().map_err(Into::into)
     }
 
-    /// The `fstat` identity recorded while the descriptor was hashed. Loaders
-    /// re-check it on the same descriptor before and after parsing, so an
-    /// in-place rewrite after authentication fails closed instead of feeding
+    /// Fail closed when the file was rewritten in place since it was opened.
+    /// Loaders ask before and after parsing, so such a rewrite cannot feed
     /// unauthenticated bytes to inference under the authenticated digest.
-    pub(crate) fn weights_fingerprint(&self) -> &WeightsFingerprint {
-        &self.weights_fingerprint
+    pub(crate) fn verify_unchanged(&self) -> FwResult<()> {
+        self.weights_fingerprint
+            .verify(&self.weights_file, &self.weights_path)
     }
 
+    /// A package over `weights_file` as [`Self::open`] leaves it: unchecked.
     #[cfg(test)]
-    pub(crate) fn from_authenticated_test_file(
+    pub(crate) fn from_unchecked_test_file(
         weights_path: PathBuf,
         weights_sha256: String,
         weights_file: File,
@@ -245,11 +301,25 @@ impl CachedWhisperPackage {
             WeightsFingerprint::of(&weights_file).expect("fingerprint test fixture");
         Self {
             weights_path,
-            artifact_version: "authenticated-test-fixture".to_owned(),
+            artifact_version: "test-fixture".to_owned(),
             weights_sha256,
             weights_file: Arc::new(weights_file),
             weights_fingerprint,
+            authenticated: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_authenticated_test_file(
+        weights_path: PathBuf,
+        weights_sha256: String,
+        weights_file: File,
+    ) -> Self {
+        let package = Self::from_unchecked_test_file(weights_path, weights_sha256, weights_file);
+        package
+            .authenticate(&|| false)
+            .expect("the fixture's digest is its file's");
+        package
     }
 }
 
@@ -515,25 +585,16 @@ pub fn resolve_cached_whisper_with_cancel<F>(is_cancelled: F) -> FwResult<Cached
 where
     F: Fn() -> bool + Sync,
 {
-    let manifest = builtin_whisper_manifest()?;
-    let directory = whisper_cache_dir()?;
-    let remote = manifest
-        .files
-        .first()
-        .ok_or_else(|| whisper_manifest_error("weights role is missing"))?;
-    let weights_path = directory.join(&remote.filename);
-    let Some((weights_file, weights_fingerprint)) =
-        authenticate_cache_file_with_cancel(&weights_path, remote, &is_cancelled)?
-    else {
-        return Err(FwError::MissingArtifact(weights_path));
-    };
-    Ok(CachedWhisperPackage {
-        weights_path,
-        artifact_version: manifest.artifact_version,
-        weights_sha256: WHISPER_WEIGHTS_SHA256.to_owned(),
-        weights_file: Arc::new(weights_file),
-        weights_fingerprint,
-    })
+    cancellation_checkpoint(&is_cancelled)?;
+    let package = open_cached_whisper()?;
+    package.authenticate(&is_cancelled)?;
+    Ok(package)
+}
+
+/// The installed package with its bytes still unchecked, for a loader that
+/// hashes them while it builds the weights.
+pub(crate) fn open_cached_whisper() -> FwResult<CachedWhisperPackage> {
+    CachedWhisperPackage::open(&whisper_cache_dir()?, builtin_whisper_manifest()?)
 }
 
 pub fn cached_whisper_readiness_with_cancel<F>(is_cancelled: F) -> FwResult<bool>
@@ -571,6 +632,60 @@ where
     resolve_cached_in_with_cancel(&manifest, &directory, &is_cancelled)
 }
 
+/// Load the installed speaker model.
+///
+/// # Errors
+/// [`FwError::MissingArtifact`] if a file is missing or not the published one,
+/// and `checkpoint`'s own error once it asks to stop.
+pub fn load_cached_sortformer(
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<VerifiedSortformerPackage> {
+    load_cached_in(
+        &builtin_manifest()?,
+        &sortformer_cache_dir()?,
+        checkpoint,
+        |cached| {
+            load_verified_sortformer_package_with_checkpoint(
+                &cached.receipt_path,
+                &cached.package_path,
+                checkpoint,
+            )
+        },
+    )
+}
+
+/// Find the package and `load` it. The load checks every byte of the weights
+/// against the compiled trust root, so the lookup asks only for their size
+/// (bd-ly17). After a failed load the full lookup says whether the files are
+/// to blame.
+fn load_cached_in<T>(
+    manifest: &SortformerManifest,
+    directory: &Path,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    load: impl FnOnce(&CachedSortformerPackage) -> FwResult<T>,
+) -> FwResult<T> {
+    let is_cancelled = || checkpoint().is_err();
+    let loaded = find_cached_in(manifest, directory, |path, file| {
+        if file.role == "weights" {
+            Ok(open_cache_file(path, file)?.is_some())
+        } else {
+            file_matches_with_cancel(path, file, &is_cancelled)
+        }
+    })
+    .and_then(|cached| {
+        load(&cached).or_else(|error| {
+            resolve_cached_in_with_cancel(manifest, directory, &is_cancelled)?;
+            Err(error)
+        })
+    });
+    if loaded.is_err() {
+        // A stopped lookup or load knows only that it was stopped. The
+        // checkpoint knows whether that was a cancellation or a budget.
+        checkpoint()?;
+    }
+    loaded
+}
+
 fn resolve_cached_in(
     manifest: &SortformerManifest,
     directory: &Path,
@@ -586,13 +701,23 @@ fn resolve_cached_in_with_cancel<F>(
 where
     F: Fn() -> bool + Sync,
 {
+    find_cached_in(manifest, directory, |path, file| {
+        file_matches_with_cancel(path, file, is_cancelled)
+    })
+}
+
+fn find_cached_in(
+    manifest: &SortformerManifest,
+    directory: &Path,
+    matches: impl Fn(&Path, &RemoteFile) -> FwResult<bool>,
+) -> FwResult<CachedSortformerPackage> {
     let mut package_path = None;
     let mut receipt_path = None;
     let mut license_path = None;
     let mut notice_path = None;
     for file in &manifest.files {
         let path = directory.join(&file.filename);
-        if !file_matches_with_cancel(&path, file, is_cancelled)? {
+        if !matches(&path, file)? {
             return Err(FwError::MissingArtifact(path));
         }
         match file.role.as_str() {
@@ -853,25 +978,18 @@ pub fn resolve_cached_fast_lane_with_cancel<F>(
 where
     F: Fn() -> bool + Sync,
 {
-    let manifest = builtin_fast_lane_manifest(model)?;
-    let directory = fast_lane_cache_dir(model)?;
-    let remote = manifest
-        .files
-        .first()
-        .ok_or_else(|| whisper_manifest_error("weights role is missing"))?;
-    let weights_path = directory.join(&remote.filename);
-    let Some((weights_file, weights_fingerprint)) =
-        authenticate_cache_file_with_cancel(&weights_path, remote, &is_cancelled)?
-    else {
-        return Err(FwError::MissingArtifact(weights_path));
-    };
-    Ok(CachedWhisperPackage {
-        weights_path,
-        artifact_version: manifest.artifact_version,
-        weights_sha256: model.weights_sha256().to_owned(),
-        weights_file: Arc::new(weights_file),
-        weights_fingerprint,
-    })
+    cancellation_checkpoint(&is_cancelled)?;
+    let package = open_cached_fast_lane(model)?;
+    package.authenticate(&is_cancelled)?;
+    Ok(package)
+}
+
+/// Fast-lane analog of [`open_cached_whisper`].
+pub(crate) fn open_cached_fast_lane(model: FastLaneModel) -> FwResult<CachedWhisperPackage> {
+    CachedWhisperPackage::open(
+        &fast_lane_cache_dir(model)?,
+        builtin_fast_lane_manifest(model)?,
+    )
 }
 
 /// Non-fatal readiness probe for a fast-lane package (hashes ~78 MB).
@@ -1304,41 +1422,72 @@ fn file_matches_with_cancel<F>(path: &Path, remote: &RemoteFile, is_cancelled: &
 where
     F: Fn() -> bool + Sync,
 {
-    authenticate_cache_file_with_cancel(path, remote, is_cancelled).map(|file| file.is_some())
+    cancellation_checkpoint(is_cancelled)?;
+    let Some((file, fingerprint)) = open_cache_file(path, remote)? else {
+        return Ok(false);
+    };
+    holds_sha256(&file, &fingerprint, &remote.sha256, is_cancelled)
 }
 
-/// Open and authenticate one cache file, returning the exact descriptor whose
-/// bytes matched the compiled manifest plus its `fstat` fingerprint. The
-/// descriptor is rewound before it is returned so resident and streamed
-/// loaders start from a deterministic state. A file written while it was
-/// being hashed (fingerprint changed across the hash) is not authenticated.
-fn authenticate_cache_file_with_cancel<F>(
+/// Open one cache file of the manifest's size and take its `fstat`
+/// fingerprint. `None` for a missing file, another size, or an indirection.
+fn open_cache_file(
     path: &Path,
     remote: &RemoteFile,
-    is_cancelled: &F,
-) -> FwResult<Option<(File, WeightsFingerprint)>>
-where
-    F: Fn() -> bool + Sync,
-{
-    cancellation_checkpoint(is_cancelled)?;
+) -> FwResult<Option<(File, WeightsFingerprint)>> {
     let Ok(before) = std::fs::symlink_metadata(path) else {
         return Ok(None);
     };
     if metadata_is_indirection(&before) || !before.is_file() || before.len() != remote.size {
         return Ok(None);
     }
-    let Some(mut file) = open_prechecked_cache_file(path, &before)? else {
+    let Some(file) = open_prechecked_cache_file(path, &before)? else {
         return Ok(None);
     };
     let fingerprint = WeightsFingerprint::of(&file)?;
-    let digest = sha256_reader_with_cancel(&mut file, is_cancelled)?;
-    if hex32(&digest) != remote.sha256
-        || !fingerprint.still_matches(&WeightsFingerprint::of(&file)?)
-    {
-        return Ok(None);
-    }
-    file.rewind()?;
     Ok(Some((file, fingerprint)))
+}
+
+/// Whether `file` hashes to `sha256` and still is what `fingerprint` describes:
+/// a file written while it was being hashed does not count.
+fn holds_sha256<F>(
+    file: &File,
+    fingerprint: &WeightsFingerprint,
+    sha256: &str,
+    is_cancelled: &F,
+) -> FwResult<bool>
+where
+    F: Fn() -> bool + Sync,
+{
+    let digest = sha256_reader_with_cancel(FromStart { file, offset: 0 }, is_cancelled)?;
+    Ok(hex32(&digest) == sha256 && fingerprint.still_matches(&WeightsFingerprint::of(file)?))
+}
+
+/// Reads a file from its start at offsets of its own, so that a model loader
+/// can read the same descriptor at the same time. Targets without positioned
+/// reads share the descriptor's position, and there the loader has to wait.
+struct FromStart<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+impl Read for FromStart<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(self.file, buffer, self.offset)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(self.file, buffer, self.offset)?;
+        #[cfg(not(any(unix, windows)))]
+        let read = {
+            use std::io::Seek as _;
+
+            let mut file = self.file;
+            file.seek(std::io::SeekFrom::Start(self.offset))?;
+            file.read(buffer)?
+        };
+        self.offset += read as u64;
+        Ok(read)
+    }
 }
 
 fn open_prechecked_cache_file(path: &Path, before: &std::fs::Metadata) -> FwResult<Option<File>> {
@@ -1894,6 +2043,84 @@ mod tests {
         assert!(file_matches(&path, &remote));
         std::fs::write(&path, b"other").expect("corrupt fixture");
         assert!(!file_matches(&path, &remote));
+    }
+
+    #[test]
+    fn a_speaker_model_load_is_refused_like_a_full_lookup() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut manifest = builtin_manifest().expect("manifest");
+        for file in &mut manifest.files {
+            let bytes = file.role.as_bytes();
+            std::fs::write(directory.path().join(&file.filename), bytes).expect("write fixture");
+            file.size = bytes.len() as u64;
+            file.sha256 = crate::hex_lower(&Sha256::digest(bytes));
+        }
+        let path_of = |role: &str| {
+            let file = manifest.files.iter().find(|file| file.role == role);
+            directory.path().join(&file.expect("role").filename)
+        };
+        let weights = path_of("weights");
+        let load = |outcome: FwResult<()>| {
+            let mut asked = false;
+            let result = load_cached_in(&manifest, directory.path(), &|| Ok(()), |cached| {
+                asked = true;
+                assert_eq!(cached.package_path, weights);
+                outcome
+            });
+            (result, asked)
+        };
+        let refusal = || Err(FwError::InvalidRequest("refused by the load".to_owned()));
+
+        assert!(matches!(load(Ok(())), (Ok(()), true)));
+        assert!(
+            matches!(load(refusal()), (Err(FwError::InvalidRequest(_)), true)),
+            "intact files are not to blame"
+        );
+
+        std::fs::write(&weights, b"WEIGHTS").expect("damage the weights");
+        assert!(matches!(
+            load(refusal()),
+            (Err(FwError::MissingArtifact(path)), true) if path == weights
+        ));
+        std::fs::write(&weights, b"short").expect("cut the weights");
+        assert!(matches!(
+            load(Ok(())),
+            (Err(FwError::MissingArtifact(path)), false) if path == weights
+        ));
+
+        std::fs::write(&weights, b"weights").expect("restore the weights");
+        let notice = path_of("notice");
+        std::fs::write(&notice, b"NOTICE").expect("damage the notice");
+        assert!(matches!(
+            load(Ok(())),
+            (Err(FwError::MissingArtifact(path)), false) if path == notice
+        ));
+        std::fs::write(&notice, b"notice").expect("restore the notice");
+
+        let expired = AtomicBool::new(false);
+        let error = load_cached_in(
+            &manifest,
+            directory.path(),
+            &|| {
+                if expired.load(Ordering::Relaxed) {
+                    Err(FwError::StageTimeout {
+                        stage: "diarize".to_owned(),
+                        budget_ms: 1,
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+            |_| -> FwResult<()> {
+                expired.store(true, Ordering::Relaxed);
+                Err(FwError::Cancelled("stopped".to_owned()))
+            },
+        )
+        .expect_err("an expired budget stops the load");
+        assert!(
+            matches!(error, FwError::StageTimeout { budget_ms: 1, .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

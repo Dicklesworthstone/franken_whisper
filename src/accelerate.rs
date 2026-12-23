@@ -8,6 +8,21 @@ pub fn apply(result: &mut TranscriptionResult) -> AccelerationReport {
     })
 }
 
+/// What the backend itself said about segment `index`, for output that people
+/// read. Once a run has an acceleration report, `segments[].confidence` is the
+/// segment's share of the whole run: 0.05 for each of 20 good segments, 0.000
+/// in a long call. `None` where the report does not hold the original value.
+pub(crate) fn backend_confidence(
+    segments: &[TranscriptionSegment],
+    acceleration: Option<&AccelerationReport>,
+    index: usize,
+) -> Option<f64> {
+    match acceleration {
+        Some(report) => report.raw_confidences.get(index).copied().flatten(),
+        None => segments.get(index)?.confidence,
+    }
+}
+
 /// Recompute normalized shares after word units become speaker-split segments.
 /// The caller must regroup `raw_confidences` alongside the segments first:
 /// averaging the old normalized shares cannot recover the final text-length
@@ -771,7 +786,7 @@ mod tests {
         AccelerationBackend, BackendKind, TranscriptionResult, TranscriptionSegment,
     };
 
-    use super::apply;
+    use super::{apply, backend_confidence};
 
     #[test]
     fn cpu_normalization_populates_confidences() {
@@ -815,6 +830,47 @@ mod tests {
             result.acceleration.as_ref().map(|meta| meta.backend),
             Some(report.backend)
         );
+    }
+
+    #[test]
+    fn readers_see_the_backends_confidence_and_not_its_share_of_the_run() {
+        let segments = [Some(0.9), None, Some(0.6)].map(|confidence| TranscriptionSegment {
+            start_sec: None,
+            end_sec: None,
+            text: "word".to_owned(),
+            speaker: None,
+            confidence,
+        });
+        let mut result = TranscriptionResult {
+            backend: BackendKind::WhisperCpp,
+            transcript: String::new(),
+            language: None,
+            segments: segments.to_vec(),
+            acceleration: None,
+            diarization: None,
+            raw_output: json!({}),
+            artifact_paths: vec![],
+        };
+        let shown = |result: &TranscriptionResult| {
+            [0, 1, 2, 3].map(|index| {
+                backend_confidence(&result.segments, result.acceleration.as_ref(), index)
+            })
+        };
+        let said = [Some(0.9), None, Some(0.6), None];
+        assert_eq!(shown(&result), said);
+
+        apply(&mut result);
+        assert!(result.segments[1].confidence.is_some(), "shares were made");
+        assert_eq!(shown(&result), said);
+
+        // A saved run from before the raw values were kept has only shares.
+        result
+            .acceleration
+            .as_mut()
+            .unwrap()
+            .raw_confidences
+            .clear();
+        assert_eq!(shown(&result), [None; 4]);
     }
 
     #[test]

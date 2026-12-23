@@ -821,17 +821,23 @@ pub fn run(
 ) -> FwResult<TranscriptionResult> {
     // `--threads` bounds the model load and the decode alike
     // (bd-threads-flag-unbounded-f4pq).
+    let kind = BackendKind::WhisperCpp;
     super::with_native_timeout(timeout, token, |token| {
-        super::with_native_compute(request, super::request_compute_threads(request), || {
-            run_in_compute_pool(
-                request,
-                normalized_wav,
-                work_dir,
-                timeout,
-                Some(token),
-                None,
-            )
-        })
+        super::with_native_compute(
+            kind,
+            request,
+            super::request_compute_threads(request),
+            || {
+                run_in_compute_pool(
+                    request,
+                    normalized_wav,
+                    work_dir,
+                    timeout,
+                    Some(token),
+                    None,
+                )
+            },
+        )
     })
 }
 
@@ -877,21 +883,9 @@ fn run_in_compute_pool(
         tok.checkpoint()?;
     }
 
-    // Resolve + load the model (cached). A resolution miss here is unavailable.
-    let is_cancelled = || token.is_some_and(|token| token.checkpoint().is_err());
-    let model_source = selection.resolve(&is_cancelled)
-        .map_err(|error| match error {
-            error @ FwError::Cancelled(_) => token
-                .and_then(|token| token.checkpoint().err())
-                .unwrap_or(error),
-            error @ FwError::StageTimeout { .. } => error,
-            other => FwError::BackendUnavailable(format!(
-                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `{}`", selection.install_hint()
-            )),
-        })?;
-    let model_path = model_source.path().to_path_buf();
+    // Load the model (cached).
+    let (model_path, model) = selection.load(token)?;
     let checkpoint = checkpoint_for(token);
-    let model = model_source.load_with_checkpoint(&checkpoint)?;
 
     // Keep short clips resident for the transcript cache and stream bounded
     // PCM/mel windows for long recordings. Requested excerpts retain their
@@ -1082,9 +1076,13 @@ pub fn run_streaming(
     token: Option<&crate::orchestrator::CancellationToken>,
     on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
+    let kind = BackendKind::WhisperCpp;
     super::with_native_timeout(timeout, token, |token| {
-        let mut result =
-            super::with_native_compute(request, super::request_compute_threads(request), || {
+        let mut result = super::with_native_compute(
+            kind,
+            request,
+            super::request_compute_threads(request),
+            || {
                 run_in_compute_pool(
                     request,
                     normalized_wav,
@@ -1093,7 +1091,8 @@ pub fn run_streaming(
                     Some(token),
                     Some(on_segment),
                 )
-            })?;
+            },
+        )?;
         // Silence and language-only results return before constructing a decoder.
         if result
             .raw_output
@@ -3150,7 +3149,7 @@ mod tests {
         };
         let metal = EncoderExecution {
             route: "gpu_fused_stem",
-            precision: metal_encoder_precision(true, false, false, 64),
+            precision: metal_encoder_precision(true, true, true),
             precision_source: METAL_PRECISION_SOURCE,
         };
         let mut work = decode::DecodeWorkStats::default();

@@ -642,17 +642,9 @@ fn matmul_into_uninit(
         return ft_kernel_cpu::matmul_tensor_contiguous_f32(lhs, rhs, lhs_meta, rhs_meta)
             .map_err(kernel_err);
     }
-    let mut data: Vec<f32> = Vec::with_capacity(numel);
-    // SAFETY: `numel` elements of capacity are reserved just above. The beta=0
-    // sgemm below overwrites all `numel` outputs before `data` is read, so no
-    // uninitialized value is ever observed (f32 has no Drop and no invalid bit
-    // patterns; on a kernel error the Vec is dropped without reading elements).
-    // `clippy::uninit_vec` flags the with_capacity+set_len shape generically; it
-    // is sound here precisely because the GEMM fully initializes the buffer.
-    #[allow(unsafe_code, clippy::uninit_vec)]
-    unsafe {
-        data.set_len(numel);
-    }
+    // Every route below overwrites all `numel` outputs before `data` is read; on a
+    // kernel error the buffer is dropped unread.
+    let mut data = gemv_out_buf(numel);
     // GPU auto-offload (Apple Silicon): route large GEMMs to the Metal tiled
     // kernel when a GPU is present. Falls through to the CPU sgemm on any error,
     // for small matmuls (launch overhead), or when disabled by
@@ -675,9 +667,27 @@ fn matmul_into_uninit(
             return Ok(data);
         }
     }
+    if blocked_matmul_enabled() {
+        let (m, k, n) = (
+            lhs_meta.shape()[0],
+            lhs_meta.shape()[1],
+            rhs_meta.shape()[1],
+        );
+        ft_kernel_cpu::matmul_f32_fastest(m, k, n, lhs, rhs, &mut data);
+        return Ok(data);
+    }
     ft_kernel_cpu::matmul_tensor_contiguous_f32_into(&mut data, lhs, rhs, lhs_meta, rhs_meta)
         .map_err(kernel_err)?;
     Ok(data)
+}
+
+/// Whether large products may take FrankenTorch's own AVX2 kernel, whose results
+/// differ from `matrixmultiply`'s in the last bits (DISC-030). On by default;
+/// `FW_MATMUL_BLOCKED=0` gives the other route, for comparisons.
+fn blocked_matmul_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("FW_MATMUL_BLOCKED").as_deref() != Ok("0"));
+    *ON
 }
 
 /// Runtime gate for GPU matmul offload (Apple Silicon). `true` iff a Metal GPU is
@@ -709,6 +719,73 @@ fn metal_offload_enabled() -> bool {
 #[cfg(target_os = "macos")]
 const METAL_MIN_MKN: usize = 2_000_000_000;
 
+/// The most buffers that [`give_back`] keeps. An encoder layer has twelve.
+const MOST_SPARE_BUFFERS: usize = 16;
+
+thread_local! {
+    /// Buffers of finished matrices for the next ones of about their size;
+    /// `None` while no [`BufferReuse`] is alive.
+    static SPARE_BUFFERS: std::cell::RefCell<Option<Vec<Vec<f32>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While this is alive, matrices on this thread take over the buffers that earlier
+/// ones gave back with [`give_back`]. Dropping it frees them all.
+///
+/// The system hands out blocks of several MB as fresh pages, clears each one, and
+/// takes them back when they are freed. Every encoder layer needs the same ones,
+/// and all threads share one memory map, so with many threads this took up to a
+/// quarter of the encoder's time (bd-fbmt).
+pub(crate) struct BufferReuse {
+    /// The store of an earlier one that is still alive.
+    outer: Option<Vec<Vec<f32>>>,
+    /// The store belongs to this thread.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl BufferReuse {
+    /// `FW_REUSE_BUFFERS=0` keeps the store closed, for comparisons.
+    pub(crate) fn begin() -> Self {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("FW_REUSE_BUFFERS").as_deref() != Ok("0"));
+        Self {
+            outer: SPARE_BUFFERS.replace(ON.then(Vec::new)),
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for BufferReuse {
+    fn drop(&mut self) {
+        SPARE_BUFFERS.set(self.outer.take());
+    }
+}
+
+/// Let a later matrix take this buffer over; see [`BufferReuse`].
+pub(crate) fn give_back(buffer: Vec<f32>) {
+    SPARE_BUFFERS.with_borrow_mut(|spare| {
+        if let Some(spare) = spare
+            && spare.len() < MOST_SPARE_BUFFERS
+        {
+            spare.push(buffer);
+        }
+    });
+}
+
+/// The smallest buffer that was given back and holds `n` values, cut to that
+/// length, unless even that one is more than twice as long. Its values are old.
+fn spare_buffer(n: usize) -> Option<Vec<f32>> {
+    SPARE_BUFFERS.with_borrow_mut(|spare| {
+        let spare = spare.as_mut()?;
+        let index = (0..spare.len())
+            .filter(|&index| (n..=n.saturating_mul(2)).contains(&spare[index].len()))
+            .min_by_key(|&index| spare[index].len())?;
+        let mut buffer = spare.swap_remove(index);
+        buffer.truncate(n);
+        Some(buffer)
+    })
+}
+
 /// Allocate an `[n]` f32 buffer that the caller **fully overwrites** before any
 /// read, skipping the dead serial zero-init — the same dead-work elision as
 /// [`matmul_into_uninit`] (d44f1fa). Used for the decode's per-token GEMV/logits
@@ -723,6 +800,9 @@ pub fn gemv_out_buf(n: usize) -> Vec<f32> {
     static FORCE_ZEROINIT: OnceLock<bool> = OnceLock::new();
     if *FORCE_ZEROINIT.get_or_init(|| std::env::var_os("FW_DECODE_ZEROINIT").is_some()) {
         return vec![0.0f32; n];
+    }
+    if let Some(used) = spare_buffer(n) {
+        return used;
     }
     let mut v: Vec<f32> = Vec::with_capacity(n);
     // SAFETY: `n` elements of capacity are reserved just above; the caller's GEMV
@@ -829,22 +909,91 @@ pub(crate) fn matmul_raw_lhs_cpu(lhs: &[f32], m: usize, b: &Mat) -> FwResult<Mat
 /// or `bias.len() != w_t.cols`) or kernel rejection.
 pub fn matmul_bias(x: &Mat, w_t: &Mat, bias: Option<&[f32]>) -> FwResult<Mat> {
     let mut out = matmul(x, w_t)?;
-    if let Some(b) = bias {
-        if b.len() != out.cols {
-            return Err(FwError::InvalidRequest(format!(
-                "matmul_bias: bias len {} != out cols {}",
-                b.len(),
-                out.cols
-            )));
-        }
-        let cols = out.cols;
-        for row in out.data.chunks_mut(cols) {
-            for (v, &bv) in row.iter_mut().zip(b.iter()) {
-                *v += bv;
-            }
-        }
+    if let Some(bias) = bias {
+        add_bias_to_rows(&mut out, bias)?;
     }
     Ok(out)
+}
+
+fn add_bias_to_rows(out: &mut Mat, bias: &[f32]) -> FwResult<()> {
+    const PAR_THRESHOLD: usize = 1 << 17;
+    if bias.len() != out.cols {
+        return Err(FwError::InvalidRequest(format!(
+            "matmul_bias: bias len {} != out cols {}",
+            bias.len(),
+            out.cols
+        )));
+    }
+    let cols = out.cols;
+    let add_bias = |row: &mut [f32]| {
+        for (v, &bv) in row.iter_mut().zip(bias) {
+            *v += bv;
+        }
+    };
+    if out.data.len() < PAR_THRESHOLD {
+        out.data.chunks_mut(cols).for_each(add_bias);
+    } else {
+        out.data
+            .par_chunks_mut(cols)
+            .with_min_len(16)
+            .for_each(add_bias);
+    }
+    Ok(())
+}
+
+/// Whether this processor multiplies by f16 weights as fast as by an f32 copy.
+///
+/// FrankenTorch's kernel for x86 rearranges the weights for every product, and
+/// widens f16 ones on the way. Not while a setting asks for a route that only the
+/// f32 copy has.
+pub(crate) fn multiplies_f16_weights() -> bool {
+    blocked_matmul_enabled() && !strict_parity_sgemm() && ft_kernel_cpu::has_half_columns_kernel()
+}
+
+/// [`matmul_bias`] for weights as the model file holds them: `[out, inp]`, f16.
+///
+/// Where [`multiplies_f16_weights`], every product takes FrankenTorch's own kernel.
+/// If it is large enough for the f32 copy to take that one too, the bits are the
+/// same. Elsewhere this is [`gemv_f16_batch`].
+///
+/// # Errors
+/// [`FwError::InvalidRequest`] on a dimension mismatch.
+pub(crate) fn matmul_bias_f16(
+    x: &Mat,
+    weights: &[Float16],
+    out: usize,
+    inp: usize,
+    bias: Option<&[f32]>,
+) -> FwResult<Mat> {
+    if x.cols != inp || weights.len() != out * inp {
+        return Err(FwError::InvalidRequest(format!(
+            "matmul_bias_f16: [{},{}] x {} weights for [{out},{inp}]",
+            x.rows,
+            x.cols,
+            weights.len()
+        )));
+    }
+    let mut y = Mat::from_vec(x.rows, out, gemv_out_buf(x.rows * out));
+    if y.data.is_empty() {
+        return Ok(y);
+    }
+    if multiplies_f16_weights()
+        && ft_kernel_cpu::matmul_f32_by_half_columns(
+            x.rows,
+            inp,
+            out,
+            &x.data,
+            weights,
+            &mut y.data,
+        )
+    {
+        if let Some(bias) = bias {
+            add_bias_to_rows(&mut y, bias)?;
+        }
+    } else {
+        gemv_f16_batch(weights, out, inp, &x.data, x.rows, bias, &mut y.data);
+    }
+    Ok(y)
 }
 
 /// A linear weight quantized to 7-bit for the maddubs int8 encoder GEMM path
@@ -1856,8 +2005,9 @@ pub fn matmul_bias_i7_gelu(x: &Mat, w: &I7Mat, bias: Option<&[f32]>) -> FwResult
 /// dequant-in-GEMV ([`gemv_f16`]) — `out[o] = dot(W[o, :], x)`, contiguous rows,
 /// no transpose, half the resident bytes.
 ///
-/// Which arm a given weight uses is decided once at load time by the
-/// [`super::f16_compute_enabled`] switch AND the source dtype: only tensors
+/// Which arm a given weight uses is decided once at load time: for the decoder by
+/// the [`super::f16_compute_enabled`] switch, for the encoder by whether
+/// [`matmul_bias_f16`] is as fast as the f32 path; AND by the source dtype: only tensors
 /// that are f16 in the ggml file ever take the [`Self::F16`] arm; f32-stored
 /// tensors (and the whole model when the switch is off) stay [`Self::F32`].
 #[derive(Debug, Clone)]
@@ -3535,7 +3685,10 @@ pub fn gemv_i8_cohort(
 }
 
 /// Dot of an int8 weight row against an **f32** activation (no activation
-/// quantization): `Σ_i (w[i] as f32) · x[i]`. Scalar fallback.
+/// quantization): `Σ_i (w[i] as f32) · x[i]`, for platforms without AVX2.
+///
+/// It adds in the order of the AVX2 version, so for up to 32 values (a block of
+/// an [`I8BlockMat`] has 32) both give the same bits. The compiler vectorizes it.
 #[cfg(not(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -3543,9 +3696,128 @@ pub fn gemv_i8_cohort(
 )))]
 fn dot_i8w_f32(w: &[i8], x: &[f32]) -> f32 {
     let n = w.len().min(x.len());
+    let (w, x) = (&w[..n], &x[..n]);
+    let (w32, w) = w.as_chunks::<32>();
+    let (x32, x) = x.as_chunks::<32>();
+    let mut lanes = [0.0f32; 8];
+    for (w, x) in w32.iter().zip(x32) {
+        for (lane, sum) in lanes.iter_mut().zip(lanes_i8w_f32_32(w, x)) {
+            *lane += sum;
+        }
+    }
+    let mut acc = add_lanes_in_pairs(&lanes);
+    let (w8, w) = w.as_chunks::<8>();
+    let (x8, x) = x.as_chunks::<8>();
+    for (w, x) in w8.iter().zip(x8) {
+        acc += add_lanes_in_pairs(&std::array::from_fn(|l| f32::from(w[l]) * x[l]));
+    }
+    for (&w, &x) in w.iter().zip(x) {
+        acc += f32::from(w) * x;
+    }
+    acc
+}
+
+/// The products of 32 weights and activations as eight sums of four: lane `l`
+/// is `(p[l] + p[8 + l]) + (p[16 + l] + p[24 + l])`.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+)))]
+#[inline(always)]
+fn lanes_i8w_f32_32(w: &[i8; 32], x: &[f32; 32]) -> [f32; 8] {
+    let p = |i: usize| f32::from(w[i]) * x[i];
+    std::array::from_fn(|l| (p(l) + p(8 + l)) + (p(16 + l) + p(24 + l)))
+}
+
+/// The sum of eight lanes, neighbours first, as two `hadd`s and an addition of
+/// the halves give it.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+)))]
+#[inline(always)]
+fn add_lanes_in_pairs(l: &[f32; 8]) -> f32 {
+    ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]))
+}
+
+/// [`dot_i8w_f32`] of four blocks of 32 at once, bit for bit.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+)))]
+#[inline(always)]
+fn dot_i8w_f32_4x32(w: &[i8; 128], x: &[f32; 128]) -> [f32; 4] {
+    let (w, x) = (w.as_chunks::<32>().0, x.as_chunks::<32>().0);
+    let lanes: [[f32; 8]; 4] = std::array::from_fn(|b| lanes_i8w_f32_32(&w[b], &x[b]));
+    lanes.map(|lanes| add_lanes_in_pairs(&lanes))
+}
+
+/// [`dot_i8w_f32`] of four blocks of 32 at once, bit for bit: `hadd` adds
+/// neighbouring lanes, so two rounds of it over four vectors and one addition of
+/// the halves add every block in the order of the one-block version. That one
+/// spends more time on its seven scalar additions than on the products.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[inline]
+#[allow(unsafe_code)]
+fn dot_i8w_f32_4x32(w: &[i8; 128], x: &[f32; 128]) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    // SAFETY: AVX2 is guaranteed by the cfg. Every load is of 8 weights or 8
+    // activations at `at + 0..32` with `at <= 96`, inside the arrays of 128.
+    unsafe {
+        let product = |i: usize| {
+            _mm256_mul_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                    w.as_ptr().add(i).cast(),
+                ))),
+                _mm256_loadu_ps(x.as_ptr().add(i)),
+            )
+        };
+        let lanes = |at: usize| {
+            _mm256_add_ps(
+                _mm256_add_ps(product(at), product(at + 8)),
+                _mm256_add_ps(product(at + 16), product(at + 24)),
+            )
+        };
+        let pairs = _mm256_hadd_ps(
+            _mm256_hadd_ps(lanes(0), lanes(32)),
+            _mm256_hadd_ps(lanes(64), lanes(96)),
+        );
+        let sums = _mm_add_ps(
+            _mm256_castps256_ps128(pairs),
+            _mm256_extractf128_ps::<1>(pairs),
+        );
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), sums);
+        out
+    }
+}
+
+/// One row of an [`I8BlockMat`] times `x`: every block's dot times its scale,
+/// added block after block.
+#[inline]
+fn dot_i8w_f32_blocks(w: &[i8], scales: &[f32], x: &[f32], block: usize) -> f32 {
     let mut acc = 0.0f32;
-    for i in 0..n {
-        acc += (w[i] as f32) * x[i];
+    let mut first = 0;
+    if block == 32 {
+        let (scales, _) = scales[..w.len() / 32].as_chunks::<4>();
+        let (w, x) = (w.as_chunks::<128>().0, x.as_chunks::<128>().0);
+        for ((w, x), scales) in w.iter().zip(x).zip(scales) {
+            for (dot, scale) in dot_i8w_f32_4x32(w, x).into_iter().zip(scales) {
+                acc += dot * scale;
+            }
+        }
+        first = scales.len() * 4;
+    }
+    for (b, &scale) in scales.iter().enumerate().skip(first) {
+        let range = b * block..((b + 1) * block).min(w.len());
+        acc += dot_i8w_f32(&w[range.clone()], &x[range]) * scale;
     }
     acc
 }
@@ -3857,12 +4129,7 @@ pub fn gemv_i8w_f32a_blocked(
             let o = o_base + i;
             let wrow = &w.data[o * inp..(o + 1) * inp];
             let srow = &w.scales[o * n_blocks..(o + 1) * n_blocks];
-            let mut acc = 0.0f32;
-            for (b, &sc) in srow.iter().enumerate() {
-                let s = b * block;
-                let e = ((b + 1) * block).min(inp);
-                acc += dot_i8w_f32(&wrow[s..e], &x[s..e]) * sc;
-            }
+            let acc = dot_i8w_f32_blocks(wrow, srow, x, block);
             *slot = acc + bias.map_or(0.0, |bb| bb[o]);
         }
     };
@@ -3929,12 +4196,7 @@ pub fn gemv_i8w_f32a_blocked_batch(
                 let srow = &w.scales[o * n_blocks..(o + 1) * n_blocks];
                 for t in 0..tq {
                     let xrow = &x[t * inp..(t + 1) * inp];
-                    let mut acc = 0.0f32;
-                    for (b, &sc) in srow.iter().enumerate() {
-                        let s = b * block;
-                        let e = ((b + 1) * block).min(inp);
-                        acc += dot_i8w_f32(&wrow[s..e], &xrow[s..e]) * sc;
-                    }
+                    let acc = dot_i8w_f32_blocks(wrow, srow, xrow, block);
                     local[local_o * tq + t] = acc + bias.map_or(0.0, |bb| bb[o]);
                 }
             }
@@ -4959,14 +5221,14 @@ pub fn softmax_rows(x: &mut Mat) {
     if cols == 0 {
         return;
     }
-    // Default: per-row max-subtract / scalar-libm exp / normalize, order unchanged
-    // (byte-identical). `FW_SIMD_EXP` swaps the exp numerator for the AVX2 poly
+    // Default: per-row max-subtract / exp / normalize, each value with the bits of
+    // the C library's `expf`. `FW_SIMD_EXP` swaps the exp numerator for the AVX2 poly
     // (owner-gated, non-byte-exact). Rows are independent, so fan out over contiguous
     // row bands (disjoint slices of `x.data`); threshold in elements keeps small
     // score matrices serial.
     let use_simd = simd_exp_softmax_enabled();
     let softmax_row = move |row: &mut [f32]| {
-        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let max = ft_kernel_cpu::largest_f32(row);
         if !max.is_finite() {
             // All -inf (e.g. fully masked row): leave as-is to avoid NaNs.
             return;
@@ -4974,15 +5236,17 @@ pub fn softmax_rows(x: &mut Mat) {
         let sum = if use_simd {
             softmax_row_poly_numer(row, max)
         } else {
-            let mut sum = 0.0f32;
-            for v in row.iter_mut() {
-                // A NaN score (e.g. from an upstream overflow) would make
-                // `(*v - max).exp()` NaN, poison `sum`, skip normalization, and
-                // leave NaN in the row. Treat non-finite contributions as 0.
-                let e = (*v - max).exp();
-                let e = if e.is_finite() { e } else { 0.0 };
-                *v = e;
-                sum += e;
+            let mut sum = ft_kernel_cpu::exp_and_sum_f32(row, max);
+            if sum.is_nan() {
+                // A NaN score (e.g. from an upstream overflow) would skip the
+                // normalization and stay in the row. It counts as 0.
+                sum = 0.0;
+                for v in row.iter_mut() {
+                    if v.is_nan() {
+                        *v = 0.0;
+                    }
+                    sum += *v;
+                }
             }
             sum
         };
@@ -5948,12 +6212,31 @@ pub fn attention_from_i7_qkv(
         maddubs_i7_headmajor(hq, vw, v_bias, &mut va, hh, d_head)?;
     }
     let sdpa_scale = (d_head as f32).powf(-0.5);
-    let o = ft_kernel_cpu::sdpa_forward_f32(
-        &qa, &ka, &va, hh, tq, tq, d_head, d_head, sdpa_scale, false,
-    );
+    let o = head_major_attention(&qa, &ka, &va, hh, tq, tq, d_head, sdpa_scale);
     let mut out = gemv_out_buf(tq * n_state);
     sdpa_scatter_interleaved(&mut out, &o, hh, tq, d_head, n_state, sdpa_gather_chunks());
+    [qa, ka, va].into_iter().for_each(give_back);
     Ok(Mat::from_vec(tq, n_state, out))
+}
+
+/// Attention without a mask over `heads` heads that lie one after the other,
+/// `tq` queries against `tk` keys and values, each `d_head` wide.
+#[allow(clippy::too_many_arguments)]
+fn head_major_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    heads: usize,
+    tq: usize,
+    tk: usize,
+    d_head: usize,
+    scale: f32,
+) -> Vec<f32> {
+    if blocked_matmul_enabled() {
+        ft_kernel_cpu::sdpa_forward_f32_fastest(q, k, v, heads, tq, tk, d_head, d_head, scale)
+    } else {
+        ft_kernel_cpu::sdpa_forward_f32(q, k, v, heads, tq, tk, d_head, d_head, scale, false)
+    }
 }
 
 /// # Errors
@@ -6145,8 +6428,6 @@ fn attention_raw(
     let scale = (d_head as f32).powf(-0.25);
     let cache_len = causal_offset.unwrap_or(0);
 
-    let mut out = vec![0.0f32; tq * n_state];
-
     // Compute one head's [Tq, d_head] output. Each head is independent and
     // its math (gather → scaled qk^T → mask → softmax → @v) is byte-for-byte
     // the serial computation; only the scheduling changes. The inner matmuls
@@ -6273,20 +6554,22 @@ fn attention_raw(
         let sdpa_scale = (d_head as f32).powf(-0.5);
         let o = st!(
             1,
-            ft_kernel_cpu::sdpa_forward_f32(
-                &qa, &ka, &va, hh, tq, tk, d_head, d_head, sdpa_scale, false,
-            )
+            head_major_attention(&qa, &ka, &va, hh, tq, tk, d_head, sdpa_scale)
         );
         // Scatter head-major `o` back to interleaved `out` — same FW_SDPA_GATHER_CHUNKS
         // knob (default 16). This is where the win is: the legacy per-row scatter used
         // tq=1500 fine rayon bands (oversubscribed) → 16 bands is ~1.6× faster on the real
         // quiet encoder (42.4→25.9 ms/window, byte-identical). See NEGATIVE_EVIDENCE 2026-07-04.
+        let mut out = gemv_out_buf(tq * n_state);
         st!(
             2,
             sdpa_scatter_interleaved(&mut out, &o, hh, tq, d_head, n_state, gchunks)
         );
+        [qa, ka, va].into_iter().for_each(give_back);
         return Ok(Mat::from_vec(tq, n_state, out));
     }
+
+    let mut out = vec![0.0f32; tq * n_state];
 
     const PAR_THRESHOLD: usize = 1 << 18; // tq*tk*n_head elements of real work
     let work = tq.saturating_mul(tk).saturating_mul(n_head);
@@ -6451,29 +6734,118 @@ fn attention_decode_step(q: &Mat, k: &[f32], v: &[f32], tk: usize, n_head: usize
         }
         // scores[j] = sum_d qh[d] * (k[j,base+d] * scale). Same per-term product
         // and same summation order (d ascending) as the m=1 SAXPY over `kh_t`.
-        for (j, sj) in scores.iter_mut().enumerate() {
-            let krow = &k[j * n_state + base..j * n_state + base + d_head];
-            let mut acc = 0.0f32;
-            for (d, &qd) in qh.iter().enumerate() {
-                acc += qd * (krow[d] * scale);
-            }
-            *sj = acc;
-        }
+        score_cached_keys(&qh, &k[base..], n_state, scale, &mut scores);
         // No causal mask: at tq==1 the query attends to every cached key.
         let mut sm = Mat::from_vec(1, tk, std::mem::take(&mut scores));
         softmax_rows(&mut sm);
         scores = sm.data;
-        // out[base+d] += sum_j scores[j] * v[j,base+d] (j ascending == m=1 SAXPY).
-        // AVX2 `axpy_f32_into` vectorizes across the INDEPENDENT output slots `d`
-        // (separate mul+add, NOT fmadd) so the per-slot j-ascending sum is
-        // bit-identical to the scalar `*o += sj*vd` loop it replaces.
-        for (j, &sj) in scores.iter().enumerate() {
-            let vrow = &v[j * n_state + base..j * n_state + base + d_head];
-            let orow = &mut out[base..base + d_head];
-            axpy_f32_into(orow, sj, vrow);
-        }
+        // out[base+d] = sum_j scores[j] * v[j,base+d] (j ascending == m=1 SAXPY).
+        sum_weighted_rows(&scores, &v[base..], n_state, &mut out[base..base + d_head]);
     }
     Ok(Mat::from_vec(1, n_state, out))
+}
+
+/// `out[j] = Σ_d q[d]·(keys[j·stride + d]·scale)`: one head's query against every
+/// cached key. Each sum runs in the order of `d`, eight keys side by side.
+fn score_cached_keys(q: &[f32], keys: &[f32], stride: usize, scale: f32, out: &mut [f32]) {
+    let row = |j: usize| &keys[j * stride..j * stride + q.len()];
+    let (eights, rest) = out.as_chunks_mut::<8>();
+    let first = eights.len() * 8;
+    for (group, sums) in eights.iter_mut().enumerate() {
+        *sums = score_eight_keys(q, std::array::from_fn(|t| row(group * 8 + t)), scale);
+    }
+    for (j, sum) in rest.iter_mut().enumerate() {
+        let mut acc = 0.0f32;
+        for (&q, &key) in q.iter().zip(row(first + j)) {
+            acc += q * (key * scale);
+        }
+        *sum = acc;
+    }
+}
+
+/// Eight sums of [`score_cached_keys`]: every step adds one `d` to all of them.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+fn score_eight_keys(q: &[f32], keys: [&[f32]; 8], scale: f32) -> [f32; 8] {
+    let keys = keys.map(|key| &key[..q.len()]);
+    let mut sums = [0.0f32; 8];
+    for (d, &q) in q.iter().enumerate() {
+        for (sum, key) in sums.iter_mut().zip(&keys) {
+            *sum += q * (key[d] * scale);
+        }
+    }
+    sums
+}
+
+/// Eight sums of [`score_cached_keys`]. The keys lie in rows, but a step needs
+/// one value of each, so four columns at a time are turned into vectors. Product
+/// and sum stay two operations with two roundings: the bits of the plain loop.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[allow(unsafe_code)]
+fn score_eight_keys(q: &[f32], keys: [&[f32]; 8], scale: f32) -> [f32; 8] {
+    use core::arch::x86_64::*;
+    let keys = keys.map(|key| &key[..q.len()]);
+    let mut sums = [0.0f32; 8];
+    let fours = q.len() / 4 * 4;
+    // SAFETY: AVX2 is guaranteed by the cfg. Every load is of four values at
+    // `d..d + 4` with `d + 4 <= fours <= q.len()`, the length of every key.
+    unsafe {
+        let four = |t: usize, d: usize| _mm_loadu_ps(keys[t].as_ptr().add(d));
+        // Keys `t` and `t + 4` share a register, one in each half.
+        let two = |t: usize, d: usize| {
+            _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(four(t, d)), four(t + 4, d))
+        };
+        let scale = _mm256_set1_ps(scale);
+        let mut acc = _mm256_setzero_ps();
+        for d in (0..fours).step_by(4) {
+            let (k0, k1, k2, k3) = (two(0, d), two(1, d), two(2, d), two(3, d));
+            let (low01, high01) = (_mm256_unpacklo_ps(k0, k1), _mm256_unpackhi_ps(k0, k1));
+            let (low23, high23) = (_mm256_unpacklo_ps(k2, k3), _mm256_unpackhi_ps(k2, k3));
+            let columns = [
+                _mm256_shuffle_ps::<0b01_00_01_00>(low01, low23),
+                _mm256_shuffle_ps::<0b11_10_11_10>(low01, low23),
+                _mm256_shuffle_ps::<0b01_00_01_00>(high01, high23),
+                _mm256_shuffle_ps::<0b11_10_11_10>(high01, high23),
+            ];
+            for (column, &q) in columns.into_iter().zip(&q[d..d + 4]) {
+                let term = _mm256_mul_ps(_mm256_set1_ps(q), _mm256_mul_ps(column, scale));
+                acc = _mm256_add_ps(acc, term);
+            }
+        }
+        _mm256_storeu_ps(sums.as_mut_ptr(), acc);
+    }
+    for (d, &q) in q.iter().enumerate().skip(fours) {
+        for (sum, key) in sums.iter_mut().zip(&keys) {
+            *sum += q * (key[d] * scale);
+        }
+    }
+    sums
+}
+
+/// `out[d] = Σ_j weights[j]·rows[j·stride + d]`, every sum in the order of `j`.
+///
+/// 32 sums at a time, so that they stay in registers for all rows; adding row
+/// after row to `out` (as [`axpy_f32_into`] does) waits for each store to come
+/// back. Product and sum are two roundings, so the bits are the same.
+fn sum_weighted_rows(weights: &[f32], rows: &[f32], stride: usize, out: &mut [f32]) {
+    let (wide, rest) = out.as_chunks_mut::<32>();
+    let first = wide.len() * 32;
+    for (chunk, out) in wide.iter_mut().enumerate() {
+        let mut sums = [0.0f32; 32];
+        for (j, &weight) in weights.iter().enumerate() {
+            let at = j * stride + chunk * 32;
+            for (sum, &value) in sums.iter_mut().zip(&rows[at..at + 32]) {
+                *sum += weight * value;
+            }
+        }
+        *out = sums;
+    }
+    for (d, out) in rest.iter_mut().enumerate() {
+        let mut sum = 0.0f32;
+        for (j, &weight) in weights.iter().enumerate() {
+            sum += weight * rows[j * stride + first + d];
+        }
+        *out = sum;
+    }
 }
 
 /// Packed-key variant of [`attention_decode_step`]. Keys are mirrored as
@@ -6727,7 +7099,7 @@ impl LstmRecurrentActivation {
     #[inline]
     fn apply(self, value: f32) -> f32 {
         match self {
-            Self::LogisticSigmoid => 1.0 / (1.0 + (-value).exp()),
+            Self::LogisticSigmoid => 1.0 / (1.0 + ft_kernel_cpu::exp_f32(-value)),
             Self::HardSigmoid => (0.2 * value + 0.5).clamp(0.0, 1.0),
         }
     }
@@ -7977,6 +8349,43 @@ mod tests {
     }
 
     #[test]
+    fn a_buffer_given_back_serves_the_next_matrix_of_about_its_size() {
+        give_back(vec![1.0; 100]);
+        assert_eq!(spare_buffer(100), None, "nothing is kept without a store");
+
+        let store = BufferReuse::begin();
+        give_back(vec![1.0; 100]);
+        give_back(vec![2.0; 150]);
+        assert_eq!(spare_buffer(151), None, "too short");
+        assert_eq!(spare_buffer(49), None, "more than twice as long");
+        assert_eq!(
+            spare_buffer(90),
+            Some(vec![1.0; 90]),
+            "the smallest that fits"
+        );
+        assert_eq!(gemv_out_buf(90), vec![2.0; 90]);
+        assert_eq!(spare_buffer(90), None, "each serves once");
+
+        give_back(vec![3.0; 100]);
+        drop(BufferReuse::begin());
+        assert_eq!(
+            spare_buffer(100),
+            Some(vec![3.0; 100]),
+            "an inner store leaves the outer one alone"
+        );
+
+        for _ in 0..2 * MOST_SPARE_BUFFERS {
+            give_back(vec![0.0; 10]);
+        }
+        let kept = std::iter::from_fn(|| spare_buffer(10)).count();
+        assert_eq!(kept, MOST_SPARE_BUFFERS);
+
+        give_back(vec![4.0; 100]);
+        drop(store);
+        assert_eq!(spare_buffer(100), None, "nothing is left over");
+    }
+
+    #[test]
     fn sdpa_gather_head_major_chunk_invariant() {
         // The gather output must be IDENTICAL for any chunk count (pure data movement)
         // and must equal the historical per-head reference. Covers chunks < / == / > hh
@@ -8273,6 +8682,58 @@ mod tests {
         // No-bias path == plain matmul.
         let no_bias = matmul_bias(&x, &w_t, None).unwrap();
         assert!(max_rel_err(&no_bias.data, &base.data) < 1e-5);
+
+        // Large enough to be divided among threads.
+        let x = rng.mat(300, 2);
+        let w_t = rng.mat(2, 512);
+        let bias = rng.mat(1, 512).data;
+        let got = matmul_bias(&x, &w_t, Some(&bias)).unwrap();
+        let expected: Vec<f32> = matmul_bias(&x, &w_t, None)
+            .unwrap()
+            .data
+            .iter()
+            .zip(bias.iter().cycle())
+            .map(|(value, b)| value + b)
+            .collect();
+        assert_eq!(got.data, expected);
+    }
+
+    /// bd-l2dc: f16 weights as the file holds them against their transposed f32
+    /// copy. In a product large enough for both to take the same kernel, the bits
+    /// are the same.
+    #[test]
+    fn matmul_bias_f16_gives_the_product_of_the_f32_copy() {
+        let mut rng = Lcg::new(19);
+        for (rows, inp, out) in [(1, 384, 384), (7, 13, 5), (40, 64, 100), (300, 256, 260)] {
+            let (halves, floats) = rand_f16_weight(&mut rng, out, inp);
+            let w_t = Mat::from_vec(
+                inp,
+                out,
+                (0..inp)
+                    .flat_map(|i| (0..out).map(move |o| o * inp + i))
+                    .map(|at| floats[at])
+                    .collect(),
+            );
+            let x = rng.mat(rows, inp);
+            let bias = rng.mat(1, out).data;
+            for bias in [None, Some(&bias[..])] {
+                let got = matmul_bias_f16(&x, &halves, out, inp, bias).unwrap();
+                let want = matmul_bias(&x, &w_t, bias).unwrap();
+                assert_eq!((got.rows, got.cols), (rows, out));
+                if multiplies_f16_weights() && rows * inp * out >= 1 << 24 {
+                    let bits = |m: &Mat| m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&got), bits(&want), "{rows}x{inp}x{out}");
+                } else {
+                    let error = max_rel_err_k(&got.data, &want.data, inp);
+                    assert!(error < 1e-3, "{rows}x{inp}x{out}: {error}");
+                }
+            }
+        }
+        let (halves, _) = rand_f16_weight(&mut rng, 3, 4);
+        let empty = matmul_bias_f16(&Mat::zeros(0, 4), &halves, 3, 4, None).unwrap();
+        assert_eq!((empty.rows, empty.cols), (0, 3));
+        assert!(matmul_bias_f16(&Mat::zeros(2, 5), &halves, 3, 4, None).is_err());
+        assert!(matmul_bias_f16(&Mat::zeros(2, 4), &halves, 4, 4, None).is_err());
     }
 
     #[test]
@@ -8942,6 +9403,94 @@ mod tests {
                     y_packed[o],
                     y_probe[o]
                 );
+            }
+        }
+    }
+
+    /// The product with block scales, written out in the order that every
+    /// platform has to keep, for whole blocks, short last blocks and rows whose
+    /// number of blocks is not a multiple of four.
+    #[test]
+    fn block_scaled_product_adds_in_one_order_everywhere() {
+        fn pairs(p: [f32; 8]) -> f32 {
+            ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]))
+        }
+        fn block_dot(w: &[i8], x: &[f32]) -> f32 {
+            let p: Vec<f32> = w.iter().zip(x).map(|(&w, &x)| f32::from(w) * x).collect();
+            let mut sum = 0.0f32;
+            let mut at = 0;
+            if p.len() == 32 {
+                sum = pairs(std::array::from_fn(|l| {
+                    (p[l] + p[8 + l]) + (p[16 + l] + p[24 + l])
+                }));
+                at = 32;
+            }
+            while at + 8 <= p.len() {
+                sum += pairs(std::array::from_fn(|l| p[at + l]));
+                at += 8;
+            }
+            p[at..].iter().fold(sum, |sum, p| sum + p)
+        }
+
+        let mut rng = Lcg::new(0x1B10_C4D5);
+        for inp in [5usize, 31, 32, 96, 128, 160, 389, 1500, 1536] {
+            let out = 7;
+            let weights: Vec<Float16> = (0..out * inp)
+                .map(|_| Float16::from_f32(rng.next_f32() * 0.4))
+                .collect();
+            let x: Vec<f32> = (0..inp).map(|_| rng.next_f32()).collect();
+            let bias: Vec<f32> = (0..out).map(|_| rng.next_f32()).collect();
+            let w = quantize_f16_to_i8_blocked(&weights, out, inp, 32);
+            let mut got = vec![0.0f32; out];
+            gemv_i8w_f32a_blocked(&w, &x, Some(&bias), &mut got);
+            for (o, got) in got.iter().enumerate() {
+                let row = &w.data[o * inp..(o + 1) * inp];
+                let scales = &w.scales[o * inp.div_ceil(32)..];
+                let mut sum = 0.0f32;
+                for (b, (row, x)) in row.chunks(32).zip(x.chunks(32)).enumerate() {
+                    sum += block_dot(row, x) * scales[b];
+                }
+                let want = sum + bias[o];
+                assert_eq!(got.to_bits(), want.to_bits(), "{inp} values, row {o}");
+            }
+        }
+    }
+
+    /// The one-token attention step against its definition, one product and one
+    /// addition after the other.
+    #[test]
+    fn attention_step_gives_the_bits_of_the_plain_loops() {
+        let mut rng = Lcg::new(0x5C0_4E5);
+        for (n_head, d_head) in [(2usize, 3usize), (3, 8), (2, 37), (6, 64), (4, 100)] {
+            let n_state = n_head * d_head;
+            for tk in [1usize, 7, 8, 9, 27] {
+                let q = rng.mat(1, n_state);
+                let k = rng.mat(tk, n_state);
+                let v = rng.mat(tk, n_state);
+                let got = attention_decode_step(&q, &k.data, &v.data, tk, n_head).unwrap();
+
+                let scale = (d_head as f32).powf(-0.25);
+                for h in 0..n_head {
+                    let head = h * d_head..(h + 1) * d_head;
+                    let mut scores = Mat::zeros(1, tk);
+                    for (j, score) in scores.data.iter_mut().enumerate() {
+                        for (q, k) in q.data[head.clone()].iter().zip(&k.row(j)[head.clone()]) {
+                            *score += (q * scale) * (k * scale);
+                        }
+                    }
+                    softmax_rows(&mut scores);
+                    for d in head {
+                        let mut want = 0.0f32;
+                        for (j, score) in scores.data.iter().enumerate() {
+                            want += score * v.row(j)[d];
+                        }
+                        assert_eq!(
+                            got.data[d].to_bits(),
+                            want.to_bits(),
+                            "{n_head} heads of {d_head}, {tk} tokens, output {d}"
+                        );
+                    }
+                }
             }
         }
     }

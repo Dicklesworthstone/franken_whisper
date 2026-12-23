@@ -322,6 +322,18 @@ impl SafetensorsFile {
         })
     }
 
+    /// Whether [`from_owned_bytes`](Self::from_owned_bytes) would accept
+    /// `bytes`, for a caller that still needs them if it would not.
+    pub(crate) fn check_directory(bytes: &[u8]) -> FwResult<()> {
+        Self::parse_directory(bytes).map(|_| ())
+    }
+
+    /// The buffer this file was made of by
+    /// [`from_owned_bytes`](Self::from_owned_bytes).
+    pub(crate) fn owned_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     /// Parse from an in-memory safetensors byte buffer (the testable core of
     /// [`load`](Self::load)).
     ///

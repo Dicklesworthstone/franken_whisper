@@ -37,8 +37,9 @@
 //!
 //! Linear weights in ggml are stored `[out, in]` (PyTorch order).
 //! [`nn::matmul_bias`] wants the pre-transposed `[in, out]`, so
-//! [`EncoderWeights::from_ggml`] transposes **every** linear weight **once**
-//! at load. Conv weights keep their flat `[Cout, Cin, K]` ggml order, which is
+//! [`EncoderWeights::from_ggml`] transposes a linear weight **once** at load,
+//! unless it stays as it is ([`load_linear_maybe_i7`]).
+//! Conv weights keep their flat `[Cout, Cin, K]` ggml order, which is
 //! exactly what [`nn::conv1d`] consumes. Layer-norm `weight`/`bias` and conv
 //! biases are loaded as-is.
 //!
@@ -70,20 +71,14 @@ const CONV_PAD: usize = 1;
 /// MLP inner-dimension expansion factor (`Linear(n, 4n)` then `Linear(4n, n)`).
 const MLP_RATIO: usize = 4;
 
-/// Pre-transposed weights for a single encoder transformer block.
-///
-/// All linear weights are stored in `[in, out]` order (transposed once from
-/// ggml's `[out, in]`) so [`nn::matmul_bias`] is a contiguous `x @ w_t`.
+/// Weights for a single encoder transformer block.
 #[derive(Debug, Clone)]
 struct EncoderLayer {
     /// `attn_ln` (pre-attention layer-norm) scale/shift, length `n_state`.
     attn_ln_w: Vec<f32>,
     attn_ln_b: Vec<f32>,
-    /// Query projection: natively always the pre-transposed f32 arm
-    /// (`[in, out]`, [`nn::WeightMat::F32`] — byte-identical to the former
-    /// bare `Mat` fields); on wasm32 an f16-stored tensor takes the
-    /// f16-resident [`nn::WeightMat::F16`] arm (bd-m2jm) so a large model's
-    /// encoder fits the 4 GB address space. Plus bias.
+    /// Query projection + bias. [`load_linear_maybe_i7`] decides how it is stored:
+    /// transposed f32 (`[in, out]`) or f16 as in the file.
     attn_q_w: nn::WeightMat,
     attn_q_b: Vec<f32>,
     /// Key projection (same storage rule); **no bias** (whisper).
@@ -120,6 +115,39 @@ struct EncoderLayer {
 }
 
 impl EncoderLayer {
+    /// The layer as the CPU load builds it without int8 copies. f32 holds every
+    /// f16 exactly, so the CPU blocks compute the same from either.
+    #[cfg(target_os = "macos")]
+    fn from_metal(l: &ft_kernel_metal::fused::LayerWeightsGpu) -> Self {
+        let matrix = |w: &ft_kernel_metal::fused::GpuWeightF16| {
+            nn::WeightMat::F32(Mat::from_vec(w.rows, w.cols, w.download()))
+        };
+        Self {
+            attn_ln_w: l.ln1_g.download(),
+            attn_ln_b: l.ln1_b.download(),
+            attn_q_w: matrix(&l.wq),
+            attn_q_b: l.bq.download(),
+            attn_k_w: matrix(&l.wk),
+            attn_v_w: matrix(&l.wv),
+            attn_v_b: l.bv.download(),
+            attn_out_w: matrix(&l.wo),
+            attn_out_b: l.bo.download(),
+            mlp_ln_w: l.ln2_g.download(),
+            mlp_ln_b: l.ln2_b.download(),
+            mlp_fc_w: matrix(&l.w1),
+            mlp_fc_b: l.b1.download(),
+            mlp_proj_w: matrix(&l.w2),
+            mlp_proj_b: l.b2.download(),
+            attn_q_i7: None,
+            attn_k_i7: None,
+            attn_v_i7: None,
+            attn_out_i7: None,
+            mlp_fc_i7: None,
+            mlp_proj_i7: None,
+            attn_out_i8: None,
+        }
+    }
+
     fn resident_bytes(&self) -> usize {
         [
             buffer_capacity_bytes(&self.attn_ln_w),
@@ -185,8 +213,12 @@ pub struct EncoderWeights {
     conv2_b: Vec<f32>,
     /// Positional embedding `[n_ctx, n_state]` (file tensor, row-major).
     pos_emb: Mat,
-    /// Per-layer transformer weights.
+    /// Per-layer transformer weights; none when `metal` holds them. The CPU
+    /// blocks take them from [`EncoderWeights::cpu_layers`].
     layers: Vec<EncoderLayer>,
+    /// The layers of a model that the load put on the Metal encoder.
+    #[cfg(target_os = "macos")]
+    metal: Option<MetalLayers>,
     /// Final `ln_post` scale/shift, length `n_state`.
     ln_post_w: Vec<f32>,
     ln_post_b: Vec<f32>,
@@ -195,6 +227,114 @@ pub struct EncoderWeights {
     cpu_precision: EncoderPrecision,
     /// The gate that picked the CPU weight plan (see [`enc_quant_plan`]).
     cpu_precision_source: &'static str,
+}
+
+/// Transformer layers that the load wrote straight into the Metal encoder's
+/// buffers, as the f16 the file holds. The memory is shared with the CPU, so it
+/// is the only copy: large-v3-turbo takes 1.3 GB there instead of 2.5 GB of f32
+/// for the CPU blocks and 1.3 GB for the GPU (bd-wprw).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+struct MetalLayers {
+    encoder: std::sync::Arc<ft_kernel_metal::fused::EncoderGpu>,
+    /// The f32 layers, built when a forward first runs on the CPU blocks: the
+    /// GPU failed, or a later request for the same model refused it.
+    cpu: std::sync::OnceLock<Vec<EncoderLayer>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalLayers {
+    /// Load the layers of `model` into Metal buffers, or `None` when they are
+    /// not all f16 `[out, in]` matrices in the file, or when a read or the
+    /// device fails. The CPU load that follows then names what is wrong.
+    fn load(
+        model: &GgmlModel,
+        (n_layer, n_state, n_head): (usize, usize, usize),
+        stem: &ft_kernel_metal::fused::StemWeightsRef,
+        (n_mels, n_ctx): (usize, usize),
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> Option<Self> {
+        use ft_kernel_metal::fused::{EncoderGpu, GpuTensor, GpuWeightF16, LayerWeightsGpu};
+
+        let d_ff = n_state * MLP_RATIO;
+        let matrix = |i: usize, name: &str, out: usize, inp: usize| -> Option<GpuWeightF16> {
+            let name = format!("encoder.blocks.{i}.{name}.weight");
+            let (shape, raw) = model.tensor_f16_bytes(&name).ok()?;
+            if shape != [out, inp] {
+                return None;
+            }
+            GpuWeightF16::upload_transposed(&raw, out, inp).ok()
+        };
+        let vector = |i: usize, name: &str, len: usize| -> Option<GpuTensor> {
+            let data = load_vec(model, &format!("encoder.blocks.{i}.{name}"), len).ok()?;
+            GpuTensor::upload(&data, 1, len).ok()
+        };
+        let layer = |i: usize| -> Option<LayerWeightsGpu> {
+            checkpoint().ok()?;
+            Some(LayerWeightsGpu {
+                ln1_g: vector(i, "attn_ln.weight", n_state)?,
+                ln1_b: vector(i, "attn_ln.bias", n_state)?,
+                wq: matrix(i, "attn.query", n_state, n_state)?,
+                bq: vector(i, "attn.query.bias", n_state)?,
+                // whisper key projection has NO bias.
+                wk: matrix(i, "attn.key", n_state, n_state)?,
+                wv: matrix(i, "attn.value", n_state, n_state)?,
+                bv: vector(i, "attn.value.bias", n_state)?,
+                wo: matrix(i, "attn.out", n_state, n_state)?,
+                bo: vector(i, "attn.out.bias", n_state)?,
+                ln2_g: vector(i, "mlp_ln.weight", n_state)?,
+                ln2_b: vector(i, "mlp_ln.bias", n_state)?,
+                w1: matrix(i, "mlp.0", d_ff, n_state)?,
+                b1: vector(i, "mlp.0.bias", d_ff)?,
+                w2: matrix(i, "mlp.2", n_state, d_ff)?,
+                b2: vector(i, "mlp.2.bias", n_state)?,
+            })
+        };
+        let layers = (0..n_layer)
+            .into_par_iter()
+            .map(layer)
+            .collect::<Option<Vec<_>>>()?;
+        let mut encoder = EncoderGpu::from_layers(n_state, n_head, d_ff, layers).ok()?;
+        // Without its stem the encoder still runs the layers, after the CPU stem.
+        let _ = encoder.attach_stem(stem, n_mels, n_ctx);
+        Some(Self {
+            encoder: std::sync::Arc::new(encoder),
+            cpu: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.cpu
+            .get()
+            .into_iter()
+            .flatten()
+            .map(EncoderLayer::resident_bytes)
+            .fold(self.encoder.weight_bytes(), usize::saturating_add)
+    }
+
+    fn cpu_layers(&self) -> &[EncoderLayer] {
+        self.cpu.get_or_init(|| {
+            // Plain threads: a rayon worker that waits here for its own jobs
+            // could steal another window's forward, which would wait for it.
+            let layers = self.encoder.layers();
+            let threads = super::compute_width().min(8);
+            let per_thread = layers.len().div_ceil(threads).max(1);
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = layers
+                    .chunks(per_thread)
+                    .map(|part| {
+                        scope.spawn(move || part.iter().map(EncoderLayer::from_metal).collect())
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .flat_map(|w| -> Vec<EncoderLayer> {
+                        w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+                    })
+                    .collect()
+            })
+        })
+    }
 }
 
 /// Pin on FrankenTorch's process-global SDPA policy for one CPU encoder
@@ -527,6 +667,18 @@ struct EncQuantPlan {
     proj: bool,
 }
 
+impl EncQuantPlan {
+    /// No int8 copies.
+    const F32: Self = Self {
+        q: false,
+        k: false,
+        v: false,
+        out: OutQuant::F32,
+        fc: false,
+        proj: false,
+    };
+}
+
 /// The weight-quant plan for one load and the gate that chose it, in the gates'
 /// precedence order: `FRANKEN_WHISPER_ENC_INT8` (every linear i7), then
 /// `FW_ENC_INT8_ATTN_IN` (q/k/v/fc1 i7), then the quality-safe int8 decision
@@ -566,16 +718,13 @@ fn enc_quant_plan(
         (plan(false, OutQuant::F32, true, false), "FW_ENC_INT8_FC1")
     } else {
         // No int8: all f32, byte-identical to the pre-lever encoder.
-        (
-            plan(false, OutQuant::F32, false, false),
-            "encoder_int8_policy",
-        )
+        (EncQuantPlan::F32, "encoder_int8_policy")
     }
 }
 
-/// Load a linear's `[in, out]` weight and, when `to_i7`, quantize it to i7. When
-/// `free`, the f32 is never handed back (an empty `Mat` is returned), bounding the
-/// transient f32 to ~one linear per rayon worker during the parallel layer load.
+/// Load a linear's weight and, when `to_i7`, quantize it to i7. When `free`, the
+/// f32 is never handed back (an empty `Mat` is returned), bounding the transient
+/// f32 to ~one linear per rayon worker during the parallel layer load.
 ///
 /// The `to_i7 && free` case — the FW_ENC_FREE_F32 peak path — quantizes STRAIGHT from
 /// the resident ggml f16 bytes via [`nn::quantize_f16_bytes_to_i7`], never building
@@ -614,14 +763,20 @@ fn load_linear_maybe_i7(
             Some(nn::quantize_mat_to_i7(&w)),
         ));
     }
-    // wasm32 (bd-m2jm) + iOS (bd-n6wl): keep f16-stored linears f16-RESIDENT,
-    // natural `[out, in]`, multiplied by the same [`nn::gemv_f16_batch`] the
-    // decoder's shipped-default f16 path uses. Halves resident encoder bytes
-    // so large-v3-turbo fits the 4 GB wasm address space and the phone's
-    // jetsam budget; the F16 arm exists only here, so every desktop path
-    // below is byte-identical to before.
-    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
-    if !to_i7 && let Ok((shape, halves)) = model.tensor_f16_halves(name) {
+    // Keep f16 weights as the file holds them, `[out, in]`, wherever that costs no
+    // speed: on x86 (bd-l2dc), where the product widens them itself. An f32 copy
+    // of large-v3-turbo's takes 1.3 GB more. wasm32 (bd-m2jm) and iOS (bd-n6wl) do
+    // it for the memory alone: a tab has 4 GB of addresses, a phone's app less.
+    // What needs the f32 copy: the Metal upload on macOS ([`nn::WeightMat::f32_mat`])
+    // and the two harnesses that round weights or activations.
+    if !to_i7
+        && (cfg!(any(target_arch = "wasm32", target_os = "ios"))
+            || !cfg!(target_os = "macos")
+                && nn::multiplies_f16_weights()
+                && super::enc_weight_roundtrip().is_none()
+                && super::enc_act_roundtrip().is_none())
+        && let Ok((shape, halves)) = model.tensor_f16_halves(name)
+    {
         if shape != [out_dim, in_dim] {
             return Err(FwError::InvalidRequest(format!(
                 "encoder tensor '{name}' has shape {shape:?}, expected {:?}",
@@ -814,10 +969,22 @@ impl EncoderWeights {
         ]
         .into_iter()
         .fold(0, usize::saturating_add);
+        #[cfg(target_os = "macos")]
+        let fixed =
+            fixed.saturating_add(self.metal.as_ref().map_or(0, MetalLayers::resident_bytes));
         self.layers
             .iter()
             .map(EncoderLayer::resident_bytes)
             .fold(fixed, usize::saturating_add)
+    }
+
+    /// The layers as the CPU blocks take them.
+    fn cpu_layers(&self) -> &[EncoderLayer] {
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = &self.metal {
+            return metal.cpu_layers();
+        }
+        &self.layers
     }
 
     /// The encoder embedding width (`n_audio_state`).
@@ -829,6 +996,10 @@ impl EncoderWeights {
     /// The number of transformer layers (`n_audio_layer`).
     #[must_use]
     pub fn n_layers(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = &self.metal {
+            return metal.encoder.layers().len();
+        }
         self.layers.len()
     }
 
@@ -900,17 +1071,7 @@ impl EncoderWeights {
                 "admitted_opt_in_int8",
             )
         } else {
-            (
-                EncQuantPlan {
-                    q: false,
-                    k: false,
-                    v: false,
-                    out: OutQuant::F32,
-                    fc: false,
-                    proj: false,
-                },
-                "admitted_default_f32",
-            )
+            (EncQuantPlan::F32, "admitted_default_f32")
         };
         Self::from_ggml_with_plan(model, plan, cpu_precision_source, checkpoint)
     }
@@ -983,6 +1144,39 @@ impl EncoderWeights {
         #[cfg(not(target_os = "macos"))]
         let free_f32_now = super::enc_free_f32() && super::enc_weight_roundtrip().is_none();
 
+        // A model that the Metal encoder will run gets its layers from the file
+        // into Metal buffers, and no CPU copy. The kernels compile meanwhile, so
+        // the first window does not wait for them.
+        #[cfg(target_os = "macos")]
+        let metal = if plan == EncQuantPlan::F32
+            && super::enc_weight_roundtrip().is_none()
+            && n_state >= GPU_ENCODER_MIN_N_STATE
+            && !fused_encoder_disabled()
+            && gpu_encoder_allowed()
+        {
+            let stem = ft_kernel_metal::fused::StemWeightsRef {
+                conv1_wt: &conv1_wt.data,
+                conv1_b: &conv1_b,
+                conv2_wt: &conv2_wt.data,
+                conv2_b: &conv2_b,
+                pos_emb: &pos_emb.data,
+            };
+            let (usable, layers) = rayon::join(ft_kernel_metal::fused::is_available, || {
+                MetalLayers::load(
+                    model,
+                    (n_layer, n_state, n_head),
+                    &stem,
+                    (n_mels, n_ctx),
+                    checkpoint,
+                )
+            });
+            layers.filter(|_| usable)
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let n_layer = if metal.is_some() { 0 } else { n_layer };
+
         // Fan the per-layer weight build across the ambient rayon pool. The load
         // concurrency (and thus the transient per-tensor load-buffer footprint,
         // esp. the streaming loader's pooled read buffers) is bounded ONE level
@@ -1029,9 +1223,6 @@ impl EncoderWeights {
                 )?;
                 let (attn_out_w, attn_out_i7, attn_out_i8) = match plan.out {
                     OutQuant::F32 => {
-                        // Same `load_linear_transposed` as before, via the
-                        // storage-aware loader (to_i7=false): natively an
-                        // identical F32 arm, on wasm32 the f16-resident arm.
                         let (w, _none) = load_linear_maybe_i7(
                             model,
                             &p("attn.out.weight"),
@@ -1128,8 +1319,7 @@ impl EncoderWeights {
         checkpoint()?;
         if let Some(mode) = super::enc_weight_roundtrip() {
             let block = mode; // None => per-column, Some(n) => n-block
-            // Native-harness path: the F16 arm never exists off-wasm, and the
-            // harness is a native measurement tool, so roundtrip the f32 arm.
+            // The load kept an f32 copy for this harness.
             layers.par_iter_mut().for_each(|l| {
                 for w in [
                     &mut l.attn_q_w,
@@ -1164,6 +1354,8 @@ impl EncoderWeights {
             conv2_b,
             pos_emb,
             layers,
+            #[cfg(target_os = "macos")]
+            metal,
             ln_post_w,
             ln_post_b,
             cpu_precision,
@@ -1190,17 +1382,17 @@ impl EncoderWeights {
         }
     }
 
-    /// The record of a forward that ran on the Metal encoder, reading
-    /// ft-kernel-metal's kernel switches as the dispatch does (per call).
+    /// The record of a forward that ran on the Metal encoder, with the
+    /// arithmetic ft-kernel-metal reports for the kernels it selects.
     #[cfg(target_os = "macos")]
     fn metal_execution(&self, route: &'static str, stem_on_gpu: bool) -> EncoderExecution {
+        let rounding = ft_kernel_metal::fused::encoder_rounding(self.n_state / self.n_head);
         EncoderExecution {
             route,
             precision: metal_encoder_precision(
                 stem_on_gpu,
-                std::env::var("FT_METAL_SG_GEMM").ok().as_deref() == Some("0"),
-                std::env::var("FT_METAL_FLASH_V1").ok().as_deref() == Some("1"),
-                self.n_state / self.n_head,
+                rounding.is_some_and(|r| r.activations),
+                rounding.is_some_and(|r| r.keys_values),
             ),
             precision_source: METAL_PRECISION_SOURCE,
         }
@@ -1250,28 +1442,25 @@ fn cpu_precision_of(layers: &[EncoderLayer]) -> EncoderPrecision {
         .unwrap_or(EncoderPrecision::uniform(GemmPrecision::F32))
 }
 
-/// The Metal encoder's arithmetic per GEMM family. This mirrors the kernel
-/// choice in ft-kernel-metal's `fused.rs`, which reads its switches on every
-/// dispatch: `Batch::matmul_bias_w16` runs the linears (and, on the
-/// `gpu_fused_stem` route, the conv stem) on f16 weights uploaded once, with
-/// f16-rounded activations in the default simdgroup kernel or f32 activations
-/// in the `FT_METAL_SG_GEMM=0` rollback kernel, accumulating in f32 either
-/// way; `Batch::mha` runs FlashAttention v2 for head width 64 (f32 queries,
-/// f16-rounded keys and values, f32 softmax and accumulation) unless
-/// `FT_METAL_FLASH_V1=1` selects the f32 v1 kernel; other head widths take
-/// the f32 score/softmax/context kernels. Layer norm, GELU and the residual
-/// adds are f32. On the `gpu_fused` route the conv stem ran on the CPU (f32).
+/// The Metal encoder's arithmetic per GEMM family, given where its kernels
+/// round to f16 (`ft_kernel_metal::fused::EncoderRounding`). From macOS 13 on
+/// they round nothing (`false, false`): Apple's `MPSMatrixMultiplication` runs
+/// the linears, the attention products and, on the `gpu_fused_stem` route, the
+/// conv stem on f32 activations, with the projection weights resident as f16.
+/// Before that, or with `FT_METAL_MPS=0`, ft-kernel-metal's own kernels round
+/// the activations of each linear and the keys and values of attention. They
+/// all accumulate in f32, and layer norm, softmax, GELU and the residual adds
+/// are f32. On the `gpu_fused` route the conv stem ran on the CPU (f32).
 #[must_use]
 pub fn metal_encoder_precision(
     stem_on_gpu: bool,
-    sg_gemm_disabled: bool,
-    flash_v1: bool,
-    head_dim: usize,
+    rounds_activations: bool,
+    rounds_keys_values: bool,
 ) -> EncoderPrecision {
-    let gemm = if sg_gemm_disabled {
-        GemmPrecision::F16Weights
-    } else {
+    let gemm = if rounds_activations {
         GemmPrecision::F16
+    } else {
+        GemmPrecision::F16Weights
     };
     EncoderPrecision {
         conv_stem: if stem_on_gpu {
@@ -1280,7 +1469,7 @@ pub fn metal_encoder_precision(
             GemmPrecision::F32
         },
         attn_qkv: gemm,
-        attention: if head_dim == 64 && !flash_v1 {
+        attention: if rounds_keys_values {
             GemmPrecision::F16Kv
         } else {
             GemmPrecision::F32
@@ -1758,9 +1947,10 @@ fn forward_time_major(
         // layer-pruning, default = all layers (byte-identical). If a truncated
         // depth keeps the transcript within conformance it is a direct encoder
         // FLOP win (≈ pruned_layers / n_layers of the block stack).
+        let layers = w.cpu_layers();
         let n_run = encoder_layer_limit()
-            .unwrap_or(w.layers.len())
-            .min(w.layers.len());
+            .unwrap_or(layers.len())
+            .min(layers.len());
         // ToMe structural token merge (default ON for the large-class encoder, see
         // `tome_r_for`): after layer `tome_after_layer`, merge `r` tokens so the
         // remaining blocks run at a shorter sequence, then unmerge before ln_post.
@@ -1773,7 +1963,8 @@ fn forward_time_major(
         // `cum` maps ORIGINAL row -> current row and is re-composed through every
         // merge, so a progressive schedule needs exactly one unmerge at the end.
         let mut tome_state: Option<(Vec<usize>, usize)> = None;
-        for (li, layer) in w.layers.iter().take(n_run).enumerate() {
+        let _buffers = nn::BufferReuse::begin();
+        for (li, layer) in layers.iter().take(n_run).enumerate() {
             encoder_block(&mut x, layer, w.n_head)?;
             let due = if tome_every == 0 {
                 tome_state.is_none() && li == tome_after
@@ -1871,12 +2062,7 @@ fn gpu_encode_stack(x: &mut Mat, w: &EncoderWeights) -> Result<EncoderExecution,
     if !super::current_compute_device_policy().allows_gpu() {
         return Err("cpu:disabled_by_request");
     }
-    // `FRANKEN_WHISPER_FUSED_ENC=0` disables just the fused encoder (the per-matmul
-    // GEMM offload in `nn` still applies) — for A/B against the fused path.
-    if matches!(
-        std::env::var("FRANKEN_WHISPER_FUSED_ENC").ok().as_deref(),
-        Some("0")
-    ) {
+    if fused_encoder_disabled() {
         return Err("cpu:fused_disabled");
     }
     if w.n_state < GPU_ENCODER_MIN_N_STATE {
@@ -1886,7 +2072,7 @@ fn gpu_encode_stack(x: &mut Mat, w: &EncoderWeights) -> Result<EncoderExecution,
         return Err("cpu:gpu_unavailable_or_disabled");
     }
 
-    let enc = cached_encoder_gpu(w, encoder_gpu_cache(), encoder_gpu_cache_key(w))?;
+    let enc = metal_encoder(w)?;
 
     match enc.forward(&x.data, x.rows) {
         Ok(out) => {
@@ -1897,8 +2083,21 @@ fn gpu_encode_stack(x: &mut Mat, w: &EncoderWeights) -> Result<EncoderExecution,
     }
 }
 
+/// This model's Metal encoder: the one its load built, else one uploaded now
+/// from its CPU layers, or the CPU route naming why not.
+#[cfg(target_os = "macos")]
+fn metal_encoder(
+    w: &EncoderWeights,
+) -> Result<std::sync::Arc<ft_kernel_metal::fused::EncoderGpu>, &'static str> {
+    match &w.metal {
+        Some(metal) => Ok(std::sync::Arc::clone(&metal.encoder)),
+        None => cached_encoder_gpu(w, encoder_gpu_cache(), encoder_gpu_cache_key(w)),
+    }
+}
+
 /// One process-wide GPU-encoder cache shared by the post-conv stack path and
-/// the full-from-mel path (two caches would upload the weights twice).
+/// the full-from-mel path (two caches would upload the weights twice), for
+/// models whose layers were loaded for the CPU.
 #[cfg(target_os = "macos")]
 fn encoder_gpu_cache() -> &'static std::sync::Mutex<
     std::collections::HashMap<u64, std::sync::Arc<ft_kernel_metal::fused::EncoderGpu>>,
@@ -2018,10 +2217,7 @@ fn gpu_encode_full(mel: &Mat, w: &EncoderWeights) -> Option<Mat> {
     if matches!(std::env::var("FW_GPU_STEM").ok().as_deref(), Some("0")) {
         return None;
     }
-    if matches!(
-        std::env::var("FRANKEN_WHISPER_FUSED_ENC").ok().as_deref(),
-        Some("0")
-    ) {
+    if fused_encoder_disabled() {
         return None;
     }
     if w.n_state < GPU_ENCODER_MIN_N_STATE || !gpu_encoder_enabled() {
@@ -2036,7 +2232,7 @@ fn gpu_encode_full(mel: &Mat, w: &EncoderWeights) -> Option<Mat> {
         return None;
     }
 
-    let enc = cached_encoder_gpu(w, encoder_gpu_cache(), encoder_gpu_cache_key(w)).ok()?;
+    let enc = metal_encoder(w).ok()?;
     if !enc.has_stem() {
         return None;
     }
@@ -2073,17 +2269,18 @@ pub enum GemmPrecision {
     /// (the quality-safe `attn.out` kernel).
     I8,
     /// f16 weights and f16-rounded activations, f32 accumulation (the Metal
-    /// encoder's simdgroup GEMM).
+    /// encoder's own simdgroup GEMM: before macOS 13, or `FT_METAL_MPS=0`).
     F16,
     /// f16 weights widened to f32, f32 activations, f32 accumulation (the
-    /// wasm32/iOS f16-resident arm; the Metal encoder under
-    /// `FT_METAL_SG_GEMM=0`).
+    /// Metal encoder from macOS 13 on; the CPU encoder on x86 with AVX2, wasm32
+    /// and iOS). A model file holds f16, so an f32 copy has the same values.
     F16Weights,
     /// q8_0 block weights dequantized to f32, f32 activations, f32
     /// accumulation (the wasm32/iOS q8_0-resident arm).
     Q8_0Weights,
     /// Attention only: f32 queries, f16-rounded keys and values, f32 softmax
-    /// and accumulation (the Metal FlashAttention kernel).
+    /// and accumulation (the Metal FlashAttention kernel: before macOS 13, or
+    /// `FT_METAL_MPS=0`).
     F16Kv,
     /// The layers (or the q/k/v projections) of one family differ.
     Mixed,
@@ -2237,17 +2434,45 @@ const GPU_ENCODER_MIN_N_STATE: usize = 1024;
 /// Only platform availability is cached; CPU-only requests never run the probe.
 #[cfg(target_os = "macos")]
 fn gpu_encoder_enabled() -> bool {
+    gpu_encoder_allowed() && ft_kernel_metal::fused::is_available()
+}
+
+/// Whether this run and `FRANKEN_WHISPER_GPU` permit the GPU encoder. Never
+/// touches the device.
+#[cfg(target_os = "macos")]
+fn gpu_encoder_allowed() -> bool {
     use std::sync::OnceLock;
-    static EN: OnceLock<bool> = OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     super::gpu_available_for_run(|| {
-        *EN.get_or_init(|| {
-            let disabled = matches!(
+        *ON.get_or_init(|| {
+            !matches!(
                 std::env::var("FRANKEN_WHISPER_GPU").ok().as_deref(),
                 Some("0") | Some("off") | Some("false") | Some("no")
-            );
-            !disabled && ft_kernel_metal::fused::is_available()
+            )
         })
     })
+}
+
+/// `FRANKEN_WHISPER_FUSED_ENC=0` disables just the fused encoder (the per-matmul
+/// GEMM offload in `nn` still applies), for A/B against the fused path.
+#[cfg(target_os = "macos")]
+fn fused_encoder_disabled() -> bool {
+    std::env::var("FRANKEN_WHISPER_FUSED_ENC").as_deref() == Ok("0")
+}
+
+/// Whether the encoder of a model this wide goes to the GPU, unless that fails.
+pub(crate) fn gpu_encoder_takes(n_audio_state: usize) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        n_audio_state >= GPU_ENCODER_MIN_N_STATE
+            && !fused_encoder_disabled()
+            && gpu_encoder_enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = n_audio_state;
+        false
+    }
 }
 
 /// Whether a real GPU encoder path exists in this build, on this machine, right
@@ -2369,19 +2594,7 @@ fn enc_linear(
             Some(block) => nn::matmul_bias(&nn::u8_act_roundtrip(x, block), w_t, bias),
             None => nn::matmul_bias(x, w_t, bias),
         },
-        // wasm32-only residency arm (bd-m2jm): same batched f16 GEMV the
-        // decoder's shipped f16 path uses, dequantizing rows on the fly.
-        nn::WeightMat::F16 { data, out, inp } => {
-            if x.cols != *inp {
-                return Err(FwError::InvalidRequest(format!(
-                    "enc_linear(f16): x.cols {} != in {inp}",
-                    x.cols
-                )));
-            }
-            let mut y = nn::gemv_out_buf(x.rows * out);
-            nn::gemv_f16_batch(data, *out, *inp, &x.data, x.rows, bias, &mut y);
-            Ok(Mat::from_vec(x.rows, *out, y))
-        }
+        nn::WeightMat::F16 { data, out, inp } => nn::matmul_bias_f16(x, data, *out, *inp, bias),
         // wasm32 q8_0 lane (bd-3be3): block-resident, row-dequant in-kernel.
         nn::WeightMat::Q8_0 { raw, out, inp } => {
             if x.cols != *inp {
@@ -2854,9 +3067,14 @@ fn encoder_block(x: &mut Mat, layer: &EncoderLayer, n_head: usize) -> FwResult<(
             let v = enc_linear(&h, &layer.attn_v_w, &layer.attn_v_i7, Some(&layer.attn_v_b))?;
             (q, k, v)
         });
-        et!(4, nn::attention(&q, &k, &v, n_head, None)?)
+        let attn = et!(4, nn::attention(&q, &k, &v, n_head, None)?);
+        [q, k, v]
+            .into_iter()
+            .for_each(|used| nn::give_back(used.data));
+        attn
     };
-    let attn = et!(
+    nn::give_back(h.data);
+    let projected = et!(
         5,
         if let Some(w8) = &layer.attn_out_i8 {
             matmul_bias_i8(&attn, w8, Some(&layer.attn_out_b))?
@@ -2869,10 +3087,12 @@ fn encoder_block(x: &mut Mat, layer: &EncoderLayer, n_head: usize) -> FwResult<(
             )?
         }
     );
-    et!(6, add_in_place(x, &attn));
+    nn::give_back(attn.data);
+    et!(6, add_in_place(x, &projected));
+    nn::give_back(projected.data);
 
     // ── MLP residual ── (same fused layer_norm-into-uninit, no clone memcpy)
-    let h = et!(7, ln_into(x, &layer.mlp_ln_w, &layer.mlp_ln_b));
+    let normed = et!(7, ln_into(x, &layer.mlp_ln_w, &layer.mlp_ln_b));
     // f32-path fc1 bias→GELU fusion (see `fc_bias_gelu_fused_enabled`): fold the
     // separate serial 30 MiB bias RMW into the GELU pass. Only when fc1 is f32
     // (`mlp_fc_i7 == None`) AND the separate-GELU branch runs — the int8
@@ -2887,8 +3107,9 @@ fn encoder_block(x: &mut Mat, layer: &EncoderLayer, n_head: usize) -> FwResult<(
     };
     let mut h = et!(
         8,
-        enc_linear(&h, &layer.mlp_fc_w, &layer.mlp_fc_i7, fc_bias)?
+        enc_linear(&normed, &layer.mlp_fc_w, &layer.mlp_fc_i7, fc_bias)?
     );
+    nn::give_back(normed.data);
     // GELU-into-fc2-quant fusion: when fc2 is the int8 maddubs path, fold the
     // GELU into the activation quant so the big `[1500, 5120]` GELU'd buffer is
     // never materialized (byte-identical; see `super::enc_gelu_fused`). Otherwise
@@ -2899,7 +3120,7 @@ fn encoder_block(x: &mut Mat, layer: &EncoderLayer, n_head: usize) -> FwResult<(
     // fc2 path (`mlp_proj_i7 == None`); the int8 `matmul_bias_i7_gelu` path keeps
     // its own bias. Byte-identical.
     let fuse_proj_bias = layer.mlp_proj_i7.is_none() && proj_bias_resid_fused_enabled();
-    let h = if super::enc_gelu_fused()
+    let projected = if super::enc_gelu_fused()
         && let Some(w) = layer.mlp_proj_i7.as_ref()
     {
         et!(10, nn::matmul_bias_i7_gelu(&h, w, Some(&layer.mlp_proj_b))?)
@@ -2919,11 +3140,13 @@ fn encoder_block(x: &mut Mat, layer: &EncoderLayer, n_head: usize) -> FwResult<(
             enc_linear(&h, &layer.mlp_proj_w, &layer.mlp_proj_i7, proj_bias)?
         )
     };
+    nn::give_back(h.data);
     if fuse_proj_bias {
-        et!(11, nn::add_bias_residual(x, &h, &layer.mlp_proj_b));
+        et!(11, nn::add_bias_residual(x, &projected, &layer.mlp_proj_b));
     } else {
-        et!(11, add_in_place(x, &h));
+        et!(11, add_in_place(x, &projected));
     }
+    nn::give_back(projected.data);
 
     Ok(())
 }
@@ -3251,6 +3474,8 @@ pub(super) mod tests {
             conv2_wt: rng.mat(n_state * CONV_K, n_state, s),
             conv2_b: rng.vec(n_state, s),
             pos_emb: rng.mat(pe_ctx, n_state, s),
+            #[cfg(target_os = "macos")]
+            metal: None,
             cpu_precision: cpu_precision_of(&layers),
             cpu_precision_source: "encoder_int8_policy",
             layers,
@@ -3295,6 +3520,216 @@ pub(super) mod tests {
             (weights.layers.capacity() - old_capacity) * std::mem::size_of::<EncoderLayer>();
         assert!(added > 0);
         assert_eq!(weights.resident_bytes(), expected + copies + added);
+    }
+
+    /// bd-l2dc: where the product widens f16 weights itself, the load keeps them as
+    /// they are. That halves the memory, is reported, and changes the output by no
+    /// more than the order of additions.
+    #[test]
+    fn f16_weights_stay_f16_where_the_product_widens_them() {
+        let dims = [4, 16, 80, 4, 2];
+        let model = GgmlModel::from_bytes(f16_encoder_file(dims, 7)).expect("parse");
+        let loaded = EncoderWeights::from_ggml_with_explicit_cpu_plan(&model, false, &|| Ok(()))
+            .expect("load");
+
+        let mut kept = 0;
+        let mut widened = loaded.clone();
+        for l in &mut widened.layers {
+            for w in [
+                &mut l.attn_q_w,
+                &mut l.attn_k_w,
+                &mut l.attn_v_w,
+                &mut l.attn_out_w,
+                &mut l.mlp_fc_w,
+                &mut l.mlp_proj_w,
+            ] {
+                if let nn::WeightMat::F16 { data, out, inp } = w {
+                    let (out, inp) = (*out, *inp);
+                    let columns = (0..inp).flat_map(|i| (0..out).map(move |o| o * inp + i));
+                    let floats = columns.map(|at| data[at].to_f32()).collect();
+                    *w = nn::WeightMat::F32(Mat::from_vec(inp, out, floats));
+                    kept += 1;
+                }
+            }
+        }
+        widened.cpu_precision = cpu_precision_of(&widened.layers);
+        assert_eq!(
+            widened.cpu_precision,
+            EncoderPrecision::uniform(GemmPrecision::F32)
+        );
+
+        if cfg!(target_os = "macos") || !nn::multiplies_f16_weights() {
+            assert_eq!(kept, 0);
+            assert_eq!(loaded.cpu_precision, widened.cpu_precision);
+            return;
+        }
+        assert_eq!(kept, 6 * loaded.layers.len());
+        let p = loaded.cpu_precision;
+        let f16 = GemmPrecision::F16Weights;
+        assert_eq!((p.attn_qkv, p.attn_out), (f16, f16));
+        assert_eq!((p.mlp_fc1, p.mlp_fc2), (f16, f16));
+        assert_eq!(
+            (p.conv_stem, p.attention),
+            (GemmPrecision::F32, GemmPrecision::F32)
+        );
+        assert!(loaded.resident_bytes() * 10 < widened.resident_bytes() * 7);
+
+        let mel = synthetic_mel(11, dims[0], 2 * dims[1]);
+        let run = |w: &EncoderWeights| forward(w, &mel, 1, &noop_checkpoint).expect("forward");
+        let (from_f16, from_f32) = (run(&loaded).data, run(&widened).data);
+        let largest = from_f32.iter().fold(0.0f32, |max, v| max.max(v.abs()));
+        assert!(largest > 0.0 && from_f16.len() == from_f32.len());
+        for (a, b) in from_f16.iter().zip(&from_f32) {
+            assert!((a - b).abs() <= 1e-4 * largest, "{a} and {b}");
+        }
+    }
+
+    /// A model file with the encoder tensors only, its matrices stored as f16.
+    fn f16_encoder_file(
+        [n_mels, n_ctx, n_state, n_head, n_layer]: [usize; 5],
+        seed: u64,
+    ) -> Vec<u8> {
+        fn ints(bytes: &mut Vec<u8>, values: &[usize]) {
+            for &v in values {
+                bytes.extend_from_slice(&i32::try_from(v).expect("small").to_le_bytes());
+            }
+        }
+        let mut rng = Lcg::new(seed);
+        let mut bytes = 0x6767_6d6c_u32.to_le_bytes().to_vec();
+        ints(
+            &mut bytes,
+            &[
+                1, n_ctx, n_state, n_head, n_layer, 1, n_state, n_head, 1, n_mels, 1,
+            ],
+        );
+        // An empty filterbank and vocabulary.
+        ints(&mut bytes, &[0, 0, 0]);
+        let mut tensor = |name: &str, shape: &[usize], f16: bool| {
+            ints(&mut bytes, &[shape.len(), name.len(), usize::from(f16)]);
+            let ne: Vec<usize> = shape.iter().rev().copied().collect();
+            ints(&mut bytes, &ne);
+            bytes.extend_from_slice(name.as_bytes());
+            for v in rng.vec(shape.iter().product(), 0.2) {
+                if f16 {
+                    bytes.extend_from_slice(&Float16::from_f32(v).to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        };
+        tensor("encoder.positional_embedding", &[n_ctx, n_state], false);
+        tensor("encoder.conv1.weight", &[n_state, n_mels, CONV_K], true);
+        tensor("encoder.conv1.bias", &[n_state, 1], false);
+        tensor("encoder.conv2.weight", &[n_state, n_state, CONV_K], true);
+        tensor("encoder.conv2.bias", &[n_state, 1], false);
+        let d_ff = n_state * MLP_RATIO;
+        for i in 0..n_layer {
+            for (name, out, inp, bias) in [
+                ("attn.query", n_state, n_state, true),
+                ("attn.key", n_state, n_state, false),
+                ("attn.value", n_state, n_state, true),
+                ("attn.out", n_state, n_state, true),
+                ("mlp.0", d_ff, n_state, true),
+                ("mlp.2", n_state, d_ff, true),
+            ] {
+                let name = format!("encoder.blocks.{i}.{name}");
+                tensor(&format!("{name}.weight"), &[out, inp], true);
+                if bias {
+                    tensor(&format!("{name}.bias"), &[out], false);
+                }
+            }
+            for name in ["attn_ln", "mlp_ln"] {
+                for part in ["weight", "bias"] {
+                    let name = format!("encoder.blocks.{i}.{name}.{part}");
+                    tensor(&name, &[n_state], false);
+                }
+            }
+        }
+        tensor("encoder.ln_post.weight", &[n_state], false);
+        tensor("encoder.ln_post.bias", &[n_state], false);
+        bytes
+    }
+
+    /// Layers loaded into Metal buffers take half the memory of the CPU load's,
+    /// and when the CPU has to run them they are the same to the bit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn layers_loaded_for_metal_are_the_cpu_loads_layers() {
+        // Wider than one tile of the transpose, and no multiple of it.
+        let dims = [4, 16, 80, 4, 3];
+        let [n_mels, n_ctx, n_state, n_head, n_layer] = dims;
+        let load_metal = |model: &GgmlModel, w: &EncoderWeights| {
+            let stem = ft_kernel_metal::fused::StemWeightsRef {
+                conv1_wt: &w.conv1_wt.data,
+                conv1_b: &w.conv1_b,
+                conv2_wt: &w.conv2_wt.data,
+                conv2_b: &w.conv2_b,
+                pos_emb: &w.pos_emb.data,
+            };
+            MetalLayers::load(
+                model,
+                (n_layer, n_state, n_head),
+                &stem,
+                (n_mels, n_ctx),
+                &|| Ok(()),
+            )
+        };
+        let model = GgmlModel::from_bytes(f16_encoder_file(dims, 7)).expect("parse");
+        let cpu = EncoderWeights::from_ggml_with_explicit_cpu_plan(&model, false, &|| Ok(()))
+            .expect("CPU load");
+        assert!(cpu.metal.is_none(), "too narrow for the Metal encoder");
+        let Some(layers) = load_metal(&model, &cpu) else {
+            assert!(!ft_kernel_metal::fused::is_available());
+            eprintln!("SKIP layers_loaded_for_metal: no Metal device");
+            return;
+        };
+        assert!(layers.encoder.has_stem());
+        let metal = EncoderWeights {
+            layers: Vec::new(),
+            metal: Some(layers),
+            ..cpu.clone()
+        };
+        assert_eq!(metal.n_layers(), n_layer);
+        assert!(metal.resident_bytes() * 10 < cpu.resident_bytes() * 6);
+
+        let floats = |l: &EncoderLayer| -> Vec<Vec<f32>> {
+            let matrices = [
+                &l.attn_q_w,
+                &l.attn_k_w,
+                &l.attn_v_w,
+                &l.attn_out_w,
+                &l.mlp_fc_w,
+                &l.mlp_proj_w,
+            ];
+            let vectors = [
+                &l.attn_ln_w,
+                &l.attn_ln_b,
+                &l.attn_q_b,
+                &l.attn_v_b,
+                &l.attn_out_b,
+                &l.mlp_ln_w,
+                &l.mlp_ln_b,
+                &l.mlp_fc_b,
+                &l.mlp_proj_b,
+            ];
+            matrices
+                .iter()
+                .map(|w| w.f32_mat().data.clone())
+                .chain(vectors.into_iter().cloned())
+                .collect()
+        };
+        for (from_metal, from_file) in metal.cpu_layers().iter().zip(&cpu.layers) {
+            assert_eq!(floats(from_metal), floats(from_file));
+        }
+        assert_eq!(cpu_precision_of(metal.cpu_layers()), cpu.cpu_precision);
+        assert!(metal.resident_bytes() > cpu.resident_bytes());
+        let mel = synthetic_mel(11, n_mels, 2 * n_ctx);
+        let run = |w: &EncoderWeights| forward(w, &mel, 1, &noop_checkpoint).expect("forward");
+        assert_eq!(run(&metal).data, run(&cpu).data);
+
+        // A missing tensor is left to the CPU load, which names it.
+        let other = GgmlModel::from_bytes(f16_encoder_file([4, 16, 80, 4, 2], 7)).expect("parse");
+        assert!(load_metal(&other, &cpu).is_none());
     }
 
     /// A mel-major `[n_mel, n_frames]` window from an LCG seed.
@@ -3644,6 +4079,32 @@ pub(super) mod tests {
         w
     }
 
+    /// bd-fbmt: a layer's buffers go to later matrices with their old values in
+    /// them. None of those may reach a result, on the f32 or the integer route.
+    #[test]
+    fn old_values_in_reused_buffers_do_not_reach_the_output() {
+        let rows = 80; // enough for the fused attention
+        for w in [
+            synthetic_weights(rows),
+            with_quality_safe_int8(synthetic_weights(rows)),
+        ] {
+            let start = Lcg::new(0x5EED).mat(rows, w.n_state, 1.0);
+            let run = |reuse: bool| {
+                let _buffers = reuse.then(nn::BufferReuse::begin);
+                for _ in 0..7 {
+                    nn::give_back(vec![f32::NAN; rows * w.n_state]);
+                    nn::give_back(vec![f32::NAN; rows * w.n_state * MLP_RATIO]);
+                }
+                let mut x = start.clone();
+                for layer in &w.layers {
+                    encoder_block(&mut x, layer, w.n_head).expect("encoder block");
+                }
+                x.data.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(run(false), run(true));
+        }
+    }
+
     /// bd-nt0d: the CPU precision is read off what each layer holds, in the
     /// order `encoder_block` dispatches (full-i8 attn.out over i7 over the
     /// storage arm), and a family whose layers differ says so.
@@ -3705,14 +4166,27 @@ pub(super) mod tests {
         assert_eq!((p.mlp_fc1, p.mlp_fc2), (F16Weights, Q8_0Weights));
     }
 
-    /// bd-77qf / bd-nt0d: the Metal record follows ft-kernel-metal's kernel
-    /// switches, and its shipped kernels are never reported as f32.
+    /// bd-77qf / bd-nt0d: the Metal record names what the kernels round, and
+    /// the linears are never reported as plain f32: their weights are f16.
     #[test]
-    fn metal_encoder_precision_follows_the_kernel_switches() {
+    fn metal_encoder_precision_follows_the_kernels_rounding() {
         use GemmPrecision::{F16, F16Kv, F16Weights, F32};
-        let shipped = metal_encoder_precision(true, false, false, 64);
+        let mps = metal_encoder_precision(true, false, false);
         assert_eq!(
-            shipped.families(),
+            mps.families(),
+            [
+                ("conv_stem", F16Weights),
+                ("attn_qkv", F16Weights),
+                ("attention", F32),
+                ("attn_out", F16Weights),
+                ("mlp_fc1", F16Weights),
+                ("mlp_fc2", F16Weights),
+            ]
+        );
+        // ft-kernel-metal's own kernels (FT_METAL_MPS=0, or before macOS 13).
+        let own = metal_encoder_precision(true, true, true);
+        assert_eq!(
+            own.families(),
             [
                 ("conv_stem", F16),
                 ("attn_qkv", F16),
@@ -3723,25 +4197,7 @@ pub(super) mod tests {
             ]
         );
         // gpu_fused: the conv stem ran on the CPU.
-        assert_eq!(
-            metal_encoder_precision(false, false, false, 64).conv_stem,
-            F32
-        );
-        // FT_METAL_SG_GEMM=0: f16 weights, f32 activations.
-        let v1_gemm = metal_encoder_precision(true, true, false, 64);
-        assert_eq!(
-            (v1_gemm.attn_qkv, v1_gemm.mlp_fc2, v1_gemm.conv_stem),
-            (F16Weights, F16Weights, F16Weights)
-        );
-        // FT_METAL_FLASH_V1=1, or a head width the flash kernel does not take.
-        assert_eq!(
-            metal_encoder_precision(true, false, true, 64).attention,
-            F32
-        );
-        assert_eq!(
-            metal_encoder_precision(true, false, false, 80).attention,
-            F32
-        );
+        assert_eq!(metal_encoder_precision(false, true, true).conv_stem, F32);
     }
 
     /// The CPU route a synthetic (8-wide) model takes on this target.

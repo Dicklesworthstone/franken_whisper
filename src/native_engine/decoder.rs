@@ -655,6 +655,10 @@ pub struct DecoderWeights {
     n_head: usize,
     n_vocab: usize,
     n_text_ctx: usize,
+
+    /// The check of the release package these weights came from. Every
+    /// [`DecoderState`] waits for it.
+    pub(super) package_check: Option<Arc<super::PackageCheck>>,
 }
 
 /// Pull a tensor and assert its logical shape, returning the flat f32 values.
@@ -1070,6 +1074,7 @@ impl DecoderWeights {
             n_head,
             n_vocab,
             n_text_ctx,
+            package_check: None,
         })
     }
 
@@ -1154,8 +1159,12 @@ impl DecoderState {
     /// time); the query is scaled by the same factor at decode time, so the
     /// `q·k` product carries the full `d_head^-0.5` factor.
     ///
+    /// If the weights come from a release package whose SHA-256 check is still
+    /// running, this waits for it.
+    ///
     /// # Errors
     /// [`FwError::InvalidRequest`] if `encoder_out` width != `n_state`;
+    /// [`FwError::MissingArtifact`] if the package failed its check;
     /// propagates projection matmul errors.
     pub fn new(w: &DecoderWeights, encoder_out: &Mat) -> FwResult<Self> {
         Self::new_with_checkpoint(w, encoder_out, &|| Ok(()))
@@ -1166,6 +1175,9 @@ impl DecoderState {
         encoder_out: &Mat,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
+        if let Some(check) = &w.package_check {
+            check.wait(checkpoint)?;
+        }
         if encoder_out.cols != w.n_state {
             return Err(FwError::InvalidRequest(format!(
                 "encoder_out width {} != decoder n_state {}",
@@ -2443,6 +2455,7 @@ pub(super) mod tests {
             n_head: N_HEAD,
             n_vocab: N_VOCAB,
             n_text_ctx: N_CTX,
+            package_check: None,
         }
     }
 

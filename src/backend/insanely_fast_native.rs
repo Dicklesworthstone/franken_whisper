@@ -545,8 +545,9 @@ pub fn run(
     timeout: Duration,
     token: Option<&crate::orchestrator::CancellationToken>,
 ) -> FwResult<TranscriptionResult> {
+    let kind = BackendKind::InsanelyFast;
     super::with_native_timeout(timeout, token, |token| {
-        super::with_native_compute(request, total_threads_for(request), || {
+        super::with_native_compute(kind, request, total_threads_for(request), || {
             run_in_compute_pool(
                 request,
                 normalized_wav,
@@ -575,17 +576,19 @@ pub fn run_streaming(
     token: Option<&crate::orchestrator::CancellationToken>,
     on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
+    let kind = BackendKind::InsanelyFast;
     super::with_native_timeout(timeout, token, |token| {
-        let mut result = super::with_native_compute(request, total_threads_for(request), || {
-            run_in_compute_pool(
-                request,
-                normalized_wav,
-                work_dir,
-                timeout,
-                Some(token),
-                Some(on_segment),
-            )
-        })?;
+        let mut result =
+            super::with_native_compute(kind, request, total_threads_for(request), || {
+                run_in_compute_pool(
+                    request,
+                    normalized_wav,
+                    work_dir,
+                    timeout,
+                    Some(token),
+                    Some(on_segment),
+                )
+            })?;
         // Silence and language-only paths do not construct a range coordinator.
         if result
             .raw_output
@@ -642,21 +645,9 @@ fn run_in_compute_pool(
         tok.checkpoint()?;
     }
 
-    // Resolve + load the model (cached, reference-counted, read-only weights).
-    let is_cancelled = || token.is_some_and(|token| token.checkpoint().is_err());
-    let model_source = selection.resolve(&is_cancelled)
-        .map_err(|error| match error {
-            error @ FwError::Cancelled(_) => token
-                .and_then(|token| token.checkpoint().err())
-                .unwrap_or(error),
-            error @ FwError::StageTimeout { .. } => error,
-            other => FwError::BackendUnavailable(format!(
-                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `{}`", selection.install_hint()
-            )),
-        })?;
-    let model_path = model_source.path().to_path_buf();
+    // Load the model (cached, reference-counted, read-only weights).
+    let (model_path, model) = selection.load(token)?;
     let checkpoint = || token.map_or(Ok(()), crate::orchestrator::CancellationToken::checkpoint);
-    let model = model_source.load_with_checkpoint(&checkpoint)?;
 
     let Some((mut audio, window_offset_ms)) =
         crate::audio::read_native_transcription_input_with_checkpoint(
@@ -1551,6 +1542,22 @@ mod tests {
         assert!(w * t <= 16, "must not oversubscribe");
     }
 
+    /// A run that shares its threads with the speaker model (bd-ly17) computes
+    /// on a smaller pool. Its recording is cut, and so worded, as without it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_smaller_pool_does_not_change_how_a_recording_is_cut() {
+        let mut request = request();
+        request.backend_params.threads = Some(10);
+        let alone = total_threads_for(&request);
+        let (width, shared) = native_engine::with_compute_threads(1, || {
+            (rayon::current_num_threads(), total_threads_for(&request))
+        })
+        .unwrap();
+        assert_eq!(width, 1);
+        assert_eq!(shared, alone);
+    }
+
     #[test]
     fn plan_workers_one_window() {
         // A single window => exactly one worker gets the whole thread budget.
@@ -2311,7 +2318,7 @@ mod tests {
         };
         let metal = EncoderExecution {
             route: "gpu_fused_stem",
-            precision: metal_encoder_precision(true, false, false, 64),
+            precision: metal_encoder_precision(true, true, true),
             precision_source: METAL_PRECISION_SOURCE,
         };
         // A CPU fallback runs the CPU weights (f32 here) and reports them.

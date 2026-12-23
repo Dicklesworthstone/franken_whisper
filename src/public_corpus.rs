@@ -14152,6 +14152,7 @@ impl StagedJsonOutput<'_> {
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 impl StagedJsonOutput<'_> {
+    #[allow(clippy::unused_self, reason = "nothing is ever staged here")]
     fn scrub_payload_or_error(&self, _artifact: &str) -> FwResult<()> {
         Ok(())
     }
@@ -14572,7 +14573,7 @@ impl VerifiedExistingJsonOutput<'_> {
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
-            let _ = artifact;
+            let _ = (self, artifact);
             Err(FwError::Unsupported(
                 "public_corpus.output_platform: resumable public artifact verification requires Linux, Android, or an Apple platform"
                     .to_owned(),

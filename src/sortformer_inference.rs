@@ -103,6 +103,12 @@ const SORTFORMER_CHUNK_FRAMES: usize = 340;
 const SORTFORMER_CACHE_UPDATE_FRAMES: usize = 300;
 const SORTFORMER_LEFT_CONTEXT_FRAMES: usize = 1;
 const SORTFORMER_RIGHT_CONTEXT_FRAMES: usize = 40;
+/// The most frames the network sees in one streaming step.
+const MOST_STEP_FRAMES: usize = SORTFORMER_SPEAKER_CACHE_FRAMES
+    + SORTFORMER_FIFO_FRAMES
+    + SORTFORMER_LEFT_CONTEXT_FRAMES
+    + SORTFORMER_CHUNK_FRAMES
+    + SORTFORMER_RIGHT_CONTEXT_FRAMES;
 const SORTFORMER_SILENCE_FRAMES_PER_SPEAKER: usize = 3;
 const SORTFORMER_SILENCE_THRESHOLD: f32 = 0.2;
 const SORTFORMER_PREDICTION_SCORE_THRESHOLD: f32 = 0.25;
@@ -827,6 +833,7 @@ type StreamingChunkInference<'a> = dyn FnMut(
         usize,
         &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Vec<f32>>
+    + Send
     + 'a;
 
 impl SortformerOnlineState {
@@ -1387,9 +1394,10 @@ impl SortformerF32Facade {
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
         let tensors = package.safetensors();
+        let positions = relative_position_encoding(MOST_STEP_FRAMES, SORTFORMER_ENCODER_WIDTH)?;
         let fastconformer_blocks = (0..SORTFORMER_FASTCONFORMER_LAYERS)
             .into_par_iter()
-            .map(|layer| FastConformerBlock::load(tensors, layer, checkpoint))
+            .map(|layer| FastConformerBlock::load(tensors, layer, &positions, checkpoint))
             .collect::<FwResult<Vec<_>>>()?;
         let encoder_projection = Affine::load(
             tensors,
@@ -1479,10 +1487,9 @@ impl SortformerF32Facade {
             *value *= SORTFORMER_ENCODER_XSCALE;
         }
         let mut current = Mat::from_vec(total_frames, SORTFORMER_ENCODER_WIDTH, encoder_values);
-        let position = relative_position_encoding(total_frames, SORTFORMER_ENCODER_WIDTH)?;
         for block in &self.fastconformer_blocks {
             frontend_checkpoint(checkpoint)?;
-            current = block.forward(&current, &position)?;
+            current = block.forward(&current)?;
         }
         current = self.encoder_projection.forward(&current)?;
         for block in &self.transformer_blocks {
@@ -1537,7 +1544,7 @@ impl SortformerF32Facade {
     ) -> FwResult<SortformerSubsamplingOutput> {
         let projection =
             self.subsampler
-                .forward_output(time_major_features, feature_frames, checkpoint)?;
+                .forward(time_major_features, feature_frames, checkpoint, |_| ())?;
         Ok(SortformerSubsamplingOutput {
             frames: projection.rows,
             width: projection.cols,
@@ -1612,22 +1619,23 @@ impl SortformerF32Facade {
             ));
         }
 
-        let trace = self
-            .subsampler
-            .forward(time_major_features, feature_frames, checkpoint)?;
+        let mut convolutions = Vec::new();
+        let projection =
+            self.subsampler
+                .forward(time_major_features, feature_frames, checkpoint, |output| {
+                    convolutions.push(output.channels_first());
+                })?;
         let prefix = format!("fixture.{fixture}.step.{step:03}.l2.subsampling");
-        let candidates = [
-            (format!("{prefix}.0"), trace.conv0.shape(), trace.conv0.data),
-            (format!("{prefix}.2"), trace.conv2.shape(), trace.conv2.data),
-            (format!("{prefix}.3"), trace.conv3.shape(), trace.conv3.data),
-            (format!("{prefix}.5"), trace.conv5.shape(), trace.conv5.data),
-            (format!("{prefix}.6"), trace.conv6.shape(), trace.conv6.data),
-            (
+        let candidates: Vec<_> = ["0", "2", "3", "5", "6"]
+            .into_iter()
+            .zip(convolutions)
+            .map(|(layer, (shape, values))| (format!("{prefix}.{layer}"), shape, values))
+            .chain([(
                 format!("{prefix}.projection"),
-                vec![1, trace.projection.rows, trace.projection.cols],
-                trace.projection.data,
-            ),
-        ];
+                vec![1, projection.rows, projection.cols],
+                projection.data,
+            )])
+            .collect();
         let mut seams = Vec::new();
         seams
             .try_reserve_exact(candidates.len())
@@ -2282,8 +2290,7 @@ impl SortformerF32Facade {
         let mut residual = input;
         add_scaled_residual_in_place(&mut residual, &feed_forward, 0.5)?;
         block.norm_self_att.forward_in_place(&mut residual)?;
-        let position = relative_position_encoding(residual.rows, SORTFORMER_ENCODER_WIDTH)?;
-        let output = block.self_attention.forward(&residual, &position)?;
+        let output = block.self_attention.forward(&residual)?;
         let stage =
             format!("fixture.{fixture}.step.{step:03}.l3.fastconformer.block.00.attention_output");
         compare_public_f32_probe(
@@ -2480,9 +2487,9 @@ impl SortformerF32Facade {
                 "L3 feature chunk geometry differs from the public transition",
             ));
         }
-        let trace = self
-            .subsampler
-            .forward(time_major_features, feature_frames, &|| Ok(()))?;
+        let chunk =
+            self.subsampler
+                .forward(time_major_features, feature_frames, &|| Ok(()), |_| ())?;
         let prior_elements = prior_stream_frames
             .checked_mul(SORTFORMER_ENCODER_WIDTH)
             .ok_or_else(|| reference_error("shape", "L3 stream prefix geometry overflows"))?;
@@ -2493,7 +2500,7 @@ impl SortformerF32Facade {
             ));
         }
         let total_frames = prior_stream_frames
-            .checked_add(trace.projection.rows)
+            .checked_add(chunk.rows)
             .ok_or_else(|| reference_error("shape", "L3 concatenated frame count overflows"))?;
         let total_elements = total_frames
             .checked_mul(SORTFORMER_ENCODER_WIDTH)
@@ -2503,11 +2510,11 @@ impl SortformerF32Facade {
             .try_reserve_exact(total_elements)
             .map_err(|_| reference_error("allocation", "L3 input allocation failed"))?;
         scaled.extend_from_slice(prior_stream_embeddings);
-        scaled.extend_from_slice(&trace.projection.data);
+        scaled.extend_from_slice(&chunk.data);
         for value in &mut scaled {
             *value *= SORTFORMER_ENCODER_XSCALE;
         }
-        Ok(Mat::from_vec(total_frames, trace.projection.cols, scaled))
+        Ok(Mat::from_vec(total_frames, chunk.cols, scaled))
     }
 }
 
@@ -2552,6 +2559,29 @@ impl SortformerSession {
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
         reached: &dyn Fn(f64),
     ) -> FwResult<SortformerDiarizationOutput> {
+        self.diarize_on(pcm, checkpoint, reached, None)
+    }
+
+    /// [`Self::diarize_with_progress`] beside other work for the processors:
+    /// `threads` is asked before every chunk how many compute threads it may
+    /// use. The result does not depend on the answers.
+    pub(crate) fn diarize_with_changing_width(
+        &self,
+        pcm: SortformerPcm<'_>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        reached: &dyn Fn(f64),
+        threads: &dyn Fn() -> usize,
+    ) -> FwResult<SortformerDiarizationOutput> {
+        self.diarize_on(pcm, checkpoint, reached, Some(threads))
+    }
+
+    fn diarize_on(
+        &self,
+        pcm: SortformerPcm<'_>,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        reached: &dyn Fn(f64),
+        threads: Option<&dyn Fn() -> usize>,
+    ) -> FwResult<SortformerDiarizationOutput> {
         // Quantize the physical duration to the floor-truncated millisecond
         // grid the report layer validates against. Clamping to the raw
         // fractional duration would let a boundary turn round to 1 ms past
@@ -2569,6 +2599,7 @@ impl SortformerSession {
                 )
             },
             reached,
+            threads,
         )?;
         let frames = probabilities.len() / SORTFORMER_SPEAKER_LANES;
         let activity = sortformer_activity_output(&probabilities, frames)?;
@@ -2585,12 +2616,14 @@ impl SortformerSession {
 
 /// Run the frozen streaming profile over one finite recording, holding the
 /// features of a single chunk at a time, and return every lane probability.
+/// With `threads`, each chunk computes on a pool of the width it then gives.
 fn infer_finite_recording(
     frontend: &SortformerFrontend,
     pcm: SortformerPcm<'_>,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     infer: &mut StreamingChunkInference<'_>,
     reached: &dyn Fn(f64),
+    threads: Option<&dyn Fn() -> usize>,
 ) -> FwResult<Vec<f32>> {
     validate_pcm(pcm, checkpoint)?;
     let (valid_frames, _) = frame_geometry(pcm.samples.len())?;
@@ -2616,15 +2649,21 @@ fn infer_finite_recording(
         let right = (valid_frames - central_end).min(STREAM_RIGHT_FEATURE_FRAMES);
         let chunk = central_start - left..central_end + right;
         let feature_frames = chunk.len();
-        let features = frontend.time_major_frames(pcm.samples, chunk, checkpoint)?;
-        probabilities.extend(infer(
-            &mut state,
-            &features,
-            feature_frames,
-            left,
-            right,
-            checkpoint,
-        )?);
+        let infer_chunk = || {
+            let features = frontend.time_major_frames(pcm.samples, chunk, checkpoint)?;
+            infer(
+                &mut state,
+                &features,
+                feature_frames,
+                left,
+                right,
+                checkpoint,
+            )
+        };
+        probabilities.extend(match threads {
+            Some(threads) => crate::native_engine::with_compute_threads(threads(), infer_chunk)??,
+            None => infer_chunk()?,
+        });
         central_start = central_end;
         reached((central_end * SORTFORMER_HOP_SAMPLES) as f64 / SORTFORMER_SAMPLE_RATE_HZ as f64);
     }
@@ -2866,17 +2905,21 @@ impl BatchNorm1d {
             .iter()
             .map(|variance| (variance + Self::EPSILON).sqrt())
             .collect();
-        for row in input.data.chunks_mut(self.width) {
-            for ((((value, mean), deviation), scale), bias) in row
-                .iter_mut()
-                .zip(&self.running_mean)
-                .zip(&deviation)
-                .zip(&self.scale)
-                .zip(&self.bias)
-            {
-                *value = (*value - mean) / deviation * scale + bias;
-            }
-        }
+        input
+            .data
+            .par_chunks_mut(self.width)
+            .with_min_len(16)
+            .for_each(|row| {
+                for ((((value, mean), deviation), scale), bias) in row
+                    .iter_mut()
+                    .zip(&self.running_mean)
+                    .zip(&deviation)
+                    .zip(&self.scale)
+                    .zip(&self.bias)
+                {
+                    *value = (*value - mean) / deviation * scale + bias;
+                }
+            });
         if !all_finite(&input.data) {
             return Err(reference_error(
                 "batch_norm_output",
@@ -3025,7 +3068,11 @@ struct RelPositionAttention {
     key: Affine,
     value: Affine,
     output: Affine,
-    position: Affine,
+    /// Each head's columns of the projected [`relative_position_encoding`] for
+    /// [`MOST_STEP_FRAMES`]; the distances of a shorter input lie in the middle.
+    /// Every input takes them from here, because the last bits of a product can
+    /// depend on its size.
+    positions: Vec<Vec<f32>>,
     pos_bias_u: Vec<f32>,
     pos_bias_v: Vec<f32>,
 }
@@ -3037,6 +3084,7 @@ impl RelPositionAttention {
     fn load(
         package: &SafetensorsFile,
         prefix: &str,
+        encoding: &Mat,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
         let affine = |suffix: &str, use_bias: bool| {
@@ -3066,7 +3114,7 @@ impl RelPositionAttention {
             key: affine("linear_k", true)?,
             value: affine("linear_v", true)?,
             output: affine("linear_out", true)?,
-            position: affine("linear_pos", false)?,
+            positions: Self::project_positions(&affine("linear_pos", false)?, encoding)?,
             pos_bias_u,
             pos_bias_v,
         })
@@ -3080,25 +3128,24 @@ impl RelPositionAttention {
         ))
     }
 
-    /// `position` is the [`relative_position_encoding`] for the input's length.
-    fn forward(&self, input: &Mat, position: &Mat) -> FwResult<Mat> {
-        if input.rows == 0 || input.cols != SORTFORMER_ENCODER_WIDTH {
+    fn project_positions(position: &Affine, encoding: &Mat) -> FwResult<Vec<Vec<f32>>> {
+        let projected = position.forward(encoding)?;
+        (0..Self::HEADS)
+            .map(|head| head_columns(&projected, head, Self::HEAD_WIDTH, |_, value| value))
+            .collect()
+    }
+
+    fn forward(&self, input: &Mat) -> FwResult<Mat> {
+        if !(1..=MOST_STEP_FRAMES).contains(&input.rows) || input.cols != SORTFORMER_ENCODER_WIDTH {
             return Err(reference_error(
                 "attention_shape",
-                "relative attention requires a non-empty [frames, 512] input",
-            ));
-        }
-        if position.rows != 2 * input.rows - 1 || position.cols != SORTFORMER_ENCODER_WIDTH {
-            return Err(reference_error(
-                "attention_shape",
-                "relative positions do not fit the input length",
+                "relative attention requires a [frames, 512] input of 1 to 609 frames",
             ));
         }
         let (query, key, value) = self.project_qkv(input)?;
-        let position = self.position.forward(position)?;
         let heads = (0..Self::HEADS)
             .into_par_iter()
-            .map(|head| self.head_context(head, &query, &key, &value, &position))
+            .map(|head| self.head_context(head, &query, &key, &value))
             .collect::<FwResult<Vec<_>>>()?;
         let context = join_heads(&heads);
         if !all_finite(&context.data) {
@@ -3110,16 +3157,12 @@ impl RelPositionAttention {
         self.output.forward(&context)
     }
 
-    fn head_context(
-        &self,
-        head: usize,
-        query: &Mat,
-        key: &Mat,
-        value: &Mat,
-        position: &Mat,
-    ) -> FwResult<Mat> {
+    fn head_context(&self, head: usize, query: &Mat, key: &Mat, value: &Mat) -> FwResult<Mat> {
         const WIDTH: usize = RelPositionAttention::HEAD_WIDTH;
         let frames = query.rows;
+        let distances = 2 * frames - 1;
+        let positions =
+            &self.positions[head][(MOST_STEP_FRAMES - frames) * WIDTH..][..distances * WIDTH];
         let bias_u = &self.pos_bias_u[head * WIDTH..(head + 1) * WIDTH];
         let bias_v = &self.pos_bias_v[head * WIDTH..(head + 1) * WIDTH];
         let mut scores = ft_kernel_cpu::matmul_rhs_transposed_contiguous_f32(
@@ -3133,16 +3176,16 @@ impl RelPositionAttention {
         let relative = ft_kernel_cpu::matmul_rhs_transposed_contiguous_f32(
             frames,
             WIDTH,
-            position.rows,
+            distances,
             &head_columns(query, head, WIDTH, |inner, value| value + bias_v[inner])?,
-            &head_columns(position, head, WIDTH, |_, value| value)?,
+            positions,
         )
         .map_err(|_| reference_error("attention_kernel", "position GEMM failed"))?;
         let scale = (WIDTH as f32).sqrt();
         scores
             .par_chunks_mut(frames)
             .with_min_len(SCORE_ROWS_PER_TASK)
-            .zip(relative.par_chunks(position.rows))
+            .zip(relative.par_chunks(distances))
             .enumerate()
             .try_for_each(|(query_frame, (row, relative))| {
                 // Key frame 0 lies `query_frame` frames back.
@@ -3173,8 +3216,6 @@ impl RelPositionAttention {
             ));
         }
         let (query, key, value) = self.project_qkv(input)?;
-        let position = relative_position_encoding(frames, SORTFORMER_ENCODER_WIDTH)?;
-        let position = self.position.forward(&position)?;
         let score_values = Self::HEADS
             .checked_mul(frames)
             .and_then(|value| value.checked_mul(frames))
@@ -3190,9 +3231,8 @@ impl RelPositionAttention {
                 let query_base = query_frame * SORTFORMER_ENCODER_WIDTH + head * Self::HEAD_WIDTH;
                 for key_frame in 0..frames {
                     let key_base = key_frame * SORTFORMER_ENCODER_WIDTH + head * Self::HEAD_WIDTH;
-                    let relative_index = key_frame + frames - 1 - query_frame;
                     let position_base =
-                        relative_index * SORTFORMER_ENCODER_WIDTH + head * Self::HEAD_WIDTH;
+                        (MOST_STEP_FRAMES - 1 + key_frame - query_frame) * Self::HEAD_WIDTH;
                     let mut content_score = 0.0_f32;
                     let mut position_score = 0.0_f32;
                     for inner in 0..Self::HEAD_WIDTH {
@@ -3202,7 +3242,7 @@ impl RelPositionAttention {
                             * key.data[key_base + inner];
                         position_score += (query.data[query_base + inner]
                             + self.pos_bias_v[bias_index])
-                            * position.data[position_base + inner];
+                            * self.positions[head][position_base + inner];
                     }
                     scores[(head * frames + query_frame) * frames + key_frame] =
                         (content_score + position_score) / scale;
@@ -3270,6 +3310,7 @@ impl FastConformerBlock {
     fn load(
         package: &SafetensorsFile,
         layer: usize,
+        positions: &Mat,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Self> {
         if layer >= SORTFORMER_FASTCONFORMER_LAYERS {
@@ -3298,6 +3339,7 @@ impl FastConformerBlock {
             self_attention: RelPositionAttention::load(
                 package,
                 &format!("{prefix}.self_attn"),
+                positions,
                 checkpoint,
             )?,
             norm_conv: LayerNorm::load(package, &format!("{prefix}.norm_conv"), checkpoint)?,
@@ -3331,8 +3373,7 @@ impl FastConformerBlock {
         self.norm_self_att.forward_in_place(&mut normalized)?;
         let (attention_query, attention_key, attention_value) =
             self.self_attention.project_qkv(&normalized)?;
-        let position = relative_position_encoding(input.rows, SORTFORMER_ENCODER_WIDTH)?;
-        let attention = self.self_attention.forward(&normalized, &position)?;
+        let attention = self.self_attention.forward(&normalized)?;
         add_scaled_residual_in_place(&mut residual, &attention, 1.0)?;
 
         normalized = residual.clone();
@@ -3363,7 +3404,7 @@ impl FastConformerBlock {
         })
     }
 
-    fn forward(&self, input: &Mat, position: &Mat) -> FwResult<Mat> {
+    fn forward(&self, input: &Mat) -> FwResult<Mat> {
         let mut normalized = input.clone();
         self.norm_feed_forward1.forward_in_place(&mut normalized)?;
         let feed_forward = self.feed_forward1.forward(&normalized)?;
@@ -3372,7 +3413,7 @@ impl FastConformerBlock {
 
         normalized.clone_from(&residual);
         self.norm_self_att.forward_in_place(&mut normalized)?;
-        let attention = self.self_attention.forward(&normalized, position)?;
+        let attention = self.self_attention.forward(&normalized)?;
         add_scaled_residual_in_place(&mut residual, &attention, 1.0)?;
 
         normalized.clone_from(&residual);
@@ -3656,15 +3697,6 @@ struct SortformerSubsampler {
     projection_bias: Vec<f32>,
 }
 
-struct SortformerSubsamplingTrace {
-    conv0: Tensor4,
-    conv2: Tensor4,
-    conv3: Tensor4,
-    conv5: Tensor4,
-    conv6: Tensor4,
-    projection: Mat,
-}
-
 impl SortformerSubsampler {
     fn load(
         package: &SafetensorsFile,
@@ -3745,62 +3777,13 @@ impl SortformerSubsampler {
         })
     }
 
+    /// `seen` gets the output of each convolution before its activation.
     fn forward(
         &self,
         time_major_features: &[f32],
         feature_frames: usize,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-    ) -> FwResult<SortformerSubsamplingTrace> {
-        let expected_values = feature_frames
-            .checked_mul(SORTFORMER_MEL_BINS)
-            .ok_or_else(|| reference_error("feature_shape", "feature value count overflows"))?;
-        if feature_frames == 0 || time_major_features.len() != expected_values {
-            return Err(reference_error(
-                "feature_shape",
-                "subsampler input must be a non-empty time-major [frames, 128] tensor",
-            ));
-        }
-        if !all_finite(time_major_features) {
-            return Err(reference_error(
-                "feature_nonfinite",
-                "subsampler input contains a non-finite value",
-            ));
-        }
-        let input = Tensor4::from_vec(
-            1,
-            1,
-            feature_frames,
-            SORTFORMER_MEL_BINS,
-            time_major_features.to_vec(),
-        )?;
-        let conv0 = self.conv0.forward(&input, 2, 1, checkpoint)?;
-        let mut stage = conv0.clone();
-        relu_in_place(&mut stage.data);
-        let conv2 = self.conv2.forward(&stage, 2, 1, checkpoint)?;
-        let conv3 = self.conv3.forward(&conv2, 1, 0, checkpoint)?;
-        stage = conv3.clone();
-        relu_in_place(&mut stage.data);
-        let conv5 = self.conv5.forward(&stage, 2, 1, checkpoint)?;
-        let conv6 = self.conv6.forward(&conv5, 1, 0, checkpoint)?;
-        stage = conv6.clone();
-        relu_in_place(&mut stage.data);
-
-        let projection = self.project_stage(&stage, checkpoint)?;
-        Ok(SortformerSubsamplingTrace {
-            conv0,
-            conv2,
-            conv3,
-            conv5,
-            conv6,
-            projection,
-        })
-    }
-
-    fn forward_output(
-        &self,
-        time_major_features: &[f32],
-        feature_frames: usize,
-        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        mut seen: impl FnMut(&FeatureMap),
     ) -> FwResult<Mat> {
         let expected_values = feature_frames
             .checked_mul(SORTFORMER_MEL_BINS)
@@ -3817,55 +3800,55 @@ impl SortformerSubsampler {
                 "subsampler input contains a non-finite value",
             ));
         }
-        let mut stage = Tensor4::from_vec(
-            1,
-            1,
+        let mut stage = FeatureMap::new(
             feature_frames,
             SORTFORMER_MEL_BINS,
+            1,
             time_major_features.to_vec(),
         )?;
-        stage = self.conv0.forward(&stage, 2, 1, checkpoint)?;
-        relu_in_place(&mut stage.data);
-        stage = self.conv2.forward(&stage, 2, 1, checkpoint)?;
-        stage = self.conv3.forward(&stage, 1, 0, checkpoint)?;
-        relu_in_place(&mut stage.data);
-        stage = self.conv5.forward(&stage, 2, 1, checkpoint)?;
-        stage = self.conv6.forward(&stage, 1, 0, checkpoint)?;
-        relu_in_place(&mut stage.data);
+        for (convolution, stride, padding, activation) in [
+            (&self.conv0, 2, 1, true),
+            (&self.conv2, 2, 1, false),
+            (&self.conv3, 1, 0, true),
+            (&self.conv5, 2, 1, false),
+            (&self.conv6, 1, 0, true),
+        ] {
+            stage = convolution.forward(&stage, stride, padding, checkpoint)?;
+            seen(&stage);
+            if activation {
+                relu_in_place(&mut stage.values.data);
+            }
+        }
         self.project_stage(&stage, checkpoint)
     }
 
     fn project_stage(
         &self,
-        stage: &Tensor4,
+        stage: &FeatureMap,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Mat> {
-        if stage.n != 1 || stage.c != SORTFORMER_SUBSAMPLING_CHANNELS || stage.w != 16 {
+        let channels = stage.values.cols;
+        if channels != SORTFORMER_SUBSAMPLING_CHANNELS || stage.w != 16 {
             return Err(reference_error(
                 "subsampling_geometry",
                 "three stride-2 stages did not produce [1, 256, frames, 16]",
             ));
         }
-        let flattened_cols = stage
-            .c
-            .checked_mul(stage.w)
-            .ok_or_else(|| reference_error("subsampling_geometry", "flatten width overflows"))?;
-        let flattened_values = stage
-            .h
-            .checked_mul(flattened_cols)
-            .ok_or_else(|| reference_error("subsampling_geometry", "flatten size overflows"))?;
-        let mut flattened = Vec::new();
-        flattened.try_reserve_exact(flattened_values).map_err(|_| {
-            reference_error("allocation", "subsampling flatten buffer allocation failed")
-        })?;
-        for time in 0..stage.h {
-            reference_checkpoint(checkpoint)?;
-            for channel in 0..stage.c {
-                let start = stage.offset(0, channel, time, 0)?;
-                flattened.extend_from_slice(&stage.data[start..start + stage.w]);
-            }
-        }
-        let flattened = Mat::from_vec(stage.h, flattened_cols, flattened);
+        reference_checkpoint(checkpoint)?;
+        // The projection takes a frame's values one channel after the other.
+        let mut flattened = Mat::zeros(stage.h, channels * stage.w);
+        flattened
+            .data
+            .par_chunks_mut(channels * stage.w)
+            .zip(stage.values.data.par_chunks(channels * stage.w))
+            .with_min_len(8)
+            .for_each(|(frame, positions)| {
+                for (channel, values) in frame.chunks_mut(stage.w).enumerate() {
+                    for (value, position) in values.iter_mut().zip(positions.chunks(channels)) {
+                        *value = position[channel];
+                    }
+                }
+            });
         let projection = nn::matmul_bias(
             &flattened,
             &self.projection_weight_t,
@@ -3885,59 +3868,57 @@ impl SortformerSubsampler {
     }
 }
 
-#[derive(Clone)]
-struct Tensor4 {
-    n: usize,
-    c: usize,
+/// `h` rows of `w` positions. `values` has one row per position, which holds the
+/// position's channels: a convolution then works on whole vectors, and a matrix
+/// product over the channels takes the values as they are.
+struct FeatureMap {
     h: usize,
     w: usize,
-    data: Vec<f32>,
+    values: Mat,
 }
 
-impl Tensor4 {
-    fn from_vec(n: usize, c: usize, h: usize, w: usize, data: Vec<f32>) -> FwResult<Self> {
-        let expected = checked_product(&[n, c, h, w], "tensor4 shape")?;
-        if data.len() != expected {
+impl FeatureMap {
+    fn new(h: usize, w: usize, channels: usize, values: Vec<f32>) -> FwResult<Self> {
+        if values.len() != checked_product(&[h, w, channels], "feature map shape")? {
             return Err(reference_error(
                 "tensor_shape",
-                "four-dimensional tensor payload length does not match its shape",
+                "feature map payload length does not match its shape",
             ));
         }
-        Ok(Self { n, c, h, w, data })
+        Ok(Self {
+            h,
+            w,
+            values: Mat::from_vec(h * w, channels, values),
+        })
     }
 
-    fn zeros(n: usize, c: usize, h: usize, w: usize) -> FwResult<Self> {
-        let values = checked_product(&[n, c, h, w], "tensor4 output shape")?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(values)
-            .map_err(|_| reference_error("allocation", "tensor4 allocation failed"))?;
-        data.resize(values, 0.0);
-        Ok(Self { n, c, h, w, data })
+    /// The channels of the position in row `h` and column `w`.
+    fn channels(&self, h: usize, w: usize) -> &[f32] {
+        let channels = self.values.cols;
+        let start = (h * self.w + w) * channels;
+        &self.values.data[start..start + channels]
     }
 
-    fn offset(&self, n: usize, c: usize, h: usize, w: usize) -> FwResult<usize> {
-        if n >= self.n || c >= self.c || h >= self.h || w >= self.w {
-            return Err(reference_error(
-                "tensor_index",
-                "tensor4 index is out of bounds",
-            ));
-        }
-        Ok(((n * self.c + c) * self.h + h) * self.w + w)
-    }
-
-    fn shape(&self) -> Vec<usize> {
-        vec![self.n, self.c, self.h, self.w]
+    /// Shape and values as the reference stores them: one plane per channel.
+    fn channels_first(&self) -> (Vec<usize>, Vec<f32>) {
+        let channels = self.values.cols;
+        let planes = (0..channels)
+            .flat_map(|channel| self.values.data.iter().skip(channel).step_by(channels))
+            .copied()
+            .collect();
+        (vec![1, channels, self.h, self.w], planes)
     }
 }
 
+/// A convolution in which every output channel reads either all input channels
+/// or, `depthwise`, only the input channel of the same number.
 struct Conv2d {
-    out_channels: usize,
-    in_per_group: usize,
+    in_channels: usize,
     kernel_h: usize,
     kernel_w: usize,
-    groups: usize,
-    weight: Vec<f32>,
-    dense_weight_t: Option<Mat>,
+    depthwise: bool,
+    /// One row per value of a kernel, one column per output channel.
+    weight_t: Mat,
     bias: Vec<f32>,
 }
 
@@ -3957,59 +3938,49 @@ impl Conv2d {
     }
 
     fn new(shape: [usize; 4], groups: usize, weight: Vec<f32>, bias: Vec<f32>) -> FwResult<Self> {
-        if groups == 0 || shape.contains(&0) || !shape[0].is_multiple_of(groups) {
+        let [out_channels, in_per_group, kernel_h, kernel_w] = shape;
+        let depthwise = groups > 1;
+        if groups == 0
+            || shape.contains(&0)
+            || depthwise && (out_channels != groups || in_per_group != 1)
+        {
             return Err(reference_error(
                 "conv_contract",
                 "invalid Conv2d group geometry",
             ));
         }
-        if weight.len() != checked_product(&shape, "conv weight shape")? || bias.len() != shape[0] {
+        if weight.len() != checked_product(&shape, "conv weight shape")?
+            || bias.len() != out_channels
+        {
             return Err(reference_error(
                 "conv_contract",
                 "Conv2d payload shape mismatch",
             ));
         }
-        let dense_weight_t = if groups == 1 {
-            let input_width = shape[1]
-                .checked_mul(shape[2])
-                .and_then(|value| value.checked_mul(shape[3]))
-                .ok_or_else(|| {
-                    reference_error("conv_contract", "dense Conv2d input width overflows")
-                })?;
-            Some(transpose_affine_weight(
-                "Conv2d.weight",
-                shape[0],
-                input_width,
-                weight.clone(),
-            )?)
-        } else {
-            None
-        };
+        let kernel_values = weight.len() / out_channels;
         Ok(Self {
-            out_channels: shape[0],
-            in_per_group: shape[1],
-            kernel_h: shape[2],
-            kernel_w: shape[3],
-            groups,
-            weight,
-            dense_weight_t,
+            in_channels: in_per_group * groups,
+            kernel_h,
+            kernel_w,
+            depthwise,
+            weight_t: transpose_affine_weight(
+                "Conv2d.weight",
+                out_channels,
+                kernel_values,
+                weight,
+            )?,
             bias,
         })
     }
 
     fn forward(
         &self,
-        input: &Tensor4,
+        input: &FeatureMap,
         stride: usize,
         padding: usize,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-    ) -> FwResult<Tensor4> {
-        if stride == 0
-            || input.c
-                != self.in_per_group.checked_mul(self.groups).ok_or_else(|| {
-                    reference_error("conv_contract", "Conv2d input channel count overflows")
-                })?
-        {
+    ) -> FwResult<FeatureMap> {
+        if stride == 0 || input.values.cols != self.in_channels {
             return Err(reference_error(
                 "conv_contract",
                 "Conv2d input geometry mismatch",
@@ -4029,164 +4000,95 @@ impl Conv2d {
                 "Conv2d kernel exceeds padded input",
             ));
         }
-        let output_h = (padded_h - self.kernel_h) / stride + 1;
-        let output_w = (padded_w - self.kernel_w) / stride + 1;
-        if let Some(weight_t) = &self.dense_weight_t {
-            return self.forward_dense(
-                input, stride, padding, output_h, output_w, weight_t, checkpoint,
-            );
-        }
-        let mut output = Tensor4::zeros(input.n, self.out_channels, output_h, output_w)?;
-        let out_per_group = self.out_channels / self.groups;
-        let taps = self.in_per_group * self.kernel_h * self.kernel_w;
+        let h = (padded_h - self.kernel_h) / stride + 1;
+        let w = (padded_w - self.kernel_w) / stride + 1;
+        let channels = self.bias.len();
+        let taps = self.kernel_h * self.kernel_w;
+        // The input channels under one tap of the kernel, unless it lies in the
+        // padding.
+        let under = |out_h: usize, out_w: usize, tap: usize| {
+            let in_h = (out_h * stride + tap / self.kernel_w).checked_sub(padding)?;
+            let in_w = (out_w * stride + tap % self.kernel_w).checked_sub(padding)?;
+            (in_h < input.h && in_w < input.w).then(|| input.channels(in_h, in_w))
+        };
 
-        // Every output value starts at its bias and adds its taps in ascending
-        // order, whichever way the planes are divided among threads.
-        output
-            .data
-            .par_chunks_mut(output_h * output_w)
-            .enumerate()
-            .try_for_each(|(output_plane, values)| {
-                reference_checkpoint(checkpoint)?;
-                let batch = output_plane / self.out_channels;
-                let out_channel = output_plane % self.out_channels;
-                let input_plane = batch * input.c + out_channel / out_per_group * self.in_per_group;
-                let weights = &self.weight[out_channel * taps..(out_channel + 1) * taps];
-                for (out_h, row) in values.chunks_mut(output_w).enumerate() {
-                    row.fill(self.bias[out_channel]);
-                    for (tap, &weight) in weights.iter().enumerate() {
-                        let Some((first, inputs)) =
-                            self.tap_inputs(input, input_plane, tap, out_h, stride, padding)
-                        else {
-                            continue;
-                        };
-                        for (sum, &value) in row.iter_mut().skip(first).zip(inputs) {
-                            *sum += value * weight;
+        let values = if self.depthwise {
+            // Every output value starts at its bias and adds its taps in ascending
+            // order, whichever way the rows are divided among threads.
+            let mut values =
+                nn::gemv_out_buf(checked_product(&[h, w, channels], "Conv2d output shape")?);
+            values
+                .par_chunks_mut(w * channels)
+                .enumerate()
+                .try_for_each(|(out_h, row)| {
+                    reference_checkpoint(checkpoint)?;
+                    for (out_w, sums) in row.chunks_mut(channels).enumerate() {
+                        sums.copy_from_slice(&self.bias);
+                        for (tap, weights) in self.weight_t.data.chunks(channels).enumerate() {
+                            let Some(inputs) = under(out_h, out_w, tap) else {
+                                continue;
+                            };
+                            for ((sum, &value), &weight) in sums.iter_mut().zip(inputs).zip(weights)
+                            {
+                                *sum += value * weight;
+                            }
                         }
                     }
-                }
-                Ok::<_, FwError>(())
-            })?;
-        if !all_finite(&output.data) {
+                    Ok::<_, FwError>(())
+                })?;
+            Mat::from_vec(h * w, channels, values)
+        } else {
+            let patches;
+            let inputs = if (taps, stride, padding) == (1, 1, 0) {
+                &input.values
+            } else {
+                patches = self.patches(h, w, under, checkpoint)?;
+                &patches
+            };
+            nn::matmul_bias(inputs, &self.weight_t, Some(&self.bias)).map_err(|_| {
+                reference_error("conv_kernel", "FrankenTorch rejected the dense Conv2d")
+            })?
+        };
+        reference_checkpoint(checkpoint)?;
+        if !all_finite(&values.data) {
             return Err(reference_error(
                 "output_nonfinite",
                 "Conv2d produced a non-finite value",
             ));
         }
-        Ok(output)
+        Ok(FeatureMap { h, w, values })
     }
 
-    /// What one kernel value is multiplied with along output row `out_h`: the
-    /// first output column it reaches, and the input values from there on.
-    /// `None` when its whole input row lies in the padding. `first_plane` is the
-    /// input plane (batch and channel) at which the kernel starts.
-    fn tap_inputs<'a>(
+    /// One row per output position with all input values it is made of, channel
+    /// by channel. Those in the padding are zero.
+    fn patches<'a>(
         &self,
-        input: &'a Tensor4,
-        first_plane: usize,
-        tap: usize,
-        out_h: usize,
-        stride: usize,
-        padding: usize,
-    ) -> Option<(usize, impl Iterator<Item = &'a f32>)> {
-        let kernel_w = tap % self.kernel_w;
-        let kernel_h = tap / self.kernel_w % self.kernel_h;
-        let plane = first_plane + tap / (self.kernel_h * self.kernel_w);
-        let input_h = (out_h * stride + kernel_h).checked_sub(padding)?;
-        if input_h >= input.h {
-            return None;
-        }
-        let first = padding.saturating_sub(kernel_w).div_ceil(stride);
-        let input_w = first * stride + kernel_w - padding;
-        let start = (plane * input.h + input_h) * input.w;
-        let row = &input.data[start..start + input.w];
-        Some((first, row[input_w.min(input.w)..].iter().step_by(stride)))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn forward_dense(
-        &self,
-        input: &Tensor4,
-        stride: usize,
-        padding: usize,
-        output_h: usize,
-        output_w: usize,
-        weight_t: &Mat,
+        h: usize,
+        w: usize,
+        under: impl Fn(usize, usize, usize) -> Option<&'a [f32]> + Sync,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-    ) -> FwResult<Tensor4> {
-        let rows = checked_product(&[input.n, output_h, output_w], "Conv2d im2col rows")?;
-        let columns = checked_product(
-            &[input.c, self.kernel_h, self.kernel_w],
-            "Conv2d im2col columns",
-        )?;
-        let values = rows
-            .checked_mul(columns)
-            .ok_or_else(|| reference_error("conv_geometry", "Conv2d im2col size overflows"))?;
-        let mut lowered = Vec::new();
-        lowered
-            .try_reserve_exact(values)
-            .map_err(|_| reference_error("allocation", "Conv2d im2col allocation failed"))?;
-        // Whatever no tap writes below lies in the padding and stays zero.
-        lowered.resize(values, 0.0_f32);
-        lowered
-            .par_chunks_mut(output_w * columns)
+    ) -> FwResult<Mat> {
+        let columns = self.weight_t.rows;
+        let taps = self.kernel_h * self.kernel_w;
+        checked_product(&[h, w, columns], "Conv2d patches")?;
+        let mut patches = Mat::zeros(h * w, columns);
+        patches
+            .data
+            .par_chunks_mut(w * columns)
             .enumerate()
-            .try_for_each(|(output_row, patches)| {
+            .try_for_each(|(out_h, row)| {
                 reference_checkpoint(checkpoint)?;
-                let input_plane = output_row / output_h * input.c;
-                let out_h = output_row % output_h;
-                for tap in 0..columns {
-                    let Some((first, inputs)) =
-                        self.tap_inputs(input, input_plane, tap, out_h, stride, padding)
-                    else {
-                        continue;
-                    };
-                    for (patch, &value) in patches.chunks_mut(columns).skip(first).zip(inputs) {
-                        patch[tap] = value;
+                for (out_w, patch) in row.chunks_mut(columns).enumerate() {
+                    for tap in 0..taps {
+                        let inputs = under(out_h, out_w, tap).unwrap_or(&[]);
+                        for (kernel, &value) in patch.chunks_mut(taps).zip(inputs) {
+                            kernel[tap] = value;
+                        }
                     }
                 }
                 Ok::<_, FwError>(())
             })?;
-        let lowered = Mat::from_vec(rows, columns, lowered);
-        let dense = nn::matmul_bias(&lowered, weight_t, Some(&self.bias)).map_err(|_| {
-            reference_error("conv_kernel", "FrankenTorch rejected dense Conv2d lowering")
-        })?;
-        if dense.rows != rows || dense.cols != self.out_channels {
-            return Err(reference_error(
-                "conv_kernel",
-                "FrankenTorch returned invalid dense Conv2d geometry",
-            ));
-        }
-        reference_checkpoint(checkpoint)?;
-        let mut output = Tensor4::zeros(input.n, self.out_channels, output_h, output_w)?;
-        // A few channels per task: it reads the dense rows a cache line at a
-        // time instead of one value per row.
-        const CHANNELS_PER_TASK: usize = 16;
-        let plane = output_h * output_w;
-        for (planes, dense) in output
-            .data
-            .chunks_mut(self.out_channels * plane)
-            .zip(dense.data.chunks(self.out_channels * plane))
-        {
-            planes
-                .par_chunks_mut(CHANNELS_PER_TASK * plane)
-                .enumerate()
-                .for_each(|(task, planes)| {
-                    let first = task * CHANNELS_PER_TASK;
-                    for (position, values) in dense.chunks(self.out_channels).enumerate() {
-                        for (channel, &value) in planes.chunks_mut(plane).zip(&values[first..]) {
-                            channel[position] = value;
-                        }
-                    }
-                });
-        }
-        if !all_finite(&output.data) {
-            return Err(reference_error(
-                "output_nonfinite",
-                "dense Conv2d produced a non-finite value",
-            ));
-        }
-        Ok(output)
+        Ok(patches)
     }
 }
 
@@ -5022,9 +4924,11 @@ fn compress_speaker_cache(state: &mut SortformerStreamingState) -> FwResult<()> 
 }
 
 fn relu_in_place(values: &mut [f32]) {
-    for value in values {
-        *value = value.max(0.0);
-    }
+    values.par_chunks_mut(VALUES_PER_TASK).for_each(|block| {
+        for value in block {
+            *value = value.max(0.0);
+        }
+    });
 }
 
 /// Values one task of a parallel elementwise loop handles.
@@ -5033,11 +4937,16 @@ const VALUES_PER_TASK: usize = 16 * 1024;
 /// Whole blocks are tested without an early exit, which the compiler can
 /// vectorize; this runs on the input and output of every layer.
 fn all_finite(values: &[f32]) -> bool {
-    values.chunks(1024).all(|block| {
-        block
-            .iter()
-            .fold(true, |finite, value| finite & value.is_finite())
-    })
+    values
+        .par_chunks(VALUES_PER_TASK)
+        .with_min_len(4)
+        .all(|task| {
+            task.chunks(1024).all(|block| {
+                block
+                    .iter()
+                    .fold(true, |finite, value| finite & value.is_finite())
+            })
+        })
 }
 
 fn swish_in_place(values: &mut [f32]) -> FwResult<()> {
@@ -5056,7 +4965,7 @@ fn swish_in_place(values: &mut [f32]) -> FwResult<()> {
 }
 
 fn sigmoid(value: f32) -> f32 {
-    1.0 / (1.0 + (-value).exp())
+    1.0 / (1.0 + ft_kernel_cpu::exp_f32(-value))
 }
 
 /// The sigmoid of a finite value is always finite.
@@ -5081,9 +4990,16 @@ fn add_scaled_residual_in_place(destination: &mut Mat, update: &Mat, scale: f32)
             "residual update geometry or scale is invalid",
         ));
     }
-    for (destination, &update) in destination.data.iter_mut().zip(&update.data) {
-        *destination += scale * update;
-    }
+    destination
+        .data
+        .par_chunks_mut(VALUES_PER_TASK)
+        .with_min_len(2)
+        .zip(update.data.par_chunks(VALUES_PER_TASK))
+        .for_each(|(destination, update)| {
+            for (destination, &update) in destination.iter_mut().zip(update) {
+                *destination += scale * update;
+            }
+        });
     if !all_finite(&destination.data) {
         return Err(reference_error(
             "residual_nonfinite",
@@ -5142,12 +5058,8 @@ fn softmax_f32_in_place(values: &mut [f32]) -> FwResult<()> {
             "softmax input must be non-empty and finite",
         ));
     }
-    let maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0_f32;
-    for value in values.iter_mut() {
-        *value = (*value - maximum).exp();
-        sum += *value;
-    }
+    let maximum = ft_kernel_cpu::largest_f32(values);
+    let sum = ft_kernel_cpu::exp_and_sum_f32(values, maximum);
     if !sum.is_finite() || sum <= 0.0 {
         return Err(reference_error(
             "softmax_output",
@@ -6000,8 +5912,8 @@ mod tests {
 
     #[test]
     fn grouped_conv2d_matches_hand_computed_depthwise_padding() {
-        let input = Tensor4::from_vec(1, 2, 2, 2, vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0])
-            .expect("input tensor");
+        let input = FeatureMap::new(2, 2, 2, vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0])
+            .expect("input map");
         let convolution = Conv2d::new(
             [2, 1, 3, 3],
             2,
@@ -6012,8 +5924,10 @@ mod tests {
         let output = convolution
             .forward(&input, 2, 1, &|| Ok(()))
             .expect("grouped convolution output");
-        assert_eq!(output.shape(), vec![1, 2, 1, 1]);
-        assert_eq!(output.data, vec![10.5, 199.0]);
+        assert_eq!(
+            output.channels_first(),
+            (vec![1, 2, 1, 1], vec![10.5, 199.0])
+        );
     }
 
     /// Repeatable values between -2 and 2.
@@ -6029,41 +5943,38 @@ mod tests {
             .collect()
     }
 
-    /// The convolution as it is defined, one output value after the other.
+    /// The convolution as it is defined, one output value after the other. Input
+    /// and output have one plane of `height` times `width` values per channel.
     fn plain_conv2d(
-        convolution: &Conv2d,
-        input: &Tensor4,
+        [out_channels, in_per_group, kernel_h, kernel_w]: [usize; 4],
+        groups: usize,
+        (weight, bias): (&[f32], &[f32]),
+        input: &[f32],
+        [height, width]: [usize; 2],
         stride: usize,
         padding: usize,
     ) -> Vec<f32> {
         let positions =
             |length: usize, kernel: usize| 0..(length + 2 * padding - kernel) / stride + 1;
-        let taps = convolution.in_per_group * convolution.kernel_h * convolution.kernel_w;
+        let taps = in_per_group * kernel_h * kernel_w;
         let mut output = Vec::new();
-        for batch in 0..input.n {
-            for out_channel in 0..convolution.out_channels {
-                let group = out_channel * convolution.groups / convolution.out_channels;
-                for out_h in positions(input.h, convolution.kernel_h) {
-                    for out_w in positions(input.w, convolution.kernel_w) {
-                        let mut sum = convolution.bias[out_channel];
-                        for tap in 0..taps {
-                            let w = out_w * stride + tap % convolution.kernel_w;
-                            let h =
-                                out_h * stride + tap / convolution.kernel_w % convolution.kernel_h;
-                            let channel = group * convolution.in_per_group
-                                + tap / (convolution.kernel_w * convolution.kernel_h);
-                            if (padding..padding + input.h).contains(&h)
-                                && (padding..padding + input.w).contains(&w)
-                            {
-                                let index = input
-                                    .offset(batch, channel, h - padding, w - padding)
-                                    .expect("inside the input");
-                                sum += input.data[index]
-                                    * convolution.weight[out_channel * taps + tap];
-                            }
+        for out_channel in 0..out_channels {
+            let group = out_channel * groups / out_channels;
+            for out_h in positions(height, kernel_h) {
+                for out_w in positions(width, kernel_w) {
+                    let mut sum = bias[out_channel];
+                    for tap in 0..taps {
+                        let w = out_w * stride + tap % kernel_w;
+                        let h = out_h * stride + tap / kernel_w % kernel_h;
+                        let channel = group * in_per_group + tap / (kernel_w * kernel_h);
+                        if (padding..padding + height).contains(&h)
+                            && (padding..padding + width).contains(&w)
+                        {
+                            let index = (channel * height + h - padding) * width + w - padding;
+                            sum += input[index] * weight[out_channel * taps + tap];
                         }
-                        output.push(sum);
                     }
+                    output.push(sum);
                 }
             }
         }
@@ -6074,8 +5985,9 @@ mod tests {
     fn conv2d_equals_its_plain_definition_exactly() {
         for (shape, groups, stride, padding) in [
             ([40, 1, 3, 3], 40, 2, 1),
-            ([6, 2, 3, 2], 3, 1, 2),
+            ([6, 1, 3, 2], 6, 1, 2),
             ([40, 1, 3, 3], 1, 2, 1),
+            ([6, 4, 3, 2], 1, 2, 1),
             ([33, 40, 1, 1], 1, 1, 0),
         ] {
             // A matrix product adds in its own order, so the dense form gets
@@ -6089,23 +6001,32 @@ mod tests {
                 }
             };
             let channels = shape[1] * groups;
-            let input = Tensor4::from_vec(2, channels, 7, 10, values(1, 2 * channels * 70))
-                .expect("input tensor");
-            let convolution = Conv2d::new(
-                shape,
-                groups,
-                values(2, shape.iter().product()),
-                values(3, shape[0]),
-            )
-            .expect("convolution");
-            let output = convolution
+            let (height, width) = (7, 10);
+            let positions = height * width;
+            let planes = values(1, channels * positions);
+            let side_by_side = (0..positions)
+                .flat_map(|position| planes.iter().skip(position).step_by(positions))
+                .copied()
+                .collect();
+            let input = FeatureMap::new(height, width, channels, side_by_side).expect("input map");
+            let weight = values(2, shape.iter().product());
+            let bias = values(3, shape[0]);
+            let output = Conv2d::new(shape, groups, weight.clone(), bias.clone())
+                .expect("convolution")
                 .forward(&input, stride, padding, &|| Ok(()))
                 .expect("convolution output");
-            assert_eq!(
-                output.data,
-                plain_conv2d(&convolution, &input, stride, padding),
-                "shape {shape:?}, {groups} groups"
+            let plain = plain_conv2d(
+                shape,
+                groups,
+                (&weight, &bias),
+                &planes,
+                [height, width],
+                stride,
+                padding,
             );
+            let (output_shape, output) = output.channels_first();
+            assert_eq!(output_shape.iter().product::<usize>(), plain.len());
+            assert_eq!(output, plain, "shape {shape:?}, {groups} groups");
         }
     }
 
@@ -6141,6 +6062,23 @@ mod tests {
         swish_in_place(&mut swish).expect("finite Swish");
         let plain: Vec<f32> = input.iter().map(|&value| value * sigmoid(value)).collect();
         assert_eq!(swish, plain);
+
+        let mut relu = input.clone();
+        relu_in_place(&mut relu);
+        let plain: Vec<f32> = input.iter().map(|value| value.max(0.0)).collect();
+        assert_eq!(relu, plain);
+
+        let count = 9 * VALUES_PER_TASK + 7;
+        let mut residual = Mat::from_vec(1, count, noise(8, count));
+        let update = Mat::from_vec(1, count, noise(9, count));
+        let plain: Vec<f32> = residual
+            .data
+            .iter()
+            .zip(&update.data)
+            .map(|(value, update)| value + 0.5 * update)
+            .collect();
+        add_scaled_residual_in_place(&mut residual, &update, 0.5).expect("finite residual");
+        assert_eq!(residual.data, plain);
 
         let (rows, width) = (19, 6);
         let input = Mat::from_vec(rows, 2 * width, noise(2, rows * 2 * width));
@@ -6192,9 +6130,10 @@ mod tests {
         let encoding = relative_position_encoding(frames, width).expect("relative positions");
         assert_eq!(encoding.data, plain);
 
-        for position in [0, 1023, 1024, 2500] {
+        let last = 9 * VALUES_PER_TASK;
+        for position in [0, 1023, 1024, 5 * VALUES_PER_TASK, last] {
             for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                let mut values = vec![1.0; 2501];
+                let mut values = vec![1.0; last + 1];
                 assert!(all_finite(&values));
                 values[position] = bad;
                 assert!(!all_finite(&values), "{bad} at {position}");
@@ -6238,26 +6177,41 @@ mod tests {
         let frames = 2 * SCORE_ROWS_PER_TASK + 5;
 
         let width = SORTFORMER_ENCODER_WIDTH;
+        let position = affine(5, width, false);
+        let positions = |frames| {
+            let encoding = relative_position_encoding(frames, width).expect("encoding");
+            RelPositionAttention::project_positions(&position, &encoding).expect("positions")
+        };
         let relative = RelPositionAttention {
             query: affine(1, width, true),
             key: affine(2, width, true),
             value: affine(3, width, true),
             output: affine(4, width, true),
-            position: affine(5, width, false),
+            positions: positions(MOST_STEP_FRAMES),
             pos_bias_u: noise(6, width),
             pos_bias_v: noise(7, width),
         };
         let input = Mat::from_vec(frames, width, noise(8, frames * width));
-        let position = relative_position_encoding(frames, width).expect("relative positions");
-        let run = || relative.forward(&input, &position).expect("attention");
+        let run = || relative.forward(&input).expect("attention");
         let single = with_threads(1, &run);
         assert_eq!(single.data, with_threads(4, &run).data);
         assert_close(
             &single,
             &relative.forward_scalar(&input).expect("scalar form"),
         );
-        let short = relative_position_encoding(frames - 1, width).expect("relative positions");
-        assert!(relative.forward(&input, &short).is_err());
+        // The middle of the longest positions are those of this length.
+        let head_width = RelPositionAttention::HEAD_WIDTH;
+        for (longest, own) in relative.positions.iter().zip(positions(frames)) {
+            let start = (MOST_STEP_FRAMES - frames) * head_width;
+            let middle = longest[start..][..own.len()].to_vec();
+            assert_close(
+                &Mat::from_vec(2 * frames - 1, head_width, middle),
+                &Mat::from_vec(2 * frames - 1, head_width, own),
+            );
+        }
+        for refused in [0, MOST_STEP_FRAMES + 1] {
+            assert!(relative.forward(&Mat::zeros(refused, width)).is_err());
+        }
 
         let width = SORTFORMER_TRANSFORMER_WIDTH;
         let plain = TransformerAttention {
@@ -6303,10 +6257,13 @@ mod tests {
         assert!(Conv2d::new([2, 1, 1, 1], 0, vec![1.0; 2], vec![0.0; 2]).is_err());
         assert!(Conv2d::new([3, 1, 1, 1], 2, vec![1.0; 3], vec![0.0; 3]).is_err());
         assert!(Conv2d::new([2, 1, 1, 1], 1, vec![1.0], vec![0.0; 2]).is_err());
+        // Two groups of two channels: neither dense nor one kernel per channel.
+        assert!(Conv2d::new([4, 2, 1, 1], 2, vec![1.0; 8], vec![0.0; 4]).is_err());
+        assert!(FeatureMap::new(1, 2, 3, vec![0.0; 5]).is_err());
 
         let convolution = Conv2d::new([1, 1, 1, 1], 1, vec![1.0], vec![0.0]).expect("valid conv");
         let wrong_channels =
-            Tensor4::from_vec(1, 2, 1, 1, vec![1.0, 2.0]).expect("two-channel input");
+            FeatureMap::new(1, 1, 2, vec![1.0, 2.0]).expect("input map with two channels");
         let error = convolution
             .forward(&wrong_channels, 1, 0, &|| Ok(()))
             .err()
@@ -7352,6 +7309,7 @@ mod tests {
                     )
                 },
                 &|seconds| reached.borrow_mut().push(seconds),
+                None,
             )
             .expect("chunked inference");
             assert_eq!(central_start, frames, "every frame is central exactly once");
@@ -7367,6 +7325,38 @@ mod tests {
                 frames.div_ceil(SORTFORMER_SUBSAMPLING_FACTOR) * SORTFORMER_SPEAKER_LANES
             );
         }
+    }
+
+    #[test]
+    fn every_chunk_computes_on_the_width_asked_for_it() {
+        let frontend = synthetic_frontend();
+        let samples: Vec<f32> = (0..3 * STREAM_CENTRAL_FEATURE_FRAMES * SORTFORMER_HOP_SAMPLES)
+            .map(|index| ((index % 211) as f32 - 105.0) / 128.0)
+            .collect();
+        let run = |threads: Option<&dyn Fn() -> usize>| {
+            let mut widths = Vec::new();
+            let probabilities = infer_finite_recording(
+                &frontend,
+                SortformerPcm::mono_16khz(&samples),
+                &|| Ok(()),
+                &mut |state, features, frames, left, right, checkpoint| {
+                    widths.push(rayon::current_num_threads());
+                    synthetic_stream_inference(state, features, frames, left, right, checkpoint)
+                },
+                &|_| {},
+                threads,
+            )
+            .expect("chunked inference");
+            (probabilities, widths)
+        };
+        let asked = std::cell::Cell::new(0);
+        let (changing, widths) = run(Some(&|| {
+            asked.set(asked.get() + 1);
+            asked.get()
+        }));
+        let usable = crate::native_engine::usable_cpus();
+        assert_eq!(widths, [1, 2, 3].map(|width: usize| width.min(usable)));
+        assert_eq!(changing, run(None).0);
     }
 
     #[test]
@@ -8689,14 +8679,9 @@ mod tests {
                                 .expect("scalar attention incumbent");
                             let scalar_elapsed = scalar_start.elapsed();
                             let kernel_start = std::time::Instant::now();
-                            let position = relative_position_encoding(
-                                attention_residual.rows,
-                                SORTFORMER_ENCODER_WIDTH,
-                            )
-                            .expect("benchmark relative positions");
                             let kernel_attention = block0
                                 .self_attention
-                                .forward(&attention_residual, &position)
+                                .forward(&attention_residual)
                                 .expect("FrankenTorch attention candidate");
                             let kernel_elapsed = kernel_start.elapsed();
                             let path_metrics = frontend_parity_metrics(

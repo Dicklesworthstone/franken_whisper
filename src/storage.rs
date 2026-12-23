@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use asupersync::runtime::{Runtime, RuntimeBuilder};
 use fsqlite::{Connection, FrankenError, Row};
 use fsqlite_types::value::SqliteValue;
 use serde::de::DeserializeOwned;
@@ -59,40 +60,47 @@ const STORAGE_POLL_STACK_SEGMENT_BYTES: usize = if cfg!(debug_assertions) {
     4 * 1024 * 1024
 };
 
-/// Drive the future `make` returns to completion on this thread's runtime.
-///
-/// The runtime is built once per thread rather than once per statement: a
-/// single `persist_report` issues many statements, and the concurrency tests
-/// drive several threads at once.
-///
-/// The future is built, boxed and polled with at least
-/// [`STORAGE_POLL_STACK_RED_ZONE_BYTES`] of native stack: on the running stack
-/// when that much is left, otherwise on a fresh heap-allocated segment
-/// (`stacker::maybe_grow`, the mechanism `fsqlite` itself uses for nested view
-/// execution). `make` is a closure so that no large future is ever a value on
-/// the caller's own stack. A storage call therefore works on any thread an
-/// embedding caller (or libtest) runs it on, whatever that thread's stack
-/// size; above the red zone the guard costs one remaining-stack comparison.
-fn block_on<F: std::future::Future>(make: impl FnOnce() -> F) -> Result<F::Output, FrankenError> {
-    thread_local! {
-        static RUNTIME: Result<asupersync::runtime::Runtime, String> =
-            asupersync::runtime::RuntimeBuilder::current_thread()
-                .build()
-                .map_err(|error| error.to_string());
-    }
+/// Run `work` with at least [`STORAGE_POLL_STACK_RED_ZONE_BYTES`] of native
+/// stack: on the running stack when that much is left, otherwise on a fresh
+/// heap-allocated segment (`stacker::maybe_grow`, the mechanism `fsqlite`
+/// itself uses for nested view execution). A storage call therefore works on
+/// any thread an embedding caller (or libtest) runs it on, whatever that
+/// thread's stack size; above the red zone the guard costs one remaining-stack
+/// comparison.
+fn with_storage_stack<T>(work: impl FnOnce() -> T) -> T {
     stacker::maybe_grow(
         STORAGE_POLL_STACK_RED_ZONE_BYTES,
         STORAGE_POLL_STACK_SEGMENT_BYTES,
-        || {
-            let future = Box::pin(make());
-            RUNTIME.with(|runtime| match runtime {
-                Ok(runtime) => Ok(runtime.block_on(crate::with_caller_cx(future))),
-                Err(error) => Err(FrankenError::Internal(format!(
-                    "cannot build franken_whisper storage runtime: {error}"
-                ))),
-            })
-        },
+        work,
     )
+}
+
+/// The runtime one [`BlockingConnection`] polls its statements on.
+///
+/// The connection owns it, so its threads are joined where the connection is
+/// dropped. In a thread-local they were joined when the thread's locals were
+/// destroyed, which for the main thread on Windows is after the system has
+/// ended every other thread: each command that had opened the database aborted
+/// as it exited (bd-b0cg).
+fn storage_runtime() -> Result<Runtime, FrankenError> {
+    with_storage_stack(|| {
+        RuntimeBuilder::current_thread().build().map_err(|error| {
+            FrankenError::Internal(format!(
+                "cannot build franken_whisper storage runtime: {error}"
+            ))
+        })
+    })
+}
+
+/// Drive the future `make` returns to completion on `runtime`.
+///
+/// `make` is a closure so that no large future is ever a value on the caller's
+/// own stack: it is built, boxed and polled inside [`with_storage_stack`].
+fn block_on<F: std::future::Future>(runtime: &Runtime, make: impl FnOnce() -> F) -> F::Output {
+    with_storage_stack(|| {
+        let future = Box::pin(make());
+        runtime.block_on(crate::with_caller_cx(future))
+    })
 }
 
 /// Synchronous facade over the now-`async` [`fsqlite::Connection`].
@@ -113,7 +121,11 @@ pub struct BlockingConnection {
     /// Boxed where it is opened: the value is about 16 KB, and a debug build
     /// copies it in every frame it is returned through, which used up a small
     /// thread's stack before `block_on` could grow it.
+    ///
+    /// Declared before `runtime`, so the connection is closed while its
+    /// runtime still runs.
     inner: Box<Connection>,
+    runtime: Runtime,
 }
 
 impl std::fmt::Debug for BlockingConnection {
@@ -125,12 +137,15 @@ impl std::fmt::Debug for BlockingConnection {
 impl BlockingConnection {
     pub fn open(path: impl Into<String>) -> Result<Self, FrankenError> {
         let path = path.into();
-        block_on(|| async { Connection::open(path).await.map(Box::new) })?
-            .map(|inner| Self { inner })
+        let runtime = storage_runtime()?;
+        let inner = block_on(&runtime, || async {
+            Connection::open(path).await.map(Box::new)
+        })?;
+        Ok(Self { inner, runtime })
     }
 
     pub fn query(&self, sql: &str) -> Result<Vec<Row>, FrankenError> {
-        block_on(|| self.inner.query(sql))?
+        block_on(&self.runtime, || self.inner.query(sql))
     }
 
     pub fn query_with_params(
@@ -138,7 +153,7 @@ impl BlockingConnection {
         sql: &str,
         params: &[SqliteValue],
     ) -> Result<Vec<Row>, FrankenError> {
-        block_on(|| self.inner.query_with_params(sql, params))?
+        block_on(&self.runtime, || self.inner.query_with_params(sql, params))
     }
 
     /// Consume rows on the caller's thread. Keep the visitor's original error
@@ -150,15 +165,14 @@ impl BlockingConnection {
         mut visit: impl FnMut(&Row) -> FwResult<()>,
     ) -> FwResult<()> {
         let mut visitor_error = None;
-        let result = block_on(|| {
+        let result = block_on(&self.runtime, || {
             self.inner.query_with_params_for_each(sql, params, |row| {
                 visit(row).map_err(|error| {
                     visitor_error = Some(error);
                     FrankenError::Abort
                 })
             })
-        })
-        .and_then(|result| result);
+        });
         match visitor_error {
             Some(error) => Err(error),
             None => result.map_err(|error| FwError::Storage(error.to_string())),
@@ -166,7 +180,7 @@ impl BlockingConnection {
     }
 
     pub fn execute(&self, sql: &str) -> Result<usize, FrankenError> {
-        block_on(|| self.inner.execute(sql))?
+        block_on(&self.runtime, || self.inner.execute(sql))
     }
 
     pub fn execute_with_params(
@@ -174,7 +188,9 @@ impl BlockingConnection {
         sql: &str,
         params: &[SqliteValue],
     ) -> Result<usize, FrankenError> {
-        block_on(|| self.inner.execute_with_params(sql, params))?
+        block_on(&self.runtime, || {
+            self.inner.execute_with_params(sql, params)
+        })
     }
 
     pub fn execute_with_params_skip_statement_savepoint_in_explicit_txn(
@@ -182,10 +198,10 @@ impl BlockingConnection {
         sql: &str,
         params: &[SqliteValue],
     ) -> Result<usize, FrankenError> {
-        block_on(|| {
+        block_on(&self.runtime, || {
             self.inner
                 .execute_with_params_skip_statement_savepoint_in_explicit_txn(sql, params)
-        })?
+        })
     }
 }
 
@@ -4508,7 +4524,7 @@ mod tests {
             let _parent = Cx::set_current(Some(parent.clone()));
             {
                 let _restricted = parent.restrict::<cap::None>().set_current_restricted();
-                super::block_on(|| async {
+                super::block_on(&super::storage_runtime().unwrap(), || async {
                     let cx = Cx::current().expect("storage kept its caller");
                     assert_eq!(cx.task_id(), parent.task_id());
                     assert_eq!(cx.budget(), parent.budget());
@@ -4517,8 +4533,7 @@ mod tests {
                         cx.spawn_blocking(|_| 42),
                         Err(SpawnError::RuntimeUnavailable)
                     ));
-                })
-                .unwrap();
+                });
                 let connection = BlockingConnection::open(":memory:").unwrap();
                 connection
                     .execute("CREATE TABLE caller_values (value INTEGER)")

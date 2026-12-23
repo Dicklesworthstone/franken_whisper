@@ -2136,8 +2136,9 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub carry_initial_prompt: bool,
 
-    /// Disable temperature fallback during decoding (whisper.cpp; on the
-    /// native engine it overrides every flag that would enable it).
+    /// Never decode a window again at a higher temperature. The native engine
+    /// does that on its own only for a window it leaves nearly empty, as after a
+    /// long noise. Overrides every flag that would turn it on.
     #[arg(long)]
     pub no_fallback: bool,
 

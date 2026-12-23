@@ -2101,7 +2101,7 @@ fn softmax_over_time(
         let mut total = 0.0f32;
         for row in 0..attention.rows {
             let index = row * attention.cols + channel;
-            let value = (attention.data[index] - maximum).exp();
+            let value = ft_kernel_cpu::exp_f32(attention.data[index] - maximum);
             attention.data[index] = value;
             total += value;
         }

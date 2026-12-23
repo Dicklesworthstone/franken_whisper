@@ -215,17 +215,23 @@ pub fn run(
 ) -> FwResult<TranscriptionResult> {
     // `--threads` bounds the model load, the decode and the diarizer alike
     // (bd-threads-flag-unbounded-f4pq).
+    let kind = BackendKind::WhisperDiarization;
     super::with_native_timeout(timeout, token, |token| {
-        super::with_native_compute(request, super::request_compute_threads(request), || {
-            run_in_compute_pool(
-                request,
-                normalized_wav,
-                work_dir,
-                timeout,
-                Some(token),
-                None,
-            )
-        })
+        super::with_native_compute(
+            kind,
+            request,
+            super::request_compute_threads(request),
+            || {
+                run_in_compute_pool(
+                    request,
+                    normalized_wav,
+                    work_dir,
+                    timeout,
+                    Some(token),
+                    None,
+                )
+            },
+        )
     })
 }
 
@@ -245,9 +251,13 @@ pub(crate) fn run_with_progress(
     token: Option<&crate::orchestrator::CancellationToken>,
     on_segment: &(dyn Fn(TranscriptionSegment) + Sync),
 ) -> FwResult<TranscriptionResult> {
+    let kind = BackendKind::WhisperDiarization;
     super::with_native_timeout(timeout, token, |token| {
-        let mut result =
-            super::with_native_compute(request, super::request_compute_threads(request), || {
+        let mut result = super::with_native_compute(
+            kind,
+            request,
+            super::request_compute_threads(request),
+            || {
                 run_in_compute_pool(
                     request,
                     normalized_wav,
@@ -256,7 +266,8 @@ pub(crate) fn run_with_progress(
                     Some(token),
                     Some(on_segment),
                 )
-            })?;
+            },
+        )?;
         // Silence, empty slices, and language-only detection return before the ASR
         // projector is constructed, but still identify their zero-preview path.
         if result
@@ -318,21 +329,9 @@ fn run_in_compute_pool(
         tok.checkpoint()?;
     }
 
-    // Resolve + load the model (cached). A resolution miss here is unavailable.
-    let is_cancelled = || token.is_some_and(|token| token.checkpoint().is_err());
-    let model_source = selection.resolve(&is_cancelled)
-        .map_err(|error| match error {
-            error @ FwError::Cancelled(_) => token
-                .and_then(|token| token.checkpoint().err())
-                .unwrap_or(error),
-            error @ FwError::StageTimeout { .. } => error,
-            other => FwError::BackendUnavailable(format!(
-                "{other}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, or provision the default with `{}`", selection.install_hint()
-            )),
-        })?;
-    let model_path = model_source.path().to_path_buf();
+    // Load the model (cached).
+    let (model_path, model) = selection.load(token)?;
     let checkpoint = checkpoint_for(token);
-    let model = model_source.load_with_checkpoint(&checkpoint)?;
 
     let Some((mut input, window_offset_ms)) =
         crate::audio::read_native_transcription_input_with_checkpoint(

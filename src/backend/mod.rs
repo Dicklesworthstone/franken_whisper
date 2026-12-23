@@ -1720,6 +1720,18 @@ pub fn request_compute_threads(request: &TranscribeRequest) -> usize {
     )
 }
 
+/// Whether the native engine would encode this request on the GPU, going by its
+/// model's header. For scheduling only: the run decides for itself.
+pub(crate) fn encodes_on_gpu(request: &TranscribeRequest) -> bool {
+    !request.backend_params.no_gpu
+        && native_execution_mode(native_rollout_stage()) != NativeExecutionMode::BridgeOnly
+        && NativeAsrModel::for_request(request.backend, request)
+            .probe_path()
+            .and_then(|path| whisper_cpp_native::header_hparams(&path))
+            .and_then(|model| usize::try_from(model.n_audio_state).ok())
+            .is_some_and(native_engine::encoder::gpu_encoder_takes)
+}
+
 /// Honor the engine API's timeout even when its caller supplies no pipeline
 /// token. The same capped token covers model authentication/loading, input
 /// reads, inference, and streaming callbacks. Check completion too: a blocking
@@ -1744,7 +1756,11 @@ fn with_native_timeout<T>(
 /// in-flight streaming callbacks. Finalized diarization replay happens after
 /// this scope. Record permission separately from actual encoder
 /// execution provenance; permitting a GPU does not claim that one was used.
+///
+/// A release package that fails its check, which the first window may find out
+/// (bd-d2k7), makes the backend unavailable.
 pub(crate) fn with_native_compute(
+    kind: BackendKind,
     request: &TranscribeRequest,
     threads: usize,
     operation: impl FnOnce() -> FwResult<TranscriptionResult> + Send,
@@ -1753,7 +1769,12 @@ pub(crate) fn with_native_compute(
         threads,
         native_engine::ComputeDevicePolicy::from_no_gpu(request.backend_params.no_gpu),
         || {
-            let mut result = operation()?;
+            let mut result = operation().map_err(|error| match error {
+                FwError::MissingArtifact(_) => {
+                    NativeAsrModel::for_request(kind, request).unavailable(&error)
+                }
+                error => error,
+            })?;
             if let serde_json::Value::Object(fields) = &mut result.raw_output {
                 fields.insert(
                     "compute_device_policy".to_owned(),
@@ -2325,9 +2346,40 @@ impl NativeAsrModel {
                     crate::model_distribution::FastLaneModel::Tiny,
                     is_cancelled,
                 )
-                .map(native_engine::ResolvedWhisperModel::Authenticated)
+                .map(native_engine::ResolvedWhisperModel::Release)
             }
         }
+    }
+
+    /// Load the model for a native run and name the file it came from. A
+    /// release package's SHA-256 check may still be running then; the model's
+    /// first text waits for it. A missing model makes the backend unavailable.
+    fn load(
+        &self,
+        token: Option<&CancellationToken>,
+    ) -> FwResult<(
+        std::path::PathBuf,
+        std::sync::Arc<native_engine::NativeWhisperModel>,
+    )> {
+        let source = match self {
+            Self::Spec(spec) => native_engine::open_model_source(spec),
+            Self::InstalledTranslation => crate::model_distribution::open_cached_fast_lane(
+                crate::model_distribution::FastLaneModel::Tiny,
+            )
+            .map(native_engine::ResolvedWhisperModel::Release),
+        }
+        .map_err(|error| self.unavailable(&error))?;
+        let checkpoint = || token.map_or(Ok(()), CancellationToken::checkpoint);
+        let model = source.load_ahead_of_check(&checkpoint)?;
+        Ok((source.path().to_path_buf(), model))
+    }
+
+    fn unavailable(&self, error: &FwError) -> FwError {
+        FwError::BackendUnavailable(format!(
+            "{error}; select a model with --model or FRANKEN_WHISPER_NATIVE_DEFAULT_MODEL, \
+             or provision the default with `{}`",
+            self.install_hint()
+        ))
     }
 
     fn install_hint(&self) -> &'static str {
@@ -5487,7 +5539,7 @@ mod tests {
         for no_gpu in [false, true, false] {
             request.backend_params.no_gpu = no_gpu;
             let expected = ComputeDevicePolicy::from_no_gpu(no_gpu);
-            let output = super::with_native_compute(&request, 2, || {
+            let output = super::with_native_compute(BackendKind::WhisperCpp, &request, 2, || {
                 assert_eq!(current_compute_device_policy(), expected);
                 assert!(
                     rayon::broadcast(|_| current_compute_device_policy())
@@ -5506,11 +5558,28 @@ mod tests {
         }
         let inherited =
             crate::native_engine::with_compute_policy(1, ComputeDevicePolicy::CpuOnly, || {
-                super::with_native_compute(&request, 2, || Ok(result()))
+                super::with_native_compute(BackendKind::WhisperCpp, &request, 2, || Ok(result()))
             })
             .unwrap()
             .unwrap();
         assert_eq!(inherited.raw_output["compute_device_policy"], "cpu_only");
+    }
+
+    /// The model's first window finds out that the package is not the
+    /// published one (bd-d2k7), and the router then tries another backend.
+    #[test]
+    fn a_package_refused_during_the_run_makes_the_backend_unavailable() {
+        let refused =
+            super::with_native_compute(BackendKind::WhisperCpp, &test_request(false), 2, || {
+                Err(crate::FwError::MissingArtifact(PathBuf::from(
+                    "ggml-refused.bin",
+                )))
+            });
+        let Err(crate::FwError::BackendUnavailable(reason)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(reason.contains("ggml-refused.bin"), "{reason}");
+        assert!(reason.contains("fw pull whisper"), "{reason}");
     }
 
     #[test]

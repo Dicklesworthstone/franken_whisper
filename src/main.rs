@@ -1637,25 +1637,25 @@ fn run(cli: Cli) -> FwResult<()> {
             franken_whisper::sortformer_identity::validate_sortformer_hint_structure(
                 speaker_hints,
             )?;
-            let (receipt_path, package_path, artifact_source, distribution_policy) = match (
+            let package_admission_started = std::time::Instant::now();
+            let (package, artifact_source, distribution_policy) = match (
                 args.receipt.as_ref(),
                 args.package.as_ref(),
             ) {
-                (Some(receipt), Some(package)) => {
-                    (receipt.clone(), package.clone(), "explicit_paths", None)
-                }
-                (None, None) => {
-                    let cached =
-                        franken_whisper::model_distribution::resolve_cached_sortformer_with_cancel(
-                            ShutdownController::is_shutting_down,
-                        )?;
-                    (
-                        cached.receipt_path,
-                        cached.package_path,
-                        "verified_release_cache",
-                        Some(franken_whisper::model_distribution::SORTFORMER_DISTRIBUTION_POLICY),
-                    )
-                }
+                (Some(receipt), Some(package)) => (
+                    franken_whisper::sortformer_conformance::load_verified_sortformer_package_with_checkpoint(
+                        receipt,
+                        package,
+                        &checkpoint,
+                    )?,
+                    "explicit_paths",
+                    None,
+                ),
+                (None, None) => (
+                    franken_whisper::model_distribution::load_cached_sortformer(&checkpoint)?,
+                    "verified_release_cache",
+                    Some(franken_whisper::model_distribution::SORTFORMER_DISTRIBUTION_POLICY),
+                ),
                 _ => {
                     return Err(FwError::InvalidRequest(
                             "--receipt and --package must be supplied together, or both omitted to use `fw pull sortformer` cache"
@@ -1663,12 +1663,6 @@ fn run(cli: Cli) -> FwResult<()> {
                         ));
                 }
             };
-            let package_admission_started = std::time::Instant::now();
-            let package = franken_whisper::sortformer_conformance::load_verified_sortformer_package_with_checkpoint(
-                    &receipt_path,
-                    &package_path,
-                    &checkpoint,
-                )?;
             let package_admission_seconds = package_admission_started.elapsed().as_secs_f64();
             let work_dir = tempfile::tempdir()?;
             let normalized = franken_whisper::audio::normalize_to_wav_with_cancel(

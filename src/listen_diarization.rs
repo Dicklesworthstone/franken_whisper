@@ -284,30 +284,24 @@ impl ListenDiarizationLane {
             ));
         }
         checkpoint()?;
-        let (receipt, package_path) = match (&config.receipt, &config.package) {
-            (Some(receipt), Some(package)) => (receipt.clone(), package.clone()),
-            _ => {
-                let cached =
-                    crate::model_distribution::resolve_cached_sortformer_with_cancel(|| {
-                        checkpoint().is_err()
-                    })
-                    .map_err(|error| match error {
-                        error @ FwError::Cancelled(_) => checkpoint().err().unwrap_or(error),
-                        other => crate::model_distribution::name_install_command(
-                            other,
+        let package = crate::native_engine::with_compute_threads(compute_threads, || {
+            match (&config.receipt, &config.package) {
+                (Some(receipt), Some(package)) => {
+                    crate::sortformer_conformance::load_verified_sortformer_package_with_checkpoint(
+                        receipt, package, checkpoint,
+                    )
+                }
+                _ => {
+                    crate::model_distribution::load_cached_sortformer(checkpoint).map_err(|error| {
+                        crate::model_distribution::name_install_command(
+                            error,
                             "the Sortformer speaker model",
                             "sortformer",
-                        ),
-                    })?;
-                (cached.receipt_path, cached.package_path)
+                        )
+                    })
+                }
             }
-        };
-        let package =
-            crate::sortformer_conformance::load_verified_sortformer_package_with_checkpoint(
-                &receipt,
-                &package_path,
-                checkpoint,
-            )?;
+        })??;
         let mut session = crate::native_engine::with_compute_threads(compute_threads, || {
             SortformerStreamingSession::from_verified_package_with_checkpoint(&package, checkpoint)
         })??;

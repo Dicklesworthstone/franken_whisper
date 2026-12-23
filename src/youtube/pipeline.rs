@@ -2337,7 +2337,21 @@ fn transcribe_and_render(
     drop(line);
     let wall_ms = started_instant.elapsed().as_millis() as u64;
     crate::native_engine::perf_span("yt.transcribe", wall_ms as f64, "");
-    let segments: &[TranscriptionSegment] = &report.result.segments;
+    let result = &report.result;
+    let segments: Vec<TranscriptionSegment> = result
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| TranscriptionSegment {
+            // The sidecar promises the backend's own value.
+            confidence: crate::accelerate::backend_confidence(
+                &result.segments,
+                result.acceleration.as_ref(),
+                index,
+            ),
+            ..segment.clone()
+        })
+        .collect();
     let windows = project_native_windows(&report.result.raw_output)?;
 
     let rtf = meta
@@ -2378,7 +2392,7 @@ fn transcribe_and_render(
             wall_ms,
             rtf,
         },
-        segments,
+        segments: &segments,
         windows: &windows,
     };
 

@@ -2254,6 +2254,8 @@ struct PipelineIntermediate {
     vad_silence_only: bool,
     /// Whether source separation has been applied.
     vocal_isolated: bool,
+    /// The speaker model's work for the Diarize stage, begun with Backend.
+    speakers_ahead: Option<SpeakersAhead>,
 }
 
 impl PipelineIntermediate {
@@ -2272,6 +2274,7 @@ impl PipelineIntermediate {
             vad_input_sha256: None,
             vad_silence_only: false,
             vocal_isolated: false,
+            speakers_ahead: None,
         }
     }
 
@@ -2712,6 +2715,17 @@ async fn run_pipeline_body(
             PipelineStage::Backend => {
                 if let Some(windows) = piecewise_decoder_windows(request, &inter) {
                     stage_budgets = stage_budgets.for_decoder_windows(windows);
+                }
+                if pipeline_config.has_stage(PipelineStage::Diarize)
+                    && optional_stage_skip(PipelineStage::Diarize, request).is_none()
+                    && let Some(normalized_wav) = inter.normalized_wav.as_deref()
+                {
+                    inter.speakers_ahead = SpeakersAhead::start(
+                        request,
+                        normalized_wav,
+                        pcx.cancellation_token(),
+                        backend::encodes_on_gpu(request),
+                    );
                 }
                 let gpu_failures_before = metal_command_buffer_failures();
                 let outcome = if request.backend_params.speculative.is_some() {
@@ -3337,6 +3351,10 @@ async fn execute_backend(
 
     let backend_request =
         backend_request_for_waveform(request, inter.vocal_isolated, inter.vad_regions.is_some());
+    let transcription_threads = inter
+        .speakers_ahead
+        .as_ref()
+        .and_then(|ahead| ahead.transcription_threads);
     let native_vad_regions = native_speech_intervals(request, inter).map(<[_]>::to_vec);
     let vad_input_sha256 = inter.vad_input_sha256.clone();
     let backend_wav = normalized_wav.clone();
@@ -3364,30 +3382,38 @@ async fn execute_backend(
                 publish: publish.as_ref(),
                 live: stream_segments,
             });
-            if let Some(regions) = native_vad_regions.as_deref() {
-                backend::execute_native_speech_regions(backend::NativeSpeechRegions {
-                    request: &backend_request,
-                    normalized_wav: &backend_wav,
-                    work_dir: &backend_dir,
-                    command_timeout: budget_duration(backend_budget_ms),
-                    recommended_order: backend_order.as_deref(),
-                    token: Some(&cancel_token),
-                    on_event: observer,
-                    regions,
-                    normalized_duration,
-                    expected_input_sha256: vad_input_sha256.as_deref(),
-                    common_diarization_planned,
-                })
-            } else {
-                backend::execute_with_progress(
-                    &backend_request,
-                    &backend_wav,
-                    &backend_dir,
-                    budget_duration(backend_budget_ms),
-                    backend_order.as_deref(),
-                    Some(&cancel_token),
-                    observer,
-                )
+            let transcribe = || {
+                if let Some(regions) = native_vad_regions.as_deref() {
+                    backend::execute_native_speech_regions(backend::NativeSpeechRegions {
+                        request: &backend_request,
+                        normalized_wav: &backend_wav,
+                        work_dir: &backend_dir,
+                        command_timeout: budget_duration(backend_budget_ms),
+                        recommended_order: backend_order.as_deref(),
+                        token: Some(&cancel_token),
+                        on_event: observer,
+                        regions,
+                        normalized_duration,
+                        expected_input_sha256: vad_input_sha256.as_deref(),
+                        common_diarization_planned,
+                    })
+                } else {
+                    backend::execute_with_progress(
+                        &backend_request,
+                        &backend_wav,
+                        &backend_dir,
+                        budget_duration(backend_budget_ms),
+                        backend_order.as_deref(),
+                        Some(&cancel_token),
+                        observer,
+                    )
+                }
+            };
+            match transcription_threads {
+                // The request keeps the run's number of threads: it decides into
+                // how many stretches the recording is cut, and so on some words.
+                Some(threads) => crate::native_engine::with_compute_threads(threads, transcribe)?,
+                None => transcribe(),
             }
         },
     );
@@ -7418,6 +7444,14 @@ async fn execute_diarize_with_projection_basis(
                 .as_ref()
                 .map(|request| &request.speaker_count)
                 .unwrap_or(&SpeakerCountRequest::Infer),
+            // What of this stage's work began during the transcription.
+            "speaker_model_ahead": inter.speakers_ahead.as_ref().map(|ahead| {
+                if ahead.transcription_threads.is_some() {
+                    "listening"
+                } else {
+                    "loading"
+                }
+            }),
         }),
     );
     // Say it before the stage runs: speaker detection is on by default and can
@@ -7463,6 +7497,10 @@ async fn execute_diarize_with_projection_basis(
         .unwrap_or_default();
     let compute_threads = crate::backend::request_compute_threads(request);
     let progress = log.progress.clone();
+    let speakers_ahead = inter
+        .speakers_ahead
+        .take()
+        .filter(|_| engine == DiarizationEngine::Sortformer);
 
     let diarize_result = run_compute_stage_with_token_budget(
         "diarize",
@@ -7479,11 +7517,33 @@ async fn execute_diarize_with_projection_basis(
             match engine {
                 DiarizationEngine::Sortformer => {
                     let segments_total = result.segments.len();
-                    let (samples, normalized_input_sha256) =
-                        audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
-                            &normalized_wav,
+                    let ready = match speakers_ahead {
+                        Some(ahead) => ahead.finish(
+                            compute_threads,
                             &|| diarize_token.checkpoint(),
-                        )?;
+                            progress.as_deref(),
+                        )?,
+                        None => None,
+                    };
+                    let (session, heard) = match ready {
+                        Some(ready) => (Some(ready.session), ready.heard),
+                        None => (None, None),
+                    };
+                    let (samples, normalized_input_sha256, output) = match heard {
+                        Some(heard) => (
+                            heard.samples,
+                            heard.normalized_input_sha256,
+                            Some(heard.output),
+                        ),
+                        None => {
+                            let (samples, sha256) =
+                                audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
+                                    &normalized_wav,
+                                    &|| diarize_token.checkpoint(),
+                                )?;
+                            (samples, sha256, None)
+                        }
+                    };
                     acoustic_request
                         .validate_recording_input(&normalized_input_sha256)
                         .map_err(|error| FwError::InvalidRequest(error.to_string()))?;
@@ -7505,19 +7565,14 @@ async fn execute_diarize_with_projection_basis(
                         word_boundaries_ms,
                         tiny_diarize_boundaries_ms,
                     };
-                    let sortformer_attempt = if acoustic_request
-                        .known_intervals
-                        .iter()
-                        .all(|hint| hint.policy == KnownSpeakerPolicy::HardMustLink)
-                        && sortformer_count_request_is_capacity_eligible(
-                            &acoustic_request.speaker_count,
-                        ) {
+                    let sortformer_attempt = if sortformer_can_serve(&acoustic_request) {
                         run_native_sortformer_diarization(
                             &samples,
                             &normalized_input_sha256,
                             &result.segments,
                             word_aligned,
                             &acoustic_request,
+                            (session, output),
                             &|| diarize_token.checkpoint(),
                             progress.as_deref(),
                         )
@@ -8269,6 +8324,15 @@ fn sortformer_count_request_is_capacity_eligible(request: &SpeakerCountRequest) 
     }
 }
 
+/// Whether the speaker model can honor this request's hints and speaker count.
+fn sortformer_can_serve(request: &DiarizationRequest) -> bool {
+    request
+        .known_intervals
+        .iter()
+        .all(|hint| hint.policy == KnownSpeakerPolicy::HardMustLink)
+        && sortformer_count_request_is_capacity_eligible(&request.speaker_count)
+}
+
 fn sortformer_acoustic_fallback_eligible(error: &FwError) -> bool {
     matches!(
         error,
@@ -8317,8 +8381,12 @@ const SORTFORMER_RESIDENT_SESSION: &str = "sortformer.session";
 /// once per batch while a [`crate::native_engine::ModelResidency`] is alive,
 /// and per run otherwise. Diarization borrows the session immutably, so a
 /// reused session yields exactly what a freshly built one would.
+///
+/// Outside a compute pool, each step runs on as many threads as `threads`
+/// then says.
 fn resident_sortformer_session(
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    threads: &dyn Fn() -> usize,
 ) -> FwResult<Arc<crate::sortformer_inference::SortformerSession>> {
     if let Some(session) = crate::native_engine::resident_component::<
         crate::sortformer_inference::SortformerSession,
@@ -8326,35 +8394,206 @@ fn resident_sortformer_session(
     {
         return Ok(session);
     }
-    let cached =
-        crate::model_distribution::resolve_cached_sortformer_with_cancel(|| checkpoint().is_err())
-            .map_err(|error| match error {
-                // The lookup knows only that it was stopped; the checkpoint
-                // knows whether that was a cancellation or the stage budget.
-                error @ FwError::Cancelled(_) => checkpoint().err().unwrap_or(error),
-                other => other,
-            })?;
-    checkpoint()?;
-    let package = crate::sortformer_conformance::load_verified_sortformer_package_with_checkpoint(
-        &cached.receipt_path,
-        &cached.package_path,
-        checkpoint,
-    )?;
-    let session = Arc::new(
-        crate::sortformer_inference::SortformerSession::from_verified_package_with_checkpoint(
-            &package, checkpoint,
-        )?,
-    );
+    let package = crate::native_engine::with_compute_threads(threads(), || {
+        crate::model_distribution::load_cached_sortformer(checkpoint)
+    })??;
+    let session = Arc::new(crate::native_engine::with_compute_threads(
+        threads(),
+        || {
+            crate::sortformer_inference::SortformerSession::from_verified_package_with_checkpoint(
+                &package, checkpoint,
+            )
+        },
+    )??);
     crate::native_engine::retain_resident_component(SORTFORMER_RESIDENT_SESSION, &session);
     Ok(session)
 }
 
+/// The speaker model at work while the recording is still being transcribed
+/// (bd-ly17). It always loads then, and it listens too if the GPU does most of
+/// the transcription. It needs only the audio, so the speaker stage gets what
+/// it would have found itself. Dropping this stops the model.
+struct SpeakersAhead {
+    state: Arc<SpeakersAheadState>,
+    running: Option<std::thread::JoinHandle<FwResult<SpeakersReady>>>,
+    /// What is left of the run's compute threads for the transcription while
+    /// the model listens.
+    transcription_threads: Option<usize>,
+}
+
+struct SpeakersAheadState {
+    stop: std::sync::atomic::AtomicBool,
+    /// Compute threads for the next step: half of the load, or one chunk of the
+    /// recording.
+    threads: std::sync::atomic::AtomicUsize,
+    /// How far the model has listened.
+    reached_ms: std::sync::atomic::AtomicU64,
+}
+
+struct SpeakersReady {
+    session: Arc<crate::sortformer_inference::SortformerSession>,
+    heard: Option<SpeakersHeard>,
+}
+
+/// The normalized recording and what the model heard in it.
+struct SpeakersHeard {
+    samples: Vec<f32>,
+    normalized_input_sha256: String,
+    output: crate::sortformer_inference::SortformerDiarizationOutput,
+}
+
+impl SpeakersAhead {
+    /// `None` if this run will not use the model, or has no thread to spare.
+    fn start(
+        request: &TranscribeRequest,
+        normalized_wav: &Path,
+        token: CancellationToken,
+        encodes_on_gpu: bool,
+    ) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let threads = backend::request_compute_threads(request);
+        let planned = matches!(
+            selected_diarization_engine(request),
+            DiarizationEngine::Auto | DiarizationEngine::Sortformer
+        ) && request
+            .backend_params
+            .acoustic_diarization
+            .as_ref()
+            .is_none_or(sortformer_can_serve);
+        if !planned || threads < 2 || !cfg!(any(unix, windows)) {
+            return None;
+        }
+        // Beside a GPU encoder only the decoder needs the processor, and half
+        // of the threads are enough for it. Otherwise the transcription keeps
+        // them all, and the load gets two more: it hashes the file and its
+        // tensors side by side.
+        let listens =
+            encodes_on_gpu && threads >= 4 && request.backend_params.speculative.is_none();
+        let own_threads = if listens { threads / 2 } else { 2 };
+        let state = Arc::new(SpeakersAheadState {
+            stop: std::sync::atomic::AtomicBool::new(false),
+            threads: std::sync::atomic::AtomicUsize::new(own_threads),
+            reached_ms: std::sync::atomic::AtomicU64::new(0),
+        });
+        let running = std::thread::Builder::new()
+            .name("fw-speakers-ahead".to_owned())
+            .spawn({
+                let state = Arc::clone(&state);
+                let normalized_wav = normalized_wav.to_path_buf();
+                move || {
+                    let checkpoint = || {
+                        if state.stop.load(Relaxed) {
+                            return Err(FwError::Cancelled(
+                                "the run no longer needs the speaker model".to_owned(),
+                            ));
+                        }
+                        token.checkpoint()
+                    };
+                    let threads = || state.threads.load(Relaxed);
+                    let session = resident_sortformer_session(&checkpoint, &threads)?;
+                    if !listens {
+                        return Ok(SpeakersReady {
+                            session,
+                            heard: None,
+                        });
+                    }
+                    let (samples, normalized_input_sha256) =
+                        audio::read_normalized_wav_16k_mono_with_hash_and_checkpoint(
+                            &normalized_wav,
+                            &checkpoint,
+                        )?;
+                    let output = session.diarize_with_changing_width(
+                        crate::sortformer_inference::SortformerPcm::mono_16khz(&samples),
+                        &checkpoint,
+                        &|seconds| state.reached_ms.store((seconds * 1e3) as u64, Relaxed),
+                        &threads,
+                    )?;
+                    Ok(SpeakersReady {
+                        session,
+                        heard: Some(SpeakersHeard {
+                            samples,
+                            normalized_input_sha256,
+                            output,
+                        }),
+                    })
+                }
+            })
+            .ok()?;
+        Some(Self {
+            state,
+            running: Some(running),
+            transcription_threads: listens.then_some(threads - own_threads),
+        })
+    }
+
+    /// The transcription is done: give the model all of the run's `threads` and
+    /// wait for it. `None` if it failed; the stage then does the work itself
+    /// and finds out why.
+    fn finish(
+        mut self,
+        threads: usize,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+        progress: Option<&(dyn Fn(RunProgress) + Send + Sync)>,
+    ) -> FwResult<Option<SpeakersReady>> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        self.state.threads.store(threads, Relaxed);
+        let mut shown_ms = 0;
+        while self
+            .running
+            .as_ref()
+            .is_some_and(|running| !running.is_finished())
+        {
+            checkpoint()?;
+            let reached_ms = self.state.reached_ms.load(Relaxed);
+            if let Some(progress) = progress
+                && reached_ms > shown_ms
+            {
+                shown_ms = reached_ms;
+                progress(RunProgress::Reached {
+                    seconds: reached_ms as f64 / 1e3,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let Some(ended) = self.running.take() else {
+            return Ok(None);
+        };
+        match ended.join() {
+            Ok(Ok(ready)) => Ok(Some(ready)),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "the speaker model could not run ahead of its stage");
+                Ok(None)
+            }
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+}
+
+impl Drop for SpeakersAhead {
+    fn drop(&mut self) {
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(running) = self.running.take() {
+            let _ = running.join();
+        }
+    }
+}
+
+/// `ahead` is what [`SpeakersAhead`] has already done for these samples.
+#[allow(clippy::too_many_arguments)]
 fn run_native_sortformer_diarization(
     samples: &[f32],
     normalized_input_sha256: &str,
     segments: &[crate::model::TranscriptionSegment],
     word_aligned: bool,
     request: &DiarizationRequest,
+    ahead: (
+        Option<Arc<crate::sortformer_inference::SortformerSession>>,
+        Option<crate::sortformer_inference::SortformerDiarizationOutput>,
+    ),
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     progress: Option<&(dyn Fn(RunProgress) + Send + Sync)>,
 ) -> FwResult<(DiarizationReport, diarization::DiarizationProjection)> {
@@ -8364,16 +8603,25 @@ fn run_native_sortformer_diarization(
         &request.known_intervals,
         audio_duration_ms,
     )?;
-    let session = resident_sortformer_session(checkpoint)?;
-    let output = session.diarize_with_progress(
-        crate::sortformer_inference::SortformerPcm::mono_16khz(samples),
-        checkpoint,
-        &|seconds| {
-            if let Some(progress) = progress {
-                progress(RunProgress::Reached { seconds });
-            }
-        },
-    )?;
+    let (session, output) = ahead;
+    let output = match output {
+        Some(output) => output,
+        None => {
+            let session = match session {
+                Some(session) => session,
+                None => resident_sortformer_session(checkpoint, &rayon::current_num_threads)?,
+            };
+            session.diarize_with_progress(
+                crate::sortformer_inference::SortformerPcm::mono_16khz(samples),
+                checkpoint,
+                &|seconds| {
+                    if let Some(progress) = progress {
+                        progress(RunProgress::Reached { seconds });
+                    }
+                },
+            )?
+        }
+    };
     project_native_sortformer_output(
         &output,
         audio_duration_ms,
@@ -11989,17 +12237,126 @@ mod tests {
 
     #[test]
     fn sortformer_lookup_reports_the_stage_budget_not_a_cancellation() {
-        let error = super::resident_sortformer_session(&|| {
+        let expired = || {
             Err(FwError::StageTimeout {
                 stage: "diarize".to_owned(),
                 budget_ms: 1,
             })
-        })
-        .expect_err("an expired budget stops the package check");
+        };
+        let error = super::resident_sortformer_session(&expired, &|| 1)
+            .expect_err("an expired budget stops the package check");
         assert!(
             matches!(error, FwError::StageTimeout { budget_ms: 1, .. }),
             "{error:?}"
         );
+    }
+
+    fn speakers_ahead_of(
+        request: &TranscribeRequest,
+        encodes_on_gpu: bool,
+        token: CancellationToken,
+    ) -> Option<super::SpeakersAhead> {
+        let nowhere = std::path::Path::new("no such recording.wav");
+        super::SpeakersAhead::start(request, nowhere, token, encodes_on_gpu)
+    }
+
+    #[test]
+    fn the_speaker_model_runs_ahead_only_where_its_stage_will_use_it() {
+        if crate::native_engine::usable_cpus() < 4 {
+            return;
+        }
+        let ended = CancellationToken::with_deadline_from_now(Duration::ZERO);
+        let mut request = vad_test_request();
+        request.diarize = true;
+        request.backend_params.threads = Some(4);
+        let threads_left = |request: &TranscribeRequest, encodes_on_gpu| {
+            speakers_ahead_of(request, encodes_on_gpu, ended)
+                .map(|ahead| ahead.transcription_threads)
+        };
+        assert_eq!(threads_left(&request, false), Some(None), "it loads");
+        assert_eq!(threads_left(&request, true), Some(Some(2)), "it listens");
+
+        request.backend_params.threads = Some(3);
+        assert_eq!(threads_left(&request, true), Some(None));
+        request.backend_params.threads = Some(1);
+        assert_eq!(threads_left(&request, true), None);
+
+        request.backend_params.threads = Some(4);
+        request.backend_params.acoustic_diarization = Some(DiarizationRequest {
+            speaker_count: SpeakerCountRequest::HardConstraint { count: 5 },
+            ..DiarizationRequest::default()
+        });
+        assert_eq!(threads_left(&request, true), None, "too many speakers");
+        request.backend_params.acoustic_diarization = Some(DiarizationRequest {
+            engine: DiarizationEngine::Acoustic,
+            ..DiarizationRequest::default()
+        });
+        assert_eq!(threads_left(&request, true), None, "another engine");
+    }
+
+    #[test]
+    fn a_stage_whose_speaker_model_failed_to_run_ahead_starts_over() {
+        if crate::native_engine::usable_cpus() < 2 {
+            return;
+        }
+        let mut request = vad_test_request();
+        request.diarize = true;
+        request.backend_params.threads = Some(2);
+        let ended = CancellationToken::with_deadline_from_now(Duration::ZERO);
+        let ready = speakers_ahead_of(&request, false, ended)
+            .expect("two threads")
+            .finish(2, &|| Ok(()), None)
+            .expect("no stage error");
+        assert!(ready.is_none());
+    }
+
+    #[test]
+    fn a_stage_waiting_for_the_speaker_model_shows_its_progress_and_can_end() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+        let state = Arc::new(super::SpeakersAheadState {
+            stop: AtomicBool::new(false),
+            threads: AtomicUsize::new(1),
+            reached_ms: AtomicU64::new(1_500),
+        });
+        let ahead = super::SpeakersAhead {
+            state: Arc::clone(&state),
+            running: Some(std::thread::spawn({
+                let state = Arc::clone(&state);
+                move || {
+                    while !state.stop.load(Relaxed) {
+                        std::thread::yield_now();
+                    }
+                    Err(FwError::Cancelled("stopped".to_owned()))
+                }
+            })),
+            transcription_threads: Some(1),
+        };
+        let shown = Mutex::new(Vec::new());
+        let out_of_time = || {
+            if shown.lock().expect("shown").is_empty() {
+                return Ok(());
+            }
+            Err(FwError::StageTimeout {
+                stage: "diarize".to_owned(),
+                budget_ms: 1,
+            })
+        };
+        let error = ahead
+            .finish(
+                2,
+                &out_of_time,
+                Some(&|progress| shown.lock().expect("shown").push(progress)),
+            )
+            .map(|_| ())
+            .expect_err("the stage ran out of time");
+        assert!(matches!(error, FwError::StageTimeout { .. }), "{error:?}");
+        assert!(matches!(
+            shown.lock().expect("shown")[..],
+            [RunProgress::Reached { seconds: 1.5 }]
+        ));
+        assert_eq!(state.threads.load(Relaxed), 2, "all of the run's threads");
+        assert_eq!(Arc::strong_count(&state), 1, "the model's thread ended");
     }
 
     #[test]

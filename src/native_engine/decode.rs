@@ -1090,7 +1090,7 @@ fn process_logits(
                 let mut logsumexp = 0.0f32;
                 for &lp in &logprobs[beg_u..] {
                     if lp > f32::NEG_INFINITY {
-                        logsumexp += (lp - logprob_max).exp();
+                        logsumexp += ft_kernel_cpu::exp_f32(lp - logprob_max);
                     }
                 }
                 if logsumexp > 0.0 {
@@ -2041,6 +2041,42 @@ fn logsumexp_sum_simd(logits: &[f32], max: f32) -> f32 {
     s
 }
 
+/// `Σ exp(l - max)` over `logits`, the terms added in order. `-inf` adds nothing.
+///
+/// Most entries of a vocabulary are so far below the best one that adding them
+/// is rounded away. Eight of them in a row cost one comparison instead of eight
+/// calls of `exp`, and the sum keeps every bit: neighbouring floats at `sum` are
+/// more than `sum·2^-24` apart, so a term below `sum·2^-25` leaves `sum` as it
+/// is, and `sum` never gets smaller.
+fn sum_of_exps(logits: &[f32], max: f32) -> f32 {
+    /// `ln 2^-25` is -17.329. The rest is room for the rounding of `ln`, `exp`
+    /// and the difference.
+    const LOST: f32 = -17.4;
+    let mut sum = 0.0f32;
+    let add = |sum: &mut f32, logits: &[f32]| {
+        for &l in logits {
+            if l > f32::NEG_INFINITY {
+                *sum += ft_kernel_cpu::exp_f32(l - max);
+            }
+        }
+    };
+    // Up to this `l - max` a term is lost, as far as `measured` tells.
+    let mut lost = f32::NEG_INFINITY;
+    let mut measured = 0.0f32;
+    let (eights, rest) = logits.as_chunks::<8>();
+    for eight in eights {
+        if eight.iter().fold(false, |any, &l| any | (l - max > lost)) {
+            add(&mut sum, eight);
+            if sum > 2.0 * measured {
+                measured = sum;
+                lost = sum.ln() + LOST;
+            }
+        }
+    }
+    add(&mut sum, rest);
+    sum
+}
+
 /// Numerically-stable log-softmax (whisper.cpp `whisper_compute_logprobs`,
 /// lines 6138-6158). `-inf` logits map to `-inf` logprobs.
 fn compute_logprobs(logits: &[f32]) -> Vec<f32> {
@@ -2054,18 +2090,12 @@ fn compute_logprobs(logits: &[f32]) -> Vec<f32> {
         .map(|&l| if l.is_finite() { l } else { f32::NEG_INFINITY })
         .collect();
     let logit_max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    // Default (gate off): exact scalar libm — byte-identical to before. Gate on:
-    // vectorized poly exp (16.7×, ~2.5e-5 delta), the owner's opt-in escape hatch.
+    // Default (gate off): scalar libm. Gate on: vectorized poly exp (16.7×,
+    // ~2.5e-5 delta), the owner's opt-in escape hatch.
     let logsumexp_raw = if simd_exp_enabled() {
         logsumexp_sum_simd(&logits, logit_max)
     } else {
-        let mut s = 0.0f32;
-        for &l in &logits {
-            if l > f32::NEG_INFINITY {
-                s += (l - logit_max).exp();
-            }
-        }
-        s
+        sum_of_exps(&logits, logit_max)
     };
     let logsumexp = logsumexp_raw.ln() + logit_max;
     logits
@@ -2295,6 +2325,9 @@ fn build_segments(
     // in greedy the first decoded token is normally the opening <|0.00|> ts.
     let mut i0 = 0usize;
     let mut t0 = clamp(seek_cs + ts_offset_cs(tokens.first().copied(), beg));
+    // The end of the segment before. A segment whose two times are equal begins
+    // here instead, so that it lasts longer than nothing where it can.
+    let mut previous_end = t0;
     let mut i = 0usize;
 
     while i < tokens.len() {
@@ -2317,20 +2350,17 @@ fn build_segments(
                     tokens.get(i0..=i).unwrap_or(&[]),
                     plogs.get(i0..=i).unwrap_or(&[]),
                 );
-                segments.push(make_segment(t0, t1, text, conf));
+                let start = if t0 < t1 { t0 } else { previous_end };
+                segments.push(make_segment(start, t1, text, conf));
             }
+            previous_end = t1;
             t0 = t1;
-            // Skip a run of consecutive timestamp tokens WITHOUT recomputing t0:
-            // whisper.cpp (7675-7679) advances the index past the run but keeps
-            // `t0 = t1` — the FIRST (closing) timestamp of the run. Recomputing t0
-            // to the LAST timestamp of the run (as this loop previously did)
-            // inserts a spurious gap at any within-window consecutive-timestamp
-            // segment boundary: for `text <|10.38|> <|10.80|> text` the next
-            // segment opened at 10.80 instead of whisper.cpp's 10.38 (+420 ms on
-            // jfk×3 seg 1). This now matches both whisper.cpp and the sibling
-            // consecutive-timestamp skip in the word-timing path below.
+            // `text <|7.50|> <|8.32|> text`: the model ends one segment and opens
+            // the next, with a pause between them. whisper.cpp up to 1.8.3 opened
+            // the next at the first of the two times (DISC-032).
             while i + 1 < tokens.len() && tokens[i + 1] > beg {
                 i += 1;
+                t0 = clamp(seek_cs + 2 * i64::from(tokens[i] - beg)).max(t1);
             }
             i0 = i + 1;
         }
@@ -2350,7 +2380,8 @@ fn build_segments(
                 tokens.get(i0..).unwrap_or(&[]),
                 plogs.get(i0..).unwrap_or(&[]),
             );
-            segments.push(make_segment(t0, t1, text, conf));
+            let start = if t0 < t1 { t0 } else { previous_end };
+            segments.push(make_segment(start, t1, text, conf));
         }
     }
 
@@ -4783,7 +4814,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                     eprintln!("{line}");
                 }
                 let result_token_plogs = &plogs[..take];
-                let win_segments = build_segments(
+                let mut win_segments = build_segments(
                     tk,
                     result_tokens,
                     result_token_plogs,
@@ -4815,7 +4846,7 @@ fn transcribe_with_frontend<M: mel::MelSource>(
                             params,
                             &align_heads,
                             result_tokens,
-                            &win_segments,
+                            &mut win_segments,
                             seek_cs,
                             seek_delta_cs,
                             seek_end_cs,
@@ -5269,7 +5300,7 @@ fn window_word_timings(
     params: &DecodeParams,
     align_heads: &[(usize, usize)],
     result_tokens: &[i32],
-    win_segments: &[TranscriptionSegment],
+    win_segments: &mut [TranscriptionSegment],
     seek_cs: i64,
     seek_delta_cs: i64,
     seek_end_cs: i64,
@@ -5437,13 +5468,17 @@ fn window_word_timings(
 /// Emit the words for one segment's text-token span `[start, end)` into
 /// `per_segment`, advancing `seg_idx`. Skips empty spans (which `build_segments`
 /// also drops, so they must not consume a `win_segments` slot).
+///
+/// A segment that opens after a pause bounds its first word. It opens earlier if
+/// DTW hears that whole word before it: live commits need the words of a segment
+/// inside it (`live_policy::aligned_words`).
 #[allow(clippy::too_many_arguments)]
 fn emit_segment_words(
     text_tokens: &[i32],
     text_starts: &[f32],
     start: usize,
     end: usize,
-    win_segments: &[TranscriptionSegment],
+    win_segments: &mut [TranscriptionSegment],
     seg_idx: &mut usize,
     per_segment: &mut Vec<Vec<WordTiming>>,
     seek_sec: f64,
@@ -5487,17 +5522,27 @@ fn emit_segment_words(
         seg_end,
         word_language,
     );
-    // DTW yields token ends. The first token has no preceding end, so its
-    // start was filled with the window origin. An opening timestamp after
-    // leading silence gives a tighter start without moving any DTW cut.
-    if start == 0
-        && let Some(first) = words.first_mut()
-        && first.start_sec == f64::from(seek_sec as f32)
-        && let Some(seg_start) = segment.and_then(|s| s.start_sec)
+    // DTW yields token ends, so a word begins where the word before ended, or at
+    // the window's origin. After a pause that is too early. The segment's opening
+    // timestamp gives a tighter start without moving any DTW cut.
+    let previous_end = seg_idx
+        .checked_sub(1)
+        .and_then(|before| win_segments.get(before)?.end_sec);
+    if let Some(first) = words.first_mut()
+        && let Some(segment) = win_segments.get_mut(*seg_idx)
+        && let Some(seg_start) = segment.start_sec
         && first.start_sec < seg_start
-        && seg_start <= first.end_sec
     {
-        first.start_sec = seg_start;
+        if seg_start <= first.end_sec {
+            first.start_sec = seg_start;
+        } else if let Some(previous_end) = previous_end
+            && previous_end <= first.end_sec
+        {
+            // DTW hears the whole word before the segment opens. The segment
+            // then gives up the pause, so that it still contains its words.
+            first.start_sec = first.start_sec.max(previous_end);
+            segment.start_sec = Some(first.start_sec);
+        }
     }
     per_segment.push(words);
     *seg_idx += 1;
@@ -6577,7 +6622,7 @@ mod tests {
     #[test]
     fn unicode_segment_words_keep_fragment_start_and_parent_time_bounds() {
         let bytes: [&[u8]; 3] = [&[0xe4, 0xbd], &[0xa0], "好".as_bytes()];
-        let segments = [TranscriptionSegment {
+        let mut segments = [TranscriptionSegment {
             start_sec: Some(3.2),
             end_sec: Some(5.0),
             text: "你好".to_owned(),
@@ -6591,7 +6636,7 @@ mod tests {
             &[3.0, 3.1, 4.0],
             0,
             3,
-            &segments,
+            &mut segments,
             &mut segment_index,
             &mut per_segment,
             3.0,
@@ -6621,7 +6666,7 @@ mod tests {
     fn word_commits_survive_a_nonzero_opening_timestamp() {
         let tk = synth_tokenizer();
         let tokens = [tk.timestamp_begin + 21, 2, 3, tk.timestamp_begin + 95];
-        let segments = build_segments(&tk, &tokens, &[-0.1; 4], 0, 200, 200, true, None);
+        let mut segments = build_segments(&tk, &tokens, &[-0.1; 4], 0, 200, 200, true, None);
         assert_eq!(segments[0].start_sec, Some(0.42));
         let mut timings = Vec::new();
         let mut segment_index = 0;
@@ -6630,7 +6675,7 @@ mod tests {
             &[0.0, 1.0],
             0,
             2,
-            &segments,
+            &mut segments,
             &mut segment_index,
             &mut timings,
             0.0,
@@ -8642,6 +8687,48 @@ mod tests {
         assert!(text_confidence(&tk, &tokens, &[f32::NAN, f32::INFINITY]).is_none());
     }
 
+    /// Leaving out the terms that rounding would lose must not change a bit of
+    /// the sum: logits spread so that groups are far below, just below, just
+    /// above and far above the limit, with the best one early, late or missing
+    /// from the first groups, and with masked entries.
+    #[test]
+    fn sum_of_exps_gives_the_bits_of_the_plain_loop() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 40) as f32 / (1u32 << 24) as f32
+        };
+        let mut skipped = 0;
+        for spread in [1.0f32, 12.0, 17.0, 18.0, 25.0, 60.0, 200.0] {
+            for len in [0usize, 5, 8, 1003, 51_864] {
+                for best in [0, len / 2, len.saturating_sub(1)] {
+                    let mut logits: Vec<f32> = (0..len)
+                        .map(|i| match i % 97 {
+                            0 => f32::NEG_INFINITY,
+                            _ => 3.0 - spread * (0.9 + 0.1 * next()),
+                        })
+                        .collect();
+                    if let Some(l) = logits.get_mut(best) {
+                        *l = 3.5;
+                    }
+                    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut want = 0.0f32;
+                    for &l in logits.iter().filter(|l| l.is_finite()) {
+                        let before = want;
+                        want += ft_kernel_cpu::exp_f32(l - max);
+                        skipped += usize::from(want == before);
+                    }
+                    let got = sum_of_exps(&logits, max);
+                    assert_eq!(got.to_bits(), want.to_bits(), "{spread} {len} {best}");
+                }
+            }
+        }
+        assert!(skipped > 100_000, "the terms were never too small");
+        assert_eq!(sum_of_exps(&[f32::NEG_INFINITY; 9], f32::NEG_INFINITY), 0.0);
+    }
+
     #[test]
     fn compute_logprobs_finite_on_positive_inf_logit() {
         // A `+inf` logit (activation overflow) must not manufacture NaN logprobs
@@ -8684,6 +8771,91 @@ mod tests {
         assert_eq!(segs[1].text, "world");
         assert!((segs[1].start_sec.unwrap() - 1.0).abs() < 1e-9);
         assert!((segs[1].end_sec.unwrap() - 2.0).abs() < 1e-9);
+    }
+
+    /// Two times between two segments are the end of one and the start of the
+    /// next, and what lies between them belongs to neither.
+    #[test]
+    fn segments_keep_the_pause_between_two_times() {
+        let tk = synth_tokenizer();
+        let beg = tk.timestamp_begin;
+        let bounds = |tokens: &[i32], delta_cs: i64, end_cs: i64| {
+            let plogs = vec![-0.1f32; tokens.len()];
+            build_segments(&tk, tokens, &plogs, 3000, delta_cs, end_cs, true, None)
+                .iter()
+                .map(|s| (s.start_sec.unwrap(), s.end_sec.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        // <|0|> hello <|1|><|1.8|> world <|2.4|>
+        let pair = [beg, 2, beg + 50, beg + 90, 3, beg + 120];
+        assert_eq!(bounds(&pair, 3000, 9000), [(30.0, 31.0), (31.8, 32.4)]);
+        // The last time of a longer run opens the next segment.
+        let run = [beg, 2, beg + 50, beg + 60, beg + 90, 3, beg + 120];
+        assert_eq!(bounds(&run, 3000, 9000), [(30.0, 31.0), (31.8, 32.4)]);
+        // So it does without a closing time.
+        assert_eq!(bounds(&pair[..5], 500, 9000), [(30.0, 31.0), (31.8, 35.0)]);
+        // No length between equal times: the pause is given up, not the segment.
+        let equal = [beg, 2, beg + 50, beg + 90, 3, beg + 90];
+        assert_eq!(bounds(&equal, 3000, 9000), [(30.0, 31.0), (31.0, 31.8)]);
+        // The recording ends within the pause.
+        assert_eq!(bounds(&pair, 3000, 3150), [(30.0, 31.0), (31.0, 31.5)]);
+        // Times that go back do not make segments overlap.
+        let back = [beg, 2, beg + 50, beg + 40, 3, beg + 120];
+        assert_eq!(bounds(&back, 3000, 9000), [(30.0, 31.0), (31.0, 32.4)]);
+        // A run at the end of the window opens nothing.
+        let end = [beg, 2, beg + 50, beg + 50];
+        assert_eq!(bounds(&end, 100, 9000), [(30.0, 31.0)]);
+    }
+
+    /// The first word after a pause begins with its segment, not at the end of
+    /// the last word before the pause.
+    #[test]
+    fn a_word_after_a_pause_begins_with_its_segment() {
+        let tk = synth_tokenizer();
+        let beg = tk.timestamp_begin;
+        // <|0|> hello <|1|><|1.8|> hello world <|2.4|>
+        let tokens = [beg, 2, beg + 50, beg + 90, 2, 3, beg + 120];
+        // Where DTW lets the two words of the second segment begin, then where
+        // the segment, its first and its second word have to begin.
+        for ([hello, world], [segment, first, second]) in [
+            ([0.75_f32, 2.0], [1.8, 1.8, 2.0]),
+            ([1.875, 2.0], [1.8, 1.875, 2.0]),
+            // The first word is over before the segment opens.
+            ([1.25, 1.5], [1.25, 1.25, 1.5]),
+            ([0.75, 1.5], [1.0, 1.0, 1.5]),
+            // It is over even before the first segment ends: nothing to trust.
+            ([0.5, 0.75], [1.8, 0.5, 0.75]),
+        ] {
+            let mut segments = build_segments(&tk, &tokens, &[-0.1; 7], 0, 3000, 9000, true, None);
+            let (mut words, mut index) = (Vec::new(), 0);
+            for (from, to) in [(0, 1), (1, 3)] {
+                emit_segment_words(
+                    &[2, 2, 3],
+                    &[0.0, hello, world],
+                    from,
+                    to,
+                    &mut segments,
+                    &mut index,
+                    &mut words,
+                    0.0,
+                    3000,
+                    Some("en"),
+                    &|id| tk.token_bytes(id).unwrap().to_vec(),
+                );
+            }
+            assert_eq!((words[0][0].start_sec, words[0][0].end_sec), (0.0, 1.0));
+            assert_eq!(
+                (segments[0].start_sec, segments[0].end_sec),
+                (Some(0.0), Some(1.0))
+            );
+            assert_eq!(
+                (segments[1].start_sec, segments[1].end_sec),
+                (Some(segment), Some(2.4))
+            );
+            let starts: Vec<f64> = words[1].iter().map(|word| word.start_sec).collect();
+            assert_eq!(starts, [first, second]);
+            assert_eq!((words[1][0].end_sec, words[1][1].end_sec), (second, 2.4));
+        }
     }
 
     #[test]

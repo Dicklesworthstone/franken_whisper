@@ -43,6 +43,20 @@ fn spawn_managed_child(command: Command) -> std::io::Result<ManagedChild> {
     }
 }
 
+/// Whether the root process has ended, without waiting for it.
+///
+/// On Windows, `JobObjectChild::try_wait` also takes a message from the job's
+/// completion port. Repeated probes would use the messages up, and the job-wide
+/// wait inside `kill()` would then never return. So only the root is asked; the
+/// wrapper still owns every descendant and ends them in `kill()`.
+fn try_wait_root(child: &mut ManagedChild) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(not(windows))]
+    let status = child.try_wait();
+    #[cfg(windows)]
+    let status = child.inner_mut().try_wait();
+    status
+}
+
 #[cfg(windows)]
 fn terminate_failed_windows_job_assignment(pid: u32) -> std::io::Result<()> {
     const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -609,7 +623,7 @@ pub fn run_command_with_timeout(
         };
 
     loop {
-        match child.try_wait() {
+        match try_wait_root(&mut child) {
             Ok(Some(status)) => {
                 // Clean the platform ownership boundary even after the root
                 // exits successfully, so in-bound descendants cannot retain
@@ -918,7 +932,7 @@ fn run_command_cancellable_with_optional_input(
             }
         }
 
-        match child.try_wait() {
+        match try_wait_root(&mut child) {
             Ok(Some(status)) => {
                 // Close inherited stdin/stdout/stderr in any descendants before
                 // joining I/O helpers; otherwise a successful root could leave
@@ -1011,6 +1025,7 @@ impl ProcessTreeOwnership {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self, reason = "only Linux has something to record")]
     fn record_spawned_child(&mut self, _child: &ManagedChild) {}
 }
 
@@ -2749,15 +2764,7 @@ impl StreamingChild {
 
     /// Non-blocking exit probe.
     pub fn try_wait(&mut self) -> FwResult<Option<std::process::ExitStatus>> {
-        #[cfg(not(windows))]
-        let status = self.child.try_wait();
-        // Probe only the root here. JobObjectChild::try_wait also consumes a
-        // completion-port notification; draining those during repeated root
-        // probes can strand the job-wide wait used by kill(). The retained
-        // outer wrapper still owns every descendant and handles termination.
-        #[cfg(windows)]
-        let status = self.child.inner_mut().try_wait();
-        status.map_err(FwError::Io)
+        try_wait_root(&mut self.child).map_err(FwError::Io)
     }
 
     /// Terminate and reap the complete owned process tree. Idempotent;
@@ -3918,13 +3925,11 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn hidepid_mountinfo_and_incomplete_visibility_refuse_zombie_certification() {
+    fn hidepid_mountinfo_and_unreadable_thread_status_are_recognized() {
         use super::{
-            KilledThreadState, KilledTreeState, ProcStatusRead, classify_killed_group_members,
-            killed_thread_state_with_access, parse_proc_status_groups,
-            proc_mountinfo_hides_other_users,
+            KilledThreadState, ProcStatusRead, killed_thread_state_with_access,
+            parse_proc_status_groups, proc_mountinfo_hides_other_users,
         };
 
         let normal = "24 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n";
@@ -4000,6 +4005,12 @@ mod tests {
             killed_thread_state_with_access(live_thread, || ProcStatusRead::Gone),
             KilledThreadState::Exiting
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_proc_visibility_refuses_zombie_certification() {
+        use super::{KilledTreeState, classify_killed_group_members};
 
         // Full /proc visibility certifies zombie-only groups as Terminated.
         assert_eq!(

@@ -2458,10 +2458,10 @@ fn encoder_precision_capability_value() -> Value {
         Some(false) => Value::from("f32"),
         None => Value::Null,
     };
-    // The Metal encoder's shipped kernels (whisper head width 64, conv stem
+    // The Metal encoder's kernels from macOS 13 on (nothing rounded, conv stem
     // on the GPU), from the same function that fills a Metal run's record.
     let metal: serde_json::Map<String, Value> =
-        crate::native_engine::encoder::metal_encoder_precision(true, false, false, 64)
+        crate::native_engine::encoder::metal_encoder_precision(true, false, false)
             .families()
             .iter()
             .map(|(family, p)| ((*family).to_owned(), Value::from(p.as_str())))
@@ -2474,7 +2474,7 @@ fn encoder_precision_capability_value() -> Value {
         "uncalibrated_models": "f32",
         "override_env": "FW_ENC_ATTN_OUT_I8I32",
         "override_values": {
-            "1": "quality_safe_int8 for every model on the CPU encoder (faster, different word errors); the macOS Metal encoder (models of width >= 1024) never runs the int8 kernels: f16 weights and f16-rounded GEMM operands with f32 accumulation, see metal_encoder_precision",
+            "1": "quality_safe_int8 for every model on the CPU encoder (faster, different word errors); the macOS Metal encoder (models of width >= 1024) never runs the int8 kernels: f16 weights times f32 activations with f32 accumulation, see metal_encoder_precision",
             "0": "f32 for every model on the CPU encoder; the macOS Metal encoder is unchanged",
         },
         "metal_encoder_precision": metal,
@@ -9107,13 +9107,14 @@ mod tests {
         let precision = &value["native_compute"]["encoder_precision"];
         assert_eq!(precision["override_env"], "FW_ENC_ATTN_OUT_I8I32");
         // bd-77qf / bd-nt0d: the Metal encoder is described by what its
-        // kernels compute (f16 GEMM operands, f32 accumulation), never as f32,
-        // and the per-run record is what ran, not the policy decision.
+        // kernels compute (f16 weights, f32 activations and accumulation),
+        // never as plain f32, and the per-run record is what ran, not the
+        // policy decision.
         let metal = &precision["metal_encoder_precision"];
         for family in ["conv_stem", "attn_qkv", "attn_out", "mlp_fc1", "mlp_fc2"] {
-            assert_eq!(metal[family], "f16", "{family}: {metal}");
+            assert_eq!(metal[family], "f16_weights", "{family}: {metal}");
         }
-        assert_eq!(metal["attention"], "f16_kv", "{metal}");
+        assert_eq!(metal["attention"], "f32", "{metal}");
         let forced = precision["override_values"]["1"]
             .as_str()
             .expect("override_values.1 text");

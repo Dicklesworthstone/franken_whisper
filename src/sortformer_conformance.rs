@@ -2794,28 +2794,55 @@ fn load_verified_sortformer_package_against(
     }
     verify_receipt(&receipt, expected, checkpoint)?;
 
-    let package_bytes = read_bounded_file(
+    let package_bytes = read_bounded_bytes(
         package_path,
         "package",
         MAX_PACKAGE_BYTES,
-        Some((receipt.package.bytes, receipt.package.sha256.as_str())),
+        Some(receipt.package.bytes),
         SortformerArtifactDomain::Conversion,
         checkpoint,
     )?;
-    verify_compact_safetensors_layout(
+    let check_identity = |bytes: &[u8]| {
+        if sha256_bytes_with_checkpoint(bytes, SortformerArtifactDomain::Conversion, checkpoint)?
+            == receipt.package.sha256
+        {
+            Ok(())
+        } else {
+            Err(sortformer_error(
+                "package_identity",
+                "package artifact checksum does not match the authenticated receipt",
+            ))
+        }
+    };
+    let structure = verify_compact_safetensors_layout(
         &package_bytes,
         receipt.package.payload_bytes,
         SortformerArtifactDomain::Conversion,
         checkpoint,
-    )?;
-    sortformer_checkpoint(checkpoint, SortformerArtifactDomain::Conversion)?;
-    let package = SafetensorsFile::from_owned_bytes(package_bytes).map_err(|_| {
-        sortformer_error(
-            "package_structure",
-            "weight package is not structurally valid safetensors",
-        )
-    })?;
-    verify_package(&package, &receipt, expected, checkpoint)?;
+    )
+    .and_then(|()| {
+        SafetensorsFile::check_directory(&package_bytes).map_err(|_| {
+            sortformer_error(
+                "package_structure",
+                "weight package is not structurally valid safetensors",
+            )
+        })
+    });
+    if let Err(error) = structure {
+        // A file that is not the published one is refused as that, whatever
+        // else is wrong with it.
+        check_identity(&package_bytes)?;
+        return Err(error);
+    }
+    let package = SafetensorsFile::from_owned_bytes(package_bytes)?;
+    // Both sides hash half a gigabyte, the whole file on one thread and its
+    // tensors on the others.
+    let (identity, tensors) = rayon::join(
+        || check_identity(package.owned_bytes()),
+        || verify_package(&package, &receipt, expected, checkpoint),
+    );
+    identity?;
+    tensors?;
     sortformer_checkpoint(checkpoint, SortformerArtifactDomain::Conversion)?;
     Ok(VerifiedSortformerPackage { receipt, package })
 }
@@ -3618,6 +3645,37 @@ fn read_bounded_file(
     domain: SortformerArtifactDomain,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
 ) -> FwResult<Vec<u8>> {
+    if let Some((_, expected_sha256)) = expected {
+        require_sha256(&format!("{kind}_identity"), expected_sha256, domain)?;
+    }
+    let bytes = read_bounded_bytes(
+        path,
+        kind,
+        maximum_bytes,
+        expected.map(|(bytes, _)| bytes),
+        domain,
+        checkpoint,
+    )?;
+    if let Some((_, expected_sha256)) = expected
+        && sha256_bytes_with_checkpoint(&bytes, domain, checkpoint)? != expected_sha256
+    {
+        return Err(domain.error(
+            &format!("{kind}_identity"),
+            &format!("{kind} artifact checksum does not match the authenticated receipt"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// [`read_bounded_file`] for a caller that checks the bytes' SHA-256 itself.
+fn read_bounded_bytes(
+    path: &Path,
+    kind: &str,
+    maximum_bytes: u64,
+    expected_bytes: Option<u64>,
+    domain: SortformerArtifactDomain,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+) -> FwResult<Vec<u8>> {
     sortformer_checkpoint(checkpoint, domain)?;
     let (file, metadata_bytes) = open_regular_artifact(path, kind, domain)?;
     if metadata_bytes == 0 || metadata_bytes > maximum_bytes {
@@ -3626,14 +3684,11 @@ fn read_bounded_file(
             &format!("{kind} artifact size is outside its bounded envelope"),
         ));
     }
-    if let Some((expected_bytes, expected_sha256)) = expected {
-        require_sha256(&format!("{kind}_identity"), expected_sha256, domain)?;
-        if metadata_bytes != expected_bytes {
-            return Err(domain.error(
-                &format!("{kind}_identity"),
-                &format!("{kind} artifact length does not match the authenticated receipt"),
-            ));
-        }
+    if expected_bytes.is_some_and(|expected| metadata_bytes != expected) {
+        return Err(domain.error(
+            &format!("{kind}_identity"),
+            &format!("{kind} artifact length does not match the authenticated receipt"),
+        ));
     }
     let capacity = usize::try_from(metadata_bytes).map_err(|_| {
         domain.error(
@@ -3642,7 +3697,6 @@ fn read_bounded_file(
         )
     })?;
     let mut bytes = reserved_byte_buffer(capacity, kind, domain, checkpoint)?;
-    let mut hasher = Sha256::new();
     let mut reader = file;
     let mut buffer = [0u8; READ_CHUNK_BYTES];
     loop {
@@ -3668,22 +3722,12 @@ fn read_bounded_file(
                 &format!("{kind} artifact read returned an invalid span"),
             )
         })?;
-        hasher.update(chunk);
         bytes.extend_from_slice(chunk);
     }
     if bytes.len() != capacity {
         return Err(domain.error(
             &format!("{kind}_identity"),
             &format!("{kind} artifact length changed while it was read"),
-        ));
-    }
-    let observed_sha256 = hex_digest(hasher.finalize());
-    if let Some((_, expected_sha256)) = expected
-        && observed_sha256 != expected_sha256
-    {
-        return Err(domain.error(
-            &format!("{kind}_identity"),
-            &format!("{kind} artifact checksum does not match the authenticated receipt"),
         ));
     }
     sortformer_checkpoint(checkpoint, domain)?;
@@ -4837,6 +4881,26 @@ mod tests {
         )
         .expect_err("per-tensor receipt hash must still detect tamper");
         assert_error(&error, "sortformer_conversion.package_payload");
+    }
+
+    #[test]
+    fn a_damaged_header_is_refused_as_a_wrong_file() {
+        let bundle = tiny_bundle();
+        let mut damaged = bundle.package_bytes.clone();
+        damaged[8] ^= 1;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (receipt_path, package_path, receipt_sha256) =
+            write_bundle(directory.path(), &bundle.receipt, &damaged);
+
+        let error = load_verified_sortformer_package_against(
+            &receipt_path,
+            &package_path,
+            &receipt_sha256,
+            &|| Ok(()),
+            &bundle.expected,
+        )
+        .expect_err("a damaged header must fail");
+        assert_error(&error, "sortformer_conversion.package_identity");
     }
 
     #[test]

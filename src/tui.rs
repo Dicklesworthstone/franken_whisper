@@ -537,10 +537,13 @@ mod enabled {
                         .as_deref()
                         .map(|value| format!("[{value}] "))
                         .unwrap_or_default();
-                    let confidence = segment
-                        .confidence
-                        .map(|value| format!(" ({value:.3})"))
-                        .unwrap_or_default();
+                    let confidence = crate::accelerate::backend_confidence(
+                        &details.segments,
+                        details.acceleration.as_ref(),
+                        index,
+                    )
+                    .map(|value| format!(" ({value:.3})"))
+                    .unwrap_or_default();
 
                     format!(
                         "{:03} {} -> {} {}{}{}",
@@ -3562,6 +3565,26 @@ mod enabled {
             );
             // Fixture includes 0.9 confidence.
             assert!(first.contains("0.900"), "should show confidence: {first}");
+        }
+
+        /// A finished run stores each segment's share of all confidence, which
+        /// is about 1/N for good and bad segments alike.
+        #[test]
+        fn timeline_lines_show_the_backends_confidence_and_not_its_share() {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("shares.sqlite3");
+            let mut report = fixture_report("shares", &db_path, 20);
+            crate::accelerate::apply(&mut report.result);
+            assert_eq!(report.result.segments[7].confidence, Some(0.05));
+            let store = RunStore::open(&db_path).expect("store");
+            store.persist_report(&report).expect("persist");
+
+            let lines = WhisperTuiApp::new(db_path).timeline_lines();
+            assert_eq!(lines.len(), 20);
+            assert!(
+                lines.iter().all(|line| line.ends_with("(0.900)")),
+                "{lines:?}"
+            );
         }
 
         #[test]

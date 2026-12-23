@@ -2435,7 +2435,7 @@ fn resolve_listen_model_source(
     match pinned_fast_lane_model(spec) {
         Some(model) => {
             crate::model_distribution::resolve_cached_fast_lane_with_cancel(model, is_cancelled)
-                .map(crate::native_engine::ResolvedWhisperModel::Authenticated)
+                .map(crate::native_engine::ResolvedWhisperModel::Release)
                 .map_err(|error| {
                     crate::model_distribution::name_install_command(
                         error,
@@ -2488,9 +2488,7 @@ fn resolve_fast_model_path(
             // it must never be rewritten as the earlier fast-package miss.
             let fallback =
                 match crate::model_distribution::resolve_cached_whisper_with_cancel(is_cancelled) {
-                    Ok(package) => {
-                        crate::native_engine::ResolvedWhisperModel::Authenticated(package)
-                    }
+                    Ok(package) => crate::native_engine::ResolvedWhisperModel::Release(package),
                     Err(cancelled @ FwError::Cancelled(_)) => return Err(cancelled),
                     Err(_) => return Err(missing),
                 };

@@ -1255,8 +1255,14 @@ pub fn device_not_found_error(requested: &str) -> FwError {
                 .join(", ")
         })
         .unwrap_or_else(|_| "<enumeration unavailable>".to_owned());
+    // ALSA lists a device by opening it.
+    let busy = if cfg!(target_os = "linux") {
+        "; a device that another program is using is not listed"
+    } else {
+        ""
+    };
     FwError::InvalidRequest(format!(
-        "input device not found: `{requested}`; available input devices: [{known}]"
+        "input device not found: `{requested}`; available input devices: [{known}]{busy}"
     ))
 }
 

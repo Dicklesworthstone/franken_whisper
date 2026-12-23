@@ -45,7 +45,6 @@ pub mod tokenizer;
 pub mod weights;
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -610,8 +609,8 @@ pub(crate) fn enc_int8_attn_in() -> bool {
 /// The decision picks the weights the CPU encoder runs. The macOS Metal
 /// encoder (models with `n_state` ≥ 1024 while
 /// [`encoder::gpu_encoder_available`]) never runs the int8 kernels under
-/// either arm: its GEMMs take f16 weights and f16-rounded activations with
-/// f32 accumulation ([`encoder::metal_encoder_precision`]). Without AVX2 the
+/// either arm: its GEMMs take f16 weights and f32 activations
+/// ([`encoder::metal_encoder_precision`]). Without AVX2 the
 /// int8 arm runs the portable scalar kernels. The older owner gates
 /// `FRANKEN_WHISPER_ENC_INT8` and `FW_ENC_INT8_ATTN_IN` take precedence over
 /// the decision, and `FW_ENC_INT8_FC1` applies when it selects f32. Each run
@@ -1216,8 +1215,9 @@ pub enum ResolvedWhisperModel {
     /// User-selected path or short name. These bytes are intentionally outside
     /// the release-package trust root and occupy a distinct cache generation.
     Path(PathBuf),
-    /// Release package plus the still-open descriptor that passed SHA-256.
-    Authenticated(crate::model_distribution::CachedWhisperPackage),
+    /// Release package plus its open descriptor. Unless its SHA-256 has been
+    /// checked already, the load checks it.
+    Release(crate::model_distribution::CachedWhisperPackage),
 }
 
 impl ResolvedWhisperModel {
@@ -1226,7 +1226,7 @@ impl ResolvedWhisperModel {
     pub fn path(&self) -> &Path {
         match self {
             Self::Path(path) => path,
-            Self::Authenticated(package) => &package.weights_path,
+            Self::Release(package) => &package.weights_path,
         }
     }
 
@@ -1234,7 +1234,7 @@ impl ResolvedWhisperModel {
     pub fn load(&self) -> FwResult<Arc<NativeWhisperModel>> {
         match self {
             Self::Path(path) => NativeWhisperModel::load(path),
-            Self::Authenticated(package) => NativeWhisperModel::load_authenticated(package),
+            Self::Release(package) => NativeWhisperModel::load_authenticated(package),
         }
     }
 
@@ -1246,8 +1246,24 @@ impl ResolvedWhisperModel {
     ) -> FwResult<Arc<NativeWhisperModel>> {
         match self {
             Self::Path(path) => NativeWhisperModel::load_with_checkpoint(path, checkpoint),
-            Self::Authenticated(package) => {
+            Self::Release(package) => {
                 NativeWhisperModel::load_authenticated_with_checkpoint(package, checkpoint)
+            }
+        }
+    }
+
+    /// [`Self::load_with_checkpoint`] for a caller who can start on the audio
+    /// before a release package has passed its check. The model gives no text
+    /// and no version tag until then, and [`FwError::MissingArtifact`] if the
+    /// check fails.
+    pub(crate) fn load_ahead_of_check(
+        &self,
+        checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    ) -> FwResult<Arc<NativeWhisperModel>> {
+        match self {
+            Self::Path(path) => NativeWhisperModel::load_with_checkpoint(path, checkpoint),
+            Self::Release(package) => {
+                NativeWhisperModel::load_authenticated_inner(package, checkpoint)
             }
         }
     }
@@ -1295,7 +1311,7 @@ pub(crate) fn is_release_package_spec(spec: &str) -> bool {
 pub fn resolve_model(spec: &str) -> FwResult<PathBuf> {
     match resolve_model_source_with_cancel(spec, &|| false)? {
         ResolvedWhisperModel::Path(path) => Ok(path),
-        ResolvedWhisperModel::Authenticated(package) => {
+        ResolvedWhisperModel::Release(package) => {
             package.weights_path.canonicalize().map_err(Into::into)
         }
     }
@@ -1308,6 +1324,17 @@ pub fn resolve_model_source_with_cancel(
     spec: &str,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> FwResult<ResolvedWhisperModel> {
+    let source = open_model_source(spec)?;
+    if let ResolvedWhisperModel::Release(package) = &source {
+        package.authenticate(is_cancelled)?;
+    }
+    Ok(source)
+}
+
+/// As [`resolve_model_source_with_cancel`], but a release package is only
+/// opened. A caller that loads the model next leaves the SHA-256 to the load,
+/// which computes it while it builds the weights.
+pub(crate) fn open_model_source(spec: &str) -> FwResult<ResolvedWhisperModel> {
     // Tolerate blank/whitespace specs — a common "dumb error" is `--model ""`
     // from an empty shell variable. Treat those as "no model specified" rather
     // than trying to open a file literally named "" (which fails obscurely).
@@ -1320,11 +1347,11 @@ pub fn resolve_model_source_with_cancel(
         // A batch residency authenticates the package once (see
         // [`ModelResidency`]); single runs always hash.
         if let Some(package) = resident_release_package() {
-            return Ok(ResolvedWhisperModel::Authenticated(package));
+            return Ok(ResolvedWhisperModel::Release(package));
         }
-        let package = crate::model_distribution::resolve_cached_whisper_with_cancel(is_cancelled)?;
+        let package = crate::model_distribution::open_cached_whisper()?;
         remember_release_package(&package);
-        return Ok(ResolvedWhisperModel::Authenticated(package));
+        return Ok(ResolvedWhisperModel::Release(package));
     }
 
     // Form 2: an existing explicit path wins over short-name lookup.
@@ -1683,6 +1710,16 @@ fn resolve_compute_threads(
 
 fn bounded_compute_threads(requested: usize, usable: usize) -> usize {
     requested.max(1).min(usable.max(1))
+}
+
+/// The threads native work started here gets: the enclosing run's, or the
+/// default outside a run.
+fn compute_width() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    if COMPUTE_POOL_ID.with(std::cell::Cell::get) != 0 {
+        return rayon::current_num_threads();
+    }
+    effective_compute_threads(None)
 }
 
 /// Device permission for one native compute run. `Auto` preserves the
@@ -2184,16 +2221,186 @@ pub struct NativeWhisperModel {
     inner: decode::LoadedModel,
     /// The canonical path this model was loaded from (cache key).
     pub model_path: PathBuf,
-    /// Lazily-computed, cached engine version tag (see [`Self::version_tag`]).
-    version_tag: OnceLock<String>,
+    /// The engine version tag once it is known (see [`Self::version_tag`]).
+    version_tag: Arc<OnceLock<String>>,
+    /// The thread that finds out `version_tag`, if one was started.
+    version_hash: Option<ModelFileReader<()>>,
 }
 
-/// An authenticated weights descriptor plus the `fstat` fingerprint it was
-/// hashed under (bd-iej1); the loader re-verifies it after reading every
-/// weight byte, before publishing the model under the authenticated digest.
-struct AuthenticatedWeights {
-    file: File,
-    fingerprint: crate::model_distribution::WeightsFingerprint,
+/// The SHA-256 check of a release package on a thread of its own, while a model
+/// made from the same bytes loads and encodes its first window (bd-d2k7).
+///
+/// The model's decoder holds it, and no decoder state is made before it has
+/// passed, so wrong bytes never become text. Dropping it stops the check.
+#[derive(Debug)]
+pub(crate) struct PackageCheck {
+    package: crate::model_distribution::CachedWhisperPackage,
+    reader: ModelFileReader<FwResult<()>>,
+}
+
+/// A thread that reads a whole model file while the model already works.
+/// Dropping it stops the thread and waits for its end.
+#[derive(Debug)]
+struct ModelFileReader<T> {
+    /// `None` once somebody has taken the result.
+    running: Mutex<Option<std::thread::JoinHandle<T>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T> ModelFileReader<T> {
+    /// `read` gets a function that says whether to stop.
+    fn start(
+        name: &str,
+        read: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> T + Send + 'static,
+    ) -> std::io::Result<Self>
+    where
+        T: Send + 'static,
+    {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let running = std::thread::Builder::new().name(name.to_owned()).spawn({
+            let stop = Arc::clone(&stop);
+            move || read(&|| stop.load(std::sync::atomic::Ordering::Relaxed))
+        })?;
+        Ok(Self {
+            running: Mutex::new(Some(running)),
+            stop,
+        })
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, Option<std::thread::JoinHandle<T>>> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_running(&self) -> bool {
+        self.running()
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+}
+
+impl<T> Drop for ModelFileReader<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let running = self
+            .running
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(thread) = running.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Wait a moment for a [`ModelFileReader`]. A pool worker has the next window
+/// to encode meanwhile.
+fn wait_beside_the_pool() {
+    if rayon::yield_now() != Some(rayon::Yield::Executed) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Whether a thread of its own may read a model's file while the model loads. A
+/// run bounded to one thread has none to spare, and on a target without
+/// positioned reads both would share the descriptor's position.
+fn may_read_beside_the_load() -> bool {
+    cfg!(any(unix, windows)) && compute_width() > 1
+}
+
+impl PackageCheck {
+    fn start(package: &crate::model_distribution::CachedWhisperPackage) -> FwResult<Self> {
+        let reader = ModelFileReader::start("fw-model-check", {
+            let package = package.clone();
+            move |is_stopped| check_package(&package, is_stopped)
+        })?;
+        Ok(Self {
+            package: package.clone(),
+            reader,
+        })
+    }
+
+    /// Wait until the bytes have passed. The first caller learns why they did
+    /// not, every other one that they are not the package's. `checkpoint` is
+    /// asked meanwhile, and its error wins.
+    pub(crate) fn wait(&self, checkpoint: &(dyn Fn() -> FwResult<()> + Sync)) -> FwResult<()> {
+        loop {
+            checkpoint()?;
+            if let Some(checked) = self.result() {
+                return checked;
+            }
+            wait_beside_the_pool();
+        }
+    }
+
+    /// The check's result, or `None` while it is running.
+    fn result(&self) -> Option<FwResult<()>> {
+        if self.package.is_authenticated() {
+            return Some(Ok(()));
+        }
+        let mut running = self.reader.running();
+        if let Some(ended) = running.take_if(|check| check.is_finished()) {
+            return Some(
+                ended
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        running.is_none().then(|| {
+            if self.package.is_authenticated() {
+                Ok(())
+            } else {
+                Err(FwError::MissingArtifact(self.package.weights_path.clone()))
+            }
+        })
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.result(), Some(Err(_)))
+    }
+}
+
+fn check_package(
+    package: &crate::model_distribution::CachedWhisperPackage,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> FwResult<()> {
+    let started = plat::Instant::now();
+    let checked = package.authenticate(is_cancelled);
+    perf_span("model_check", started.elapsed().as_secs_f64() * 1e3, "");
+    checked
+}
+
+/// Run `load`, which reads `package`'s weights, and check their SHA-256 on
+/// another thread. What `load` made comes back with the check, which may still
+/// be running. If `load` fails, a failed check wins: it explains the failure
+/// (bd-iej1).
+///
+/// Without a thread to spare ([`may_read_beside_the_load`]) the check comes
+/// first and the load then.
+fn load_beside_check<T>(
+    package: &crate::model_distribution::CachedWhisperPackage,
+    checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
+    load: impl FnOnce() -> FwResult<T>,
+) -> FwResult<(T, Option<PackageCheck>)> {
+    if may_read_beside_the_load() {
+        let check = PackageCheck::start(package)?;
+        match load() {
+            Ok(loaded) => Ok((loaded, Some(check))),
+            Err(error) => {
+                check.wait(checkpoint)?;
+                Err(error)
+            }
+        }
+    } else {
+        let checked = check_package(package, &|| checkpoint().is_err());
+        // A cancelled check only knows that it was cancelled; the caller's
+        // checkpoint knows why.
+        if matches!(checked, Err(FwError::Cancelled(_))) {
+            checkpoint()?;
+        }
+        checked?;
+        Ok((load()?, None))
+    }
 }
 
 /// One model cache generation. Authenticated and unverified loads never share
@@ -2338,6 +2545,8 @@ pub fn residency_active() -> bool {
 /// single run keeps the load-per-run lifetime of the [`Weak`] cache.
 fn retain_resident_model(model: &Arc<NativeWhisperModel>) {
     let mut state = lock_residency();
+    // The next input loads the package again after a failed check.
+    state.models.retain(|kept| !kept.failed_its_check());
     if state.guards > 0 && !state.models.iter().any(|kept| Arc::ptr_eq(kept, model)) {
         state.models.push(Arc::clone(model));
     }
@@ -2347,16 +2556,25 @@ fn retain_resident_model(model: &Arc<NativeWhisperModel>) {
 fn resident_release_package() -> Option<crate::model_distribution::CachedWhisperPackage> {
     let state = lock_residency();
     if state.guards > 0 {
-        state.release_package.clone()
+        state
+            .release_package
+            .clone()
+            .filter(|package| package.is_authenticated())
     } else {
         None
     }
 }
 
-/// Remember an authenticated release package for the active residency.
+/// Remember a release package for the active residency. It is handed out again
+/// once it, or a clone of it, has been authenticated.
 fn remember_release_package(package: &crate::model_distribution::CachedWhisperPackage) {
     let mut state = lock_residency();
-    if state.guards > 0 && state.release_package.is_none() {
+    if state.guards > 0
+        && !state
+            .release_package
+            .as_ref()
+            .is_some_and(|kept| kept.is_authenticated())
+    {
         state.release_package = Some(package.clone());
     }
 }
@@ -2404,26 +2622,24 @@ impl NativeWhisperModel {
     /// - Whatever [`ggml::GgmlModel::load`] / [`decode::LoadedModel::from_ggml`]
     ///   return for a malformed or unsupported model.
     pub fn load(path: &Path) -> FwResult<Arc<Self>> {
-        Self::load_inner(path, false, &|| Ok(()), true)
+        Self::load_with_checkpoint(path, &|| Ok(()))
     }
 
-    /// Load a path while polling cancellation between cold-load phases. Unlike
-    /// [`Self::load`], this stage-owned path does not spawn detached version
-    /// hashing; the tag remains lazy if the stage succeeds.
+    /// Load a path while polling cancellation between cold-load phases.
     pub fn load_with_checkpoint(
         path: &Path,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Arc<Self>> {
-        Self::load_inner(path, false, checkpoint, false)
+        Self::load_inner(path, false, checkpoint)
     }
 
-    /// Load a release package from the exact descriptor that passed its
-    /// compiled SHA-256 check. The pathname is provenance only: it is not
-    /// reopened, and the digest is part of the cache generation.
+    /// Load a release package from the exact descriptor that passes its
+    /// compiled SHA-256 check, here or before. The pathname is provenance only:
+    /// it is not reopened, and the digest is part of the cache generation.
     pub fn load_authenticated(
         package: &crate::model_distribution::CachedWhisperPackage,
     ) -> FwResult<Arc<Self>> {
-        Self::load_authenticated_inner(package, &|| Ok(()), true)
+        Self::load_authenticated_with_checkpoint(package, &|| Ok(()))
     }
 
     /// Load an authenticated package while polling cancellation between
@@ -2432,36 +2648,40 @@ impl NativeWhisperModel {
         package: &crate::model_distribution::CachedWhisperPackage,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<Arc<Self>> {
-        Self::load_authenticated_inner(package, checkpoint, false)
+        let model = Self::load_authenticated_inner(package, checkpoint)?;
+        model.wait_for_check(checkpoint)?;
+        Ok(model)
     }
 
+    /// Wait until the release package this model came from has passed its
+    /// SHA-256 check. A model from any other file has none.
+    fn wait_for_check(&self, checkpoint: &(dyn Fn() -> FwResult<()> + Sync)) -> FwResult<()> {
+        match &self.inner.decoder.package_check {
+            Some(check) => check.wait(checkpoint),
+            None => Ok(()),
+        }
+    }
+
+    fn failed_its_check(&self) -> bool {
+        let check = self.inner.decoder.package_check.as_ref();
+        check.is_some_and(|check| check.failed())
+    }
+
+    /// The model may come back before `package` has passed its check, see
+    /// [`Self::wait_for_check`].
     fn load_authenticated_inner(
         package: &crate::model_distribution::CachedWhisperPackage,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-        warm_version_tag: bool,
     ) -> FwResult<Arc<Self>> {
         checkpoint()?;
         let key = ModelCacheKey::authenticated(
             package.weights_path.clone(),
             package.weights_sha256.clone(),
         );
-        let file = package.try_clone_weights_file()?;
         // bd-iej1: the descriptor must still be the generation that was hashed
         // (checked again after parsing, before the model is published).
-        package
-            .weights_fingerprint()
-            .verify(&file, &package.weights_path)?;
-        let authenticated = AuthenticatedWeights {
-            file,
-            fingerprint: package.weights_fingerprint().clone(),
-        };
-        Self::load_key(
-            key,
-            false,
-            Some(authenticated),
-            checkpoint,
-            warm_version_tag,
-        )
+        package.verify_unchanged()?;
+        Self::load_key(key, false, Some(package), checkpoint)
     }
 
     /// Load a model and keep one process-wide strong resident slot alive.
@@ -2472,7 +2692,7 @@ impl NativeWhisperModel {
     /// replaces the resident slot, so memory retention is capped to one model.
     /// Plain [`load`](Self::load) keeps the original Weak-only semantics.
     pub fn load_resident(path: &Path) -> FwResult<Arc<Self>> {
-        Self::load_inner(path, true, &|| Ok(()), true)
+        Self::load_inner(path, true, &|| Ok(()))
     }
 
     /// Load a resident model from an already-canonicalized absolute path.
@@ -2496,50 +2716,40 @@ impl NativeWhisperModel {
                 "resident canonical model path must be absolute".to_owned(),
             ));
         }
-        Self::load_canonical(canonical_path.to_path_buf(), true, &|| Ok(()), true)
+        Self::load_canonical(canonical_path.to_path_buf(), true, &|| Ok(()))
     }
 
     fn load_inner(
         path: &Path,
         keep_resident: bool,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-        warm_version_tag: bool,
     ) -> FwResult<Arc<Self>> {
         checkpoint()?;
         let canonical = path.canonicalize()?;
         checkpoint()?;
-        Self::load_canonical(canonical, keep_resident, checkpoint, warm_version_tag)
+        Self::load_canonical(canonical, keep_resident, checkpoint)
     }
 
     fn load_canonical(
         canonical: PathBuf,
         keep_resident: bool,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-        warm_version_tag: bool,
     ) -> FwResult<Arc<Self>> {
         Self::load_key(
             ModelCacheKey::unverified(canonical),
             keep_resident,
             None,
             checkpoint,
-            warm_version_tag,
         )
     }
 
     fn load_key(
         key: ModelCacheKey,
         keep_resident: bool,
-        authenticated: Option<AuthenticatedWeights>,
+        authenticated: Option<&crate::model_distribution::CachedWhisperPackage>,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-        warm_version_tag: bool,
     ) -> FwResult<Arc<Self>> {
-        let model = Self::load_key_cached(
-            key,
-            keep_resident,
-            authenticated,
-            checkpoint,
-            warm_version_tag,
-        )?;
+        let model = Self::load_key_cached(key, keep_resident, authenticated, checkpoint)?;
         retain_resident_model(&model);
         Ok(model)
     }
@@ -2547,9 +2757,8 @@ impl NativeWhisperModel {
     fn load_key_cached(
         key: ModelCacheKey,
         keep_resident: bool,
-        authenticated: Option<AuthenticatedWeights>,
+        authenticated: Option<&crate::model_distribution::CachedWhisperPackage>,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-        warm_version_tag: bool,
     ) -> FwResult<Arc<Self>> {
         checkpoint()?;
         // Fast path: a live cached instance.
@@ -2563,6 +2772,7 @@ impl NativeWhisperModel {
             }
             if let Some(weak) = cache.weak.get(&key)
                 && let Some(existing) = weak.upgrade()
+                && !existing.failed_its_check()
             {
                 if keep_resident {
                     cache.resident = Some((key.clone(), Arc::clone(&existing)));
@@ -2611,6 +2821,7 @@ impl NativeWhisperModel {
                 }
                 if let Some(weak) = cache.weak.get(&key)
                     && let Some(existing) = weak.upgrade()
+                    && !existing.failed_its_check()
                 {
                     if keep_resident {
                         cache.resident = Some((key.clone(), Arc::clone(&existing)));
@@ -2618,76 +2829,98 @@ impl NativeWhisperModel {
                     return Ok(existing);
                 }
             }
-            let result = Self::do_parse_and_publish(
-                key.clone(),
-                keep_resident,
-                authenticated,
-                checkpoint,
-                warm_version_tag,
-            );
+            let result =
+                Self::do_parse_and_publish(key.clone(), keep_resident, authenticated, checkpoint);
             // Drop our in-flight marker (waiting peers hold their own `Arc` clone).
             if let Some(cache) = lock_cache().as_mut() {
                 cache.loading.remove(&key);
             }
             return result;
         }
-        Self::do_parse_and_publish(
-            key,
-            keep_resident,
-            authenticated,
-            checkpoint,
-            warm_version_tag,
-        )
+        Self::do_parse_and_publish(key, keep_resident, authenticated, checkpoint)
     }
 
-    /// Parse the ggml model, quantize weights, publish to the cache, and warm the
-    /// version tag on a background thread. Shared by the plain and `FW_LOAD_DEDUP`
+    /// Parse the ggml model, quantize weights, and publish to the cache, with the
+    /// file's hash computed beside it. Shared by the plain and `FW_LOAD_DEDUP`
     /// load paths; its own re-check-under-lock still handles a racing publisher on the
     /// plain (non-deduped) path.
     fn do_parse_and_publish(
         key: ModelCacheKey,
         keep_resident: bool,
-        authenticated: Option<AuthenticatedWeights>,
+        authenticated: Option<&crate::model_distribution::CachedWhisperPackage>,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-        warm_version_tag: bool,
     ) -> FwResult<Arc<Self>> {
         checkpoint()?;
+        let version_tag = Arc::new(OnceLock::new());
+        let version_hash = match &key.authenticated_sha256 {
+            Some(digest) => {
+                let _ = version_tag.set(version_tag_from(digest));
+                None
+            }
+            // Every run records the tag, and hashing a file of several GB
+            // takes seconds (bd-uuqu). Without the thread the first caller of
+            // `version_tag` does it.
+            None if may_read_beside_the_load() => ModelFileReader::start("fw-model-hash", {
+                let path = key.path.clone();
+                let version_tag = Arc::clone(&version_tag);
+                move |is_stopped| {
+                    let started = plat::Instant::now();
+                    let checkpoint = || {
+                        if is_stopped() {
+                            Err(FwError::Cancelled("the model is gone".to_owned()))
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    if let Ok(tag) = version_tag_of_file(&path, &checkpoint) {
+                        let _ = version_tag.set(tag);
+                        perf_span("model_hash", started.elapsed().as_secs_f64() * 1e3, "");
+                    }
+                }
+            })
+            .ok(),
+            None => None,
+        };
         // Parse outside the lock so a slow load doesn't block other paths. The
         // parallel blob read and the weight build run in the caller's compute
         // pool (a backend run's `--threads` pool), or at the default width for
         // a direct load (bd-threads-flag-unbounded-f4pq).
-        let (inner, post_load_check) =
+        let load = || {
             with_compute_threads(effective_compute_threads(None), || -> FwResult<_> {
                 let t_parse = crate::native_engine::plat::Instant::now();
-                let mut post_load_check = None;
                 let ggml = match authenticated {
-                    Some(AuthenticatedWeights { file, fingerprint }) => {
-                        post_load_check = Some((file.try_clone()?, fingerprint));
-                        ggml::GgmlModel::load_from_file_with_checkpoint(file, checkpoint)?
-                    }
+                    Some(package) => ggml::GgmlModel::load_from_file_with_checkpoint(
+                        package.try_clone_weights_file()?,
+                        checkpoint,
+                    )?,
                     None => ggml::GgmlModel::load_with_checkpoint(&key.path, checkpoint)?,
                 };
                 perf_span("model_parse", t_parse.elapsed().as_secs_f64() * 1e3, "");
                 let t_weights = crate::native_engine::plat::Instant::now();
                 let inner = decode::LoadedModel::from_ggml_with_checkpoint(ggml, checkpoint)?;
                 perf_span("model_weights", t_weights.elapsed().as_secs_f64() * 1e3, "");
-                Ok((inner, post_load_check))
-            })??;
+                Ok(inner)
+            })?
+        };
+        let (mut inner, check) = match authenticated {
+            Some(package) if !package.is_authenticated() => {
+                load_beside_check(package, checkpoint, load)?
+            }
+            _ => (load()?, None),
+        };
         // bd-iej1: every weight byte has now been read (resident or streamed).
         // Refuse to publish under the authenticated digest if the descriptor
-        // was rewritten in place at any point since it was hashed.
-        if let Some((file, fingerprint)) = &post_load_check {
-            fingerprint.verify(file, &key.path)?;
+        // was rewritten in place at any point since it was opened. A check that
+        // is still running compares again when it ends.
+        if let Some(package) = authenticated {
+            package.verify_unchanged()?;
         }
-        let version_tag = OnceLock::new();
-        if let Some(digest) = &key.authenticated_sha256 {
-            let prefix = digest.get(..12).unwrap_or(digest);
-            let _ = version_tag.set(format!("fw-native-v1+sha256:{prefix}"));
-        }
+        inner.decoder.package_check = check.map(Arc::new);
         let model = Arc::new(Self {
             inner,
             model_path: key.path.clone(),
             version_tag,
+            version_hash,
         });
         checkpoint()?;
 
@@ -2702,6 +2935,7 @@ impl NativeWhisperModel {
         }
         if let Some(weak) = cache.weak.get(&key)
             && let Some(existing) = weak.upgrade()
+            && !existing.failed_its_check()
         {
             if keep_resident {
                 cache.resident = Some((key.clone(), Arc::clone(&existing)));
@@ -2717,24 +2951,6 @@ impl NativeWhisperModel {
             cache.resident = Some((key, Arc::clone(&model)));
         }
         drop(guard);
-
-        // Warm the version tag on a background thread: the SHA-256 of a
-        // multi-GB model file costs seconds, and every successful run needs it
-        // for `raw_output` / replay envelopes. Hashing here overlaps with
-        // encode/decode instead of stalling output assembly; `OnceLock`
-        // blocks any concurrent `version_tag()` caller until the value is
-        // ready, so observable behavior (the tag itself) is unchanged. The
-        // clone keeps the model alive until the hash finishes (bounded by
-        // hash time; documented tradeoff). An authenticated package already
-        // carries its tag, so no thread is spawned for it.
-        if warm_version_tag && model.version_tag.get().is_none() {
-            let warm = Arc::clone(&model);
-            let _ = std::thread::Builder::new()
-                .name("fw-model-hash".into())
-                .spawn(move || {
-                    let _ = warm.version_tag();
-                });
-        }
         checkpoint()?;
         Ok(model)
     }
@@ -2776,48 +2992,51 @@ impl NativeWhisperModel {
     /// A stable identity string for this model's weights, of the form
     /// `"fw-native-v1+sha256:{first 12 hex of the model file's sha256}"`.
     ///
-    /// Computed lazily on first call (streaming the file through SHA-256) and
-    /// cached for the life of the `Arc`, so it is cheap on repeat calls. This
+    /// Computed beside the load or, for a run bounded to one thread, on the
+    /// first call (streaming the file through SHA-256), and cached for the life
+    /// of the `Arc`, so it is cheap on repeat calls. This
     /// feeds [`ReplayEnvelope`](crate::conformance) `backend_identity`, letting
     /// conformance drift detection distinguish runs across model file changes
     /// while remaining stable for an unchanged file.
     #[must_use]
     pub fn version_tag(&self) -> String {
-        self.version_tag
-            .get_or_init(|| {
-                let prefix = file_sha256_prefix(&self.model_path)
-                    .unwrap_or_else(|| "unavailable".to_owned());
-                format!("fw-native-v1+sha256:{prefix}")
-            })
-            .clone()
+        self.version_tag_with_checkpoint(&|| Ok(()))
+            .unwrap_or_else(|_| version_tag_from("unavailable"))
     }
 
     /// Return this model's stable identity while honoring stage cancellation.
     ///
-    /// A custom model path may require streaming the whole file on the first
-    /// call. Checking between reads prevents a timed-out native stage from
+    /// The first call may have to wait until the whole file is hashed, or hash
+    /// it. Checking meanwhile prevents a timed-out native stage from
     /// remaining live solely to finish that diagnostic hash.
     ///
     /// # Errors
     ///
     /// Returns the first cancellation or deadline error reported by
-    /// `checkpoint`.
+    /// `checkpoint`, and [`FwError::MissingArtifact`] if the model's release
+    /// package failed its check.
     pub fn version_tag_with_checkpoint(
         &self,
         checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
     ) -> FwResult<String> {
-        checkpoint()?;
-        if let Some(version_tag) = self.version_tag.get() {
+        self.wait_for_check(checkpoint)?;
+        loop {
             checkpoint()?;
-            return Ok(version_tag.clone());
+            // Asked first: the thread leaves the tag before it ends.
+            let hashing = self
+                .version_hash
+                .as_ref()
+                .is_some_and(ModelFileReader::is_running);
+            if let Some(version_tag) = self.version_tag.get() {
+                return Ok(version_tag.clone());
+            }
+            if !hashing {
+                break;
+            }
+            wait_beside_the_pool();
         }
-
-        let prefix = file_sha256_prefix_with_checkpoint(&self.model_path, checkpoint)?
-            .unwrap_or_else(|| "unavailable".to_owned());
-        let candidate = format!("fw-native-v1+sha256:{prefix}");
-        let _ = self.version_tag.set(candidate.clone());
-        checkpoint()?;
-        Ok(self.version_tag.get().cloned().unwrap_or(candidate))
+        let version_tag = version_tag_of_file(&self.model_path, checkpoint)?;
+        Ok(self.version_tag.get_or_init(|| version_tag).clone())
     }
 
     /// Borrow the underlying loaded model (parsed weights / tokenizer / etc.).
@@ -2834,31 +3053,29 @@ fn lock_cache() -> std::sync::MutexGuard<'static, Option<ModelCache>> {
     MODEL_CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Stream a file through SHA-256 and return the first 12 hex chars of the
-/// digest, or `None` on I/O failure.
-#[must_use]
-fn file_sha256_prefix(path: &Path) -> Option<String> {
-    file_sha256_prefix_with_checkpoint(path, &|| Ok(()))
-        .ok()
-        .flatten()
+/// The version tag of a model file with this SHA-256.
+fn version_tag_from(sha256: &str) -> String {
+    let prefix = sha256.get(..12).unwrap_or(sha256);
+    format!("fw-native-v1+sha256:{prefix}")
 }
 
-/// Cancellation-aware implementation of [`file_sha256_prefix`].
-fn file_sha256_prefix_with_checkpoint(
+/// Stream the model file at `path` through SHA-256 for its version tag, which
+/// is `unavailable` if the file cannot be read.
+fn version_tag_of_file(
     path: &Path,
     checkpoint: &(dyn Fn() -> FwResult<()> + Sync),
-) -> FwResult<Option<String>> {
+) -> FwResult<String> {
     use std::io::Read as _;
     checkpoint()?;
     let Ok(mut file) = std::fs::File::open(path) else {
-        return Ok(None);
+        return Ok(version_tag_from("unavailable"));
     };
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         checkpoint()?;
         let Ok(n) = file.read(&mut buf) else {
-            return Ok(None);
+            return Ok(version_tag_from("unavailable"));
         };
         if n == 0 {
             break;
@@ -2866,13 +3083,7 @@ fn file_sha256_prefix_with_checkpoint(
         hasher.update(&buf[..n]);
     }
     checkpoint()?;
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(12);
-    for byte in digest.iter().take(6) {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(Some(hex))
+    Ok(version_tag_from(&crate::hex_lower(&hasher.finalize())))
 }
 
 #[cfg(test)]
@@ -4304,30 +4515,11 @@ mod tests {
             "two loads of the same path must share one Arc"
         );
 
-        // `load` spawns a background warm thread holding an `Arc` clone to
-        // compute the version tag (SHA-256 of the file). Force that `OnceLock`
-        // init to complete now so the warm thread's `version_tag()` returns
-        // immediately and drops its clone promptly; without this the thread may
-        // still be hashing when we drop our refs, keeping the `Weak` alive.
-        let _ = a.version_tag();
-
+        // The thread that hashes the file may still run: it must not keep the
+        // model.
         let weak = Arc::downgrade(&a);
         drop(a);
         drop(b);
-
-        // The warm thread may not have dropped its `Arc` clone yet even after
-        // `version_tag()` returned to us (it still has to return from its own
-        // call and unwind). Poll with a deadline for the last strong ref to
-        // drop so the `Weak` expires before we assert the reload is fresh.
-        let deadline =
-            crate::native_engine::plat::Instant::now() + std::time::Duration::from_secs(5);
-        while weak.upgrade().is_some() {
-            assert!(
-                crate::native_engine::plat::Instant::now() < deadline,
-                "all strong refs dropped => Weak must expire (memory freed) within 5s"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
         assert!(
             weak.upgrade().is_none(),
             "all strong refs dropped => Weak must expire (memory freed)"
@@ -4356,17 +4548,14 @@ mod tests {
         let dir = TempDir::new("resident_cache");
         let path = write_file(dir.path(), "ggml-resident.bin", synthetic_model_bytes());
 
-        let a =
-            NativeWhisperModel::load_inner(&path, true, &|| Ok(()), true).expect("resident load a");
-        let _ = a.version_tag();
+        let a = NativeWhisperModel::load_resident(&path).expect("resident load a");
         let weak = Arc::downgrade(&a);
         drop(a);
 
         let retained = weak
             .upgrade()
             .expect("resident cache must keep the model alive after caller drop");
-        let b =
-            NativeWhisperModel::load_inner(&path, true, &|| Ok(()), true).expect("resident load b");
+        let b = NativeWhisperModel::load_resident(&path).expect("resident load b");
         assert!(
             Arc::ptr_eq(&retained, &b),
             "resident reload must return the retained Arc"
@@ -4384,8 +4573,7 @@ mod tests {
         let outer = ModelResidency::begin();
         let inner = ModelResidency::begin();
         assert!(residency_active());
-        // `load_with_checkpoint` spawns no version-tag warm thread, so the
-        // only strong references are this test's and the residency's.
+        // The only strong references are this test's and the residency's.
         let first = NativeWhisperModel::load_with_checkpoint(&path, &|| Ok(())).expect("load");
         let weak = Arc::downgrade(&first);
         drop(first);
@@ -4443,6 +4631,15 @@ mod tests {
         );
 
         let residency = ModelResidency::begin();
+        // A run opens the package before its load checks the bytes; the next
+        // run may reuse it only after that.
+        let unchecked = crate::model_distribution::CachedWhisperPackage::from_unchecked_test_file(
+            path.clone(),
+            "0".repeat(64),
+            std::fs::File::open(&path).expect("open unverified generation"),
+        );
+        remember_release_package(&unchecked);
+        assert!(resident_release_package().is_none());
         remember_release_package(&package);
         let reused = resident_release_package().expect("the residency keeps the package");
         assert_eq!(reused, package);
@@ -4550,6 +4747,52 @@ mod tests {
         );
     }
 
+    /// bd-uuqu: a run does not wait for the hash after its last window, one
+    /// bounded to a single thread starts no other, and both get the same tag.
+    #[test]
+    fn a_model_file_is_hashed_beside_its_load_if_a_thread_is_free() {
+        let dir = TempDir::new("vtag_beside");
+        let bytes = synthetic_model_bytes();
+        let digest = crate::hex_lower(&Sha256::digest(bytes));
+        for threads in [1, 2] {
+            let path = write_file(dir.path(), &format!("ggml-{threads}.bin"), bytes);
+            let (has_thread, tag) = with_compute_threads(threads, || {
+                let model =
+                    NativeWhisperModel::load_with_checkpoint(&path, &|| Ok(())).expect("load");
+                let tag = model.version_tag_with_checkpoint(&|| Ok(()));
+                (model.version_hash.is_some(), tag.expect("tag"))
+            })
+            .expect("compute pool");
+            assert_eq!(
+                has_thread,
+                threads > 1 && cfg!(any(unix, windows)),
+                "{threads} threads"
+            );
+            assert_eq!(tag, format!("fw-native-v1+sha256:{}", &digest[..12]));
+        }
+    }
+
+    #[test]
+    fn a_dropped_model_file_reader_has_stopped_its_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ended = Arc::new(AtomicBool::new(false));
+        let reader = ModelFileReader::start("fw-test-reader", {
+            let ended = Arc::clone(&ended);
+            move |is_stopped| {
+                while !is_stopped() {
+                    std::thread::yield_now();
+                }
+                ended.store(true, Ordering::SeqCst);
+            }
+        })
+        .expect("thread");
+        assert!(reader.is_running());
+        assert!(!ended.load(Ordering::SeqCst));
+        drop(reader);
+        assert!(ended.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn version_tag_changes_with_file_contents() {
         let dir = TempDir::new("vtag2");
@@ -4582,7 +4825,7 @@ mod tests {
         let path = write_file(dir.path(), "ggml-vtag-cancel.bin", &bytes);
         let checks = AtomicUsize::new(0);
 
-        let result = file_sha256_prefix_with_checkpoint(&path, &|| {
+        let result = version_tag_of_file(&path, &|| {
             let check = checks.fetch_add(1, Ordering::SeqCst);
             if check >= 2 {
                 Err(FwError::StageTimeout {
@@ -4635,6 +4878,127 @@ mod tests {
             format!("fw-native-v1+sha256:{}", &digest[..12])
         );
         assert_ne!(authenticated.version_tag(), unverified.version_tag());
+    }
+
+    /// A release package reaches the loader unchecked, and the load checks it
+    /// (bd-iej1): wrong bytes never come back as a model, even when they parse,
+    /// and are named as such even when they do not.
+    #[test]
+    fn the_load_checks_a_release_package_it_gets_unchecked() {
+        use crate::model_distribution::CachedWhisperPackage;
+
+        let dir = TempDir::new("checked_by_the_load");
+        let original = synthetic_model_bytes();
+        let digest = encoder_state::hex_lower(&Sha256::digest(original));
+        let mut other_weights = original.to_vec();
+        other_weights[56..60].copy_from_slice(&1.25_f32.to_le_bytes());
+        let mut no_model = original.to_vec();
+        no_model[0] ^= 0xff;
+        let unchecked = |name: &str, bytes: &[u8]| {
+            let path = write_file(dir.path(), name, bytes);
+            let file = std::fs::File::open(&path).expect("open package");
+            CachedWhisperPackage::from_unchecked_test_file(path, digest.clone(), file)
+        };
+        let load = |package: &CachedWhisperPackage| {
+            NativeWhisperModel::load_authenticated_with_checkpoint(package, &|| Ok(()))
+        };
+
+        for threads in [1, 2] {
+            let run = |name: &str, bytes: &[u8]| {
+                let package = unchecked(&format!("{threads}-{name}"), bytes);
+                with_compute_threads(threads, || {
+                    let loaded = load(&package).map(|model| model.version_tag());
+                    (loaded, package.is_authenticated())
+                })
+                .expect("compute pool")
+            };
+            let (tag, checked) = run("good.bin", original);
+            assert_eq!(
+                tag.expect("the package's own bytes load"),
+                format!("fw-native-v1+sha256:{}", &digest[..12])
+            );
+            assert!(checked);
+            for (name, bytes) in [("weights.bin", &other_weights), ("header.bin", &no_model)] {
+                let (loaded, checked) = run(name, bytes);
+                assert!(
+                    matches!(loaded, Err(FwError::MissingArtifact(_))),
+                    "{threads} threads, {name}: {loaded:?}"
+                );
+                assert!(!checked);
+            }
+        }
+
+        // The caller's reason for stopping comes back, not the check's.
+        let package = unchecked("stopped.bin", original);
+        let timeout = || {
+            Err(FwError::StageTimeout {
+                stage: "backend".to_owned(),
+                budget_ms: 20,
+            })
+        };
+        let checked_first =
+            with_compute_threads(1, || load_beside_check(&package, &timeout, || Ok(())))
+                .expect("compute pool");
+        assert!(matches!(checked_first, Err(FwError::StageTimeout { .. })));
+        let beside = PackageCheck::start(&package).expect("check thread");
+        assert!(matches!(
+            beside.wait(&timeout),
+            Err(FwError::StageTimeout { .. })
+        ));
+    }
+
+    /// A run starts before its release package has passed the check (bd-d2k7),
+    /// but wrong bytes give it neither text nor a version tag, and the next
+    /// load does not get the same model.
+    #[test]
+    fn a_run_ahead_of_the_check_gets_no_text_from_a_refused_package() {
+        use crate::model_distribution::CachedWhisperPackage;
+
+        let dir = TempDir::new("ahead_of_the_check");
+        let original = synthetic_model_bytes();
+        let digest = encoder_state::hex_lower(&Sha256::digest(original));
+        let mut other_weights = original.to_vec();
+        other_weights[56..60].copy_from_slice(&1.25_f32.to_le_bytes());
+        let release = |name: &str, bytes: &[u8]| {
+            let path = write_file(dir.path(), name, bytes);
+            let file = std::fs::File::open(&path).expect("open package");
+            let package =
+                CachedWhisperPackage::from_unchecked_test_file(path, digest.clone(), file);
+            ResolvedWhisperModel::Release(package)
+        };
+        let load = |source: &ResolvedWhisperModel| {
+            source
+                .load_ahead_of_check(&|| Ok(()))
+                .expect("both files parse")
+        };
+        let decoder_state = |model: &NativeWhisperModel| {
+            let width = usize::try_from(model.loaded().hparams.n_text_state).expect("width");
+            decoder::DecoderState::new(&model.loaded().decoder, &Mat::zeros(4, width))
+        };
+
+        with_compute_threads(2, || {
+            let model = load(&release("good.bin", original));
+            decoder_state(&model).expect("the package's own bytes");
+            assert_eq!(
+                model.version_tag(),
+                format!("fw-native-v1+sha256:{}", &digest[..12])
+            );
+
+            let refused = release("weights.bin", &other_weights);
+            let model = load(&refused);
+            // Everybody who asks is refused, not only the first.
+            for _ in 0..2 {
+                let state = decoder_state(&model);
+                assert!(matches!(state, Err(FwError::MissingArtifact(_))));
+            }
+            assert!(matches!(
+                model.version_tag_with_checkpoint(&|| Ok(())),
+                Err(FwError::MissingArtifact(_))
+            ));
+            assert_eq!(model.version_tag(), "fw-native-v1+sha256:unavailable");
+            assert!(!Arc::ptr_eq(&model, &load(&refused)));
+        })
+        .expect("compute pool");
     }
 
     #[test]
