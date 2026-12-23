@@ -4,6 +4,53 @@
 > swarm agent **BlackThrush** (franken_whisper-cc). Every entry records a real
 > release measurement; ~0-gain or regressing levers are REVERTED, not kept.
 
+## 2026-12-23 — Windows: the exponentials without MinGW's expf (bd-fmue)
+
+**Result class: SELF-COMPARISON / MAINTENANCE, UNCERTIFIED.** A Windows 11 laptop
+(i7-8650U, 4 cores, 8 threads; Defender's real-time scan on). Release builds for
+`x86_64-pc-windows-gnu`, default threads, greedy, `--language en`, no speaker labels
+in the transcriptions, perf spans on. Three programs in turns:
+
+- 461e719e: MinGW's x87 `expf`;
+- e43cc120: `ft_kernel_cpu::exp_f32` in its place, and bd-jg6n's blocked product;
+- a89e0ce3: adds `exp_and_sum_f32` in the softmax rows, and bd-m516's speaker model on
+  all threads.
+
+Each step carries other engine changes too, so no column is the exponential alone. The
+switches in the notes below isolate it.
+
+| JFK with tiny.en; two readers for the speaker model | 461e719e | e43cc120 | a89e0ce3 |
+|---|---|---|---|
+| Encoder, one 30 s window, ms | 1261 (1741, 1220, 1261) | 425 (425, 480, 420) | 508 (712, 479, 508) |
+| Decoder loop, ms | 272 (513, 262, 272) | 173 (173, 184, 162) | 181 (209, 147, 181) |
+| Speaker model alone, inference, s | 19.49 (20.27, 19.49, 16.98) | 11.16 (9.09, 11.28, 11.16) | 5.87 (7.21, 5.87, 5.83) |
+
+Medians of three rounds; the rounds are in brackets. "Speaker model alone" is
+`fw sortformer-diarize` on two readers (61 s) with `FW_DENOISE=0`. Its package check
+took 4 to 8 s in every program and is not counted.
+
+- **The attention's exponential, by its switch.** With 461e719e, `FT_SDPA_POLY_EXP=1`
+  (the vector version) brought tiny.en's encoder from 1,255 to 1,474 ms down to 649 to
+  728 ms (bd-fmue's description). With a89e0ce3 the default took 413, 696 and 873 ms,
+  against 668, 778 and 804 ms with the switch: at most 8.5% slower in any round, and
+  the medians are 696 against 778.
+- **e43cc120 against a89e0ce3 in the encoder.** Eight more rounds, with the order
+  swapped each round. With the blocked product, a89e0ce3 was slower in 5 of 8 rounds
+  (median +70 ms on 601, with runs of 1.4 and 2.5 s). With `FW_MATMUL_BLOCKED=0` it was
+  slower in 4 of 8 (+2 ms). No difference beyond the laptop's noise.
+- **Whole runs.** tiny.en on six LibriSpeech test-clean readers of 8 minutes: 21 to
+  30 s with a89e0ce3, against 48 to 66 s with 461e719e. large-v3-turbo on JFK, one run
+  each: 30.7 s against 52.4 s.
+- **Output.**
+  - JFK is unchanged with both models.
+  - The speaker model's turns and lanes on two readers are unchanged.
+  - tiny.en on two readers and on the six readers now gives the Linux transcript
+    exactly, where 461e719e differed (DISC-034).
+  - Word errors on the six readers: 405 against 386 of 7,355.
+
+Kept. It is used on that target only; every other platform keeps its C library's
+`expf`, bit for bit.
+
 ## 2026-12-23 — Model files checked in 32 MiB pieces on all threads, SHA-256 from ring (bd-d2k7)
 
 **Result class: SELF-COMPARISON / MAINTENANCE, UNCERTIFIED.** One release build of

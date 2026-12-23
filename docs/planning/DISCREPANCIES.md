@@ -985,9 +985,14 @@ quality and downstream transcription accuracy require separate evaluations.
   "Heaven." / "A good place to be raised to..." / "Hedge." (54.8 to 59.8 s) becomes
   "Heaven, a good place to be raised to..." / "Hedge." (54.8 to 60.67 s). With both
   new programs the transcript of two readers is the Linux one exactly: all 19 lines,
-  times and text, against Linux builds of a89e0ce3 and of ffa1147b on an AMD EPYC. The
-  speaker model's output on two readers (turns and lanes) is the same with all three
-  programs.
+  times and text, against Linux builds of a89e0ce3 and of ffa1147b on an AMD EPYC. On
+  six LibriSpeech test-clean readers of 8 minutes (7,355 words) tiny.en with a89e0ce3
+  gives the Linux transcript exactly on all six (lines, times and text); the old program
+  differs from Linux in the words themselves on all six. Word errors: 405 (5.51%) with
+  the old program, 386 (5.25%) with the new one and on Linux; fewer on four readers,
+  the same on one, 41 instead of 38 on one. The speaker model's output on two readers
+  (turns and lanes) is the same with all three programs. So the old Windows output was
+  the one that differed, and this change brings Linux's back.
 - **Tests:** FrankenTorch `exp_f32_table_is_within_one_step_of_the_rounded_value`
   (every 1,021st value of the whole range, both signs, and the ends) and
   `exp_and_sum_f32_has_the_bits_of_single_calls`, run on Linux x86.
