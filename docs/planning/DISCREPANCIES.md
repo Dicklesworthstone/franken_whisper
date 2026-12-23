@@ -848,9 +848,8 @@ quality and downstream transcription accuracy require separate evaluations.
   reads "The End".
 - **Cost:** At most the ladder's low rungs for each such window. The encoder does not
   run again.
-- **Tests:** `gated_nearly_empty_window_keeps_its_first_decode_when_no_retry_passes`,
-  `gated_turbo_hears_speech_after_a_long_noise`,
-  `a_few_words_over_many_seconds_are_next_to_nothing`.
+- **Tests:** `gated_turbo_hears_speech_after_a_long_noise` (the speech is heard, and when no
+  retry can pass the gates the first decode stands), `a_few_words_over_many_seconds_are_next_to_nothing`.
 - **Review date:** 2026-12-22
 
 ## DISC-030: Large matrix products on x86 add in the order of FrankenTorch's own kernel
