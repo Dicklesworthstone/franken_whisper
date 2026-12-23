@@ -100,6 +100,15 @@ an entry says otherwise. "Before" is the build just before the change, not the
   machine, with identical reports. One thread shows no clear difference. On a busy
   Apple M5 Ultra with 16 threads, two clips of 61 and 84 s ran 2.4 and 1.7 times
   faster; an 11 s clip showed no clear difference.
+- **The speaker model loads while the recording is transcribed.** A default run on 61 s
+  of audio took 3.3 s instead of 4.7 s with tiny.en and 14.3 s instead of 17.5 s with
+  large-v3-turbo (AMD EPYC, 16 threads; part of the second gain is the next entry).
+  For that time it uses up to two threads more than `--threads`, and the run's peak
+  memory grows by 0.2 GB with tiny.en and 0.7 GB with large-v3-turbo.
+- **The encoder is faster on x86.** It has matrix kernels of its own for AVX2. On an AMD
+  EPYC, large-v3-turbo took 22% less time per window with 4 threads and 12% less with
+  32; tiny.en 30% and 6%. The last digits of its results change, and with them
+  possibly a word; error rates on 1,677 words stayed the same with both models.
 - **Model files are checked faster on Apple Silicon.** `fw models` on about 2.1 GB
   took 1.3 to 1.6 s instead of 6.4 to 10.2 s on the same machine. The check now uses
   the processor's SHA instructions on ARM.
@@ -121,6 +130,15 @@ an entry says otherwise. "Before" is the build just before the change, not the
 - **Speech lost in long recordings.** A lone closing timestamp made the decoder skip
   the rest of its 30 s window. What still goes missing is now reported: `warnings`
   names each stretch where someone spoke for 2 s or more without any text.
+- **Speech lost after a long noise.** When a 30 s window opened with noise, the model
+  could write two words over all of it. After 24 s of beeps, large-v3-turbo lost the
+  first 6 s of speech that way. The native engines now decode such a window again at a
+  low temperature. `--no-fallback` switches this off.
+- **Lines began too early after a pause.** Each line started where the one before had
+  ended, so subtitles came up during the silence. Now it starts at the time the model
+  gives for it. On 48 minutes of speech with large-v3-turbo, 219 of 434 lines get a later
+  start; where the pause can be heard, the speech begins 0.06 s after the new start and
+  0.79 s after the old one (medians). whisper.cpp made the same change after 1.8.3.
 - **Words cut where the parallel engine divides a file.** The cuts now move to a quiet
   moment within 2 s. On 48 minutes of speech, errors fell from 2.6% to 2.1% with
   large-v3-turbo and from 6.1% to 5.1% with tiny.en.
@@ -129,6 +147,15 @@ an entry says otherwise. "Before" is the build just before the change, not the
 - **Finished transcripts survive later failures.** If a stage after transcription
   fails, or a file cannot be written, the text is kept and the error says where.
 - **Exports never replace a source or leave half a file.** Formats are staged first.
+- **Windows: commands that use saved runs crashed as they ended.** `fw runs`,
+  `fw sync export-jsonl` and leaving `fw tui` ended with exit code 127 and a panic
+  message after doing their work, and `fw sync import-jsonl` did not return.
+  Version 0.12.1 has this fault.
+- **Windows: a run could hang for ever after ffmpeg** or another program it had
+  started, past every time limit. On one laptop 4 of 25 conversions did. Version 0.12.1
+  has this fault too.
+- **Confidence in `fw tui` and in the YouTube JSON file** is the engine's own value
+  again. It was the line's share of the whole run, about 0.05 for each of 20 lines.
 - **`fw … | head` ends quietly** with exit status 1 instead of a panic message.
 - **Clearer errors:** a missing model is named with the command that installs it, and
   options the chosen engine ignores are listed as warnings.
@@ -139,8 +166,7 @@ an entry says otherwise. "Before" is the build just before the change, not the
 
 - `fw robot listen` and `fw tui listen` have been tested with replayed recordings.
   Nobody has yet reported a session with a real microphone in this version. The
-  terminal view ran on Linux and macOS; for Windows it compiles, but nobody has tried
-  it there.
+  terminal view ran on Linux, macOS and, briefly, in one Windows 11 console.
 - `--prompt` with `--carry-initial-prompt` still makes tiny.en decode many windows
   twice.
 
