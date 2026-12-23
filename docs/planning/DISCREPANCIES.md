@@ -961,3 +961,34 @@ quality and downstream transcription accuracy require separate evaluations.
   `mha_mps_matches_cpu_and_repeats_or_unavailable`; here
   `metal_encoder_precision_follows_the_kernels_rounding`.
 - **Review date:** 2026-12-22
+
+## DISC-034: On Windows the exponentials no longer come from MinGW
+
+- **Reference:** The Windows program (`x86_64-pc-windows-gnu`, the target of the
+  released `fw.exe`) took `expf` from MinGW, an x87 routine (`frndint`, `f2xm1`,
+  `fscale`). Linux and macOS take it from their C library; glibc and musl use the
+  numbers of Arm's optimized-routines.
+- **Our behavior:** On that target `ft_kernel_cpu::exp_f32` is a Rust version of those
+  numbers, never more than one step from the correctly rounded value. It serves the
+  sigmoids, the decoder's token probabilities and the attention of ECAPA.
+  The softmax rows of the attention and of Sortformer go through `exp_and_sum_f32`,
+  which on processors with AVX2 and FMA takes eight values at a time with the steps of
+  glibc's `expf` for such processors. Elsewhere `exp_f32` stays `f32::exp`, bit for
+  bit, and with glibc `exp_and_sum_f32` gives the bits of one call after the other.
+- **Reason:** MinGW's `expf` takes tens of nanoseconds a call. On a 4-core laptop the
+  encoder of tiny.en took 1.26 s for a 30 s window with it and 0.43 s without it
+  (bd-fmue, `docs/PERF_LEDGER.md` 2026-12-23).
+- **Measurement:** Windows 11 laptop (i7-8650U), greedy, `--language en`, no speaker
+  labels. Old program 461e719e against e43cc120 (`exp_f32` only) and a89e0ce3 (also
+  `exp_and_sum_f32`). JFK with tiny.en (9 runs) and large-v3-turbo: unchanged. Two
+  readers (61 s) with tiny.en keeps its 120 words, but its end is split differently:
+  "Heaven." / "A good place to be raised to..." / "Hedge." (54.8 to 59.8 s) becomes
+  "Heaven, a good place to be raised to..." / "Hedge." (54.8 to 60.67 s). With both
+  new programs the transcript of two readers is the Linux one exactly: all 19 lines,
+  times and text, against Linux builds of a89e0ce3 and of ffa1147b on an AMD EPYC. The
+  speaker model's output on two readers (turns and lanes) is the same with all three
+  programs.
+- **Tests:** FrankenTorch `exp_f32_table_is_within_one_step_of_the_rounded_value`
+  (every 1,021st value of the whole range, both signs, and the ends) and
+  `exp_and_sum_f32_has_the_bits_of_single_calls`, run on Linux x86.
+- **Review date:** 2026-12-23
