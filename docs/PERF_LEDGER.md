@@ -61,7 +61,8 @@ encoder runs on a machine with few cores.
 
 **Result class: SELF-COMPARISON / MAINTENANCE, UNCERTIFIED.** One binary both ways on
 the EPYC worker (2 × EPYC 7282, 64 hardware threads; load average 18 to 22, other
-users' work): a Linux release build of snapshot `a89e0ce3` with its default (buffers
+users' work): a Linux release build of snapshot `a89e0ce3` (`d99a1530` plus the
+model-check work of bd-d2k7, not yet committed at the time) with its default (buffers
 kept) and with `FW_REUSE_BUFFERS=0`, in turn. JFK's 11 s, greedy, no speaker labels,
 `--threads N`, three rounds, medians, perf spans on.
 
@@ -90,8 +91,9 @@ kept by default; `FW_REUSE_BUFFERS=0` turns it off.
 in turn on the EPYC worker (load average 17 to 30, other users' work). Old `ffa1147b`.
 New snapshot `a89e0ce3`: everything in `bac9edf3` and `8d40f56b` (the f16 encoder
 weights of bd-l2dc, the decoder kernels of bd-iyj6, the hash of a custom model beside
-its load of bd-uuqu, the kept buffers above, bd-m516, bd-0pn7) and the uncommitted
-model-check work (bd-d2k7). The two builds may also differ in the FrankenTorch they
+its load of bd-uuqu, the kept buffers above, bd-m516, bd-0pn7) and the model-check
+work of bd-d2k7, not yet committed at the time (the snapshot is `d99a1530` plus that
+work). The two builds may also differ in the FrankenTorch they
 were built with. So this compares the whole set, not one change. Greedy, no speaker
 labels, three rounds (two for JFK), medians, perf spans on. Times in ms unless marked.
 
@@ -126,7 +128,8 @@ Both hosts carried other users' work, so the numbers are not certified. Command:
 `RAYON_NUM_THREADS`. Medians of three rounds on x86, two rounds on Apple.
 
 x86: the EPYC worker (2 × EPYC 7282, 64 hardware threads; load average 21 to 28).
-Old `ffa1147b`, new snapshot `a89e0ce3`; the only Sortformer change between them is
+Old `ffa1147b`, new snapshot `a89e0ce3` (`d99a1530` plus the model-check work of
+bd-d2k7, not yet committed at the time); the only Sortformer change between them is
 this one (`bac9edf3`).
 
 | Threads | Inference, old → new | Whole command | Peak resident memory |

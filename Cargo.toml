@@ -166,6 +166,9 @@ process-wrap = { version = "9.1.0", default-features = false, features = ["std",
 
 [lints.rust]
 unsafe_code = "deny"
+# Set by the build scripts of fw-ios and fw-wasm, which mount this crate's
+# engine sources; never here (bd-jg7s).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fw_embedding)"] }
 
 [lints.clippy]
 # Targeted lint hardening — pedantic/nursery deferred until missing-docs addressed

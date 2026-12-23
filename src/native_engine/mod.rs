@@ -4604,7 +4604,11 @@ mod tests {
         );
     }
 
+    // This test and four more further down build packages with
+    // franken_whisper's test constructors, which the embeddings' model cache
+    // does not have (bd-jg7s).
     #[test]
+    #[cfg(not(fw_embedding))]
     fn batch_residency_reuses_the_authenticated_release_package() {
         let _slot = RESIDENT_SLOT_TEST_LOCK
             .lock()
@@ -4851,7 +4855,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(fw_embedding)))]
     #[test]
     fn authenticated_load_survives_path_replacement_without_cache_aliasing() {
         let dir = TempDir::new("authenticated_replacement");
@@ -4890,6 +4894,7 @@ mod tests {
     /// (bd-iej1): wrong bytes never come back as a model, even when they parse,
     /// and are named as such even when they do not.
     #[test]
+    #[cfg(not(fw_embedding))]
     fn the_load_checks_a_release_package_it_gets_unchecked() {
         use crate::model_distribution::CachedWhisperPackage;
 
@@ -4957,6 +4962,7 @@ mod tests {
     /// but wrong bytes give it neither text nor a version tag, and the next
     /// load does not get the same model.
     #[test]
+    #[cfg(not(fw_embedding))]
     fn a_run_ahead_of_the_check_gets_no_text_from_a_refused_package() {
         use crate::model_distribution::CachedWhisperPackage;
 
@@ -5008,6 +5014,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(fw_embedding))]
     fn authenticated_load_rejects_an_in_place_rewrite_after_verification() {
         use std::io::{Seek as _, SeekFrom, Write as _};
 
