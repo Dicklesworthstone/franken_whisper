@@ -9,7 +9,7 @@
 //! caller that strays onto a disk path gets a named error, not a trap.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::error::{FwError, FwResult};
 
@@ -42,25 +42,37 @@ impl CachedWhisperPackage {
         ))
     }
 
-    /// The native loader's bd-iej1 seam. No descriptor was ever hashed here,
-    /// so the fingerprint can only fail closed (see [`WeightsFingerprint`]).
-    pub(crate) fn weights_fingerprint(&self) -> &WeightsFingerprint {
-        &WeightsFingerprint(())
+    /// No descriptor is ever hashed here.
+    pub(crate) fn is_authenticated(&self) -> bool {
+        false
     }
-}
 
-/// Mirror of the canonical `fstat` fingerprint of an authenticated weights
-/// descriptor (bd-iej1). Embeddings never authenticate a cache file, so every
-/// verification fails closed, like [`CachedWhisperPackage::try_clone_weights_file`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WeightsFingerprint(());
+    /// The native loader's SHA-256 check (bd-zghv). Nothing here can hash a
+    /// cache file, so it fails closed.
+    pub(crate) fn authenticate(
+        &self,
+        _threads: usize,
+        _is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> FwResult<()> {
+        Err(FwError::Unsupported(
+            "authenticated cache packages are unavailable in this embedding".to_string(),
+        ))
+    }
 
-impl WeightsFingerprint {
-    pub(crate) fn verify(&self, _file: &File, _path: &Path) -> FwResult<()> {
+    /// The native loader's bd-iej1 seam. No descriptor was ever hashed here,
+    /// so it can only fail closed.
+    pub(crate) fn verify_unchanged(&self) -> FwResult<()> {
         Err(FwError::Unsupported(
             "authenticated weights fingerprints are unavailable in this embedding".to_string(),
         ))
     }
+}
+
+/// Embedded builds have no model cache to open a package from.
+pub(crate) fn open_cached_whisper() -> FwResult<CachedWhisperPackage> {
+    Err(FwError::Unsupported(
+        "disk cache model resolution is unavailable in this embedding; load weights from explicit bytes or a host-verified path".to_string(),
+    ))
 }
 
 /// Browser builds have no model cache directory.

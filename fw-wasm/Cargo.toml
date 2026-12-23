@@ -68,6 +68,11 @@ default = []
 # matching RUSTFLAGS + `-Z build-std=std,panic_abort`; see site/build-wasm.sh.
 threads = ["dep:wasm-bindgen-rayon"]
 
+# The tests of the audio decoder and of the mounted engine sources read WAV
+# files with hound, an ordinary dependency of franken_whisper (bd-jg7s).
+[dev-dependencies]
+hound = "3.5.1"
+
 [lints.rust]
 unsafe_code = "deny"
 
