@@ -63,6 +63,7 @@ kernel) against itself, encoder time in ms:
 | Model | Threads | Old kernel | New kernel |
 |---|---:|---:|---:|
 | tiny.en | 8 | 826/1,261/1,172 | 1,050/1,076/1,202 |
+| tiny.en | 4 | 1,425/1,241/1,326 | 1,227/1,249/1,293 |
 | tiny.en | 1 | 3,879/3,500/3,297 | 7,264/3,608/3,375 |
 | large-v3-turbo | 8 | 47,598/58,118 | 51,240/49,564 |
 | large-v3-turbo | 4 | 69,995/74,806 | 62,134/60,677 |
