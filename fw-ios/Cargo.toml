@@ -60,6 +60,16 @@ rustix = { version = "1.1.4", features = ["fs", "process"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 ft-kernel-metal = { version = "0.1.0", path = "../../frankentorch/crates/ft-kernel-metal" }
 
+# The tests of the mounted sources read WAV files with hound, an ordinary
+# dependency of franken_whisper (bd-jg7s).
+[dev-dependencies]
+hound = "3.5.1"
+
+# Drives the test-only callback hooks, which exist only with this feature.
+[[test]]
+name = "callback_registry"
+required-features = ["ffi-registry-test-hooks"]
+
 # The C ABI is definitionally unsafe; islands carry SAFETY notes (`deny`, not
 # the parent's `forbid`, exactly like focr-ios and ftts-ffi).
 [lints.rust]
