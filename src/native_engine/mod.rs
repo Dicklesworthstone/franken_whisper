@@ -1326,7 +1326,7 @@ pub fn resolve_model_source_with_cancel(
 ) -> FwResult<ResolvedWhisperModel> {
     let source = open_model_source(spec)?;
     if let ResolvedWhisperModel::Release(package) = &source {
-        package.authenticate(is_cancelled)?;
+        package.authenticate(compute_width(), is_cancelled)?;
     }
     Ok(source)
 }
@@ -1714,7 +1714,7 @@ fn bounded_compute_threads(requested: usize, usable: usize) -> usize {
 
 /// The threads native work started here gets: the enclosing run's, or the
 /// default outside a run.
-fn compute_width() -> usize {
+pub(crate) fn compute_width() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     if COMPUTE_POOL_ID.with(std::cell::Cell::get) != 0 {
         return rayon::current_num_threads();
@@ -2309,10 +2309,13 @@ fn may_read_beside_the_load() -> bool {
 }
 
 impl PackageCheck {
+    /// Start the check on a thread of its own. It may use as many threads as
+    /// the run that starts it (bd-d2k7).
     fn start(package: &crate::model_distribution::CachedWhisperPackage) -> FwResult<Self> {
+        let threads = compute_width();
         let reader = ModelFileReader::start("fw-model-check", {
             let package = package.clone();
-            move |is_stopped| check_package(&package, is_stopped)
+            move |is_stopped| check_package(&package, threads, is_stopped)
         })?;
         Ok(Self {
             package: package.clone(),
@@ -2362,10 +2365,11 @@ impl PackageCheck {
 
 fn check_package(
     package: &crate::model_distribution::CachedWhisperPackage,
+    threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> FwResult<()> {
     let started = plat::Instant::now();
-    let checked = package.authenticate(is_cancelled);
+    let checked = package.authenticate(threads, is_cancelled);
     perf_span("model_check", started.elapsed().as_secs_f64() * 1e3, "");
     checked
 }
@@ -2392,7 +2396,7 @@ fn load_beside_check<T>(
             }
         }
     } else {
-        let checked = check_package(package, &|| checkpoint().is_err());
+        let checked = check_package(package, compute_width(), &|| checkpoint().is_err());
         // A cancelled check only knows that it was cancelled; the caller's
         // checkpoint knows why.
         if matches!(checked, Err(FwError::Cancelled(_))) {
@@ -3083,7 +3087,9 @@ fn version_tag_of_file(
         hasher.update(&buf[..n]);
     }
     checkpoint()?;
-    Ok(version_tag_from(&crate::hex_lower(&hasher.finalize())))
+    Ok(version_tag_from(&encoder_state::hex_lower(
+        &hasher.finalize(),
+    )))
 }
 
 #[cfg(test)]
@@ -4753,7 +4759,7 @@ mod tests {
     fn a_model_file_is_hashed_beside_its_load_if_a_thread_is_free() {
         let dir = TempDir::new("vtag_beside");
         let bytes = synthetic_model_bytes();
-        let digest = crate::hex_lower(&Sha256::digest(bytes));
+        let digest = encoder_state::hex_lower(&Sha256::digest(bytes));
         for threads in [1, 2] {
             let path = write_file(dir.path(), &format!("ggml-{threads}.bin"), bytes);
             let (has_thread, tag) = with_compute_threads(threads, || {

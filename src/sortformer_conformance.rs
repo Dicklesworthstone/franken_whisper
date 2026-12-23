@@ -4699,7 +4699,9 @@ mod tests {
             load_verified_sortformer_public_activation_pack_with_checkpoint;
     }
 
+    // `differential_oracle` is franken_whisper's own (bd-jg7s).
     #[test]
+    #[cfg(not(fw_embedding))]
     fn conversion_receipt_keeps_historical_adapter_provenance() {
         assert_ne!(
             SORTFORMER_CONVERSION_ORACLE_ADAPTER_SHA256,

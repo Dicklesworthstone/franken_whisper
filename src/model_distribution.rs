@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -250,14 +250,19 @@ impl CachedWhisperPackage {
     }
 
     /// Check the SHA-256 of the descriptor's bytes, once for the package and
-    /// all its clones. A loader may read the same descriptor meanwhile, but
-    /// nothing made from those bytes may leave it before this returns `Ok`.
+    /// all its clones, on up to `threads` threads. A loader may read the same
+    /// descriptor meanwhile, but nothing made from those bytes may leave it
+    /// before this returns `Ok`.
     ///
     /// # Errors
     ///
     /// [`FwError::MissingArtifact`] when the bytes are not the package's or
     /// changed while they were read, [`FwError::Cancelled`] when `is_cancelled`.
-    pub(crate) fn authenticate(&self, is_cancelled: &(dyn Fn() -> bool + Sync)) -> FwResult<()> {
+    pub(crate) fn authenticate(
+        &self,
+        threads: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> FwResult<()> {
         if self.is_authenticated() {
             return Ok(());
         }
@@ -265,6 +270,7 @@ impl CachedWhisperPackage {
             &self.weights_file,
             &self.weights_fingerprint,
             &self.weights_sha256,
+            threads,
             &is_cancelled,
         )? {
             return Err(FwError::MissingArtifact(self.weights_path.clone()));
@@ -317,7 +323,7 @@ impl CachedWhisperPackage {
     ) -> Self {
         let package = Self::from_unchecked_test_file(weights_path, weights_sha256, weights_file);
         package
-            .authenticate(&|| false)
+            .authenticate(1, &|| false)
             .expect("the fixture's digest is its file's");
         package
     }
@@ -587,7 +593,7 @@ where
 {
     cancellation_checkpoint(&is_cancelled)?;
     let package = open_cached_whisper()?;
-    package.authenticate(&is_cancelled)?;
+    package.authenticate(crate::native_engine::compute_width(), &is_cancelled)?;
     Ok(package)
 }
 
@@ -980,7 +986,7 @@ where
 {
     cancellation_checkpoint(&is_cancelled)?;
     let package = open_cached_fast_lane(model)?;
-    package.authenticate(&is_cancelled)?;
+    package.authenticate(crate::native_engine::compute_width(), &is_cancelled)?;
     Ok(package)
 }
 
@@ -1334,7 +1340,7 @@ where
     F: Fn() -> bool + Sync,
 {
     let client = streaming_client()?;
-    let mut hash = Sha256::new();
+    let mut hash = ModelFileSha256::new();
     let mut received = 0_u64;
     let cx = Cx::current().ok_or_else(|| {
         FwError::BackendUnavailable("model-download runtime did not install a Cx".to_owned())
@@ -1378,7 +1384,7 @@ where
     }
     output.flush()?;
     output.sync_all()?;
-    let digest: [u8; 32] = hash.finalize().into();
+    let digest = hash.finish();
     if hex32(&digest) != remote.sha256 {
         return Err(manifest_error(format!(
             "downloaded {} failed SHA-256 verification",
@@ -1426,7 +1432,13 @@ where
     let Some((file, fingerprint)) = open_cache_file(path, remote)? else {
         return Ok(false);
     };
-    holds_sha256(&file, &fingerprint, &remote.sha256, is_cancelled)
+    holds_sha256(
+        &file,
+        &fingerprint,
+        &remote.sha256,
+        crate::native_engine::compute_width(),
+        is_cancelled,
+    )
 }
 
 /// Open one cache file of the manifest's size and take its `fstat`
@@ -1449,18 +1461,117 @@ fn open_cache_file(
 }
 
 /// Whether `file` hashes to `sha256` and still is what `fingerprint` describes:
-/// a file written while it was being hashed does not count.
+/// a file written while it was being hashed does not count. A file with
+/// [`MODEL_FILE_PIECES`] is checked in pieces on up to `threads` threads.
 fn holds_sha256<F>(
     file: &File,
     fingerprint: &WeightsFingerprint,
     sha256: &str,
+    threads: usize,
     is_cancelled: &F,
 ) -> FwResult<bool>
 where
     F: Fn() -> bool + Sync,
 {
+    // Each thread reads at offsets of its own; elsewhere they would share one.
+    let pieces = if threads > 1 && cfg!(any(unix, windows)) && model_hash_uses_pieces() {
+        model_file_pieces(sha256)
+    } else {
+        None
+    };
+    let hashes_to = file_hashes_to(
+        file,
+        fingerprint.len,
+        sha256,
+        pieces,
+        MODEL_FILE_PIECE_BYTES,
+        threads,
+        is_cancelled,
+    )?;
+    Ok(hashes_to && fingerprint.still_matches(&WeightsFingerprint::of(file)?))
+}
+
+/// Whether `file`, `len` bytes long, hashes to `sha256`. Given `pieces`, its
+/// `piece_bytes` pieces are checked first. If one differs, the whole file's
+/// hash decides, so a piece table can cost time but never refuse the file it
+/// was made from.
+fn file_hashes_to<F>(
+    file: &File,
+    len: u64,
+    sha256: &str,
+    pieces: Option<&[&str]>,
+    piece_bytes: u64,
+    threads: usize,
+    is_cancelled: &F,
+) -> FwResult<bool>
+where
+    F: Fn() -> bool + Sync,
+{
+    if let Some(pieces) = pieces
+        && pieces_match(file, len, pieces, piece_bytes, threads, is_cancelled)?
+    {
+        return Ok(true);
+    }
     let digest = sha256_reader_with_cancel(FromStart { file, offset: 0 }, is_cancelled)?;
-    Ok(hex32(&digest) == sha256 && fingerprint.still_matches(&WeightsFingerprint::of(file)?))
+    Ok(hex32(&digest) == sha256)
+}
+
+/// Whether each `piece_bytes` piece of `file`, `len` bytes long, hashes to its
+/// entry in `pieces`. Up to `threads` threads take the pieces in turn, and a
+/// piece that differs ends the check.
+fn pieces_match<F>(
+    file: &File,
+    len: u64,
+    pieces: &[&str],
+    piece_bytes: u64,
+    threads: usize,
+    is_cancelled: &F,
+) -> FwResult<bool>
+where
+    F: Fn() -> bool + Sync,
+{
+    if piece_bytes == 0 || pieces.len() as u64 != len.div_ceil(piece_bytes) {
+        return Ok(false);
+    }
+    let next = AtomicUsize::new(0);
+    let differs = AtomicBool::new(false);
+    let check = || -> FwResult<()> {
+        while !differs.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(expected) = pieces.get(index) else {
+                break;
+            };
+            let start = index as u64 * piece_bytes;
+            let piece = FromStart {
+                file,
+                offset: start,
+            }
+            .take(piece_bytes.min(len - start));
+            if hex32(&sha256_reader_with_cancel(piece, is_cancelled)?) != *expected {
+                differs.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads.min(pieces.len()))
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("fw-model-piece".to_owned())
+                    .spawn_scoped(scope, check)
+                    .ok()
+            })
+            .collect();
+        let mut checked = check();
+        for helper in helpers {
+            let helped = helper
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            checked = checked.and(helped);
+        }
+        checked
+    })?;
+    Ok(!differs.load(Ordering::Relaxed))
 }
 
 /// Reads a file from its start at offsets of its own, so that a model loader
@@ -1543,7 +1654,7 @@ fn sha256_reader_with_cancel<F>(mut reader: impl Read, is_cancelled: &F) -> FwRe
 where
     F: Fn() -> bool + Sync,
 {
-    let mut hasher = Sha256::new();
+    let mut hasher = ModelFileSha256::new();
     let mut buffer = [0_u8; HASH_BUFFER_BYTES];
     loop {
         cancellation_checkpoint(is_cancelled)?;
@@ -1554,8 +1665,160 @@ where
         hasher.update(&buffer[..read]);
     }
     cancellation_checkpoint(is_cancelled)?;
-    Ok(hasher.finalize().into())
+    Ok(hasher.finish())
 }
+
+/// SHA-256 of a model file, as it is downloaded and whenever it is checked
+/// (bd-d2k7). `sha2` uses SHA instructions where the processor has them and
+/// plain Rust where it does not; `ring`, which the program already carries for
+/// TLS, has assembly for x86-64 processors without them as well.
+enum ModelFileSha256 {
+    Ring(ring::digest::Context),
+    Sha2(Sha256),
+}
+
+impl ModelFileSha256 {
+    fn new() -> Self {
+        if model_hash_uses_ring() {
+            Self::Ring(ring::digest::Context::new(&ring::digest::SHA256))
+        } else {
+            Self::Sha2(Sha256::new())
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Ring(context) => context.update(bytes),
+            Self::Sha2(hasher) => hasher.update(bytes),
+        }
+    }
+
+    fn finish(self) -> [u8; 32] {
+        match self {
+            Self::Ring(context) => {
+                let mut digest = [0_u8; 32];
+                digest.copy_from_slice(context.finish().as_ref());
+                digest
+            }
+            Self::Sha2(hasher) => hasher.finalize().into(),
+        }
+    }
+}
+
+/// Whether model files are hashed with `ring` rather than `sha2`. On unless
+/// `FW_MODEL_HASH_RING` is `0`, `false` or `off`, which keeps both measurable
+/// in one build.
+fn model_hash_uses_ring() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switched_on("FW_MODEL_HASH_RING"))
+}
+
+/// Whether a file with [`MODEL_FILE_PIECES`] is checked in pieces on several
+/// threads. On unless `FW_MODEL_HASH_PIECES` is `0`, `false` or `off`, which
+/// keeps the whole-file check measurable in one build.
+fn model_hash_uses_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switched_on("FW_MODEL_HASH_PIECES"))
+}
+
+/// Whether the switch `name` is on: unset, or anything but `0`, `false` and
+/// `off`.
+fn switched_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |value| !matches!(value.trim(), "0" | "false" | "off"))
+}
+
+/// The pieces of [`MODEL_FILE_PIECES`] for the file whose SHA-256 is `sha256`.
+fn model_file_pieces(sha256: &str) -> Option<&'static [&'static str]> {
+    MODEL_FILE_PIECES
+        .iter()
+        .find(|(whole, _)| *whole == sha256)
+        .map(|(_, pieces)| *pieces)
+}
+
+/// Bytes in each piece of [`MODEL_FILE_PIECES`] but the last.
+const MODEL_FILE_PIECE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The SHA-256 of each 32 MiB piece of the two large release files, in order,
+/// under the SHA-256 of the whole file (bd-d2k7): large-v3-turbo's weights and
+/// the speaker model's. They were taken from the published files, so a file
+/// whose pieces all match is that file as surely as one whose whole hash
+/// matches. One SHA-256 runs on one thread; the pieces can run on all of them.
+const MODEL_FILE_PIECES: &[(&str, &[&str])] = &[
+    (
+        "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+        &[
+            "5d47d356534b2f83e7d2b53efb880de40ba3e64ede92ea01db60799e7d68f41a",
+            "871d6423490edd9b6b8fd2efd71fd54d22e4d5d6c8bd457901277ff3529c0e35",
+            "5245a1b86a2e3cd57029a2c4bbfa415207ca05ac0df5e7b3a87f7670b0a2a60d",
+            "3cca4dacc7013596083218ed10a4812f3fb85aa24a1c35100a6f08023c639bbd",
+            "d62a56fe645441629e427a5b1ebc2d3eecec7a3f4b9d59c8a344dfa53123cbf8",
+            "c46edf8c3a29db9dc313bd60ac6ec95ee42fcf8a69a3204c61cd0b401028398d",
+            "88056069fd05ea371adce12b85ba49d715f875f26ec2897a2cc2d97f43733d31",
+            "15bfe322690ddf726dd6caaea06460bce2995675e6cbcd0c272c877a8df59e1b",
+            "e04f66afc1dbfd2cb210746484a6bbb843eae7b5dfa85f0cc7f10b91977a936b",
+            "4ce90687e203a86155ede257b1458fa93330c9e5a3c3ba1b1d31506b9de3b6c3",
+            "18454ee93665e10a8c2d527fc7548e2cf688bc21ea7c07ae427a9db3c7d486fc",
+            "294db18ce7c0c5333162c5bc43864c4e7b7a9dc8db4203882d46c37f70f0369b",
+            "3030da171b9ea480e94e22b1d29145608c08c55f4c0a0cbaddc8e157b4a7f3cf",
+            "d4b9ed19bf1d8bec1a4799dce8298d611df77d46550b5c1372de26e80fb80df5",
+            "47ef8f0935f5690385dddb8e71aefd3a3880ebf22bb6bb5d3b7dfbd0bf52dd31",
+            "33cacf55a7fe0ddd14dbd867a38c037ecd992f1ddfcc0a7781893c80590765e1",
+            "8667ce9669efd25ddb369b2361fd71f0392dc6afa635de7206ea8d5218bf9915",
+            "1eb951f43deb1da73c8560eaec4d8c9521b34f647f929fadfc6ebf428c84d491",
+            "f608e30d232586357de6c81dcf531ce02204427e0309963d5de8d0ad40dbbde0",
+            "9d6e21ba793ca2caafb66cdad80bdea98dafacea843f4d47f22a5cde4a338d48",
+            "901df3d418c486e3912869ee6beaf2a395632d0d69c53d8ce9be5f954bac86da",
+            "11bb475794d6da5910ddb0d390be744fda5cf9032c4f32bb11e359f618a247ec",
+            "fb893137e298836f6b51169d8ae3a678f8e42e65b408a265fa1647c854af3762",
+            "46df8304d0a615b8c4de91d4de59ff4d86aab1b6eddbc8a5f98886f996e8b672",
+            "617f554b37c4b6055d24cbe2a6226712e66aef8e2bb45b5903788588b2a36768",
+            "055476e43f428f60faa19a3f53eda6a4afbbf4b59c54940d5c2d56ed489c2f2f",
+            "685aef82c88240190812fa1d02314f092b4d4653b3cd199bf58e86ae62d5ce85",
+            "568710eef507a7549f6cd9be7916c32661c7cd340c914e9c741c2b1f6064e2e1",
+            "9d2c4411595d090c622e709426e756231e6a8d154cc3ce1ea374a04a979ad0d9",
+            "b252c634df0d9780a1d39ff037ace1a70880467d752c16c2a0c1805939b85732",
+            "44a00458b4a5609d2c54d7d62e7a9ffa76bb7cecce46adc468d62edc311f9052",
+            "876ce187c2e7f014eee53705b980f703899f097a505a665e8b4e80669bbbd83d",
+            "28d29109b63a487d1649d9c4d0a1d7a7ac2db836938043f616dfd4ece1f4da32",
+            "e90c4be7a70fc7afe3145b952b47d4532ae563848910b0ea674afb2082cdd4ca",
+            "fa663c541b6e0c87fc42d636c4ecac9bfbb757200a808149d62c04e8ec28c132",
+            "3f5aff4f7e9a1fd73465ca70c7100ba0e9c5c1e1b47a336e168ab13c9a2a4922",
+            "7effea542d1b45332f47e22084a612bc1ca49e2517aec0eeef83410ec7eb13e2",
+            "c5e5cca54182adc4713b467fee7548aae76010e00a045a09f53d05921881ca54",
+            "d42affb5cdcb6ab7d1e8a3d8494a8b49af027c41086c9befdcb733053775d1cb",
+            "30e7abe51b732100a22e59e5e9ea7b829daab0a902ded84f6e1d3dd63d8d026d",
+            "ea7c7a360f1e6c49b1889839066afcd6a42bfc349ee3ecbeedfa20fdc59b0641",
+            "1a784435aeb41f4594832d279c3386a371bb36d7ed0c0c245b76e805b148d462",
+            "251fb180fd2562e195a8dfc94e169130f46a924028a15b776c87fe3232311e45",
+            "1c5ccfb6b1a021c3f9419bd9f3185fc1a6c0460b33591cce6bf4c680121e86e3",
+            "fed5413434039dea8d3d6ba7b53dc540238236c2209f1962d661d8234f895753",
+            "c66ec525fc024fb290e309377fe8024e14178f32d5ee620ca54cb1ae08a83469",
+            "89dde8e605cc99c93cd81abe0e15971a18b71e7dc1913bae8f8974e8673bc81e",
+            "a4bde2faed67a663bbb4fbd2492397065ac461e77a288fd22a850d80c6057d13",
+            "d7d3b648c06cfad6cf3e402d1db94b295f84f0c74af9c7aa96d000386ff51569",
+        ],
+    ),
+    (
+        "487fa30cb0aa9799c77bd9985e6787962c3991fab8d4d576a4f1221d45298f6a",
+        &[
+            "97d6af2459fac06e9934c3640c92aeb1be5e60fda4abc48ce5ea6ff2a9c28715",
+            "a22d6e21de0cca0d14e8a981e2ceda5ff73d7b5f7f195744d77aebad09956297",
+            "ad73fc6bfc73ff4f80bcf26a145b45b8a54f0d617e8d893bff750d18bb2eca1b",
+            "3acc79d3856351d8e47d4bc9dfbb930c6af2ba616defbf129f0ea34ff9aab305",
+            "d8790c07187bf921b95a8b05e87aaea328cc1aded404335e19902a891b22a8a1",
+            "e0579c4344d5297c4d6ef57f5e9791257fc75b6615d839da56d000592e070604",
+            "28ea3c7cf11de92fe2b4787efb6b55489ee273e62e78985a8f4e1d7d681b3a20",
+            "4b227d53aea277d864af3e06d4faede3fa52360ee84419cba8aa5ea677fe297b",
+            "9c7011147ac8274293bbed72f56fdaba0866571e40912562d3f4273e387a15b0",
+            "486c43a204b0919faa8b5203e55a8b653b996db6c2a9a992c259de69ace4021c",
+            "a99d7f5683f35bd1152d53adaa48fec25e9c1b3429f8ae5115501b6bce495dc0",
+            "765bf1761ab383d037283779fa044517e43d5e2e6f1e05706608e1754c3166f2",
+            "8936ba8de0e9ab968112dcd1051a3718bdc57d782e65cbab6a0b0651df33b3c7",
+            "59dbd3762abcbf56003351414dc805f704e81c4fe805eda4def0009078910b8d",
+            "4315f4c05d55b7a3039384884d3ac4e4fab79b9f4eac8d38d9d5fe2f908da6ef",
+        ],
+    ),
+];
 
 fn hex32(bytes: &[u8; 32]) -> String {
     let mut output = String::with_capacity(64);
@@ -2220,6 +2483,203 @@ mod tests {
         .expect_err("hash cancellation");
         assert!(matches!(error, FwError::Cancelled(_)));
         assert!(polls.load(Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
+    fn model_file_hash_is_sha256_wherever_the_reads_split_the_bytes() {
+        // Hands out at most `step` bytes a read, so the hash is fed pieces
+        // that start and end at many places inside its 64-byte blocks.
+        struct Trickle<'a> {
+            bytes: &'a [u8],
+            step: usize,
+        }
+        impl Read for Trickle<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.bytes.len().min(self.step).min(buffer.len());
+                buffer[..n].copy_from_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                Ok(n)
+            }
+        }
+
+        let abc = sha256_reader_with_cancel(&b"abc"[..], &|| false).expect("hash of abc");
+        assert_eq!(
+            hex32(&abc),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let bytes: Vec<u8> = (0..HASH_BUFFER_BYTES * 2 + 200)
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        // Both implementations, whichever one `FW_MODEL_HASH_RING` picks.
+        for (name, mut hasher) in [
+            (
+                "ring",
+                ModelFileSha256::Ring(ring::digest::Context::new(&ring::digest::SHA256)),
+            ),
+            ("sha2", ModelFileSha256::Sha2(Sha256::new())),
+        ] {
+            for piece in bytes.chunks(61) {
+                hasher.update(piece);
+            }
+            let expected: [u8; 32] = Sha256::digest(&bytes).into();
+            assert_eq!(hasher.finish(), expected, "{name}");
+        }
+        for len in [
+            0,
+            1,
+            55,
+            56,
+            63,
+            64,
+            65,
+            127,
+            128,
+            HASH_BUFFER_BYTES - 1,
+            HASH_BUFFER_BYTES,
+            HASH_BUFFER_BYTES + 1,
+            bytes.len(),
+        ] {
+            let expected: [u8; 32] = Sha256::digest(&bytes[..len]).into();
+            for step in [1, 7, 64, HASH_BUFFER_BYTES] {
+                let reader = Trickle {
+                    bytes: &bytes[..len],
+                    step,
+                };
+                let actual = sha256_reader_with_cancel(reader, &|| false).expect("hash");
+                assert_eq!(actual, expected, "{len} bytes, reads of at most {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn model_file_pieces_find_one_wrong_byte_on_any_number_of_threads() {
+        fn sha256_hex(bytes: &[u8]) -> String {
+            let digest: [u8; 32] = Sha256::digest(bytes).into();
+            hex32(&digest)
+        }
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("weights.bin");
+        // Ten pieces, the last one short.
+        let bytes: Vec<u8> = (0..10_000_u32).map(|i| (i * 7 % 253) as u8).collect();
+        let piece_bytes = 1024;
+        let len = bytes.len() as u64;
+        let pieces: Vec<String> = bytes.chunks(1024).map(sha256_hex).collect();
+        let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let whole = sha256_hex(&bytes);
+        let wrong_pieces = vec!["0".repeat(64); pieces.len()];
+        let wrong_pieces: Vec<&str> = wrong_pieces.iter().map(String::as_str).collect();
+        let check = |file: &File, len: u64, pieces: &[&str], threads: usize| {
+            pieces_match(file, len, pieces, piece_bytes, threads, &|| false).expect("check")
+        };
+
+        std::fs::write(&path, &bytes).expect("write fixture");
+        {
+            let file = File::open(&path).expect("open fixture");
+            for threads in [1, 2, 3, 16] {
+                assert!(check(&file, len, &pieces, threads), "{threads} threads");
+            }
+            // A table for another length is no match.
+            assert!(!check(&file, len - 1, &pieces, 4));
+            assert!(!check(&file, len, &pieces[1..], 4));
+            // A wrong table costs time only: the whole file's hash decides.
+            assert!(!check(&file, len, &wrong_pieces, 4));
+            let hashes_to = |table: Option<&[&str]>| {
+                file_hashes_to(&file, len, &whole, table, piece_bytes, 4, &|| false).expect("hash")
+            };
+            assert!(hashes_to(Some(wrong_pieces.as_slice())));
+            assert!(hashes_to(Some(pieces.as_slice())));
+            assert!(hashes_to(None));
+            let cancelled = pieces_match(&file, len, &pieces, piece_bytes, 4, &|| true);
+            assert!(matches!(cancelled, Err(FwError::Cancelled(_))));
+        }
+
+        // One flipped bit in the eighth piece.
+        let mut damaged = bytes.clone();
+        damaged[7 * 1024 + 3] ^= 1;
+        std::fs::write(&path, &damaged).expect("damage the fixture");
+        let file = File::open(&path).expect("open the damaged fixture");
+        for threads in [1, 2, 3, 16] {
+            assert!(!check(&file, len, &pieces, threads), "{threads} threads");
+        }
+        for table in [Some(pieces.as_slice()), Some(wrong_pieces.as_slice()), None] {
+            let hashes_to = file_hashes_to(&file, len, &whole, table, piece_bytes, 4, &|| false);
+            assert!(!hashes_to.expect("hash"));
+        }
+    }
+
+    #[test]
+    fn model_file_pieces_cover_their_release_files() {
+        let whisper = builtin_whisper_manifest().expect("whisper manifest");
+        let sortformer = builtin_manifest().expect("speaker model manifest");
+        assert_eq!(MODEL_FILE_PIECES.len(), 2);
+        for (whole, pieces) in MODEL_FILE_PIECES {
+            let file = whisper
+                .files
+                .iter()
+                .chain(&sortformer.files)
+                .find(|file| file.sha256 == *whole)
+                .expect("every table belongs to a release file");
+            assert_eq!(
+                pieces.len() as u64,
+                file.size.div_ceil(MODEL_FILE_PIECE_BYTES),
+                "{}",
+                file.filename
+            );
+            assert!(pieces.iter().all(|piece| {
+                piece.len() == 64
+                    && piece
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }));
+        }
+    }
+
+    /// The table against the installed packages, where `FRANKEN_WHISPER_MODEL_DIR`
+    /// names a model cache.
+    #[test]
+    fn installed_release_files_match_their_pieces() {
+        if std::env::var_os(SORTFORMER_MODEL_DIR_ENV).is_none() {
+            eprintln!("SKIP release file pieces: {SORTFORMER_MODEL_DIR_ENV} is not set");
+            return;
+        }
+        let whisper = builtin_whisper_manifest().expect("whisper manifest");
+        let sortformer = builtin_manifest().expect("speaker model manifest");
+        let files = whisper
+            .files
+            .iter()
+            .map(|file| (whisper_cache_dir(), file))
+            .chain(
+                sortformer
+                    .files
+                    .iter()
+                    .map(|file| (sortformer_cache_dir(), file)),
+            );
+        for (directory, remote) in files {
+            let Some(pieces) = model_file_pieces(&remote.sha256) else {
+                continue;
+            };
+            let path = directory.expect("model cache").join(&remote.filename);
+            let Ok(file) = File::open(&path) else {
+                eprintln!("SKIP release file pieces: {} is missing", path.display());
+                continue;
+            };
+            let len = file.metadata().expect("metadata").len();
+            assert!(
+                pieces_match(&file, len, pieces, MODEL_FILE_PIECE_BYTES, 4, &|| false)
+                    .expect("pieces"),
+                "{}",
+                remote.filename
+            );
+            let whole = sha256_reader_with_cancel(
+                FromStart {
+                    file: &file,
+                    offset: 0,
+                },
+                &|| false,
+            )
+            .expect("whole file");
+            assert_eq!(hex32(&whole), remote.sha256, "{}", remote.filename);
+        }
     }
 
     #[test]

@@ -2545,9 +2545,84 @@ pub fn models_report_value() -> serde_json::Value {
         .expect("an uncancelled model readiness report must not be interrupted")
 }
 
+/// Which installed release packages pass their size and SHA-256 check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackageReadiness {
+    whisper: bool,
+    sortformer: bool,
+    tiny_en: bool,
+    tiny: bool,
+}
+
+/// Check the four release packages at once (bd-d2k7). One SHA-256 runs on one
+/// thread, so the report then takes as long as the 1.6 GB Whisper file alone
+/// instead of all 2.3 GB one after another.
+fn release_package_readiness<F>(is_cancelled: &F) -> FwResult<PackageReadiness>
+where
+    F: Fn() -> bool + Sync,
+{
+    use crate::model_distribution::{
+        FastLaneModel, cached_fast_lane_readiness_with_cancel,
+        cached_sortformer_readiness_with_cancel, cached_whisper_readiness_with_cancel,
+    };
+    let [whisper, sortformer, tiny_en, tiny] = checks_at_once(
+        || cached_whisper_readiness_with_cancel(is_cancelled),
+        [
+            &|| cached_sortformer_readiness_with_cancel(is_cancelled),
+            &|| cached_fast_lane_readiness_with_cancel(FastLaneModel::TinyEn, is_cancelled),
+            &|| cached_fast_lane_readiness_with_cancel(FastLaneModel::Tiny, is_cancelled),
+        ],
+    );
+    Ok(PackageReadiness {
+        whisper: whisper?,
+        sortformer: sortformer?,
+        tiny_en: tiny_en?,
+        tiny: tiny?,
+    })
+}
+
+/// Run `here` on this thread and each of `beside` on a thread of its own, and
+/// give back their results in that order. A check whose thread cannot be
+/// started runs here after `here`.
+fn checks_at_once<T: Send>(
+    here: impl FnOnce() -> T,
+    beside: [&(dyn Fn() -> T + Sync); 3],
+) -> [T; 4] {
+    std::thread::scope(|scope| {
+        let threads = beside.map(|check| {
+            std::thread::Builder::new()
+                .name("fw-package-check".to_owned())
+                .spawn_scoped(scope, check)
+                .ok()
+        });
+        let first = here();
+        let [second, third, fourth] = threads;
+        let [run_second, run_third, run_fourth] = beside;
+        [
+            first,
+            joined_or_run(second, run_second),
+            joined_or_run(third, run_third),
+            joined_or_run(fourth, run_fourth),
+        ]
+    })
+}
+
+/// The result of `thread`, or of `run` here if the thread was never started.
+fn joined_or_run<T>(
+    thread: Option<std::thread::ScopedJoinHandle<'_, T>>,
+    run: impl FnOnce() -> T,
+) -> T {
+    match thread {
+        Some(thread) => thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        None => run(),
+    }
+}
+
 /// Cancellation-correct form of [`models_report_value`].
 ///
-/// Verifying both default packages hashes roughly 2.1 GB. Interactive and
+/// Verifying the four release packages hashes roughly 2.3 GB. Interactive and
 /// robot command callers use this form so an interrupt is reported as
 /// cancellation rather than incorrectly presenting an installed model as
 /// missing.
@@ -2556,12 +2631,12 @@ where
     F: Fn() -> bool + Sync,
 {
     let configured_whisper = crate::native_engine::default_model_spec();
-    let whisper_package_available =
-        crate::model_distribution::cached_whisper_readiness_with_cancel(&is_cancelled)?;
+    let packages = release_package_readiness(&is_cancelled)?;
+    let whisper_package_available = packages.whisper;
     let whisper_available = if let Some(spec) = configured_whisper.as_deref() {
         if crate::native_engine::is_release_package_spec(spec) {
-            // The readiness check immediately above already hashed all 1.6 GB
-            // and validated the compiled trust root. A configured sentinel is
+            // The readiness check above already hashed all 1.6 GB and
+            // validated the compiled trust root. A configured sentinel is
             // still the release package, not a path or short-name override.
             whisper_package_available
         } else {
@@ -2582,16 +2657,9 @@ where
         crate::ecapa_conformance::ECAPA_PACKAGE_FILENAME,
     )
     .is_ok();
-    let sortformer_available =
-        crate::model_distribution::cached_sortformer_readiness_with_cancel(&is_cancelled)?;
-    let tiny_en_available = crate::model_distribution::cached_fast_lane_readiness_with_cancel(
-        crate::model_distribution::FastLaneModel::TinyEn,
-        &is_cancelled,
-    )?;
-    let tiny_available = crate::model_distribution::cached_fast_lane_readiness_with_cancel(
-        crate::model_distribution::FastLaneModel::Tiny,
-        &is_cancelled,
-    )?;
+    let sortformer_available = packages.sortformer;
+    let tiny_en_available = packages.tiny_en;
+    let tiny_available = packages.tiny;
 
     Ok(json!({
         "schema_version": "franken-whisper-model-registry-v2",
@@ -9248,6 +9316,27 @@ mod tests {
         let error = super::models_report_value_with_cancel(|| true)
             .expect_err("cancelled readiness must not be reported as missing");
         assert!(matches!(error, crate::error::FwError::Cancelled(_)));
+    }
+
+    #[test]
+    fn package_checks_run_at_once_and_keep_their_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Each check waits until all four have started. One after another, the
+        // first would wait out the deadline and see only itself.
+        let started = AtomicUsize::new(0);
+        let check = |value: u8| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while started.load(Ordering::SeqCst) < 4 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (value, started.load(Ordering::SeqCst))
+        };
+        let results =
+            super::checks_at_once(|| check(0), [&|| check(1), &|| check(2), &|| check(3)]);
+        assert_eq!(results, [(0, 4), (1, 4), (2, 4), (3, 4)]);
     }
 
     #[test]

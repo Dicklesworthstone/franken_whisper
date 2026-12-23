@@ -11249,7 +11249,9 @@ mod tests {
         );
     }
 
+    // `conformance` is franken_whisper's own (bd-jg7s).
     #[test]
+    #[cfg(not(fw_embedding))]
     fn gated_beam_size_field_preserves_jfk_words() {
         // Beam search via the DecodeParams.beam_size FIELD (whisper --beam-size).
         // Beam search is not required to select greedy's byte-identical token

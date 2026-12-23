@@ -5855,6 +5855,9 @@ mod tests {
         Mat::from_vec(full_shape[1], width, values)
     }
 
+    // franken_whisper's own diarization types; the embeddings that mount this
+    // file do not have them (bd-jg7s).
+    #[cfg(not(fw_embedding))]
     fn clipped_rttm_turns(
         annotation_path: &std::path::Path,
         recording_id: &str,
@@ -8049,7 +8052,9 @@ mod tests {
         }
     }
 
+    // Scores against franken_whisper's own diarization types (bd-jg7s).
     #[test]
+    #[cfg(not(fw_embedding))]
     #[ignore = "requires verified cached weights, public truth pack, and external VoxConverse root"]
     fn verified_public_session_mevkw_end_to_end() {
         let model_receipt = std::env::var_os("FRANKEN_WHISPER_SORTFORMER_RECEIPT")
