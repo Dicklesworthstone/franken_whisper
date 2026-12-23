@@ -13,8 +13,8 @@ in the transcriptions, perf spans on. Three programs in turns:
 
 - 461e719e: MinGW's x87 `expf`;
 - e43cc120: `ft_kernel_cpu::exp_f32` in its place, and bd-jg6n's blocked product;
-- a89e0ce3: adds `exp_and_sum_f32` in the softmax rows, and bd-m516's speaker model on
-  all threads.
+- a89e0ce3: adds `exp_and_sum_f32` in the softmax rows, bd-l2dc's f16 weights on x86,
+  bd-iyj6's decoder kernels, and bd-m516's speaker model on all threads.
 
 Each step carries other engine changes too, so no column is the exponential alone. The
 switches in the notes below isolate it.
@@ -27,7 +27,7 @@ switches in the notes below isolate it.
 
 Medians of three rounds; the rounds are in brackets. "Speaker model alone" is
 `fw sortformer-diarize` on two readers (61 s) with `FW_DENOISE=0`. Its package check
-took 4 to 8 s in every program and is not counted.
+took 3.7 to 6.5 s in these rounds, in every program, and is not counted.
 
 - **The attention's exponential, by its switch.** With 461e719e, `FT_SDPA_POLY_EXP=1`
   (the vector version) brought tiny.en's encoder from 1,255 to 1,474 ms down to 649 to
