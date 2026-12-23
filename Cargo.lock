@@ -1340,6 +1340,7 @@ dependencies = [
  "rayon",
  "regex-automata",
  "regex-syntax",
+ "ring",
  "ringbuf",
  "rustix",
  "serde",
