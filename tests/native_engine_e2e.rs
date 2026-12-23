@@ -1258,14 +1258,34 @@ fn assert_encoder_execution(
     }
 }
 
-const TINY_EN_F32_ENCODER: [(&str, &str); 6] = [
-    ("conv_stem", "f32"),
-    ("attn_qkv", "f32"),
-    ("attention", "f32"),
-    ("attn_out", "f32"),
-    ("mlp_fc1", "f32"),
-    ("mlp_fc2", "f32"),
-];
+/// What the CPU encoder's linear layers run with when no gate quantizes them.
+/// On x86 with FrankenTorch's blocked kernel the weights stay f16, as the file
+/// holds them, and the product widens them (bd-l2dc, DISC-030); on other
+/// processors, on macOS, or with that kernel switched off they are f32. Read
+/// off the processor rather than asked of the engine, so that the report is
+/// checked against what this machine ought to run.
+fn cpu_linear() -> &'static str {
+    let kernel_off = std::env::var("FW_MATMUL_BLOCKED").as_deref() == Ok("0")
+        || std::env::var_os("FT_SGEMM_STRICT_PARITY").is_some();
+    if !cfg!(target_os = "macos") && !kernel_off && ft_kernel_cpu::has_half_columns_kernel() {
+        "f16_weights"
+    } else {
+        "f32"
+    }
+}
+
+/// tiny.en's CPU encoder with no int8 gate.
+fn tiny_en_default_encoder() -> [(&'static str, &'static str); 6] {
+    let linear = cpu_linear();
+    [
+        ("conv_stem", "f32"),
+        ("attn_qkv", linear),
+        ("attention", "f32"),
+        ("attn_out", linear),
+        ("mlp_fc1", linear),
+        ("mlp_fc2", linear),
+    ]
+}
 
 /// bd-nt0d: every int8 gate is reflected in what the run reports, including
 /// the older owner gates that override the policy decision, whose
@@ -1282,8 +1302,9 @@ fn gated_encoder_execution_reflects_every_int8_gate_tiny_en() {
         [(&'static str, &'static str); 6],
         &'static str,
     );
+    let linear = cpu_linear();
     let cases: [GateCase; 5] = [
-        (&[], TINY_EN_F32_ENCODER, "encoder_int8_policy"),
+        (&[], tiny_en_default_encoder(), "encoder_int8_policy"),
         (
             &[("FW_ENC_ATTN_OUT_I8I32", "1")],
             [
@@ -1314,9 +1335,9 @@ fn gated_encoder_execution_reflects_every_int8_gate_tiny_en() {
                 ("conv_stem", "f32"),
                 ("attn_qkv", "i7"),
                 ("attention", "f32"),
-                ("attn_out", "f32"),
+                ("attn_out", linear),
                 ("mlp_fc1", "i7"),
-                ("mlp_fc2", "f32"),
+                ("mlp_fc2", linear),
             ],
             "FW_ENC_INT8_ATTN_IN",
         ),
@@ -1324,11 +1345,11 @@ fn gated_encoder_execution_reflects_every_int8_gate_tiny_en() {
             &[("FW_ENC_INT8_FC1", "1")],
             [
                 ("conv_stem", "f32"),
-                ("attn_qkv", "f32"),
+                ("attn_qkv", linear),
                 ("attention", "f32"),
-                ("attn_out", "f32"),
+                ("attn_out", linear),
                 ("mlp_fc1", "i7"),
-                ("mlp_fc2", "f32"),
+                ("mlp_fc2", linear),
             ],
             "FW_ENC_INT8_FC1",
         ),
@@ -1766,7 +1787,7 @@ fn gated_insanely_fast_native_through_dispatch() {
     assert_encoder_execution(
         &report,
         tiny_en_cpu_route(),
-        &TINY_EN_F32_ENCODER,
+        &tiny_en_default_encoder(),
         "encoder_int8_policy",
         "insanely-fast native",
     );
@@ -1845,7 +1866,7 @@ fn gated_diarization_native_through_dispatch() {
     assert_encoder_execution(
         &report,
         tiny_en_cpu_route(),
-        &TINY_EN_F32_ENCODER,
+        &tiny_en_default_encoder(),
         "encoder_int8_policy",
         "whisper-diarization native",
     );
