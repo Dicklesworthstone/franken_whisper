@@ -104,6 +104,12 @@ It checks cancellation, partial exports, run ownership, recovery, and message
 ordering without downloading models or running inference. It does not replace
 real-browser rendering or model-runtime validation.
 
+### Companion skill
+
+The [fw skill](https://jeffreys-skills.md/skills/fw?utm_source=github&utm_campaign=franken_whisper) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to transcribe with fw: choosing models, telling speakers apart and reading its robot output.
+It needs a paid subscription; fw works without it.
+
 ---
 
 ## The Problem
